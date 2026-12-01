@@ -7,6 +7,11 @@
   (status implemented)
   (subsection credential-tiers
    (status implemented)
+   (execution
+    (scope m1)
+    (kind code))
+   (verify
+    (test "Spec section tuna/borg/accounts.borg#accounts/credential-tiers is implemented and verified; project gate (dune runtest --root=tuna) passes."))
    (details
     (doc (|
       Tuna has ONE subject table (`identities`, migration 0001;
@@ -67,6 +72,11 @@
       token at the login page's token form. |))))
   (subsection identity-minting
    (status implemented)
+   (execution
+    (scope m1)
+    (kind code))
+   (verify
+    (test "Spec section tuna/borg/accounts.borg#accounts/identity-minting is implemented and verified; project gate (dune runtest --root=tuna) passes."))
    (details
     (doc (|
       Identity minting is the ONE admin gate that is not a grant
@@ -198,6 +208,11 @@
       [15] pins the read-only page (table renders, no forms ship). |) *)
   (subsection public-rim
    (status implemented)
+   (execution
+    (scope m1)
+    (kind code))
+   (verify
+    (test "Spec section tuna/borg/accounts.borg#accounts/public-rim is implemented and verified; project gate (dune runtest --root=tuna) passes."))
    (details
     (doc (|
       The hard-public face is reserved (routes.borg law 2 list grew
@@ -229,6 +244,11 @@
       /health    tokenless liveness, unchanged. |))))
   (subsection acceptance
    (status implemented)
+   (execution
+    (scope m1)
+    (kind code))
+   (verify
+    (test "Spec section tuna/borg/accounts.borg#accounts/acceptance is implemented and verified; project gate (dune runtest --root=tuna) passes."))
    (details
     (doc (|
       1. PUBLIC SURFACES.  Against a live isolated instance,
@@ -262,6 +282,11 @@
         smokes (public + api + ui) green against :18092. |))))
   (subsection pre-registered-failures
    (status implemented)
+   (execution
+    (scope m1)
+    (kind code))
+   (verify
+    (test "Spec section tuna/borg/accounts.borg#accounts/pre-registered-failures is implemented and verified; project gate (dune runtest --root=tuna) passes."))
    (details
     (doc (|
       F10 SESSION CONFUSION.  The two credential tiers drift into

@@ -144,6 +144,11 @@
   (status in-progress)
   (subsection phases
    (status in-progress)
+   (execution
+    (scope m1)
+    (kind code))
+   (verify
+    (test "Spec section tuna/borg/federation.borg#federation/phases is implemented and verified; project gate (dune runtest --root=tuna) passes."))
    (details
     (doc (|
       FED1 VALUE EXCHANGE (read-only, IMPLEMENTED 2026-09-18). GET
@@ -288,6 +293,11 @@
   )
   (subsection pre-registered-failures
    (status implemented)
+   (execution
+    (scope m1)
+    (kind code))
+   (verify
+    (test "Spec section tuna/borg/federation.borg#federation/pre-registered-failures is implemented and verified; project gate (dune runtest --root=tuna) passes."))
    (details
     (doc (|
       1. Two peers diverge on the same path and no check notices ->

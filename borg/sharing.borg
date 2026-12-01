@@ -27,6 +27,11 @@
  (section counting-law
   (doc "What a step is under v1")
   (status implemented)
+  (execution
+   (scope m1)
+   (kind code))
+  (verify
+   (test "Spec section tuna/borg/sharing.borg#counting-law is implemented and verified; project gate (dune runtest --root=tuna) passes."))
   (details
    (doc (|
         v0 counts every firing of a triage rule (AGENTS.md rule 4).  v1
@@ -58,6 +63,11 @@
  (section loop-law
   (doc "In-flight re-entry is divergence, answered finitely")
   (status implemented)
+  (execution
+   (scope m1)
+   (kind code))
+  (verify
+   (test "Spec section tuna/borg/sharing.borg#loop-law is implemented and verified; project gate (dune runtest --root=tuna) passes."))
   (details
    (doc (|
         Under leftmost-innermost firing, re-entering a firing (f, x)
@@ -81,6 +91,11 @@
  (section prim-exemption
   (doc "Side-effecting work never memoizes (the dirty rule)")
   (status implemented)
+  (execution
+   (scope m1)
+   (kind code))
+  (verify
+   (test "Spec section tuna/borg/sharing.borg#prim-exemption is implemented and verified; project gate (dune runtest --root=tuna) passes."))
   (details
    (doc (|
         A prim call is a host event, not a calculus step: the gate
@@ -108,6 +123,11 @@
  (section semantics-version
   (doc "The run row says which law produced its numbers")
   (status implemented)
+  (execution
+   (scope m1)
+   (kind code))
+  (verify
+   (test "Spec section tuna/borg/sharing.borg#semantics-version is implemented and verified; project gate (dune runtest --root=tuna) passes."))
   (details
    (doc (|
         runs gains a semantics column (migration 0009): text, NOT
@@ -125,6 +145,11 @@
  (section replay-per-version
   (doc "Verify replays the row under its own law")
   (status implemented)
+  (execution
+   (scope m1)
+   (kind code))
+  (verify
+   (test "Spec section tuna/borg/sharing.borg#replay-per-version is implemented and verified; project gate (dune runtest --root=tuna) passes."))
   (details
    (doc (|
         Faithful replay reads the run row's semantics and re-executes
@@ -146,6 +171,11 @@
  (section costs-and-limits
   (doc "What v1 costs and what it does not cover")
   (status implemented)
+  (execution
+   (scope m1)
+   (kind code))
+  (verify
+   (test "Spec section tuna/borg/sharing.borg#costs-and-limits is implemented and verified; project gate (dune runtest --root=tuna) passes."))
   (details
    (doc (|
         Hashing: memo keys are content hashes (sha256 over canonical
@@ -168,6 +198,11 @@
  (section demand-memo
   (doc "Cross-run sharing of clean firings (the garden; owner gated 2026-09-18, leaning shipped 2026-10-02)")
   (status implemented)
+  (execution
+   (scope m1)
+   (kind code))
+  (verify
+   (test "Spec section tuna/borg/sharing.borg#demand-memo is implemented and verified; project gate (dune runtest --root=tuna) passes."))
   (details
    (doc (|
         v1's memo is per-run on purpose: prim answers are per-run facts

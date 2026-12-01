@@ -47,6 +47,11 @@
   (status implemented)
   (subsection driver
    (status implemented)
+   (execution
+    (scope m1)
+    (kind code))
+   (verify
+    (test "Spec section tuna/borg/rim-eio.borg#rim-eio-v1/driver is implemented and verified; project gate (dune runtest --root=tuna) passes."))
    (details
     (doc (|
       Replace server/lib/run.ml's Tuna_interp.Flat_drive.Make (Lwt)
@@ -68,6 +73,11 @@
       (replay identity) + verify-5 (divergence) + prim suites. |))))
   (subsection store
    (status implemented)
+   (execution
+    (scope m1)
+    (kind code))
+   (verify
+    (test "Spec section tuna/borg/rim-eio.borg#rim-eio-v1/store is implemented and verified; project gate (dune runtest --root=tuna) passes."))
    (details
     (doc (|
       pgx_lwt -> pure pgx over Eio.Net, porting PP's Io_eio pattern
@@ -80,6 +90,11 @@
       only; every SQL string and row shape stays byte-identical. |))))
   (subsection http
    (status implemented)
+   (execution
+    (scope m1)
+    (kind code))
+   (verify
+    (test "Spec section tuna/borg/rim-eio.borg#rim-eio-v1/http is implemented and verified; project gate (dune runtest --root=tuna) passes."))
    (details
     (doc (|
       Dream -> httpun_eio. The Dream surface is bounded and
@@ -95,6 +110,11 @@
       17/17 is the referee, not a redesigned corpus. |))))
   (subsection acceptance
    (status implemented)
+   (execution
+    (scope m1)
+    (kind code))
+   (verify
+    (test "Spec section tuna/borg/rim-eio.borg#rim-eio-v1/acceptance is implemented and verified; project gate (dune runtest --root=tuna) passes."))
    (details
     (doc (|
       1. CORE UNTOUCHED: interpreter/, compiler/, common/ diff-
@@ -120,6 +140,11 @@
          - the parameter goes to Id in tests, nothing to Lwt). |))))
   (subsection pre-registered-failure
    (status implemented)
+   (execution
+    (scope m1)
+    (kind code))
+   (verify
+    (test "Spec section tuna/borg/rim-eio.borg#rim-eio-v1/pre-registered-failure is implemented and verified; project gate (dune runtest --root=tuna) passes."))
    (details
     (doc (|
       F12 RIM REGRESSION. TRIGGER: the eio rim cannot reproduce the

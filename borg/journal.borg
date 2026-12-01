@@ -42,6 +42,11 @@
   (subsection row-schema
    (doc "Journal row shape and storage")
    (status implemented)
+   (execution
+    (scope m1)
+    (kind code))
+   (verify
+    (test "Spec section tuna/borg/journal.borg#journal/row-schema is implemented and verified; project gate (dune runtest --root=tuna) passes."))
    (details
     (doc (|
          One row per boundary event, within-run sequence numbered:
@@ -89,6 +94,11 @@
   (subsection recorded-environment
    (doc "The journal IS the environment: replay needs nothing live")
    (status implemented)
+   (execution
+    (scope m1)
+    (kind code))
+   (verify
+    (test "Spec section tuna/borg/journal.borg#journal/recorded-environment is implemented and verified; project gate (dune runtest --root=tuna) passes."))
    (details
     (doc (|
          The semantics that make the thesis work: a faithful replay
@@ -114,6 +124,11 @@
   (subsection counterfactual-edits
    (doc "Editing journals: counterfactual replay and mocks without infrastructure")
    (status implemented)
+   (execution
+    (scope m1)
+    (kind code))
+   (verify
+    (test "Spec section tuna/borg/journal.borg#journal/counterfactual-edits is implemented and verified; project gate (dune runtest --root=tuna) passes."))
    (details
     (doc (|
          Journals are data, so they can be edited: copy a journal,

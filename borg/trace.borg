@@ -11,6 +11,11 @@
  (section observation-only
   (doc "Traced and untraced runs agree on every number")
   (status implemented)
+  (execution
+   (scope m1)
+   (kind code))
+  (verify
+   (test "Spec section tuna/borg/trace.borg#observation-only is implemented and verified; project gate (dune runtest --root=tuna) passes."))
   (details
    (doc (|
         The collector observes; it never influences.  An event is noted
@@ -28,6 +33,11 @@
  (section event-kinds
   (doc "fire / charge / dirty / loop; hits are counters, never events")
   (status implemented)
+  (execution
+   (scope m1)
+   (kind code))
+  (verify
+   (test "Spec section tuna/borg/trace.borg#event-kinds is implemented and verified; project gate (dune runtest --root=tuna) passes."))
   (details
    (doc (|
         v0: every counted firing emits a [fire] event - one event per
@@ -55,6 +65,11 @@
  (section digests
   (doc "16-hex prefixes of the memo law's content digests")
   (status implemented)
+  (execution
+   (scope m1)
+   (kind code))
+  (verify
+   (test "Spec section tuna/borg/trace.borg#digests is implemented and verified; project gate (dune runtest --root=tuna) passes."))
   (details
    (doc (|
         Event fun/arg fields carry 16-hex prefixes of the SAME
@@ -75,6 +90,11 @@
  (section caps-and-counters
   (doc "The cap bounds the RECORDING, never the accounting")
   (status implemented)
+  (execution
+   (scope m1)
+   (kind code))
+  (verify
+   (test "Spec section tuna/borg/trace.borg#caps-and-counters is implemented and verified; project gate (dune runtest --root=tuna) passes."))
   (details
    (doc (|
         tr_cap bounds RECORDED events only.  The counters (raw
@@ -92,6 +112,11 @@
  (section surface
   (doc "API + run page: read-only traces on the run surface")
   (status implemented)
+  (execution
+   (scope m1)
+   (kind code))
+  (verify
+   (test "Spec section tuna/borg/trace.borg#surface is implemented and verified; project gate (dune runtest --root=tuna) passes."))
   (details
    (doc (|
         POST /api/runs takes optional trace / trace_cap (JSON, next
@@ -121,6 +146,11 @@
  (section storage
   (doc "0010: summary row + event rows, events first")
   (status implemented)
+  (execution
+   (scope m1)
+   (kind code))
+  (verify
+   (test "Spec section tuna/borg/trace.borg#storage is implemented and verified; project gate (dune runtest --root=tuna) passes."))
   (details
    (doc (|
         Migration 0010: run_traces (PK run_id, ON DELETE CASCADE:
@@ -138,6 +168,11 @@
  (section f1-instrument
   (doc "What the trace is for: eyes on the engine split")
   (status implemented)
+  (execution
+   (scope m1)
+   (kind code))
+  (verify
+   (test "Spec section tuna/borg/trace.borg#f1-instrument is implemented and verified; project gate (dune runtest --root=tuna) passes."))
   (details
    (doc (|
         The F1 pilot measured repeat-rate from the v0 side with an

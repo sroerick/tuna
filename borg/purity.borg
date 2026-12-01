@@ -34,6 +34,11 @@
  (section pure-step-core
   (doc "state is a value; step : machine -> machine option; no monad, no Lwt")
   (status implemented)
+  (execution
+   (scope m1)
+   (kind code))
+  (verify
+   (test "Spec section tuna/borg/purity.borg#pure-step-core is implemented and verified; project gate (dune runtest --root=tuna) passes."))
   (details
    (doc (|
         The end-state shape the thesis names: [machine] is a record of
@@ -70,6 +75,11 @@
  (section host-adapter
   (doc "Flat_drive: the monad lives at the rim, never in the core")
   (status implemented)
+  (execution
+   (scope m1)
+   (kind code))
+  (verify
+   (test "Spec section tuna/borg/purity.borg#host-adapter is implemented and verified; project gate (dune runtest --root=tuna) passes."))
   (details
    (doc (|
         Flat_drive.Make(M) is the bridge the thesis called the
@@ -96,6 +106,11 @@
  (section corpus-referee
   (doc "step counts identical to the recursive engine, both laws")
   (status implemented)
+  (execution
+   (scope m1)
+   (kind code))
+  (verify
+   (test "Spec section tuna/borg/purity.borg#corpus-referee is implemented and verified; project gate (dune runtest --root=tuna) passes."))
   (details
    (doc (|
         tests/flat_tests.ml is the referee: for every
@@ -128,6 +143,11 @@
  (section measured-cost
   (doc "the criterion is measured cost on equal step counts, not aesthetics")
   (status implemented)
+  (execution
+   (scope m1)
+   (kind code))
+  (verify
+   (test "Spec section tuna/borg/purity.borg#measured-cost is implemented and verified; project gate (dune runtest --root=tuna) passes."))
   (details
    (doc (|
         tools/flatbench (dune exec tools/flatbench/flatbench.exe)

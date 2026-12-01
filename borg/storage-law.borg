@@ -26,6 +26,11 @@
   (status implemented)
   (subsection one-tree-memorial
    (status implemented)
+   (execution
+    (scope m1)
+    (kind code))
+   (verify
+    (test "Spec section tuna/borg/storage-law.borg#values-law/one-tree-memorial is implemented and verified; project gate (dune runtest --root=tuna) passes."))
    (details
     (doc (|
       WHAT PP PAID, as the standing example: 009_tree.sql at 474
@@ -41,6 +46,11 @@
       Mutable hierarchies of named things do not. |))))
   (subsection laws
    (status implemented)
+   (execution
+    (scope m1)
+    (kind code))
+   (verify
+    (test "Spec section tuna/borg/storage-law.borg#values-law/laws is implemented and verified; project gate (dune runtest --root=tuna) passes."))
    (details
     (doc (|
       1. VALUES ARE THE PRIMITIVE. programs (0001: hash over
@@ -101,6 +111,11 @@
          and raw byte blobs under one kind-blind CAS address law. |))))
   (subsection pre-registered-failure
    (status implemented)
+   (execution
+    (scope m1)
+    (kind code))
+   (verify
+    (test "Spec section tuna/borg/storage-law.borg#values-law/pre-registered-failure is implemented and verified; project gate (dune runtest --root=tuna) passes."))
    (details
     (doc (|
       F9 SUBSTRATE REGRESSION. TRIGGER: any future migration, PR,

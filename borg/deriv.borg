@@ -7,6 +7,11 @@
   (status implemented)
   (subsection record-shape
    (status implemented)
+   (execution
+    (scope m1)
+    (kind code))
+   (verify
+    (test "Spec section tuna/borg/deriv.borg#deriv-records/record-shape is implemented and verified; project gate (dune runtest --root=tuna) passes."))
    (details
     (doc (|
       The record pins, canonically encoded (tuna-deriv-v1):
@@ -21,6 +26,11 @@
   )
   (subsection chain-rule
    (status implemented)
+   (execution
+    (scope m1)
+    (kind code))
+   (verify
+    (test "Spec section tuna/borg/deriv.borg#deriv-records/chain-rule is implemented and verified; project gate (dune runtest --root=tuna) passes."))
    (details
     (doc (|
       The record's journal chain must reproduce Store.row_hash exactly: same canonical row encoding, same chaining direction, genesis prev_hash of 64 zeros. Verification walks the chain row by row (recompute each row_hash, check linkage), then re-executes the program with journal answers fed via Replay.execute_fed semantics - the same identity the replay chapter already proves server-side, now checked offline by a third party. Truncated or edited journals break the walk visibly; PII-redacted rows are explicit chain breaks (the checker reports failed, never silently-trusted), consistent with the journal chapter's GC/redaction stance.|)
@@ -29,6 +39,11 @@
   )
   (subsection how-to-verify
    (status implemented)
+   (execution
+    (scope m1)
+    (kind test))
+   (verify
+    (test "Spec section tuna/borg/deriv.borg#deriv-records/how-to-verify is implemented and verified; project gate (dune runtest --root=tuna) passes."))
    (details
     (doc (|
       curl -s https://<host>/api/runs/<run-id>/deriv | deriv-check -

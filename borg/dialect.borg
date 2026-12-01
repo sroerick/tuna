@@ -112,6 +112,11 @@
   (status implemented)
   (subsection laws
    (status implemented)
+   (execution
+    (scope m1)
+    (kind code))
+   (verify
+    (test "Spec section tuna/borg/dialect.borg#dialect/laws is implemented and verified; project gate (dune runtest --root=tuna) passes."))
    (details
     (doc (|
       L1 PARENS COMPUTE, BRACKETS CONSTRUCT. [...] is the data form:
@@ -156,6 +161,11 @@
          against its hand-written twin. |))))
   (subsection forms
    (status implemented)
+   (execution
+    (scope m1)
+    (kind code))
+   (verify
+    (test "Spec section tuna/borg/dialect.borg#dialect/forms is implemented and verified; project gate (dune runtest --root=tuna) passes."))
    (details
     (doc (|
       BRACKETS (pinned first move). [a b c] desugars at the reader
@@ -218,6 +228,11 @@
          the form and its hand-written twin compile identically. |))))
   (subsection records
    (status implemented)
+   (execution
+    (scope m1)
+    (kind code))
+   (verify
+    (test "Spec section tuna/borg/dialect.borg#dialect/records is implemented and verified; project gate (dune runtest --root=tuna) passes."))
    (details
     (doc (|
       THE CONVENTION the stdlib deferred out of v1 ('record/assoc
@@ -275,6 +290,11 @@
       |))))
   (subsection todo-prelude
    (status implemented)
+   (execution
+    (scope m1)
+    (kind code))
+   (verify
+    (test "Spec section tuna/borg/dialect.borg#dialect/todo-prelude is implemented and verified; project gate (dune runtest --root=tuna) passes."))
    (details
     (doc (|
       THE SHIPPED SCHEMA (v0.2, 17 additive rows; MANIFEST 76).
@@ -318,6 +338,11 @@
       operators and further literal domains. |))))
   (subsection todo-bridge
    (status implemented)
+   (execution
+    (scope m1)
+    (kind code))
+   (verify
+    (test "Spec section tuna/borg/dialect.borg#dialect/todo-bridge is implemented and verified; project gate (dune runtest --root=tuna) passes."))
    (details
     (doc (|
       THE DOGFOOD - the 2026-10-02 review's named product candidate,
@@ -380,6 +405,11 @@
       |))))
   (subsection acceptance
    (status implemented)
+   (execution
+    (scope m1)
+    (kind code))
+   (verify
+    (test "Spec section tuna/borg/dialect.borg#dialect/acceptance is implemented and verified; project gate (dune runtest --root=tuna) passes."))
    (details
     (doc (|
       Instrument: scripts/verify-12-dialect.sh over a live dev
@@ -461,6 +491,11 @@
          borge lint/report clean. |))))
   (subsection pre-registered-failures
    (status implemented)
+   (execution
+    (scope m1)
+    (kind code))
+   (verify
+    (test "Spec section tuna/borg/dialect.borg#dialect/pre-registered-failures is implemented and verified; project gate (dune runtest --root=tuna) passes."))
    (details
     (doc (|
       F13 SUGAR SEAM BREACH. TRIGGER: any v0.1 form cannot desugar

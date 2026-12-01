@@ -8,6 +8,11 @@
   (status partial)
   (subsection ty0-checker
    (status implemented)
+   (execution
+    (scope m1)
+    (kind code))
+   (verify
+    (test "Spec section tuna/borg/typing.borg#typing/ty0-checker is implemented and verified; project gate (dune runtest --root=tuna) passes."))
    (details
     (doc (|
       Jay's checker runs on tuna unchanged. reference/jay-typing-rules
@@ -18,7 +23,12 @@
       itself (5.2M steps, ~3s after the size-check fix). Nothing in
       the five rules, the prims or the journal changed for this. |))))
   (subsection ty1-concreteness
-   (status partial)
+   (status in-progress)
+   (execution
+    (scope m1)
+    (kind code))
+   (verify
+    (test "Spec section tuna/borg/typing.borg#typing/ty1-concreteness is implemented and verified; project gate (dune runtest --root=tuna) passes."))
    (* agent note (|2026-11-25 TY1 RUN; TY-F4 OBSERVED (FINDINGS F17). is_concrete exported from his tree.v with seven vectors from his is_concrete_spec (his checker parts K; tagged values and labels KI), all agreeing. Over tuna: every v1 stdlib def and corpus program is concrete EXCEPT mag-cmp-fn, mag-cmp, int-add, int-sub, int-cmp - mag-cmp-fn holds the data constant Fork(%110, Fork(%0, %10)), which is label[K]. Not a compiler bug: v1 data coinciding with his label encoding. v1 is immutable, so the acceptance stays unmet for v1 and moves to stdlib v2 (TY5: every v2 def concrete). tests/jay_tests.ml pins the set exactly.|) *)
    (details
     (doc (|
@@ -33,7 +43,12 @@
       the optimised star can emit label[I] on non-beta-normal input),
       fixed in the compiler, never by weakening the check. |))))
   (subsection ty2-tagged-int-spike
-   (status partial)
+   (status in-progress)
+   (execution
+    (scope m1)
+    (kind code))
+   (verify
+    (test "Spec section tuna/borg/typing.borg#typing/ty2-tagged-int-spike is implemented and verified; project gate (dune runtest --root=tuna) passes."))
    (* agent note (|2026-11-25 FIRST ENCODING RUN; TY-F1 OBSERVED for it (FINDINGS F18). Jay has no binary numbers (his Nat is unary Scott), so the first candidate was the most Jay-native one: Int as his WRAPPED type over payload Bool * List Bool (v1's shape rebuilt from his tagged cells). export/TyInt.v declares it in his development; O_int_sound is proved by his wrap_decl_sound, no axioms; 9 proved Examples agree on tuna. The one-tag-around-a-v1-carrier design in the text below turned out NOT to be expressible soundly without a trusted-operation table: an opaque Int can only be consumed through its eliminator. COST: ~45x v1 size (107 nodes/bit) and ~45k typing steps per bit. Next encoding is an owner decision: a dedicated two-successor binary type (one tag per bit, our own proof after his nat_interp_sound) or one tag with trusted operations.|) *)
    (* agent note (|2026-11-25 SECOND ENCODING (owner chose the two-successor binary type): export/TyBin.v - Bin (bzero / beven / bodd, one tag per bit, name Fk Lf Lf) with OUR soundness proof bin_interp_sound after his nat_interp_sound, and Int as his wrapped type over Bool * Bin; O_bin_typing_sound proved, no axioms; 10 proved Examples agree on tuna. Half the first encoding (21-bit Int 1,185 nodes, 507k typing steps) but still ~20x v1: TY-F1 still observed (FINDINGS F18). Open before stdlib v2: (1) the per-bit overhead is his pair/selector encoding; (2) typed arithmetic on Bin, with accelerators keyed on it; (3) typing costs ~23k steps per bit, so TY3 on a request path needs his checker accelerated.|) *)
    (* agent note (|2026-11-25 CHECKER ACCELERATED (eval-modes E3, run semantics fast3; owner chose the narrowed law): typing the 21-bit Bin takes 3,229 steps under fast3 vs 482,048 under v0; his self-typing 31k vs 5.2M. Wall clock on mid-size inputs is now dominated by the per-run recognition walk (~0.06s, FINDINGS F19). TY3 boundary checks can run the checker under fast3.|) *)
@@ -59,6 +74,11 @@
       and the cost of typing them. TY-F1 decides. |))))
   (subsection ty3-boundary
    (status implemented)
+   (execution
+    (scope m1)
+    (kind code))
+   (verify
+    (test "Spec section tuna/borg/typing.borg#typing/ty3-boundary is implemented and verified; project gate (dune runtest --root=tuna) passes."))
    (* agent note (|2026-11-25 TY3 LANDED as designed below. CODE: server/lib/jay_values.ml (TyBin / booleans.v encodings, the checker infer[O_bin] embedded from reference/jay-typing-rules/natives "checker.O_bin"), server/lib/json_codec.ml ({"jay": "int" | "bool"}, values as JSON or {"ternary": ...}), server/lib/api.ml post_tool_run (one checker run per jay input, fast3, TUNA_TYPECHECK_FUEL; 400 citing the check run; "type_checks" on success). EVIDENCE: tests/tool_language_tests.ml - the codec's trees EQUAL his exported i5 / im6 / ibig / b5 / bzero / tt / ff, round trips to +-max_int, the embedded checker is the bin vectors' infer program; scripts/verify-17-typing.sh exit 0 live - a 21-bit int checked in 5,714 fast3 steps (check run replay-verified) and answered back; a v1 int, junk, a leaf (each typed as itself, not Int) and a jay int retagged as Bin (refused by the Bin guard, Lf) are 400s citing replay-verified check runs; jay bool typed; an untyped int run unchanged. NOT DONE: typing the program's own application (infer_expression) - needs typed programs (TY5).|) *)
    (* agent note (|2026-11-25 REVIEW FIX (independent review, Fable): only TOP-LEVEL jay inputs were checked - {"list":{"jay":"int"}}, an option or a record field carrying a forged {"ternary": ...} ran unchecked (reproduced live: 201, no type_checks). Now Json_codec.jay_positions finds every jay value in an input's declared type with its JSON path (inputs[0][1], inputs[0].amount) and each gets its own check run; a refusal names that path. EVIDENCE: tool_language_tests "every nested jay value is found, with its path"; verify-17 17.5 - junk in a list element, an option and a record field each a 400 at its own path citing a check run, a list of three jay ints runs with three checks.|) *)
    (details
@@ -100,6 +120,11 @@
         ff back to JSON; any other tree is a result_error, as today. |))))
   (subsection ty4-consumer
    (status implemented)
+   (execution
+    (scope m1)
+    (kind code))
+   (verify
+    (test "Spec section tuna/borg/typing.borg#typing/ty4-consumer is implemented and verified; project gate (dune runtest --root=tuna) passes."))
    (* agent note (|2026-11-25 TY4 LANDED on the erde side, branch erde/book (ba421fa4; erde had no book, so its book was written first from the code, ca50989d, owner request). The tool is erde tuna.tool_run (erde/borg/authority.borg tuna-tool-run): POST /api/tool/run by program hash through erde's Authority, grant-gated by program hash, tuna's typed-input 400 passed back as a result citing the check run. EVIDENCE: erde dune runtest (3 new cases), erde/test/live_tool_run.sh exit 0 against this branch's server at 63d2d177. LIMIT: the program called is the identity; a typed sabra program with real typed work needs typed programs (TY5). TL3 (no taker) is answered by this caller.|) *)
    (details
     (doc (|
@@ -110,6 +135,11 @@
       tool-language TL3 (no taker). |))))
   (subsection ty5-stdlib-v2
    (status planned)
+   (execution
+    (scope m1)
+    (kind code))
+   (verify
+    (test "Spec section tuna/borg/typing.borg#typing/ty5-stdlib-v2 is implemented and verified; project gate (dune runtest --root=tuna) passes."))
    (details
     (doc (|
       Only after TY2 says the tagged representation is affordable: a
@@ -119,6 +149,11 @@
       Its own chapter. |))))
   (subsection failure-definitions
    (status planned)
+   (execution
+    (scope m1)
+    (kind code))
+   (verify
+    (test "Spec section tuna/borg/typing.borg#typing/failure-definitions is implemented and verified; project gate (dune runtest --root=tuna) passes."))
    (details
     (doc (|
       Written before any code, per acceptance.borg:

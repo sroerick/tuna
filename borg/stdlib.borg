@@ -35,6 +35,11 @@
   (status implemented)
   (subsection conventions
    (status implemented)
+   (execution
+    (scope m1)
+    (kind code))
+   (verify
+    (test "Spec section tuna/borg/stdlib.borg#stdlib-v1/conventions is implemented and verified; project gate (dune runtest --root=tuna) passes."))
    (details
     (doc (|
       Life on an untyped substrate: conventions COLLIDE and that is
@@ -95,6 +100,11 @@
          intact. |))))
   (subsection core-v1
    (status implemented)
+   (execution
+    (scope m1)
+    (kind code))
+   (verify
+    (test "Spec section tuna/borg/stdlib.borg#stdlib-v1/core-v1 is implemented and verified; project gate (dune runtest --root=tuna) passes."))
    (details
     (doc (|
       Layered so every entry can name what it consumes; every def
@@ -169,6 +179,11 @@
       int-cmp 5613, int-mul 6213. |))))
   (subsection seeding
    (status implemented)
+   (execution
+    (scope m1)
+    (kind code))
+   (verify
+    (test "Spec section tuna/borg/stdlib.borg#stdlib-v1/seeding is implemented and verified; project gate (dune runtest --root=tuna) passes."))
    (details
     (doc (|
       SOURCE: stdlib/v1/core.defs - def-commands in the existing
@@ -222,6 +237,11 @@
       deliberately left to the chapter that needs it). |))))
   (subsection acceptance
    (status implemented)
+   (execution
+    (scope m1)
+    (kind code))
+   (verify
+    (test "Spec section tuna/borg/stdlib.borg#stdlib-v1/acceptance is implemented and verified; project gate (dune runtest --root=tuna) passes."))
    (details
     (doc (|
       1. MANIFEST DRIFT. The implement-size table lands in this
@@ -292,6 +312,11 @@
          (eval-modes E2, the size-check fix). |))))
   (subsection pre-registered-failures
    (status implemented)
+   (execution
+    (scope m1)
+    (kind code))
+   (verify
+    (test "Spec section tuna/borg/stdlib.borg#stdlib-v1/pre-registered-failures is implemented and verified; project gate (dune runtest --root=tuna) passes."))
    (details
     (doc (|
       F5 INLINE BLOWUP. Def-time inlining multiplies compiled size

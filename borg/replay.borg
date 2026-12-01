@@ -34,6 +34,11 @@
   (subsection faithful
    (doc "Faithful replay — the verification primitive")
    (status implemented)
+   (execution
+    (scope m1)
+    (kind code))
+   (verify
+    (test "Spec section tuna/borg/replay.borg#replay/faithful is implemented and verified; project gate (dune runtest --root=tuna) passes."))
    (details
     (doc (|
          Faithful replay of a run: load program hash + input hashes,
@@ -70,6 +75,11 @@
   (subsection live
    (doc "Live replay — a debugging mode, not verification")
    (status implemented)
+   (execution
+    (scope m1)
+    (kind code))
+   (verify
+    (test "Spec section tuna/borg/replay.borg#replay/live is implemented and verified; project gate (dune runtest --root=tuna) passes."))
    (details
     (doc (|
          Live replay re-executes against the CURRENT world (prim calls
@@ -107,6 +117,11 @@
   (subsection divergence-surface
    (doc "First-divergence reporting: diffable, not readable")
    (status implemented)
+   (execution
+    (scope m1)
+    (kind code))
+   (verify
+    (test "Spec section tuna/borg/replay.borg#replay/divergence-surface is implemented and verified; project gate (dune runtest --root=tuna) passes."))
    (details
     (doc (|
          Design target: the debugging surface is indexed structure for
@@ -137,6 +152,11 @@
   (subsection prim-versioning
    (doc "Pinning the prim contract: what a journal does and does not pin")
    (status implemented)
+   (execution
+    (scope m1)
+    (kind code))
+   (verify
+    (test "Spec section tuna/borg/replay.borg#replay/prim-versioning is implemented and verified; project gate (dune runtest --root=tuna) passes."))
    (details
     (doc (|
          A journal pins what the host RETURNED, under prim_contract and

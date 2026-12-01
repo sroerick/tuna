@@ -24,6 +24,11 @@
   (status implemented)
   (subsection protocol
    (status implemented)
+   (execution
+    (scope m1)
+    (kind code))
+   (verify
+    (test "Spec section tuna/borg/forensics.borg#forensics-v1/protocol is implemented and verified; project gate (dune runtest --root=tuna) passes."))
    (details
     (doc (|
       SEAL. The failing run rides its deriv record: pinned program
@@ -58,6 +63,11 @@
       state. |))))
   (subsection fault-corpus
    (status implemented)
+   (execution
+    (scope m1)
+    (kind code))
+   (verify
+    (test "Spec section tuna/borg/forensics.borg#forensics-v1/fault-corpus is implemented and verified; project gate (dune runtest --root=tuna) passes."))
    (details
     (doc (|
       N >= 12 deliberate faults over stdlib-v1-bound programs, four
@@ -94,6 +104,11 @@
       provenance-named span. |))))
   (subsection measurable-claims
    (status implemented)
+   (execution
+    (scope m1)
+    (kind code))
+   (verify
+    (test "Spec section tuna/borg/forensics.borg#forensics-v1/measurable-claims is implemented and verified; project gate (dune runtest --root=tuna) passes."))
    (details
     (doc (|
       Gates the chapter can pass or fail in public. Numbers stay
@@ -130,6 +145,11 @@
       programs, identical step counts, different result trees). |))))
   (subsection acceptance
    (status implemented)
+   (execution
+    (scope m1)
+    (kind code))
+   (verify
+    (test "Spec section tuna/borg/forensics.borg#forensics-v1/acceptance is implemented and verified; project gate (dune runtest --root=tuna) passes."))
    (details
     (doc (|
       1. The corpus lands with scripted mutation sources plus
@@ -163,6 +183,11 @@
       its own corpus. |))))
   (subsection pre-registered-failure
    (status implemented)
+   (execution
+    (scope m1)
+    (kind code))
+   (verify
+    (test "Spec section tuna/borg/forensics.borg#forensics-v1/pre-registered-failure is implemented and verified; project gate (dune runtest --root=tuna) passes."))
    (details
     (doc (|
       F9 SUPERLATIVE OVERREACH. TRIGGER: any frozen gate 1-5

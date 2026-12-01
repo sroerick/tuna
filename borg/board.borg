@@ -35,6 +35,11 @@
   (status implemented)
   (subsection laws
    (status implemented)
+   (execution
+    (scope m1)
+    (kind code))
+   (verify
+    (test "Spec section tuna/borg/board.borg#board/laws is implemented and verified; project gate (dune runtest --root=tuna) passes."))
    (details
     (doc (|
       L1 FORMAT. Board item values are the dialect 12.4 keyed
@@ -132,6 +137,11 @@
          differentiator pitch says they can. |))))
   (subsection vocabulary
    (status implemented)
+   (execution
+    (scope m1)
+    (kind code))
+   (verify
+    (test "Spec section tuna/borg/board.borg#board/vocabulary is implemented and verified; project gate (dune runtest --root=tuna) passes."))
    (details
     (doc (|
       A VOCABULARY pass, not a syntax pass - the citation F14
@@ -160,6 +170,11 @@
       two rows discovered mid-port is a FINDING, not a patch. |))))
   (subsection programs
    (status implemented)
+   (execution
+    (scope m1)
+    (kind code))
+   (verify
+    (test "Spec section tuna/borg/board.borg#board/programs is implemented and verified; project gate (dune runtest --root=tuna) passes."))
    (details
     (doc (|
       Four sabra programs at scripts/dialect/, one per member
@@ -192,6 +207,11 @@
       scripts/dialect/board_migrate.py (the L7 tool). |))))
   (subsection acceptance
    (status implemented)
+   (execution
+    (scope m1)
+    (kind code))
+   (verify
+    (test "Spec section tuna/borg/board.borg#board/acceptance is implemented and verified; project gate (dune runtest --root=tuna) passes."))
    (details
     (doc (|
       Instrument: scripts/verify-13-board.sh over a live dev
@@ -290,6 +310,11 @@
          exercise via SPLICED-BUT-UNAPPLIED terms. |))))
   (subsection pre-registered-failures
    (status implemented)
+   (execution
+    (scope m1)
+    (kind code))
+   (verify
+    (test "Spec section tuna/borg/board.borg#board/pre-registered-failures is implemented and verified; project gate (dune runtest --root=tuna) passes."))
    (details
     (doc (|
       F15 READ-WINDOW SEAM BREACH. TRIGGER: (a) any

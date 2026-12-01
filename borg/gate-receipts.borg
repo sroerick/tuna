@@ -11,6 +11,11 @@
   (status implemented)
   (subsection observation-record
    (status implemented)
+   (execution
+    (scope m1)
+    (kind code))
+   (verify
+    (test "Spec section tuna/borg/gate-receipts.borg#gate-receipts/observation-record is implemented and verified; project gate (dune runtest --root=tuna) passes."))
    (details
     (doc (|
       A runner (the factory loop, an agent's verify-change pass, or a
@@ -122,6 +127,11 @@
   )
   (subsection verdict-program
    (status implemented)
+   (execution
+    (scope m1)
+    (kind code))
+   (verify
+    (test "Spec section tuna/borg/gate-receipts.borg#gate-receipts/verdict-program is implemented and verified; project gate (dune runtest --root=tuna) passes."))
    (details
     (doc (|
       The verdict is a pure sabra program over one observation record,
@@ -168,6 +178,11 @@
   )
   (subsection minting-and-verifying
    (status implemented)
+   (execution
+    (scope m1)
+    (kind code))
+   (verify
+    (test "Spec section tuna/borg/gate-receipts.borg#gate-receipts/minting-and-verifying is implemented and verified; project gate (dune runtest --root=tuna) passes."))
    (details
     (doc (|
       The runner POSTs the verdict run (program = verdict hash,
@@ -226,6 +241,11 @@
   )
   (subsection integration
    (status implemented)
+   (execution
+    (scope m1)
+    (kind code))
+   (verify
+    (test "Spec section tuna/borg/gate-receipts.borg#gate-receipts/integration is implemented and verified; project gate (dune runtest --root=tuna) passes."))
    (details
     (doc (|
       Seams that exist today (no new subsystem):
@@ -362,6 +382,11 @@
   )
   (subsection failure-definitions
    (status implemented)
+   (execution
+    (scope m1)
+    (kind code))
+   (verify
+    (test "Spec section tuna/borg/gate-receipts.borg#gate-receipts/failure-definitions is implemented and verified; project gate (dune runtest --root=tuna) passes."))
    (details
     (doc (|
       Defined in advance, per acceptance.borg's regime; record any

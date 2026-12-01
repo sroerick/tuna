@@ -35,6 +35,11 @@
   (subsection tagging
    (doc "Callsite paths assigned at compile time")
    (status implemented)
+   (execution
+    (scope m1)
+    (kind code))
+   (verify
+    (test "Spec section tuna/borg/call-sites.borg#call-sites/tagging is implemented and verified; project gate (dune runtest --root=tuna) passes."))
    (details
     (doc (|
          During compilation (surface IR -> tree via bracket abstraction,
@@ -59,6 +64,11 @@
   (subsection stability
    (doc "Path stability across patching and recompilation")
    (status implemented)
+   (execution
+    (scope m1)
+    (kind code))
+   (verify
+    (test "Spec section tuna/borg/call-sites.borg#call-sites/stability is implemented and verified; project gate (dune runtest --root=tuna) passes."))
    (details
     (doc (|
          Accepted truth: patches invalidate paths below the edit point —
@@ -83,6 +93,11 @@
   (subsection provenance
    (doc "Mapping tree paths back to source spans: the UX-bearing invariant")
    (status implemented)
+   (execution
+    (scope m1)
+    (kind code))
+   (verify
+    (test "Spec section tuna/borg/call-sites.borg#call-sites/provenance is implemented and verified; project gate (dune runtest --root=tuna) passes."))
    (details
     (doc (|
          The compiler retains, per compiled artifact, a provenance map:

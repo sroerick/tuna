@@ -36,6 +36,11 @@
   (subsection grant-token
    (doc "Shape of a grant: an opaque row the evaluator never interprets")
    (status implemented)
+   (execution
+    (scope m1)
+    (kind code))
+   (verify
+    (test "Spec section tuna/borg/grants.borg#grants/grant-token is implemented and verified; project gate (dune runtest --root=tuna) passes."))
    (details
     (doc (|
          A grant is a store row:
@@ -95,6 +100,11 @@
   (subsection invocation
    (doc "How a run spends a grant at the boundary")
    (status implemented)
+   (execution
+    (scope m1)
+    (kind code))
+   (verify
+    (test "Spec section tuna/borg/grants.borg#grants/invocation is implemented and verified; project gate (dune runtest --root=tuna) passes."))
    (details
     (doc (|
          Run submission carries: program hash, input tree hashes, fuel,
@@ -132,6 +142,11 @@
   (subsection revocation
    (doc "Revocation semantics: immediate, forward-only")
    (status implemented)
+   (execution
+    (scope m1)
+    (kind code))
+   (verify
+    (test "Spec section tuna/borg/grants.borg#grants/revocation is implemented and verified; project gate (dune runtest --root=tuna) passes."))
    (details
     (doc (|
          Revocation is a row update setting revoked_at. Effects:
@@ -154,6 +169,11 @@
   (subsection delegation-attenuation
    (doc "Minting narrower grants from broader ones")
    (status implemented)
+   (execution
+    (scope m1)
+    (kind code))
+   (verify
+    (test "Spec section tuna/borg/grants.borg#grants/delegation-attenuation is implemented and verified; project gate (dune runtest --root=tuna) passes."))
    (details
     (doc (|
          Delegation is structural: a grant tree is data and may be passed
@@ -211,6 +231,11 @@
   (subsection audit
    (doc "Grant usage as a SQL query — the audit demo, now with a page")
    (status implemented)
+   (execution
+    (scope m1)
+    (kind test))
+   (verify
+    (test "Spec section tuna/borg/grants.borg#grants/audit is implemented and verified; project gate (dune runtest --root=tuna) passes."))
    (details
     (doc (|
          Because every journal row carries grant id, prim, callsite

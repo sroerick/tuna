@@ -7,6 +7,11 @@
   (status implemented)
   (subsection laws
    (status implemented)
+   (execution
+    (scope m1)
+    (kind code))
+   (verify
+    (test "Spec section tuna/borg/byte-values.borg#byte-values/laws is implemented and verified; project gate (dune runtest --root=tuna) passes."))
    (details
     (doc (|
       1. ONE NAMESPACE, TWO KINDS. tree_values.ternary and
@@ -37,6 +42,11 @@
          or requested kind (tree vs bytes) without coalescing semantics. |))))
   (subsection surface
    (status implemented)
+   (execution
+    (scope m1)
+    (kind code))
+   (verify
+    (test "Spec section tuna/borg/byte-values.borg#byte-values/surface is implemented and verified; project gate (dune runtest --root=tuna) passes."))
    (details
     (doc (|
       Prims (boundary, journaled, grant-checked like tree prims):
@@ -51,6 +61,11 @@
       value is legal and addressable. |))))
   (subsection acceptance
    (status implemented)
+   (execution
+    (scope m1)
+    (kind code))
+   (verify
+    (test "Spec section tuna/borg/byte-values.borg#byte-values/acceptance is implemented and verified; project gate (dune runtest --root=tuna) passes."))
    (details
     (doc (|
       1. ROUND-TRIP. put/get round-trips byte-identical for: empty,

@@ -24,6 +24,11 @@
   (status implemented)
   (subsection family
    (status implemented)
+   (execution
+    (scope m1)
+    (kind code))
+   (verify
+    (test "Spec section tuna/borg/math-prims.borg#math-prims/family is implemented and verified; project gate (dune runtest --root=tuna) passes."))
    (details
     (doc (|
       math/add, math/sub, math/mul, math/cmp (args tree = 2-list of
@@ -48,6 +53,11 @@
       stdlib equivalence claims. |))))
   (subsection reference-law
    (status implemented)
+   (execution
+    (scope m1)
+    (kind code))
+   (verify
+    (test "Spec section tuna/borg/math-prims.borg#math-prims/reference-law is implemented and verified; project gate (dune runtest --root=tuna) passes."))
    (details
     (doc (|
       The seeded sabralib defs (int-add, int-sub, int-cmp, int-mul,
@@ -63,6 +73,11 @@
       outcomes below, never a silent shadow fix. |))))
   (subsection zero-new-semantics
    (status implemented)
+   (execution
+    (scope m1)
+    (kind code))
+   (verify
+    (test "Spec section tuna/borg/math-prims.borg#math-prims/zero-new-semantics is implemented and verified; project gate (dune runtest --root=tuna) passes."))
    (details
     (doc (|
       The family introduces no new journal semantics anywhere: the
@@ -77,6 +92,11 @@
       at a time. |))))
   (subsection acceptance
    (status implemented)
+   (execution
+    (scope m1)
+    (kind code))
+   (verify
+    (test "Spec section tuna/borg/math-prims.borg#math-prims/acceptance is implemented and verified; project gate (dune runtest --root=tuna) passes."))
    (details
     (doc (|
       1. DIFFERENTIAL (the semantic-drift gate): a pinned vector
@@ -120,6 +140,11 @@
          thesis paid out one journal row per call. |))))
   (subsection pre-registered-failures
    (status implemented)
+   (execution
+    (scope m1)
+    (kind code))
+   (verify
+    (test "Spec section tuna/borg/math-prims.borg#math-prims/pre-registered-failures is implemented and verified; project gate (dune runtest --root=tuna) passes."))
    (details
     (doc (|
       F7 PRIM DRIFT. The host mirror and the sabra reference can
