@@ -513,6 +513,21 @@
  (action
   (run %{exe:mode_diff_tests.exe})))
 
+; Jay's Futamura probe (fut_mix.v / fut_projections.v): [mix] and the
+; first projection on the v0 engine.  Every vector is an equality Jay
+; proves by vm_compute; the v0 step count is pinned too.  ~3s.
+;   dune exec --root . tests/futamura_tests.exe
+(executable
+ (name futamura_tests)
+ (modules futamura_tests)
+ (libraries tuna tuna_interp))
+
+(rule
+ (alias runtest)
+ (deps futamura_tests.exe ../reference/jay-typing-rules/fut-trees)
+ (action
+  (run %{exe:futamura_tests.exe})))
+
 ; the overnight sweep: 4x the generated cases
 (rule
  (alias mode-diff-full)
