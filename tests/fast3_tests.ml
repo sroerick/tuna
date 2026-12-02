@@ -292,11 +292,22 @@ let review_cases =
         let _, _, p, args, want =
           List.find (fun (_, lab, _, _, _) -> lab = "ibig_Int") (Lazy.force vectors)
         in
+        (* Reallocate root nodes so [f3_cold] genuinely misses [prepared_cache]
+           even when earlier tests already ran [ibig_Int] from [vectors]. *)
+        let fresh = function
+          | Fork (a, b) -> Fork (a, b)
+          | Stem a -> Stem a
+          | Leaf -> Leaf
+        in
+        let p = fresh p in
+        let args = List.map fresh args in
         let t0 = Unix.gettimeofday () in
         let v0 = run ~fuel p args in
         let dt_v0 = Unix.gettimeofday () -. t0 in
-        (* Cold run primes the prepared_cache for physical [p]; warm runs reuse it. *)
+        (* Cold run primes [prepared_cache] for fresh physical [p]; warm run reuses it. *)
+        let t_cold = Unix.gettimeofday () in
         let f3_cold = run ~accel:(Lazy.force fast3) ~fuel p args in
+        let dt_cold = Unix.gettimeofday () -. t_cold in
         native_calls := 0;
         let t1 = Unix.gettimeofday () in
         let f3_warm = run ~accel:(Lazy.force fast3) ~fuel p args in
@@ -311,8 +322,10 @@ let review_cases =
         Alcotest.(check bool) "natives still fire on warm cached run" true (!native_calls > 0);
         Alcotest.(check int) "identical step count cold vs warm"
           (steps_of f3_cold) (steps_of f3_warm);
-        Printf.printf "  [EM6 warm] ibig_Int v0=%.1fms fast3_warm=%.1fms (%.1f%% of v0)\n%!"
-          (dt_v0 *. 1000.0) (dt_warm *. 1000.0) (100.0 *. dt_warm /. max 1e-6 dt_v0);
+        Printf.printf "  [EM6 warm] ibig_Int v0=%.1fms fast3_cold=%.1fms fast3_warm=%.1fms (%.1f%% of v0)\n%!"
+          (dt_v0 *. 1000.0) (dt_cold *. 1000.0) (dt_warm *. 1000.0)
+          (100.0 *. dt_warm /. max 1e-6 dt_v0);
+        Alcotest.(check bool) "warm fast3 beats cold prepare" true (dt_warm < dt_cold);
         Alcotest.(check bool) "warm fast3 wall-clock <= 10%% of v0 (EM6)" true
           (dt_warm *. 10.0 <= dt_v0);
         (* Prim-carrying ontology must stay declined across repeated prepared runs. *)
