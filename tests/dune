@@ -513,6 +513,21 @@
  (action
   (run %{exe:mode_diff_tests.exe})))
 
+; Jay's Futamura probe (fut_mix.v / fut_projections.v): [mix] and the
+; first projection on the v0 engine.  Every vector is an equality Jay
+; proves by vm_compute; the v0 step count is pinned too.  ~3s.
+;   dune exec --root . tests/futamura_tests.exe
+(executable
+ (name futamura_tests)
+ (modules futamura_tests)
+ (libraries tuna tuna_interp))
+
+(rule
+ (alias runtest)
+ (deps futamura_tests.exe ../reference/jay-typing-rules/fut-trees)
+ (action
+  (run %{exe:futamura_tests.exe})))
+
 ; the overnight sweep: 4x the generated cases
 (rule
  (alias mode-diff-full)
@@ -521,6 +536,22 @@
  (action
   (setenv TUNA_MODEDIFF_N 4
    (run %{exe:mode_diff_tests.exe}))))
+
+; TY4/TY5: first real non-identity concrete Jay-typed Sabra JSON tool
+; (scripts/typing/jsign2.sabra): compiles against frozen stdlib v1, passes
+; Jay's is_concrete under v0 and fast3, and round-trips {"jay":"int"} ->
+; {"jay":"bool"} through Json_codec.
+(executable
+ (name jsign_tests)
+ (modules jsign_tests)
+ (libraries tuna tuna_interp tuna_compiler tuna_server alcotest))
+
+(rule
+ (alias runtest)
+ (deps jsign_tests.exe ../stdlib/v1/core.defs ../scripts/typing/jsign2.sabra
+  ../reference/jay-typing-rules/trees ../reference/jay-typing-rules/vectors)
+ (action
+  (run %{exe:jsign_tests.exe})))
 
 ; local chapter L1 (borg/local.borg): the frozen stdlib dictionary the
 ; CLI and browser compile against equals the manifest and the server's
