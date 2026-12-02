@@ -95,9 +95,9 @@ let () =
        target_s = mix @ (interp @ source_s)   (mix applied to the VALUE) *)
   let interp_source_s = match fst (run (tree "interp") [ tree "source_s" ]) with
     | Some v -> v | None -> failwith "interp @ source_s: no normal form" in
-  let target_s = match fst (run (tree "mix") [ interp_source_s ]) with
+  let target_s_opt, s = run (tree "mix") [ interp_source_s ] in
+  let target_s = match target_s_opt with
     | Some v -> v | None -> failwith "mix @ (interp @ source_s): no normal form" in
-  let s = snd (run (tree "mix") [ interp_source_s ]) in
   let same_shape = target_s = tree "target_s_shape" in
   if not same_shape then incr failures;
   Printf.printf "  [%s] %-34s steps=%-8d size=%-4d %s\n%!"
