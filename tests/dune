@@ -483,6 +483,45 @@
  (action
   (run %{exe:fast3_tests.exe})))
 
+; Agora-style exhaustive sweep (Wave3 H5 / Overnight W2): every plane tree
+; with <= 7 INTERNAL nodes (10,879: large Schroeder cumulant) AND the
+; size-1..7 all-node census, checked against Jay's is_concrete program on
+; v0 and under fast3; forged-label census; 500-pair equal + 200-pair
+; tp[O] differential; plus an exhaustive 121x121 closure sweep proving
+; concreteness is NOT closed under application (F17 reproduced).  Not on
+; the runtest alias (measurement instrument, ~30s):
+;   dune exec --root . tests/agora_sweep.exe
+(executable
+ (name agora_sweep)
+ (modules agora_sweep)
+ (libraries tuna tuna_interp))
+
+; eval-modes W3 differential fuzzer: v0 against fast1 / fast2 / fast3 on
+; the SAME 700+ generated adversarial inputs (jets, nested and partial
+; sources, prim programs with a counting host, Jay's vectors).  The law
+; it checks is the chapters' one: same normal-form hash wherever v0
+; finishes.  Scale with TUNA_MODEDIFF_N (default 1 = commit smoke).
+(executable
+ (name mode_diff_tests)
+ (modules mode_diff_tests)
+ (libraries tuna tuna_interp tuna_compiler alcotest))
+
+(rule
+ (alias runtest)
+ (deps mode_diff_tests.exe ../stdlib/v1/core.defs ../reference/jay-typing-rules/trees
+  ../reference/jay-typing-rules/vectors)
+ (action
+  (run %{exe:mode_diff_tests.exe})))
+
+; the overnight sweep: 4x the generated cases
+(rule
+ (alias mode-diff-full)
+ (deps mode_diff_tests.exe ../stdlib/v1/core.defs ../reference/jay-typing-rules/trees
+  ../reference/jay-typing-rules/vectors)
+ (action
+  (setenv TUNA_MODEDIFF_N 4
+   (run %{exe:mode_diff_tests.exe}))))
+
 ; local chapter L1 (borg/local.borg): the frozen stdlib dictionary the
 ; CLI and browser compile against equals the manifest and the server's
 ; seeding round, and resolves names as the server does.  No PG, no HTTP.
