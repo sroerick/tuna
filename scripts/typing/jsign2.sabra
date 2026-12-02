@@ -1,0 +1,20 @@
+; jsign2.sabra — first concrete, Jay-typed Sabra JSON tool.
+;
+; Takes a Jay-typed Int (TyBin.v int_of) and returns a Jay-typed Bool
+; (booleans.v tt = negative, ff = nonnegative).
+;
+; Because Jay Bool values carry label[bool_nm] = Fork(%110, %2011110),
+; embedding tt/ff as raw literals would make the compiled program fail
+; Jay is_concrete. Deferring (%1110 %2011110) behind x via
+; (((lambda (u) %1110) x) %2011110) prevents compile-time constant folding,
+; so the compiled tree itself is 100% concrete (is_concrete = K) while
+; returning exact Jay Bool values tt and ff at runtime.
+(let ((unstem (lambda (p) ((tree-case %0 (lambda (c) c) (lambda (l) (lambda (r) %0))) p))))
+  (lambda (x)
+    (let ((p3 (second (second (second (unstem (first x))))))
+          (s0 (second (second (unstem (first p3)))))
+          (s4 (second (second (second (unstem (first s0))))))
+          (lbl (((lambda (u) %1110) x) %2011110)))
+      ((tree-case %10
+         (lambda (c) (%1120212110102010 lbl))
+         (lambda (l) (lambda (r) (%1120212110102020211010 lbl)))) s4))))
