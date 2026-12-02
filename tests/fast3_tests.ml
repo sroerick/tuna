@@ -286,7 +286,62 @@ let review_cases =
          | Tuna_interp.Prim_eval.Normal (a, _), Tuna_interp.Prim_eval.Normal (b, _) ->
              Alcotest.(check bool) "same answer" true (a = b)
          | _ -> Alcotest.fail "both must finish");
-        Alcotest.(check (pair int int)) "prim calls v0, fast3" (1, 0) (v0_calls, !calls)) ]
+        Alcotest.(check (pair int int)) "prim calls v0, fast3" (1, 0) (v0_calls, !calls));
+    Alcotest.test_case "prepare memo: repeated fast3 runs match and beat EM6 wall-clock" `Quick
+      (fun () ->
+        let _, _, p, args, want =
+          List.find (fun (_, lab, _, _, _) -> lab = "ibig_Int") (Lazy.force vectors)
+        in
+        (* Reallocate root nodes so [f3_cold] genuinely misses [prepared_cache]
+           even when earlier tests already ran [ibig_Int] from [vectors]. *)
+        let fresh = function
+          | Fork (a, b) -> Fork (a, b)
+          | Stem a -> Stem a
+          | Leaf -> Leaf
+        in
+        let p = fresh p in
+        let args = List.map fresh args in
+        let t0 = Unix.gettimeofday () in
+        let v0 = run ~fuel p args in
+        let dt_v0 = Unix.gettimeofday () -. t0 in
+        (* Cold run primes [prepared_cache] for fresh physical [p]; warm run reuses it. *)
+        let t_cold = Unix.gettimeofday () in
+        let f3_cold = run ~accel:(Lazy.force fast3) ~fuel p args in
+        let dt_cold = Unix.gettimeofday () -. t_cold in
+        native_calls := 0;
+        let t1 = Unix.gettimeofday () in
+        let f3_warm = run ~accel:(Lazy.force fast3) ~fuel p args in
+        let dt_warm = Unix.gettimeofday () -. t1 in
+        (match (v0, f3_cold, f3_warm) with
+         | ( Tuna_interp.Prim_eval.Normal (a, _),
+             Tuna_interp.Prim_eval.Normal (b, _),
+             Tuna_interp.Prim_eval.Normal (c, _) ) ->
+             Alcotest.(check bool) "all three answer his stated type" true
+               (a = want && b = want && c = want)
+         | _ -> Alcotest.fail "all three must finish");
+        Alcotest.(check bool) "natives still fire on warm cached run" true (!native_calls > 0);
+        Alcotest.(check int) "identical step count cold vs warm"
+          (steps_of f3_cold) (steps_of f3_warm);
+        Printf.printf "  [EM6 warm] ibig_Int v0=%.1fms fast3_cold=%.1fms fast3_warm=%.1fms (%.1f%% of v0)\n%!"
+          (dt_v0 *. 1000.0) (dt_cold *. 1000.0) (dt_warm *. 1000.0)
+          (100.0 *. dt_warm /. max 1e-6 dt_v0);
+        Alcotest.(check bool) "warm fast3 beats cold prepare" true (dt_warm < dt_cold);
+        Alcotest.(check bool) "warm fast3 wall-clock <= 10%% of v0 (EM6)" true
+          (dt_warm *. 10.0 <= dt_v0);
+        (* Prim-carrying ontology must stay declined across repeated prepared runs. *)
+        let o = List.hd (Lazy.force ontologies) in
+        let prim = Tuna.Cprim.call_tree ~name:"oracle" ~site:0 in
+        let o' = A.instantiate (skel "row") [| Fork (Stem Leaf, Fork (Leaf, Leaf)); prim; o |] in
+        let p_prim = infer_of o' in
+        let v = bin_value [ true; false ] in
+        ignore (run ~accel:(Lazy.force fast3) ~fuel p_prim [ v ]);
+        let st2 = A.start ~reduce:F.reference_reduce (Lazy.force fast3) in
+        let p2 = A.prepare ~reduce:F.reference_reduce st2 p_prim in
+        match A.lookup st2 p2 with
+        | Some (e, []) ->
+            Alcotest.(check bool) "prim ontology still declined on cache hit" true
+              (e.A.impl [ v ] = None)
+        | _ -> Alcotest.fail "infer[O'] must still be recognised on cache hit") ]
 
 let () =
   Alcotest.run "fast3: Jay's checker natives against v0" [ ("e3", cases); ("review", review_cases) ]

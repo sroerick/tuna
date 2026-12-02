@@ -589,7 +589,9 @@ end)
 type skel = SLeaf | SStem of skel | SFork of skel * skel | Hole of int
 
 type state = {
+  reg : registry;
   entries : entry list;
+  size_tbl : (int, entry list) Hashtbl.t;
   skels : (entry * int * skel) list;  (* entry, k args, skeleton *)
   trees : (entry * t) list;  (* registered trees available for confirming *)
   mutable roots : (t * entry) list;  (* the one physical copy per found entry *)
@@ -698,6 +700,22 @@ let derived : (string, (entry * t) list * (entry * int * skel) list) Hashtbl.t =
 
 let family_skels : (string, (family * skel) list) Hashtbl.t = Hashtbl.create 4
 
+let size_tables : (string, (int, entry list) Hashtbl.t) Hashtbl.t = Hashtbl.create 4
+
+let size_table_of (r : registry) =
+  match Hashtbl.find_opt size_tables r.semantics with
+  | Some tbl -> tbl
+  | None ->
+      let tbl = Hashtbl.create (max 16 (List.length r.entries * 2)) in
+      (* Insert in reverse so each bucket preserves [r.entries] preference order. *)
+      List.iter
+        (fun e ->
+          let prev = match Hashtbl.find_opt tbl e.size with Some l -> l | None -> [] in
+          Hashtbl.replace tbl e.size (e :: prev))
+        (List.rev r.entries);
+      Hashtbl.replace size_tables r.semantics tbl;
+      tbl
+
 let start ?reduce (r : registry) =
   let trees, skels =
     match (r.static_partials, reduce) with
@@ -738,9 +756,9 @@ let start ?reduce (r : registry) =
         Hashtbl.replace family_skels r.semantics f;
         f
   in
-  { entries = r.entries; skels; trees; roots = []; partials = Phys.create 1024;
-    calls = 0; declines = 0; fskels; froots = []; wrappers = r.wrapper_partials;
-    prim_free = [] }
+  { reg = r; entries = r.entries; size_tbl = size_table_of r; skels; trees; roots = [];
+    partials = Phys.create 1024; calls = 0; declines = 0; fskels; froots = [];
+    wrappers = r.wrapper_partials; prim_free = [] }
 
 (* fit [node] to a skeleton, capturing the holes; structural equality
    for a repeated hole *)
@@ -806,65 +824,147 @@ and ctx st =
                 add_member st fam ps node;
                 node)) }
 
+(* Bounded program-level memo for [prepare]: keyed by physical identity of
+   the registry, input tree, and optional reducer.  Only trees with at least
+   256 nodes are cached so tiny arguments never evict compiled programs
+   (verdict-std ~10k nodes, Jay checker ~125k nodes).  Snapshots store only
+   pure structural findings — family members are re-registered via
+   [add_member] on each run's fresh [state] so per-run [prim_free] and
+   [froots] state never leaks across runs. *)
+type prepared_entry = {
+  p_reg : registry;
+  p_input : t;
+  p_reduce : (t -> t list -> t option) option;
+  p_walked : t;
+  p_roots : (t * entry) list;
+  p_partials : (t * entry * t list) list;
+  p_fmembers : (family * t array * t) list;
+}
+
+let prepared_limit = 16
+let prepared_min_nodes = 256
+let prepared_cache : prepared_entry list ref = ref []
+
+let same_reduce a b =
+  match (a, b) with
+  | None, None -> true
+  | Some f, Some g -> f == g
+  | _ -> false
+
+let find_prepared reg t reduce =
+  List.find_opt
+    (fun pe -> pe.p_reg == reg && pe.p_input == t && same_reduce pe.p_reduce reduce)
+    !prepared_cache
+
+let rec take n = function
+  | _ when n <= 0 -> []
+  | [] -> []
+  | x :: xs -> x :: take (n - 1) xs
+
+let store_prepared entry =
+  let rest =
+    List.filter
+      (fun pe ->
+        not
+          (pe.p_reg == entry.p_reg && pe.p_input == entry.p_input
+         && same_reduce pe.p_reduce entry.p_reduce))
+      !prepared_cache
+  in
+  prepared_cache := entry :: take (prepared_limit - 1) rest
+
+let apply_prepared st pe =
+  List.iter
+    (fun (r, e) ->
+      if not (List.exists (fun (r', _) -> r' == r) st.roots) then
+        st.roots <- (r, e) :: st.roots)
+    pe.p_roots;
+  List.iter (fun (n, e, args) -> Phys.replace st.partials n (e, args)) pe.p_partials;
+  List.iter
+    (fun (fam, ps, node) ->
+      if not (List.exists (fun (r, _, _, _) -> r == node) st.froots) then
+        add_member st fam ps node)
+    pe.p_fmembers;
+  pe.p_walked
+
 (* the once-per-run walk: replace every registered subtree with one
    physical copy (same structure, so the program's hash is unchanged),
    and (fast2) remember every confirmed compile-time partial *)
 let prepare ?reduce st t =
-  let confirm node =
-    match (node, reduce) with
-    | Fork _, Some reduce when st.skels <> [] ->
-        let rec try_ = function
-          | [] -> ()
-          | (e, k, sk) :: rest -> (
-              match fit sk node k with
-              | None -> try_ rest
-              | Some args -> (
-                  let f = List.assq e st.trees in
-                  match reduce f args with
-                  | Some p when p = node -> Phys.replace st.partials node (e, args)
-                  | _ -> try_ rest))
-        in
-        try_ st.skels
-    | _ -> ()
-  in
-  let sizes = List.map (fun e -> e.size) st.entries in
-  let check node n =
-    if not (List.mem n sizes) then node
-    else
-      let cands = List.filter (fun e -> e.size = n) st.entries in
-      let h = Tuna.Hash.hex_of_tree node in
-      match List.find_opt (fun e -> e.hash = h) cands with
-      | None -> node
-      | Some e -> (
-          match List.find_opt (fun (_, e') -> e' == e) st.roots with
-          | Some (root, _) -> root
-          | None ->
-              st.roots <- (node, e) :: st.roots;
-              node)
-  in
-  let rec go t =
-    match t with
-    | Leaf -> (t, 1)
-    | Stem a ->
-        let a', na = go a in
-        let n = na + 1 in
-        (check (if a' == a then t else Stem a') n, n)
-    | Fork (a, b) ->
-        let a', na = go a in
-        let b', nb = go b in
-        let n = na + nb + 1 in
-        let node = check (if a' == a && b' == b then t else Fork (a', b')) n in
-        if not (List.exists (fun (r, _) -> r == node) st.roots) then confirm node;
-        List.iter
-          (fun (fam, sk) ->
-            if not (List.exists (fun (r, _, _, _) -> r == node) st.froots) then
-              match fit sk node (Array.length fam.vary) with
-              | Some ps -> add_member st fam (Array.of_list ps) node
-              | None -> ())
-          st.fskels;
-        (node, n)
-  in
-  fst (go t)
+  match find_prepared st.reg t reduce with
+  | Some pe -> apply_prepared st pe
+  | None ->
+      let roots_local = ref [] in
+      let partials_local = ref [] in
+      let fmembers_local = ref [] in
+      let confirm node =
+        match (node, reduce) with
+        | Fork _, Some reduce when st.skels <> [] ->
+            let rec try_ = function
+              | [] -> ()
+              | (e, k, sk) :: rest -> (
+                  match fit sk node k with
+                  | None -> try_ rest
+                  | Some args -> (
+                      let f = List.assq e st.trees in
+                      match reduce f args with
+                      | Some p when p = node -> partials_local := (node, e, args) :: !partials_local
+                      | _ -> try_ rest))
+            in
+            try_ st.skels
+        | _ -> ()
+      in
+      let check node n =
+        match Hashtbl.find_opt st.size_tbl n with
+        | None -> node
+        | Some cands -> (
+            let h = Tuna.Hash.hex_of_tree node in
+            match List.find_opt (fun e -> e.hash = h) cands with
+            | None -> node
+            | Some e -> (
+                match List.find_opt (fun (_, e') -> e' == e) !roots_local with
+                | Some (root, _) -> root
+                | None ->
+                    roots_local := (node, e) :: !roots_local;
+                    node))
+      in
+      let rec go t =
+        match t with
+        | Leaf -> (t, 1)
+        | Stem a ->
+            let a', na = go a in
+            let n = na + 1 in
+            (check (if a' == a then t else Stem a') n, n)
+        | Fork (a, b) ->
+            let a', na = go a in
+            let b', nb = go b in
+            let n = na + nb + 1 in
+            let node = check (if a' == a && b' == b then t else Fork (a', b')) n in
+            if st.skels <> [] && not (List.exists (fun (r, _) -> r == node) !roots_local) then
+              confirm node;
+            if st.fskels <> [] then
+              List.iter
+                (fun (fam, sk) ->
+                  if not (List.exists (fun (_, _, r) -> r == node) !fmembers_local) then
+                    match fit sk node (Array.length fam.vary) with
+                    | Some ps -> fmembers_local := (fam, Array.of_list ps, node) :: !fmembers_local
+                    | None -> ())
+                st.fskels;
+            (node, n)
+      in
+      let walked, total_nodes = go t in
+      let pe =
+        {
+          p_reg = st.reg;
+          p_input = t;
+          p_reduce = reduce;
+          p_walked = walked;
+          p_roots = List.rev !roots_local;
+          p_partials = List.rev !partials_local;
+          p_fmembers = List.rev !fmembers_local;
+        }
+      in
+      if total_nodes >= prepared_min_nodes then store_prepared pe;
+      apply_prepared st pe
 
 (* is [f] a registered tree or a remembered partial of one? *)
 (* structural equality that short-circuits on shared subtrees: a family

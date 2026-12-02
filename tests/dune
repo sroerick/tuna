@@ -475,7 +475,7 @@
 (executable
  (name fast3_tests)
  (modules fast3_tests)
- (libraries tuna tuna_interp alcotest))
+ (libraries tuna tuna_interp unix alcotest))
 
 (rule
  (alias runtest)
