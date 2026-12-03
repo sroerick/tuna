@@ -89,6 +89,17 @@ let token_expands () =
   Alcotest.(check bool) "no single-quoted $TOKEN" false
     (contains "'Authorization: Bearer $TOKEN'" md)
 
+let swarm_contract () =
+  let sw = member "swarm" json in
+  Alcotest.(check bool) "swarm protocol present" true
+    (member "protocol" sw = `String "wyo-tuna-swarm-v0");
+  Alcotest.(check bool) "swarm channel present" true
+    (member "channel" sw = `String "swarm");
+  Alcotest.(check bool) "markdown advertises #swarm" true
+    (contains "## Open Swarm (#swarm)" md);
+  Alcotest.(check bool) "markdown advertises swarm-hello" true
+    (contains "swarm-hello" md)
+
 let () =
   Alcotest.run "agent-contract"
     [ ( "examples"
@@ -98,4 +109,6 @@ let () =
         ; Alcotest.test_case "documented routes exist" `Quick
             documented_routes_exist
         ; Alcotest.test_case "shell examples expand $TOKEN" `Quick
-            token_expands ] ) ]
+            token_expands
+        ; Alcotest.test_case "open swarm contract advertised" `Quick
+            swarm_contract ] ) ]
