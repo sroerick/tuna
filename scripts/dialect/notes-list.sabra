@@ -1,0 +1,12 @@
+; notes-list.sabra — Midden-backed paginated notes index + folder counts (notes v0).
+;
+; Queries `note_by_updated` (newest-first, optional folder= filter) and
+; `note_folders` (`(group folder) (aggregate (count))`), returning
+; `(pair rows folders)`.
+
+(lambda (filter)
+  (lambda (cursor)
+    (lambda (folders_limit)
+      (pair
+        (prim "midden/query" "note_by_updated" filter cursor "24")
+        (prim "midden/query" "note_folders" "" "" folders_limit)))))

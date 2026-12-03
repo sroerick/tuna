@@ -30,3 +30,21 @@
   (with-stdout-to %{target}
    (run python3 %{workspace_root}/tools/stdprobe/embed_board.py
      %{workspace_root}))))
+
+; notes chapter (borg/notes.borg): embed the seven .sabra program
+; sources - the files are the book's artifacts, the module is generated
+(rule
+ (target notes_embed.ml)
+ (deps
+  ../../scripts/dialect/notes-list.sabra
+  ../../scripts/dialect/notes-get.sabra
+  ../../scripts/dialect/notes-put.sabra
+  ../../scripts/dialect/notes-del.sabra
+  ../../scripts/dialect/notes-links-of.sabra
+  ../../scripts/dialect/notes-link-put.sabra
+  ../../scripts/dialect/notes-link-del.sabra
+  ../../tools/stdprobe/embed_notes.py)
+ (action
+  (with-stdout-to %{target}
+   (run python3 %{workspace_root}/tools/stdprobe/embed_notes.py
+     %{workspace_root}))))

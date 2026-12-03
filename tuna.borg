@@ -120,6 +120,9 @@
    "borg/board.borg"
   )
   (inline
+   "borg/notes.borg"
+  )
+  (inline
    "borg/gate-receipts.borg"
   )
   (inline

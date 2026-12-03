@@ -25,6 +25,10 @@
       GET  /view/:hash             value viewer (tree/bytes/program)
       GET  /todo                   the todo board (store-backed)
       POST /todo/add  /todo/:id/state  /todo/:id/del
+      GET  /notes                  notes index (Midden-backed Sabra)
+      GET  /notes/daily            redirect to today's daily note
+      GET  /notes/:slug            view/edit note + backlinks
+      POST /notes/save  /notes/capture  /notes/:slug/del
 
    The JSON agent surface lives in Api (mounted alongside these routes
    by bin/main.ml). *)
@@ -57,7 +61,13 @@ let routes pool =
     ; (`Get, "/todo", Todo.view pool)
     ; (`Post, "/todo/add", Todo.add pool)
     ; (`Post, "/todo/:id/state", Todo.set_state pool)
-    ; (`Post, "/todo/:id/del", Todo.del pool) ]
+    ; (`Post, "/todo/:id/del", Todo.del pool)
+    ; (`Get, "/notes", Notes.view_index pool)
+    ; (`Get, "/notes/daily", Notes.daily_redirect pool)
+    ; (`Post, "/notes/save", Notes.save_post pool)
+    ; (`Post, "/notes/capture", Notes.capture_post pool)
+    ; (`Post, "/notes/:slug/del", Notes.del_post pool)
+    ; (`Get, "/notes/:slug", Notes.view_note pool) ]
 
 let open_routes pool =
   [ Web.get "/login" (A.login_get ~chatgpt_enabled:(Chatgpt.enabled ()))

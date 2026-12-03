@@ -1,0 +1,18 @@
+; notes-link-put.sabra — Midden-backed wiki-link edge upsert (notes v0).
+;
+; Builds a canonical `note_link` v1 record in byte-sorted field order:
+;   1=from-slug, 2=from-title, 3=to-slug, 4=updated
+; and commits through `midden/put` citing `prev` ("" for create or current
+; head hash for update).
+
+(lambda (entity)
+  (lambda (prev)
+    (lambda (from_slug)
+      (lambda (from_title)
+        (lambda (to_slug)
+          (lambda (updated)
+            (prim "midden/put" "note_link" entity prev
+              (pair (pair %10 (pair from_slug %0))
+                (pair (pair %110 (pair from_title %0))
+                  (pair (pair %1110 (pair to_slug %0))
+                    (pair (pair %11110 (pair updated %0)) %0)))))))))))
