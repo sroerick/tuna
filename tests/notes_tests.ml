@@ -1,0 +1,224 @@
+(* Tuna Notes v0 test suite (borg/notes.borg):
+   - pure slug normalization, [[wiki-link]] parsing, HTML link rendering
+   - PG-backed end-to-end Midden + Sabra round-trip (notes-put, notes-get,
+     notes-list, notes-del, notes-links-of, notes-link-put, notes-link-del)
+   - optimistic CAS conflict detection on stale prev_head (409)
+   - declarative note_backlinks & note_folders projections
+   - capture to inbox / daily, replay verification, and JSON API parity *)
+
+open Tuna_store.Direct
+
+module Db = Tuna_store.Db
+module S = Tuna_store.Store
+module TS = Tuna_store.Tuna_schemas
+module Notes = Tuna_server.Notes
+module Notes_seed = Tuna_server.Notes_seed
+module Stdlib_seed = Tuna_server.Stdlib_seed
+module Repl_cmd = Tuna_server.Repl_cmd
+module Replay = Tuna_server.Replay
+module Run = Tuna_server.Run
+module J = Yojson.Basic
+
+let setup () =
+  let pool = Db.init (Db.config_from_env ()) in
+  let _applied =
+    Db.apply_migrations pool
+      ~dir:
+        (try Sys.getenv "TUNA_TEST_MIGRATIONS" with Not_found -> "../migrations")
+  in
+  TS.ensure_all pool;
+  let execute ~caller ~command =
+    match
+      Repl_cmd.execute pool ~caller ~command ~inputs:[] ~grant_ids:[]
+        ~fuel:1_000_000 ~size_cap:1_000_000
+        ~compile_deadline:(Run.compile_deadline_now ()) ()
+    with
+    | Ok _ -> Ok ()
+    | Error (code, msg) -> Error (Printf.sprintf "%d: %s" code msg)
+  in
+  Stdlib_seed.boot pool ~execute ();
+  Notes_seed.boot pool ~execute ();
+  let user =
+    match S.fetch_identity_by_name pool "roerick" with
+    | Some i -> i
+    | None ->
+        S.bootstrap_identity pool ~is_admin:true ~name:"roerick"
+          ~token:"test-notes-token-0001" ()
+  in
+  (pool, user)
+
+let test_pure_helpers () =
+  Alcotest.(check string) "normalize basic" "illinois-landscape"
+    (Notes.normalize_slug "  Illinois Landscape!  ");
+  Alcotest.(check string) "normalize slashes" "daily-2026-12-03"
+    (Notes.normalize_slug "daily/2026-12-03");
+  Alcotest.(check (list string)) "extract wikilinks dedup + pipe label"
+    [ "illinois-landscape"; "tuna-notes-v0"; "oma-rules" ]
+    (Notes.extract_wikilinks
+       "See [[Illinois Landscape]], [[tuna-notes-v0|Tuna Notes]], \
+        [[illinois-landscape]] again, and [[OMA Rules]].");
+  let html = Notes.render_body_html "Hello [[Illinois Landscape|IL]]!" in
+  Alcotest.(check bool) "renders anchor" true
+    (String.length html > 0
+    && String.contains html '<'
+    && (let sub = "/notes/illinois-landscape" in
+        let n = String.length sub and h = String.length html in
+        let rec find i =
+          if i + n > h then false
+          else if String.sub html i n = sub then true
+          else find (i + 1)
+        in
+        find 0))
+
+let test_roundtrip_and_backlinks () =
+  let pool, user = setup () in
+  let cid = user.S.i_id and cname = user.S.i_name in
+  (* 1. Create target note *)
+  let run1, head1, links1 =
+    match
+      Notes.save_note pool ~caller_id:cid ~caller_name:cname
+        ~slug:"illinois-landscape" ~title:"Illinois Landscape"
+        ~folder:"illinois" ~body:"8,505 local government units." ()
+    with
+    | Ok x -> x
+    | Error _ -> Alcotest.fail "create target note failed"
+  in
+  Alcotest.(check int) "no outbound links" 0 (List.length links1);
+  Alcotest.(check int) "zero denials" 0 run1.S.r_denial_count;
+  (* Replay-verify the create run *)
+  (match Replay.verify pool ~run:run1 () with
+   | Replay.Verified _ -> ()
+   | _ -> Alcotest.fail "notes-put run did not replay-verify");
+
+  (* 2. Create source note linking to target *)
+  let _run2, head2, links2 =
+    match
+      Notes.save_note pool ~caller_id:cid ~caller_name:cname
+        ~slug:"index" ~title:"Notes Index" ~folder:"general"
+        ~body:"Start with [[illinois-landscape|Illinois]] and [[missing-note]]." ()
+    with
+    | Ok x -> x
+    | Error _ -> Alcotest.fail "create index note failed"
+  in
+  Alcotest.(check (list string)) "two links"
+    [ "illinois-landscape"; "missing-note" ] links2;
+
+  (* 3. Verify target note receives backlink from index *)
+  let _get_run, note_opt, backlinks =
+    match Notes.get_note pool ~caller_id:cid ~slug:"illinois-landscape" with
+    | Ok x -> x
+    | Error m -> Alcotest.fail ("get_note failed: " ^ m)
+  in
+  (match note_opt with
+   | None -> Alcotest.fail "expected note to exist"
+   | Some n ->
+       Alcotest.(check string) "head matches" head1 n.Notes.head;
+       Alcotest.(check string) "title matches" "Illinois Landscape" n.Notes.title;
+       Alcotest.(check string) "folder matches" "illinois" n.Notes.folder);
+  Alcotest.(check int) "one backlink" 1 (List.length backlinks);
+  Alcotest.(check string) "backlink from index" "index"
+    (List.hd backlinks).Notes.from_slug;
+
+  (* 4. Optimistic CAS conflict on stale prev_head *)
+  (match
+     Notes.save_note pool ~caller_id:cid ~caller_name:cname
+       ~slug:"illinois-landscape" ~title:"Stale Update" ~folder:"illinois"
+       ~body:"should conflict" ~prev_head:"0000stale" ()
+   with
+   | Error (`Conflict _) -> ()
+   | Ok _ -> Alcotest.fail "expected CAS conflict on stale prev_head"
+   | Error (`Bad_input m | `Error m) ->
+       Alcotest.fail ("expected Conflict, got: " ^ m));
+
+  (* 5. Valid CAS update removing link retracts backlink *)
+  let _run3, _head2b, links2b =
+    match
+      Notes.save_note pool ~caller_id:cid ~caller_name:cname
+        ~slug:"index" ~title:"Notes Index" ~folder:"general"
+        ~body:"No links now." ~prev_head:head2 ()
+    with
+    | Ok x -> x
+    | Error _ -> Alcotest.fail "CAS update of index failed"
+  in
+  Alcotest.(check int) "zero links after edit" 0 (List.length links2b);
+  let _, _, backlinks_after =
+    match Notes.get_note pool ~caller_id:cid ~slug:"illinois-landscape" with
+    | Ok x -> x
+    | Error m -> Alcotest.fail ("get_note after unlink failed: " ^ m)
+  in
+  Alcotest.(check int) "backlink retracted" 0 (List.length backlinks_after);
+
+  (* 6. Capture appends to inbox and creates it on demand *)
+  let cap_slug, _cap_run, _cap_head, cap_links =
+    match
+      Notes.capture_note pool ~caller_id:cid ~caller_name:cname
+        ~target_slug:"inbox" ~text:"Check [[illinois-landscape]] DuPage portals" ()
+    with
+    | Ok x -> x
+    | Error _ -> Alcotest.fail "capture_note failed"
+  in
+  Alcotest.(check string) "captured to inbox" "inbox" cap_slug;
+  Alcotest.(check (list string)) "capture extracts links"
+    [ "illinois-landscape" ] cap_links;
+
+  (* 7. List notes + folder counts *)
+  let _, rows, folders =
+    match Notes.list_notes pool ~caller_id:cid () with
+    | Ok x -> x
+    | Error m -> Alcotest.fail ("list_notes failed: " ^ m)
+  in
+  Alcotest.(check bool) "at least 3 notes listed" true (List.length rows >= 3);
+  Alcotest.(check bool) "folder counts populated" true (List.length folders >= 2);
+
+  (* 8. JSON API parity: PUT /api/notes/:slug -> 201, stale PUT -> 409, GET -> 200, DELETE -> 200 *)
+  let code_create, j_create =
+    Notes.api_put pool ~caller_id:cid ~caller_name:cname ~slug:"api-note"
+      (`Assoc
+         [
+           ("title", `String "API Note");
+           ("folder", `String "tooling");
+           ("body", `String "Links [[illinois-landscape]].");
+         ])
+  in
+  Alcotest.(check int) "api create 201" 201 code_create;
+  let api_head = J.Util.(j_create |> member "head" |> to_string) in
+  let code_conflict, _ =
+    Notes.api_put pool ~caller_id:cid ~caller_name:cname ~slug:"api-note"
+      (`Assoc
+         [
+           ("title", `String "Stale");
+           ("body", `String "nope");
+           ("prev_head", `String "bad-head");
+         ])
+  in
+  Alcotest.(check int) "api stale 409" 409 code_conflict;
+  let code_update, _ =
+    Notes.api_put pool ~caller_id:cid ~caller_name:cname ~slug:"api-note"
+      (`Assoc
+         [
+           ("title", `String "API Note v2");
+           ("folder", `String "tooling");
+           ("body", `String "Updated body");
+           ("prev_head", `String api_head);
+         ])
+  in
+  Alcotest.(check int) "api update 200" 200 code_update;
+  let code_get, j_get = Notes.api_get pool ~caller_id:cid ~slug:"api-note" in
+  Alcotest.(check int) "api get 200" 200 code_get;
+  Alcotest.(check string) "api get title" "API Note v2"
+    J.Util.(j_get |> member "note" |> member "title" |> to_string);
+  let code_del, _ = Notes.api_delete pool ~caller_id:cid ~slug:"api-note" in
+  Alcotest.(check int) "api delete 200" 200 code_del;
+  let code_gone, _ = Notes.api_get pool ~caller_id:cid ~slug:"api-note" in
+  Alcotest.(check int) "api deleted 404" 404 code_gone
+
+let () =
+  Tuna_test_eio.run "notes"
+    [
+      ("pure", [ Alcotest.test_case "slug + wikilinks + render" `Quick test_pure_helpers ]);
+      ( "midden-sabra",
+        [
+          Alcotest.test_case "roundtrip, backlinks, CAS, capture, JSON API"
+            `Quick test_roundtrip_and_backlinks;
+        ] );
+    ]

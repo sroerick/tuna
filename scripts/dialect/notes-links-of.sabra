@@ -1,0 +1,4 @@
+; notes-links-of.sabra — Query outbound wiki-link edges for a source note.
+
+(lambda (from_filter)
+  (prim "midden/query" "note_backlinks" from_filter "" "200"))

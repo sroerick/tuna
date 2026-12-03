@@ -1,0 +1,57 @@
+(project tuna-notes
+ (doc "Tuna book chapter: NOTES v0 — collaborative human+agent knowledge
+      notes on Tuna + Midden (harvested from pp/borge/notes.borg and
+      modeled on borg/board.borg's board-v2 architecture: thin OCaml rim
+      over Midden-backed Sabra programs, declarative projections, and
+      per-request structurally-scoped grants).")
+ (status implemented)
+ (convention ocaml-dune)
+ (section notes
+  (doc "Scope: Midden note + note_link schemas, declarative projections
+       (note_by_updated, note_folders, note_backlinks), seven embedded
+       Sabra programs seeded under the `notes` identity, thin rim /notes
+       HTML UI, and /api/notes Bearer JSON parity.")
+  (status implemented)
+  (subsection laws
+   (status implemented)
+   (execution
+    (scope m1)
+    (kind code))
+   (verify
+    (test "Spec section tuna/borg/notes.borg#notes/laws is implemented and verified; project gate (dune runtest --root=tuna) passes."))
+   (details
+    (doc (|
+      N1 SCHEMAS. Two Midden v1 schemas live in store/lib/tuna_schemas.ml
+         in byte-sorted field order:
+         - note v1 (entity = UUIDv5(namespace="note", slug)):
+           1=body, 2=folder, 3=slug, 4=title, 5=updated, 6=who.
+         - note_link v1 (entity = UUIDv5(namespace="note_link", from+"\x00"+to)):
+           1=from-slug, 2=from-title, 3=to-slug, 4=updated.
+
+      N2 PROJECTIONS. Three declarative projections stay atomically in sync
+         with Midden commits (zero manual reindex tables):
+         - note_by_updated (indexed on updated, (folder, updated), slug)
+         - note_folders (grouped folder counts)
+         - note_backlinks (indexed on (to-slug, updated), (from-slug))
+
+      N3 RIM LAW. server/lib/pages/notes.ml contains ONLY auth/param parse,
+         pure slug/[[wiki-link]] parsing and rendering, per-request narrow
+         Midden grant mint/revoke, Notes_seed.program_hash + Run.execute_run,
+         and HTML/JSON serialization. No direct store/midden table mutation
+         appears in the page module.
+
+      N4 CAS & BACKLINKS. Updating an existing note cites its current Midden
+         head hash (`prev_head`); a stale head fails closed with HTTP 409
+         Conflict rather than silently clobbering concurrent human or agent
+         edits. Saving a note diffs outbound [[slug]] wiki-links against
+         note_backlinks and commits additions/deletions through journaled
+         Sabra runs.
+
+      N5 HUMAN+AGENT PARITY. Browser routes (/notes, /notes/daily,
+         /notes/:slug, /notes/save, /notes/capture, /notes/:slug/del) and
+         Bearer JSON routes (/api/notes, /api/notes/:slug,
+         /api/notes/capture, /api/notes/:slug/delete) execute the exact same
+         Midden-backed Sabra programs and replay-verify identically.
+    |))))
+ )
+)

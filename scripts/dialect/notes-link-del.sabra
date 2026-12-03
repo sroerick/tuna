@@ -1,0 +1,5 @@
+; notes-link-del.sabra — Midden-backed wiki-link edge tombstone delete (notes v0).
+
+(lambda (entity)
+  (let ((got (prim "midden/get" "note_link" entity)))
+    (prim "midden/delete" "note_link" entity (first got))))

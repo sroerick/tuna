@@ -87,6 +87,22 @@ let todo_form =
       field "title" ":string";
       field "who" ":string" ]
 
+let note_form =
+  schema_form "note" 1
+    [ field "body" ":string";
+      field "folder" ":string";
+      field "slug" ":string";
+      field "title" ":string";
+      field "updated" ":int";
+      field "who" ":string" ]
+
+let note_link_form =
+  schema_form "note_link" 1
+    [ field "from-slug" ":string";
+      field "from-title" ":string";
+      field "to-slug" ":string";
+      field "updated" ":int" ]
+
 let claim_form =
   schema_form "claim" 1
     [ field "body-hash" ":string";
@@ -128,6 +144,8 @@ let cron_run_schema = parse_exn cron_run_form
 let cron_job_schema = parse_exn cron_job_form
 let cron_heartbeat_schema = parse_exn cron_heartbeat_form
 let todo_schema = parse_exn todo_form
+let note_schema = parse_exn note_form
+let note_link_schema = parse_exn note_link_form
 let claim_schema = parse_exn claim_form
 let tree_compat_schema = parse_exn tree_compat_form
 let op_audit_schema = parse_exn op_audit_form
@@ -135,8 +153,8 @@ let op_audit_schema = parse_exn op_audit_form
 let all_schemas =
   [ def_schema; def_visibility_schema; repl_session_schema; message_schema;
     retention_policy_schema; cron_run_schema; cron_job_schema;
-    cron_heartbeat_schema; todo_schema; claim_schema; tree_compat_schema;
-    op_audit_schema ]
+    cron_heartbeat_schema; todo_schema; note_schema; note_link_schema;
+    claim_schema; tree_compat_schema; op_audit_schema ]
 
 let schema_hash s = Midden.Borge_binding.schema_hash s
 
@@ -149,6 +167,8 @@ let cron_run_hash = schema_hash cron_run_schema
 let cron_job_hash = schema_hash cron_job_schema
 let cron_heartbeat_hash = schema_hash cron_heartbeat_schema
 let todo_hash = schema_hash todo_schema
+let note_hash = schema_hash note_schema
+let note_link_hash = schema_hash note_link_schema
 let claim_hash = schema_hash claim_schema
 let tree_compat_hash = schema_hash tree_compat_schema
 let op_audit_hash = schema_hash op_audit_schema
@@ -222,9 +242,31 @@ let op_audit_by_seq_proj =
       form [ atom "columns"; atom "op-seq"; atom "path"; atom "op"; atom "value-hash"; atom "prev-version"; atom "version"; atom "actor"; atom "ts-unix"; atom "op-hash" ];
       form [ atom "index"; form [ atom "op-seq" ]; form [ atom "path"; atom "op-seq" ] ] ]
 
+let note_by_updated_proj =
+  form
+    [ atom "projection"; atom "note_by_updated";
+      form [ atom "reads"; atom "note"; atom "1" ];
+      form [ atom "columns"; atom "slug"; atom "title"; atom "folder"; atom "who"; atom "updated"; atom "body" ];
+      form [ atom "index"; form [ atom "updated" ]; form [ atom "folder"; atom "updated" ]; form [ atom "slug" ] ] ]
+
+let note_folders_proj =
+  form
+    [ atom "projection"; atom "note_folders";
+      form [ atom "reads"; atom "note"; atom "1" ];
+      form [ atom "group"; atom "folder" ];
+      form [ atom "aggregate"; form [ atom "count" ] ] ]
+
+let note_backlinks_proj =
+  form
+    [ atom "projection"; atom "note_backlinks";
+      form [ atom "reads"; atom "note_link"; atom "1" ];
+      form [ atom "columns"; atom "to-slug"; atom "from-slug"; atom "from-title"; atom "updated" ];
+      form [ atom "index"; form [ atom "to-slug"; atom "updated" ]; form [ atom "from-slug" ] ] ]
+
 let all_projections =
-  [ todo_counts_proj; todo_open_proj; todo_by_created_proj; def_view_proj;
-    message_inbox_proj; cron_run_idx_proj; claim_by_kind_proj;
+  [ todo_counts_proj; todo_open_proj; todo_by_created_proj;
+    note_by_updated_proj; note_folders_proj; note_backlinks_proj;
+    def_view_proj; message_inbox_proj; cron_run_idx_proj; claim_by_kind_proj;
     tree_compat_by_path_proj; op_audit_by_seq_proj ]
 
 let ensure_all (p : Db.pool) =

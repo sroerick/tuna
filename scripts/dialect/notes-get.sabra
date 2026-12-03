@@ -1,0 +1,11 @@
+; notes-get.sabra — Midden-backed note read + inbound backlinks (notes v0).
+;
+; Returns `(pair note_or_leaf backlinks)` where `note_or_leaf` is either
+; `(pair head doc)` or `%0` (absent), and `backlinks` is the list of rows
+; from `note_backlinks` filtered by `to-slug=<slug>`.
+
+(lambda (entity)
+  (lambda (backlink_filter)
+    (pair
+      (prim "midden/get" "note" entity)
+      (prim "midden/query" "note_backlinks" backlink_filter "" "100"))))

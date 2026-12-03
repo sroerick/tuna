@@ -480,7 +480,7 @@ curl -sS -H "Authorization: Bearer $TUNA_TOKEN" "$TUNA_BASE/claims?match=u.agora
 
 let foot_html =
   {|<div class="foot">
-<a href="/">runs</a> <a href="/claims">claims</a> <a href="/code">code</a> <a href="/grants">grants</a> <a href="/identities">identities</a> <a href="/prims">prims</a> <a href="/repl">repl</a> <a href="/todo">todo</a> <a href="/login">login</a> <a href="/welcome">welcome</a> <a href="/agent.txt">agent.txt</a>
+<a href="/">runs</a> <a href="/claims">claims</a> <a href="/code">code</a> <a href="/grants">grants</a> <a href="/identities">identities</a> <a href="/prims">prims</a> <a href="/repl">repl</a> <a href="/todo">todo</a> <a href="/notes">notes</a> <a href="/login">login</a> <a href="/welcome">welcome</a> <a href="/agent.txt">agent.txt</a>
 <br>tuna swarm console - SWARM-2 - claims are agent-reported until verified - no cookies, no JavaScript required
 </div>|}
 

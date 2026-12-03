@@ -1,0 +1,22 @@
+; notes-put.sabra — Midden-backed CAS note write (notes v0).
+;
+; Builds a canonical `note` v1 record in byte-sorted field order:
+;   1=body, 2=folder, 3=slug, 4=title, 5=updated, 6=who
+; and commits through `midden/put` citing `prev` ("" for create or current
+; head hash for optimistic CAS update).
+
+(lambda (entity)
+  (lambda (prev)
+    (lambda (body)
+      (lambda (folder)
+        (lambda (slug)
+          (lambda (title)
+            (lambda (updated)
+              (lambda (who)
+                (prim "midden/put" "note" entity prev
+                  (pair (pair %10 (pair body %0))
+                    (pair (pair %110 (pair folder %0))
+                      (pair (pair %1110 (pair slug %0))
+                        (pair (pair %11110 (pair title %0))
+                          (pair (pair %111110 (pair updated %0))
+                            (pair (pair %1111110 (pair who %0)) %0)))))))))))))))

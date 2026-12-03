@@ -378,6 +378,8 @@ let midden_query pool args =
                             let order_sql =
                               if List.mem_assoc "created" cols && List.mem_assoc "entity" cols then
                                 " ORDER BY \"created\" DESC, \"entity\" DESC"
+                              else if List.mem_assoc "updated" cols && List.mem_assoc "entity" cols then
+                                " ORDER BY \"updated\" DESC, \"entity\" DESC"
                               else if List.mem_assoc "seq" cols then
                                 " ORDER BY \"seq\" ASC"
                               else if List.mem_assoc "entity" cols then

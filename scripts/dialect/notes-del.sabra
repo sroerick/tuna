@@ -1,0 +1,9 @@
+; notes-del.sabra — Midden-backed note tombstone delete (notes v0).
+;
+; Reads current head via `midden/get` and appends a tombstone commit via
+; `midden/delete`, preserving commit history while retracting the note from
+; `note_by_updated` and `note_folders`.
+
+(lambda (entity)
+  (let ((got (prim "midden/get" "note" entity)))
+    (prim "midden/delete" "note" entity (first got))))
