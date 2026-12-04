@@ -28,9 +28,14 @@
          - note_link v1 (entity = UUIDv5(namespace="note_link", from+"\x00"+to)):
            1=from-slug, 2=from-title, 3=to-slug, 4=updated.
 
-      N2 PROJECTIONS. Three declarative projections stay atomically in sync
-         with Midden commits (zero manual reindex tables):
-         - note_by_updated (indexed on updated, (folder, updated), slug)
+      N2 PROJECTIONS & CAS BODIES. Note bodies are stored out-of-band in
+         Midden's content-addressed byte store (midden_values, up to 1 MiB)
+         and referenced from the note record as `sha256:<64-hex>` so every
+         Sabra midden/put + midden/get call stays well under Prims.payload_cap
+         (65,536 ternary bytes) regardless of document length (inline bodies
+         remain readable for backward compatibility). Three declarative
+         projections stay atomically in sync with Midden commits:
+         - note_index (body-free metadata indexed on updated, (folder, updated), slug)
          - note_folders (grouped folder counts)
          - note_backlinks (indexed on (to-slug, updated), (from-slug))
 

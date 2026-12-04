@@ -216,8 +216,8 @@ type backlink_item = {
   updated : int64;
 }
 
-(* note_by_updated columns (1..7):
-   1=entity, 2=slug, 3=title, 4=folder, 5=who, 6=updated, 7=body
+(* note_index columns (1..6):
+   1=entity, 2=slug, 3=title, 4=folder, 5=who, 6=updated
    note_folders columns (1..2):
    1=folder, 2=count *)
 let list_of_tree t =
@@ -237,7 +237,7 @@ let list_of_tree t =
                      folder = str_of_tag fs 4 ~default:"general";
                      who = str_of_tag fs 5 ~default:"?";
                      updated = int64_of_tag fs 6 ~default:0L;
-                     body = str_of_tag fs 7 ~default:"";
+                     body = "";
                      head = "";
                    })
       in
@@ -370,6 +370,43 @@ let parse_run_result (row : S.run) (journal : S.journal list) :
                (Printf.sprintf "run %s ended %s" row.S.r_id
                   (S.Run_status.to_string st))))
 
+(* -- CAS body storage (out-of-band Midden byte_values, <= 1 MiB) ------- *)
+
+let body_ref_prefix = "sha256:"
+
+let is_hex_64 s =
+  String.length s = 64
+  &&
+  let ok = ref true in
+  String.iter
+    (fun c ->
+      match c with
+      | '0' .. '9' | 'a' .. 'f' -> ()
+      | _ -> ok := false)
+    s;
+  !ok
+
+let store_body_ref pool (body : string) : (string, string) result =
+  let cap = S.value_max_bytes () in
+  if String.length body > cap then
+    Error
+      (Printf.sprintf "note body of %d bytes exceeds the cap of %d bytes"
+         (String.length body) cap)
+  else
+    let hash = S.byte_hash body in
+    S.byte_value_put pool ~hash ~bytes:body;
+    Ok (body_ref_prefix ^ hash)
+
+let resolve_body pool (raw : string) : string =
+  let plen = String.length body_ref_prefix in
+  if String.length raw = plen + 64 && String.sub raw 0 plen = body_ref_prefix
+  then
+    let h = String.sub raw plen 64 in
+    if is_hex_64 h then
+      match S.byte_value_fetch pool h with Some b -> b | None -> raw
+    else raw
+  else raw
+
 (* -- core Midden/Sabra note operations (shared by UI + JSON API) ------- *)
 
 let list_notes pool ~caller_id ?(folder = "") ?(offset = 0) () =
@@ -410,7 +447,13 @@ let get_note pool ~caller_id ~slug =
             match get_of_tree t with
             | Error m -> return (Error m)
             | Ok (note_opt, backlinks) ->
-                return (Ok (row, note_opt, backlinks))))
+                let resolved =
+                  Option.map
+                    (fun (n : note_item) ->
+                      { n with body = resolve_body pool n.body })
+                    note_opt
+                in
+                return (Ok (row, resolved, backlinks))))
 
 let sync_links pool ~caller_id ~from_slug ~from_title ~new_targets ~now =
   let from_slug = normalize_slug from_slug in
@@ -486,36 +529,39 @@ let save_note pool ~caller_id ~caller_name ~slug ~title ?(folder = "general")
   if slug = "" then return (Error (`Bad_input "a valid slug is required"))
   else if title = "" then return (Error (`Bad_input "a title is required"))
   else
-    let entity = note_entity_id slug in
-    let now = Int64.of_float (Unix.time ()) in
-    let now_t = MC.int64_to_tree now in
-    mint_run pool ~caller_id ~name:"notes-put"
-      ~inputs:
-        [
-          tree_str entity;
-          tree_str (String.trim prev_head);
-          tree_str body;
-          tree_str folder;
-          tree_str slug;
-          tree_str title;
-          now_t;
-          tree_str caller_name;
-        ]
-      ~grants:[ ("midden/put", note_schema) ]
-    >>= function
-    | Error m -> return (Error (`Error m))
-    | Ok (row, journal) -> (
-        match parse_run_result row journal with
-        | Error (`Conflict m) -> return (Error (`Conflict m))
-        | Error (`Error m) -> return (Error (`Error m))
-        | Ok res_t -> (
-            match Tuna.Cstr.decode res_t with
-            | None -> return (Error (`Error "notes-put returned non-string head"))
-            | Some new_head ->
-                let links = extract_wikilinks body in
-                sync_links pool ~caller_id ~from_slug:slug ~from_title:title
-                  ~new_targets:links ~now
-                >>= fun () -> return (Ok (row, new_head, links))))
+    match store_body_ref pool body with
+    | Error m -> return (Error (`Bad_input m))
+    | Ok body_ref ->
+        let entity = note_entity_id slug in
+        let now = Int64.of_float (Unix.time ()) in
+        let now_t = MC.int64_to_tree now in
+        mint_run pool ~caller_id ~name:"notes-put"
+          ~inputs:
+            [
+              tree_str entity;
+              tree_str (String.trim prev_head);
+              tree_str body_ref;
+              tree_str folder;
+              tree_str slug;
+              tree_str title;
+              now_t;
+              tree_str caller_name;
+            ]
+          ~grants:[ ("midden/put", note_schema) ]
+        >>= function
+        | Error m -> return (Error (`Error m))
+        | Ok (row, journal) -> (
+            match parse_run_result row journal with
+            | Error (`Conflict m) -> return (Error (`Conflict m))
+            | Error (`Error m) -> return (Error (`Error m))
+            | Ok res_t -> (
+                match Tuna.Cstr.decode res_t with
+                | None -> return (Error (`Error "notes-put returned non-string head"))
+                | Some new_head ->
+                    let links = extract_wikilinks body in
+                    sync_links pool ~caller_id ~from_slug:slug ~from_title:title
+                      ~new_targets:links ~now
+                    >>= fun () -> return (Ok (row, new_head, links))))
 
 let capture_note pool ~caller_id ~caller_name ?(target_slug = "inbox") ~text () =
   let text = String.trim text in
