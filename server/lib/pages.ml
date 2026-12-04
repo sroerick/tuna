@@ -55,6 +55,7 @@ let routes pool =
     ; (`Get, "/grants/:id", Grants.detail pool)
     ; (`Get, "/identities", Identities.view pool)
     ; (`Post, "/identities/mint", Identities.mint pool)
+    ; (`Post, "/identities/:id/password", Identities.set_password_post pool)
     ; (`Get, "/repl", Repl.view pool)
       ; (`Post, "/repl/eval", Repl.eval pool)
     ; (`Get, "/view/:hash", Value_view.view pool)
