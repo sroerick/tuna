@@ -210,7 +210,42 @@ let test_roundtrip_and_backlinks () =
   let code_del, _ = Notes.api_delete pool ~caller_id:cid ~slug:"api-note" in
   Alcotest.(check int) "api delete 200" 200 code_del;
   let code_gone, _ = Notes.api_get pool ~caller_id:cid ~slug:"api-note" in
-  Alcotest.(check int) "api deleted 404" 404 code_gone
+  Alcotest.(check int) "api deleted 404" 404 code_gone;
+
+  (* 9. Large body (> 12 KB, far above ternary Prims.payload_cap) stored via CAS ref *)
+  let big_body =
+    String.concat "\n"
+      (List.init 200 (fun i ->
+           Printf.sprintf "- Line %03d: Lake County portal research [[illinois-landscape]]" i))
+  in
+  Alcotest.(check bool) "big_body > 12KB" true (String.length big_body > 12_000);
+  let big_run, _big_head, big_links =
+    match
+      Notes.save_note pool ~caller_id:cid ~caller_name:cname
+        ~slug:"big-spec" ~title:"Big Spec" ~folder:"illinois" ~body:big_body ()
+    with
+    | Ok x -> x
+    | Error _ -> Alcotest.fail "save large 12KB note failed"
+  in
+  Alcotest.(check (list string)) "big note links" [ "illinois-landscape" ] big_links;
+  (match Replay.verify pool ~run:big_run () with
+   | Replay.Verified _ -> ()
+   | _ -> Alcotest.fail "large note run did not replay-verify");
+  let _, big_opt, _ =
+    match Notes.get_note pool ~caller_id:cid ~slug:"big-spec" with
+    | Ok x -> x
+    | Error m -> Alcotest.fail ("get large note failed: " ^ m)
+  in
+  (match big_opt with
+   | None -> Alcotest.fail "big-spec not found"
+   | Some n -> Alcotest.(check string) "big body round-trips verbatim" big_body n.Notes.body);
+  let _, rows_after_big, _ =
+    match Notes.list_notes pool ~caller_id:cid () with
+    | Ok x -> x
+    | Error m -> Alcotest.fail ("list_notes after big note failed: " ^ m)
+  in
+  Alcotest.(check bool) "list_notes succeeds with large notes present" true
+    (List.exists (fun (n : Notes.note_item) -> n.slug = "big-spec") rows_after_big)
 
 let () =
   Tuna_test_eio.run "notes"

@@ -249,6 +249,13 @@ let note_by_updated_proj =
       form [ atom "columns"; atom "slug"; atom "title"; atom "folder"; atom "who"; atom "updated"; atom "body" ];
       form [ atom "index"; form [ atom "updated" ]; form [ atom "folder"; atom "updated" ]; form [ atom "slug" ] ] ]
 
+let note_index_proj =
+  form
+    [ atom "projection"; atom "note_index";
+      form [ atom "reads"; atom "note"; atom "1" ];
+      form [ atom "columns"; atom "slug"; atom "title"; atom "folder"; atom "who"; atom "updated" ];
+      form [ atom "index"; form [ atom "updated" ]; form [ atom "folder"; atom "updated" ]; form [ atom "slug" ] ] ]
+
 let note_folders_proj =
   form
     [ atom "projection"; atom "note_folders";
@@ -265,7 +272,7 @@ let note_backlinks_proj =
 
 let all_projections =
   [ todo_counts_proj; todo_open_proj; todo_by_created_proj;
-    note_by_updated_proj; note_folders_proj; note_backlinks_proj;
+    note_by_updated_proj; note_index_proj; note_folders_proj; note_backlinks_proj;
     def_view_proj; message_inbox_proj; cron_run_idx_proj; claim_by_kind_proj;
     tree_compat_by_path_proj; op_audit_by_seq_proj ]
 
