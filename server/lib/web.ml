@@ -490,6 +490,14 @@ let is_closed_writer_exn = function
       || String.starts_with ~prefix:"cannot write to closed writer" msg
   | _ -> false
 
+let current_env : Eio_unix.Stdenv.base option ref = ref None
+
+exception Stream_response of {
+  status : int;
+  headers : (string * string) list;
+  write : Httpun.Body.Writer.t -> unit;
+}
+
 let safe_respond (reqd : Httpun.Reqd.t) (r : resp) : unit =
   let headers = Httpun.Headers.of_list (("Content-Length", string_of_int (String.length r.body)) :: r.headers) in
   let status =
@@ -516,6 +524,7 @@ let serve ~(env : Eio_unix.Stdenv.base) ~(sw : Eio.Switch.t)
         Option.value (env_float_opt "TUNA_CONN_LIFETIME")
           ~default:default_conn_lifetime)
     (handler : handler) : unit =
+  current_env := Some env;
   let net = Eio.Stdenv.net env in
   let clock = Eio.Stdenv.clock env in
   let listen_addr =
@@ -632,16 +641,29 @@ let serve ~(env : Eio_unix.Stdenv.base) ~(sw : Eio.Switch.t)
                   ; body
                   ; captures = [] }
                 in
-                let resp =
-                  try handler req
-                  with exn ->
+                (match handler req with
+                | resp -> safe_respond reqd resp
+                | exception Stream_response { status; headers = sh; write } ->
+                    let st = try Httpun.Status.of_code status with _ -> `OK in
+                    let hs = Httpun.Headers.of_list sh in
+                    let body_w =
+                      Httpun.Reqd.respond_with_streaming reqd
+                        (Httpun.Response.create ~headers:hs st)
+                    in
+                    Fun.protect
+                      ~finally:(fun () ->
+                        try Httpun.Body.Writer.close body_w
+                        with exn when is_closed_writer_exn exn -> ())
+                      (fun () ->
+                        try write body_w
+                        with exn when is_closed_writer_exn exn -> ())
+                | exception exn ->
                     Printf.eprintf "[tuna] handler error: %s\n%!"
                       (Printexc.to_string exn);
-                    { status = 500
-                    ; headers = [ ("Content-Type", "application/json") ]
-                    ; body = "{\"error\":\"internal server error\"}" }
-                in
-                safe_respond reqd resp
+                    safe_respond reqd
+                      { status = 500
+                      ; headers = [ ("Content-Type", "application/json") ]
+                      ; body = "{\"error\":\"internal server error\"}" })
                 | exception Body_too_large -> respond_413 ()
                 | exception Eio.Time.Timeout -> respond_408 ())
     in

@@ -83,7 +83,7 @@ let nav user =
     let links =
       match user with
       | Some _ ->
-          {|<div class="nav-links"><a href="/coverage">Coverage</a><a href="/notes">Notes</a><a href="/todo">Tasks</a><a href="/feedback">Feedback</a></div>|}
+          {|<div class="nav-links"><a href="/coverage">Coverage</a><a href="/notes">Notes</a><a href="/todo">Tasks</a><a href="/feedback">Feedback</a><a href="/assistant">Assistant</a></div>|}
       | None -> ""
     in
     Printf.sprintf
@@ -98,7 +98,7 @@ let nav user =
       | None -> {|<a href="/login">login</a>|}
     in
     Printf.sprintf
-      {|<nav><a href="/">runs</a> <a href="/repl">repl</a> <a href="/grants">grants</a> <a href="/identities">identities</a> <a href="/todo">todo</a> <a href="/notes">notes</a> <a href="/coverage">coverage</a> <a href="/feedback">feedback</a> <a href="/prims">prims</a> <a href="/claims">claims</a> <a href="/welcome">welcome</a> <a href="/code">code</a> %s</nav>|}
+      {|<nav><a href="/">runs</a> <a href="/repl">repl</a> <a href="/grants">grants</a> <a href="/identities">identities</a> <a href="/todo">todo</a> <a href="/notes">notes</a> <a href="/coverage">coverage</a> <a href="/feedback">feedback</a> <a href="/assistant">assistant</a> <a href="/prims">prims</a> <a href="/claims">claims</a> <a href="/welcome">welcome</a> <a href="/code">code</a> %s</nav>|}
       who
 
 let inspector_css =
