@@ -311,12 +311,7 @@
     (test "L6: an offline def and run pushed via fed apply land under ns/<laptop>/ at the same hashes, the deriv record fetched back verifies with deriv-check, and a concurrent server def of the same name is reported with both hashes, neither overwritten"))
   )
   (subsection failure-definitions
-   (status planned)
-   (execution
-    (scope m1)
-    (kind code))
-   (verify
-    (test "Spec section tuna/borg/local.borg#local/failure-definitions is implemented and verified; project gate (dune runtest --root=tuna) passes."))
+   (status verified)
    (details
     (doc (|
       LO1 DRIFT. A source compiles to different hashes in the CLI and

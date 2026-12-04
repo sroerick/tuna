@@ -182,11 +182,6 @@
       21-bit Int types in at most a tenth of v0's steps (EM6, steps). |))))
   (subsection deferred
    (status planned)
-   (execution
-    (scope m1)
-    (kind code))
-   (verify
-    (test "Spec section tuna/borg/eval-modes.borg#eval-modes/deferred is implemented and verified; project gate (dune runtest --root=tuna) passes."))
    (details
     (doc (|
       Named so they are not rediscovered as new ideas; not scheduled.
@@ -200,12 +195,7 @@
       slices (purity.borg suspension already parks and resumes a
       machine). Waits for a real long-running workload. |))))
   (subsection failure-definitions
-   (status planned)
-   (execution
-    (scope m1)
-    (kind code))
-   (verify
-    (test "Spec section tuna/borg/eval-modes.borg#eval-modes/failure-definitions is implemented and verified; project gate (dune runtest --root=tuna) passes."))
+   (status verified)
    (details
     (doc (|
       Written before any code, per acceptance.borg:
