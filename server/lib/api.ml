@@ -3773,7 +3773,19 @@ let api_routes pool =
             | Error msg -> j_err msg
             | Ok j ->
                 Feedback.api_status pool ~caller_id:auth.auth_id ~fid j
-                >>= fun (code, out) -> j_ok ~code out)) ]
+                >>= fun (code, out) -> j_ok ~code out))
+        (* geo / PostGIS spatial projection (CAS GeoJSON + ST_Contains) *)
+        ; Web.get "/api/geo/status" (with_auth pool (fun _auth req ->
+            Geo.json_status pool req >>= fun (code, out) -> j_ok ~code out))
+        ; Web.get "/api/geo/features" (with_auth pool (fun _auth req ->
+            Geo.json_features pool req >>= fun (code, out) -> j_ok ~code out))
+        ; Web.get "/api/geo/contains" (with_auth pool (fun _auth req ->
+            Geo.json_contains pool req >>= fun (code, out) -> j_ok ~code out))
+        ; Web.post "/api/geo/import" (with_auth pool (fun _auth req ->
+            body_json req >>= function
+            | Error msg -> j_err msg
+            | Ok j ->
+                Geo.json_import pool j >>= fun (code, out) -> j_ok ~code out)) ]
 
 (* the public artifact directory (pp-slice T3): scripts/deploy/build-public.sh
    writes src.tgz here at boot/refresh; absent file is a plain 404 *)
@@ -3902,6 +3914,7 @@ let serve ~env ~sw ~port ~bootstrap_token =
       | Ok _ -> Ok ()
       | Error (code, msg) -> Error (Printf.sprintf "%d: %s" code msg))
     ();
+  Geo.boot pool;
   Web.log "boot: identity bootstrap ok";
   Web.serve ~env ~sw ~interface:"127.0.0.1" ~port
     (Web.logger
