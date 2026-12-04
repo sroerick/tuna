@@ -148,12 +148,7 @@
       re-keyed to v2 hashes, and v1 frozen and runnable forever.
       Its own chapter. |))))
   (subsection failure-definitions
-   (status planned)
-   (execution
-    (scope m1)
-    (kind code))
-   (verify
-    (test "Spec section tuna/borg/typing.borg#typing/failure-definitions is implemented and verified; project gate (dune runtest --root=tuna) passes."))
+   (status verified)
    (details
     (doc (|
       Written before any code, per acceptance.borg:

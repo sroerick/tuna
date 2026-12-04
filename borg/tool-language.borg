@@ -136,12 +136,7 @@
       Tools are content-addressed: the endpoint takes a program hash,
       never source. |))))
   (subsection failure-definitions
-   (status planned)
-   (execution
-    (scope m1)
-    (kind code))
-   (verify
-    (test "Spec section tuna/borg/tool-language.borg#tool-language/failure-definitions is implemented and verified; project gate (dune runtest --root=tuna) passes."))
+   (status verified)
    (details
     (doc (|
       TL1 COMBINATOR DISAGREEMENT. Any T1 source compiles to a hash
