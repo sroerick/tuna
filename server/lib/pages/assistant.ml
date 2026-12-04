@@ -327,6 +327,154 @@ let proxy_unconfigured pool (user : S.identity) =
   in
   L.page ~user ~title:"Assistant" body
 
+let workspace_assistant_css =
+  L.workspace_css ^ {|
+/* Match erde assistant UI cleanly to Tuna daylight Workspace theme */
+:root {
+  --bg: #f6f5f1;
+  --panel: #ffffff;
+  --panel2: #faf9f6;
+  --border: #e2dfd7;
+  --fg: #1c1917;
+  --muted: #6b665f;
+  --accent: #c2410c;
+  --ok: #166534;
+  --warn: #92400e;
+  --bad: #991b1b;
+  --info: #1d4ed8;
+}
+body {
+  background: var(--bg) !important;
+  color: var(--fg) !important;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, sans-serif !important;
+  font-size: 15px !important;
+  line-height: 1.55 !important;
+}
+main { max-width: 1120px !important; margin: 0 auto !important; padding: 1.35rem 1.25rem 3rem !important; }
+a { color: var(--link, #1d4ed8); }
+.card {
+  background: var(--surface, #ffffff) !important;
+  border: 1px solid var(--border, #e2dfd7) !important;
+  border-radius: 10px !important;
+  padding: 1rem 1.15rem !important;
+  box-shadow: 0 1px 2px rgba(28, 25, 23, 0.03);
+}
+input[type=text], select, textarea {
+  background: #ffffff !important;
+  color: var(--ink, #1c1917) !important;
+  border: 1px solid var(--border, #e2dfd7) !important;
+  border-radius: 7px !important;
+}
+button, .btn {
+  background: var(--accent, #c2410c) !important;
+  color: #ffffff !important;
+  border: 1px solid var(--accent, #c2410c) !important;
+  border-radius: 7px !important;
+  font-weight: 600 !important;
+}
+button:hover, .btn:hover { background: #9a3412 !important; }
+.ask-nav-btn {
+  background: var(--accent-soft, #ffedd5) !important;
+  color: var(--accent, #c2410c) !important;
+  border: 1px solid #fdba74 !important;
+}
+.ask-nav-btn:hover { background: #fed7aa !important; }
+.ask-btn {
+  background: var(--surface-alt, #f0eee8) !important;
+  color: var(--muted, #6b665f) !important;
+  border: 1px solid var(--border, #e2dfd7) !important;
+}
+.msg {
+  border-radius: 9px !important;
+  padding: .75rem .95rem !important;
+  color: var(--ink, #1c1917) !important;
+}
+.msg-user {
+  background: #fff7ed !important;
+  border-color: #fed7aa !important;
+}
+.msg-assistant {
+  background: #ffffff !important;
+  border-color: var(--border, #e2dfd7) !important;
+}
+.msg-thinking {
+  background: #fafaf9 !important;
+  color: #78716c !important;
+  border-color: #e7e5e4 !important;
+}
+.msg-tool {
+  background: #f5f5f4 !important;
+  border-color: #e7e5e4 !important;
+  color: #44403c !important;
+}
+.msg-denied, .msg-error {
+  background: #fef2f2 !important;
+  border-color: #fecaca !important;
+  color: #991b1b !important;
+}
+.pill-running { background: #dcfce7 !important; color: #166534 !important; border-color: #86efac !important; }
+.pill-idle { background: #dbeafe !important; color: #1e40af !important; border-color: #93c5fd !important; }
+.pill-done { background: #f0eee8 !important; color: #57534e !important; border-color: #d6d3d1 !important; }
+.pill-stale, .pill-budget_stopped { background: #fef3c7 !important; color: #92400e !important; border-color: #fcd34d !important; }
+.pill-error { background: #fee2e2 !important; color: #991b1b !important; border-color: #fca5a5 !important; }
+pre.code { background: #f5f5f4 !important; color: #1c1917 !important; border-color: var(--border, #e2dfd7) !important; }
+.asst-subnav { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: .6rem; margin-bottom: .9rem; }
+.asst-subnav h2 { margin: 0; font-size: 1.35rem; }
+|}
+
+let find_sub ~sub s =
+  let sl = String.length s and subl = String.length sub in
+  let rec scan i =
+    if i + subl > sl then None
+    else if String.sub s i subl = sub then Some i
+    else scan (i + 1)
+  in
+  if subl = 0 then Some 0 else scan 0
+
+let replace_once ~needle ~with_ s =
+  match find_sub ~sub:needle s with
+  | None -> s
+  | Some i ->
+      let nlen = String.length needle in
+      String.sub s 0 i ^ with_
+      ^ String.sub s (i + nlen) (String.length s - i - nlen)
+
+let replace_header_top ~replacement s =
+  match (find_sub ~sub:{|<header class="top">|} s, find_sub ~sub:"</header>" s) with
+  | Some i, Some j when j > i ->
+      let close_len = String.length "</header>" in
+      String.sub s 0 i ^ replacement
+      ^ String.sub s (j + close_len) (String.length s - j - close_len)
+  | _ -> s
+
+let skin_workspace_html ~(user : S.identity) (html : string) : string =
+  if not (L.is_workspace ()) then html
+  else
+    match find_sub ~sub:"</head>" html with
+    | None -> html
+    | Some _ ->
+        let subbar =
+          {|<div class="asst-subnav">
+  <div><h2>Assistant</h2></div>
+  <div class="pill-bar" style="margin:0">
+    <a class="pill" href="/assistant/sessions">Sessions</a>
+    <a class="pill" href="/assistant/policy">Agent Policy</a>
+  </div>
+</div>|}
+        in
+        html
+        |> replace_once ~needle:"</head>"
+             ~with_:(Printf.sprintf "<style>%s</style>\n</head>" workspace_assistant_css)
+        |> replace_header_top ~replacement:(L.nav (Some user))
+        |> replace_once ~needle:"<main>" ~with_:("<main>" ^ subbar)
+        |> replace_once
+             ~needle:{|<script src="/assistant/assets/htmx-2-compat.min.js"></script>|}
+             ~with_:""
+        |> replace_once ~needle:"hx-on::after-request="
+             ~with_:"hx-on:htmx:after:request="
+        |> replace_once ~needle:"</body>"
+             ~with_:(L.ask_drawer_html ^ "\n</body>")
+
 let proxy_request pool (user : S.identity) (req : Web.req) =
   match (agent_upstream (), !Web.current_env) with
   | None, _ | _, None -> proxy_unconfigured pool user
@@ -343,28 +491,42 @@ let proxy_request pool (user : S.identity) (req : Web.req) =
         String.ends_with ~suffix:"/messages" p || String.ends_with ~suffix:"/stream" p
       in
       if is_stream_path then (
-        (* Open the loopback socket and read the response headers first so we
-           forward the exact multipart/mixed boundary header, then stream raw
-           chunks straight into Httpun's Body.Writer via Stream_response. *)
+        (* Open a NON-BLOCKING loopback socket and await readability/writability
+           via Eio_unix so Tuna's single-threaded Eio event loop NEVER deadlocks
+           while `erde` calls back into `/api/assistant/policy` or workspace
+           tools before flushing its multipart/mixed response headers. *)
         let fd = Unix.socket Unix.PF_INET Unix.SOCK_STREAM 0 in
         (try
-           Unix.connect fd (Unix.ADDR_INET (Unix.inet_addr_loopback, port));
+           Unix.set_nonblock fd;
+           (match Unix.connect fd (Unix.ADDR_INET (Unix.inet_addr_loopback, port)) with
+            | () -> ()
+            | exception Unix.Unix_error (Unix.EINPROGRESS, _, _) ->
+                Eio_unix.await_writable fd;
+                (match Unix.getsockopt_error fd with
+                 | None -> ()
+                 | Some err -> raise (Unix.Unix_error (err, "connect", ""))));
            let rec write_all off len =
-             if len > 0 then
-               let n = Unix.write_substring fd raw_req off len in
-               write_all (off + n) (len - n)
+             if len > 0 then (
+               Eio_unix.await_writable fd;
+               match Unix.write_substring fd raw_req off len with
+               | n -> write_all (off + n) (len - n)
+               | exception Unix.Unix_error ((Unix.EAGAIN | Unix.EWOULDBLOCK), _, _) ->
+                   write_all off len)
            in
            write_all 0 (String.length raw_req);
            let hdr_buf = Buffer.create 512 in
            let tmp = Bytes.create 1 in
            let rec read_hdrs () =
-             let n = Unix.read fd tmp 0 1 in
-             if n = 0 then ()
-             else (
-               Buffer.add_subbytes hdr_buf tmp 0 1;
-               let len = Buffer.length hdr_buf in
-               if len >= 4 && Buffer.sub hdr_buf (len - 4) 4 = "\r\n\r\n" then ()
-               else read_hdrs ())
+             Eio_unix.await_readable fd;
+             match Unix.read fd tmp 0 1 with
+             | 0 -> ()
+             | _ ->
+                 Buffer.add_subbytes hdr_buf tmp 0 1;
+                 let len = Buffer.length hdr_buf in
+                 if len >= 4 && Buffer.sub hdr_buf (len - 4) 4 = "\r\n\r\n" then ()
+                 else read_hdrs ()
+             | exception Unix.Unix_error ((Unix.EAGAIN | Unix.EWOULDBLOCK), _, _) ->
+                 read_hdrs ()
            in
            read_hdrs ();
            let hdr_str = Buffer.contents hdr_buf in
@@ -430,7 +592,7 @@ let proxy_request pool (user : S.identity) (req : Web.req) =
             let br = Eio.Buf_read.of_flow ~max_size:(16 * 1024 * 1024) flow in
             let status = status_of_line (read_line_cr br) in
             let hs = read_upstream_headers br in
-            let body =
+            let raw_body =
               match header_ci hs "transfer-encoding" with
               | Some te when String.lowercase_ascii te = "chunked" -> read_chunked_all br
               | _ -> (
@@ -440,6 +602,14 @@ let proxy_request pool (user : S.identity) (req : Web.req) =
                       | Some n when n >= 0 -> Eio.Buf_read.take n br
                       | _ -> Eio.Buf_read.take_all br)
                   | None -> Eio.Buf_read.take_all br)
+            in
+            let is_html =
+              match header_ci hs "content-type" with
+              | Some ct -> String.starts_with ~prefix:"text/html" (String.lowercase_ascii ct)
+              | None -> false
+            in
+            let body =
+              if is_html then skin_workspace_html ~user raw_body else raw_body
             in
             let relay =
               hs
