@@ -133,6 +133,23 @@ let feedback_form =
       field "title" ":string";
       field "who" ":string" ]
 
+let pipe_item_form =
+  schema_form "pipe_item" 1
+    [ field "attempt" ":int";
+      field "cost-micros" ":int";
+      field "item-id" ":string";
+      field "last-verdict" ":string";
+      field "lease-owner" ":string";
+      field "lease-until" ":int";
+      field "note-slug" ":string";
+      field "payload" ":string";
+      field "pipeline" ":string";
+      field "receipts" ":string";
+      field "stage" ":string";
+      field "status" ":string";
+      field "updated" ":int";
+      field "who" ":string" ]
+
 let claim_form =
   schema_form "claim" 1
     [ field "body-hash" ":string";
@@ -178,6 +195,7 @@ let note_schema = parse_exn note_form
 let note_link_schema = parse_exn note_link_form
 let jurisdiction_schema = parse_exn jurisdiction_form
 let feedback_schema = parse_exn feedback_form
+let pipe_item_schema = parse_exn pipe_item_form
 let claim_schema = parse_exn claim_form
 let tree_compat_schema = parse_exn tree_compat_form
 let op_audit_schema = parse_exn op_audit_form
@@ -186,8 +204,8 @@ let all_schemas =
   [ def_schema; def_visibility_schema; repl_session_schema; message_schema;
     retention_policy_schema; cron_run_schema; cron_job_schema;
     cron_heartbeat_schema; todo_schema; note_schema; note_link_schema;
-    jurisdiction_schema; feedback_schema; claim_schema; tree_compat_schema;
-    op_audit_schema ]
+    jurisdiction_schema; feedback_schema; pipe_item_schema; claim_schema;
+    tree_compat_schema; op_audit_schema ]
 
 let schema_hash s = Midden.Borge_binding.schema_hash s
 
@@ -204,6 +222,7 @@ let note_hash = schema_hash note_schema
 let note_link_hash = schema_hash note_link_schema
 let jurisdiction_hash = schema_hash jurisdiction_schema
 let feedback_hash = schema_hash feedback_schema
+let pipe_item_hash = schema_hash pipe_item_schema
 let claim_hash = schema_hash claim_schema
 let tree_compat_hash = schema_hash tree_compat_schema
 let op_audit_hash = schema_hash op_audit_schema
@@ -347,11 +366,40 @@ let feedback_statuses_proj =
       form [ atom "group"; atom "status" ];
       form [ atom "aggregate"; form [ atom "count" ] ] ]
 
+let pipe_item_index_proj =
+  form
+    [ atom "projection"; atom "pipe_item_index";
+      form [ atom "reads"; atom "pipe_item"; atom "1" ];
+      form [ atom "columns"; atom "pipeline"; atom "item-id"; atom "stage"; atom "status"; atom "attempt"; atom "cost-micros"; atom "last-verdict"; atom "lease-owner"; atom "lease-until"; atom "note-slug"; atom "who"; atom "updated" ];
+      form [ atom "index"; form [ atom "pipeline"; atom "updated" ]; form [ atom "pipeline"; atom "stage"; atom "updated" ]; form [ atom "pipeline"; atom "status"; atom "updated" ]; form [ atom "pipeline"; atom "item-id" ] ] ]
+
+let pipe_pipelines_proj =
+  form
+    [ atom "projection"; atom "pipe_pipelines";
+      form [ atom "reads"; atom "pipe_item"; atom "1" ];
+      form [ atom "group"; atom "pipeline" ];
+      form [ atom "aggregate"; form [ atom "count" ] ] ]
+
+let pipe_stages_proj =
+  form
+    [ atom "projection"; atom "pipe_stages";
+      form [ atom "reads"; atom "pipe_item"; atom "1" ];
+      form [ atom "group"; atom "pipeline"; atom "stage" ];
+      form [ atom "aggregate"; form [ atom "count" ] ] ]
+
+let pipe_statuses_proj =
+  form
+    [ atom "projection"; atom "pipe_statuses";
+      form [ atom "reads"; atom "pipe_item"; atom "1" ];
+      form [ atom "group"; atom "pipeline"; atom "status" ];
+      form [ atom "aggregate"; form [ atom "count" ] ] ]
+
 let all_projections =
   [ todo_counts_proj; todo_open_proj; todo_by_created_proj;
     note_by_updated_proj; note_index_proj; note_folders_proj; note_backlinks_proj;
     jurisdiction_index_proj; jurisdiction_states_proj; jurisdiction_platforms_proj;
     feedback_index_proj; feedback_counts_proj; feedback_statuses_proj;
+    pipe_item_index_proj; pipe_pipelines_proj; pipe_stages_proj; pipe_statuses_proj;
     def_view_proj; message_inbox_proj; cron_run_idx_proj; claim_by_kind_proj;
     tree_compat_by_path_proj; op_audit_by_seq_proj ]
 

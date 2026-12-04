@@ -78,7 +78,11 @@ let routes pool =
     ; (`Get, "/feedback", Feedback.view_board pool)
     ; (`Post, "/feedback/add", Feedback.add_post pool)
     ; (`Post, "/feedback/:fid/status", Feedback.status_post pool)
-    ; (`Get, "/feedback/:fid", Feedback.view_detail pool) ]
+    ; (`Get, "/feedback/:fid", Feedback.view_detail pool)
+    ; (`Get, "/pipes", Pipes.view_index pool)
+    ; (`Get, "/pipes/:pipeline", Pipes.view_board pool)
+    ; (`Post, "/pipes/:pipeline/:item_id/verdict", Pipes.verdict_post pool)
+    ; (`Get, "/pipes/:pipeline/:item_id", Pipes.view_detail pool) ]
 
 let open_routes pool =
   [ Web.get "/login" (A.login_get ~chatgpt_enabled:(Chatgpt.enabled ()))

@@ -1,0 +1,4 @@
+; pipe-get.sabra — Fetch one pipeline item record `(pair head doc)` or `%0`.
+
+(lambda (entity)
+  (prim "midden/get" "pipe_item" entity))
