@@ -1953,6 +1953,9 @@ let post_tree_put pool auth req =
       | None, _ -> (j_err "missing \"path\"")
       | _, None -> (j_err "missing \"value_ternary\"")
       | Some path, Some value_ternary -> (
+          if String.starts_with ~prefix:"policy/" path && not auth.auth_is_admin then
+            j_err ~code:403 "policy/ is admin-only"
+          else
           match Tree_prims.check_path "path" path with
           | Error e -> (j_err e)
           | Ok path -> (
@@ -3773,6 +3776,17 @@ let api_routes pool =
             | Error msg -> j_err msg
             | Ok j ->
                 Feedback.api_status pool ~caller_id:auth.auth_id ~fid j
+                >>= fun (code, out) -> j_ok ~code out))
+        (* in-app assistant policy (admin-only write, authenticated read) *)
+        ; Web.get "/api/assistant/policy" (with_auth pool (fun _auth _req ->
+            Assistant.api_get_policy pool
+            >>= fun (code, out) -> j_ok ~code out))
+        ; Web.put "/api/assistant/policy" (with_auth pool (fun auth req ->
+            body_json req >>= function
+            | Error msg -> j_err msg
+            | Ok j ->
+                Assistant.api_put_policy pool ~is_admin:auth.auth_is_admin
+                  ~caller_name:auth.auth_name j
                 >>= fun (code, out) -> j_ok ~code out))
         (* generic declarative pipeline rim (/api/pipes/:pipeline) *)
         ; Web.get "/api/pipes" (with_auth pool (fun auth _req ->
