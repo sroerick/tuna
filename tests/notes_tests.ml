@@ -12,6 +12,9 @@ module Db = Tuna_store.Db
 module S = Tuna_store.Store
 module TS = Tuna_store.Tuna_schemas
 module Notes = Tuna_server.Notes
+module Outline = Tuna_server.Outline
+module Coverage = Tuna_server.Coverage
+module Coverage_seed = Tuna_server.Coverage_seed
 module Notes_seed = Tuna_server.Notes_seed
 module Stdlib_seed = Tuna_server.Stdlib_seed
 module Repl_cmd = Tuna_server.Repl_cmd
@@ -38,6 +41,7 @@ let setup () =
   in
   Stdlib_seed.boot pool ~execute ();
   Notes_seed.boot pool ~execute ();
+  Coverage_seed.boot pool ~execute ();
   let user =
     match S.fetch_identity_by_name pool "roerick" with
     | Some i -> i
@@ -68,7 +72,29 @@ let test_pure_helpers () =
           else if String.sub html i n = sub then true
           else find (i + 1)
         in
-        find 0))
+        find 0));
+  (* Pure Tree Outline algebra *)
+  let md = "## Wave 1\n- Lake County\n  - Mundelein\n- TODO Verify [[illinois-landscape]]\n" in
+  let r0 = Outline.of_markdown ~title:"Plan" md in
+  Alcotest.(check int) "parsed heading child" 1 (List.length r0.Outline.kids);
+  let id_a, r1 = Outline.add_child ~parent_id:"root" ~title:"Alpha" r0 in
+  let id_b, r2 = Outline.add_sibling ~target_id:id_a ~title:"Beta" r1 in
+  let r3 = Outline.demote ~id:id_b r2 in
+  (match Outline.find ~id:id_a r3 with
+   | Some a -> Alcotest.(check int) "demote moved Beta under Alpha" 1 (List.length a.Outline.kids)
+   | None -> Alcotest.fail "Alpha missing after demote");
+  let r4 = Outline.promote ~id:id_b r3 in
+  (match Outline.find ~id:id_a r4 with
+   | Some a -> Alcotest.(check int) "promote lifted Beta back out" 0 (List.length a.Outline.kids)
+   | None -> Alcotest.fail "Alpha missing after promote");
+  let r5 = Outline.cycle_todo ~id:id_b r4 |> Outline.move_up ~id:id_b |> Outline.archive ~id:id_a in
+  (match Outline.find ~id:id_b r5 with
+   | Some b -> Alcotest.(check string) "cycle_todo -> TODO" "TODO" b.Outline.todo
+   | None -> Alcotest.fail "Beta missing");
+  let env = Outline.encode_envelope r5 in
+  (match Outline.decode_envelope env with
+   | Some rt -> Alcotest.(check int) "envelope roundtrip node count" (Outline.count_nodes r5) (Outline.count_nodes rt)
+   | None -> Alcotest.fail "outline envelope failed to decode")
 
 let test_roundtrip_and_backlinks () =
   let pool, user = setup () in
@@ -245,7 +271,47 @@ let test_roundtrip_and_backlinks () =
     | Error m -> Alcotest.fail ("list_notes after big note failed: " ^ m)
   in
   Alcotest.(check bool) "list_notes succeeds with large notes present" true
-    (List.exists (fun (n : Notes.note_item) -> n.slug = "big-spec") rows_after_big)
+    (List.exists (fun (n : Notes.note_item) -> n.slug = "big-spec") rows_after_big);
+
+  (* 10. Outline op API round-trip + backlinks + Coverage Board round-trip *)
+  let op_code, op_json =
+    Notes.api_op pool ~caller_id:cid ~caller_name:cname ~slug:"outline-live"
+      (`Assoc
+         [
+           ("op", `String "add-child");
+           ("node_id", `String "root");
+           ("title", `String "Check [[illinois-landscape]] portals");
+         ])
+  in
+  Alcotest.(check int) "api_op add-child 200" 200 op_code;
+  let new_nid = J.Util.(op_json |> member "node_id" |> to_string) in
+  let op2_code, _ =
+    Notes.api_op pool ~caller_id:cid ~caller_name:cname ~slug:"outline-live"
+      (`Assoc [ ("op", `String "cycle-todo"); ("node_id", `String new_nid) ])
+  in
+  Alcotest.(check int) "api_op cycle-todo 200" 200 op2_code;
+  let c_code, _ =
+    Coverage.api_put pool ~caller_id:cid ~caller_name:cname ~jid:"il-muni-mundelein"
+      (`Assoc
+         [
+           ("county", `String "LAKE");
+           ("unit_type", `String "municipality");
+           ("name", `String "VILLAGE OF MUNDELEIN");
+           ("state", `String "portal_mapped");
+           ("platform", `String "granicus");
+           ("population", `Int 31560);
+           ("portal_url", `String "https://mundeleinvillageil.iqm2.com/citizens/default.aspx");
+         ])
+  in
+  Alcotest.(check int) "coverage put 200" 200 c_code;
+  let _, (cov_rows, cov_states, cov_plats) =
+    match Coverage.list_items pool ~caller_id:cid ~county:"LAKE" () with
+    | Ok x -> x
+    | Error m -> Alcotest.fail ("coverage list failed: " ^ m)
+  in
+  Alcotest.(check int) "1 coverage row" 1 (List.length cov_rows);
+  Alcotest.(check bool) "states projection populated" true (cov_states <> []);
+  Alcotest.(check bool) "platforms projection populated" true (cov_plats <> [])
 
 let () =
   Tuna_test_eio.run "notes"

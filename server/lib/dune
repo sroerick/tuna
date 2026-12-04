@@ -48,3 +48,16 @@
   (with-stdout-to %{target}
    (run python3 %{workspace_root}/tools/stdprobe/embed_notes.py
      %{workspace_root}))))
+
+; coverage board (Midden jurisdiction tracker): embed the three .sabra programs
+(rule
+ (target coverage_embed.ml)
+ (deps
+  ../../scripts/dialect/cov-list.sabra
+  ../../scripts/dialect/cov-get.sabra
+  ../../scripts/dialect/cov-put.sabra
+  ../../tools/stdprobe/embed_coverage.py)
+ (action
+  (with-stdout-to %{target}
+   (run python3 %{workspace_root}/tools/stdprobe/embed_coverage.py
+     %{workspace_root}))))

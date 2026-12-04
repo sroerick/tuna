@@ -94,12 +94,34 @@ rate-limited to 5/hour/address.  paste the token into the form above for a
     origin
 
 let login_get ?(chatgpt_enabled = false) req =
-  let origin =
-    match Agent.base_url_of_headers (Web.all_headers req) with
-    | Some b -> b
-    | None -> "http://localhost:18090"
-  in
-  L.page ~title:"tuna — login" (login_body ~chatgpt_enabled origin)
+  if L.is_workspace () then
+    let brand = L.esc (L.workspace_name ()) in
+    L.page ~title:"Sign in"
+      (Printf.sprintf
+         {|<div class="login-card">
+<h2>Sign in to %s</h2>
+<p class="muted">Paste your access token (or use username &amp; password) to open the workspace.</p>
+<form method="post" action="/login" style="margin-bottom:1.25rem">
+  <label class="muted">Access token<br/><input type="password" name="token" placeholder="Paste your token" autocomplete="current-password" required/></label>
+  <div style="margin-top:.75rem"><button class="primary" type="submit" style="width:100%%">Sign in</button></div>
+</form>
+<details>
+  <summary class="muted" style="cursor:pointer">Sign in with username &amp; password</summary>
+  <form method="post" action="/login" style="margin-top:.75rem">
+    <label class="muted">Username<br/><input name="username"/></label><br/><br/>
+    <label class="muted">Password<br/><input type="password" name="password"/></label><br/><br/>
+    <button type="submit">Sign in</button>
+  </form>
+</details>
+</div>|}
+         brand)
+  else
+    let origin =
+      match Agent.base_url_of_headers (Web.all_headers req) with
+      | Some b -> b
+      | None -> "http://localhost:18090"
+    in
+    L.page ~title:"tuna — login" (login_body ~chatgpt_enabled origin)
 
 let login_post pool req =
   Web.form ~csrf:false req
@@ -112,7 +134,8 @@ let login_post pool req =
           >>= function
           | None -> L.err_page ~code:401 "unknown identity or wrong password"
           | Some i ->
-              Web.redirect req "/"
+              let dest = if L.is_workspace () then "/coverage" else "/" in
+              Web.redirect req dest
               >>= fun resp -> start_session pool resp req ~identity_id:i.S.i_id)
       | _ -> (
           match field "token" with
@@ -122,7 +145,8 @@ let login_post pool req =
               >>= function
               | None -> L.err_page ~code:401 "unknown identity or token"
               | Some i ->
-                  Web.redirect req "/"
+                  let dest = if L.is_workspace () then "/coverage" else "/" in
+                  Web.redirect req dest
                   >>= fun resp ->
                   start_session pool resp req ~identity_id:i.S.i_id)))
   | _ -> L.err_page "bad form submission"

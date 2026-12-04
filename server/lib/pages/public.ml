@@ -222,12 +222,18 @@ is the source of truth.</p></section>|}
    the dashboard under it.  Nothing here is private: the strip is the
    public face, so this page never redirects. *)
 let home pool req =
-  A.identity_of_req pool req
-  >>= function
-  | None -> return (Filmstrip.render ())
-  | Some user ->
-      Dashboard.runs_table pool
-      >>= fun table -> return (Filmstrip.render_with ~user table)
+  if L.is_workspace () then
+    A.identity_of_req pool req
+    >>= function
+    | None -> Web.redirect req "/login"
+    | Some _ -> Web.redirect req "/coverage"
+  else
+    A.identity_of_req pool req
+    >>= function
+    | None -> return (Filmstrip.render ())
+    | Some user ->
+        Dashboard.runs_table pool
+        >>= fun table -> return (Filmstrip.render_with ~user table)
 
 (* one honest line per registered prim; an unnamed prim still renders
    rather than hiding from the census. *)

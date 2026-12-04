@@ -1,0 +1,4 @@
+; cov-get.sabra — Fetch one jurisdiction record `(pair head doc)` or `%0`.
+
+(lambda (entity)
+  (prim "midden/get" "jurisdiction" entity))

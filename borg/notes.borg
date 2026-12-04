@@ -52,11 +52,19 @@
          note_backlinks and commits additions/deletions through journaled
          Sabra runs.
 
-      N5 HUMAN+AGENT PARITY. Browser routes (/notes, /notes/daily,
-         /notes/:slug, /notes/save, /notes/capture, /notes/:slug/del) and
-         Bearer JSON routes (/api/notes, /api/notes/:slug,
-         /api/notes/capture, /api/notes/:slug/delete) execute the exact same
-         Midden-backed Sabra programs and replay-verify identically.
+      N5 HUMAN+AGENT PARITY, TREE OUTLINES & WORKSPACE MODE.
+         Browser routes (/notes, /notes/daily, /notes/:slug, /notes/:slug/op,
+         /notes/save, /notes/capture, /notes/:slug/del, /coverage,
+         /coverage/:jid/state) and Bearer JSON routes (/api/notes,
+         /api/notes/:slug, /api/notes/:slug/op, /api/notes/capture,
+         /api/notes/:slug/delete, /api/coverage, /api/coverage/:jid) execute
+         the exact same Midden-backed Sabra programs. Note bodies use the
+         hierarchical `outline-v1` JSON tree (auto-parsing markdown notes on
+         read) supporting add-child, add-sibling, update, fold, cycle-todo,
+         promote, demote, move-up, move-down, archive, and delete over htmx.
+         Setting `TUNA_UI_MODE=workspace` switches the shell to a clean
+         non-developer workspace UI (Coverage, Notes, Tasks) while keeping
+         inspector mode as default for tuna.town.
     |))))
  )
 )

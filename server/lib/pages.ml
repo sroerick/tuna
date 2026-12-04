@@ -66,8 +66,11 @@ let routes pool =
     ; (`Get, "/notes/daily", Notes.daily_redirect pool)
     ; (`Post, "/notes/save", Notes.save_post pool)
     ; (`Post, "/notes/capture", Notes.capture_post pool)
+    ; (`Post, "/notes/:slug/op", Notes.op_post pool)
     ; (`Post, "/notes/:slug/del", Notes.del_post pool)
-    ; (`Get, "/notes/:slug", Notes.view_note pool) ]
+    ; (`Get, "/notes/:slug", Notes.view_note pool)
+    ; (`Get, "/coverage", Coverage.view_board pool)
+    ; (`Post, "/coverage/:jid/state", Coverage.state_post pool) ]
 
 let open_routes pool =
   [ Web.get "/login" (A.login_get ~chatgpt_enabled:(Chatgpt.enabled ()))

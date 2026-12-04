@@ -1,0 +1,9 @@
+; cov-put.sabra — Midden-backed CAS jurisdiction upsert.
+;
+; Takes `(entity, prev, doc)` where `doc` is the canonical 14-field keyed
+; record for `jurisdiction` v1 (keeps compile-time lambda arity tiny and fast!).
+
+(lambda (entity)
+  (lambda (prev)
+    (lambda (doc)
+      (prim "midden/put" "jurisdiction" entity prev doc))))

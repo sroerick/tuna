@@ -103,6 +103,23 @@ let note_link_form =
       field "to-slug" ":string";
       field "updated" ":int" ]
 
+let jurisdiction_form =
+  schema_form "jurisdiction" 1
+    [ field "county" ":string";
+      field "enrollment" ":int";
+      field "jid" ":string";
+      field "meetings" ":int";
+      field "name" ":string";
+      field "notes" ":string";
+      field "platform" ":string";
+      field "population" ":int";
+      field "portal-url" ":string";
+      field "state" ":string";
+      field "unit-type" ":string";
+      field "updated" ":int";
+      field "website" ":string";
+      field "who" ":string" ]
+
 let claim_form =
   schema_form "claim" 1
     [ field "body-hash" ":string";
@@ -146,6 +163,7 @@ let cron_heartbeat_schema = parse_exn cron_heartbeat_form
 let todo_schema = parse_exn todo_form
 let note_schema = parse_exn note_form
 let note_link_schema = parse_exn note_link_form
+let jurisdiction_schema = parse_exn jurisdiction_form
 let claim_schema = parse_exn claim_form
 let tree_compat_schema = parse_exn tree_compat_form
 let op_audit_schema = parse_exn op_audit_form
@@ -154,7 +172,7 @@ let all_schemas =
   [ def_schema; def_visibility_schema; repl_session_schema; message_schema;
     retention_policy_schema; cron_run_schema; cron_job_schema;
     cron_heartbeat_schema; todo_schema; note_schema; note_link_schema;
-    claim_schema; tree_compat_schema; op_audit_schema ]
+    jurisdiction_schema; claim_schema; tree_compat_schema; op_audit_schema ]
 
 let schema_hash s = Midden.Borge_binding.schema_hash s
 
@@ -169,6 +187,7 @@ let cron_heartbeat_hash = schema_hash cron_heartbeat_schema
 let todo_hash = schema_hash todo_schema
 let note_hash = schema_hash note_schema
 let note_link_hash = schema_hash note_link_schema
+let jurisdiction_hash = schema_hash jurisdiction_schema
 let claim_hash = schema_hash claim_schema
 let tree_compat_hash = schema_hash tree_compat_schema
 let op_audit_hash = schema_hash op_audit_schema
@@ -270,9 +289,31 @@ let note_backlinks_proj =
       form [ atom "columns"; atom "to-slug"; atom "from-slug"; atom "from-title"; atom "updated" ];
       form [ atom "index"; form [ atom "to-slug"; atom "updated" ]; form [ atom "from-slug" ] ] ]
 
+let jurisdiction_index_proj =
+  form
+    [ atom "projection"; atom "jurisdiction_index";
+      form [ atom "reads"; atom "jurisdiction"; atom "1" ];
+      form [ atom "columns"; atom "jid"; atom "county"; atom "unit-type"; atom "name"; atom "state"; atom "platform"; atom "population"; atom "enrollment"; atom "meetings"; atom "portal-url"; atom "website"; atom "updated" ];
+      form [ atom "index"; form [ atom "updated" ]; form [ atom "county"; atom "state" ]; form [ atom "state"; atom "unit-type" ]; form [ atom "platform" ]; form [ atom "jid" ] ] ]
+
+let jurisdiction_states_proj =
+  form
+    [ atom "projection"; atom "jurisdiction_states";
+      form [ atom "reads"; atom "jurisdiction"; atom "1" ];
+      form [ atom "group"; atom "state" ];
+      form [ atom "aggregate"; form [ atom "count" ] ] ]
+
+let jurisdiction_platforms_proj =
+  form
+    [ atom "projection"; atom "jurisdiction_platforms";
+      form [ atom "reads"; atom "jurisdiction"; atom "1" ];
+      form [ atom "group"; atom "platform" ];
+      form [ atom "aggregate"; form [ atom "count" ] ] ]
+
 let all_projections =
   [ todo_counts_proj; todo_open_proj; todo_by_created_proj;
     note_by_updated_proj; note_index_proj; note_folders_proj; note_backlinks_proj;
+    jurisdiction_index_proj; jurisdiction_states_proj; jurisdiction_platforms_proj;
     def_view_proj; message_inbox_proj; cron_run_idx_proj; claim_by_kind_proj;
     tree_compat_by_path_proj; op_audit_by_seq_proj ]
 

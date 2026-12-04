@@ -248,10 +248,25 @@ let view pool user req =
                             qs_state (offset + page_size)
                         else ""
                       in
-                      L.page ~user ~title:"todo"
+                      let heading, subtitle =
+                        if L.is_workspace () then
+                          ( "Tasks",
+                            Printf.sprintf
+                              {|<p class="muted">%Ld open &middot; %Ld completed</p>|}
+                              b.opens b.done_ct )
+                        else
+                          ( "todo",
+                            Printf.sprintf
+                              {|<p class="muted">every read and write on this board is a sabra program run over journaled, grant-gated Midden prims (board v2). %Ld open, %Ld done total.</p>|}
+                              b.opens b.done_ct )
+                      in
+                      L.page ~user ~title:heading
                         (Printf.sprintf
-                           {|<h2>todo</h2><p class="muted">every read and write on this board is a sabra program run over journaled, grant-gated Midden prims (board v2). %Ld open, %Ld done total.</p>%s%s%s%s<section><form method="post" action="/todo/add"><input name="title" placeholder="what needs doing" style="width:48ch" required> <button type="submit">add</button></form></section>|}
-                           b.opens b.done_ct filter_bar banner_html table pager))))
+                           {|<h2>%s</h2>%s<section class="card"><form method="post" action="/todo/add" style="display:flex;gap:.5rem"><input name="title" placeholder="Add a task..." style="flex:1" required> <button class="primary" type="submit">Add task</button></form></section>%s%s%s%s|}
+                           heading subtitle filter_bar table pager
+                           (if L.is_workspace () && banner_html <> "" then
+                              Printf.sprintf {|<details class="treebox"><summary>Audit receipt</summary>%s</details>|} banner_html
+                            else banner_html)))))
       | st ->
           L.err_page ~user
             (Printf.sprintf "the board program ended %s"

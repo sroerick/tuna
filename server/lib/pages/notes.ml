@@ -1,18 +1,20 @@
-(* Tuna_server.Pages.Notes: Tuna Notes v0 — rim-only OCaml over
-   Midden-backed Sabra programs (notes-list, notes-get, notes-put,
-   notes-del, notes-links-of, notes-link-put, notes-link-del).
+(* Tuna_server.Pages.Notes: Tuna Notes — hierarchical Tree Outline Notes on
+   Midden + Sabra (borg/notes.borg).
 
    Every read and write runs inside a Sabra program calling
    `midden/{get,put,delete,query}` with per-request structurally-scoped
    grants (scope_schema = "note" or "note_link"), revoked at request end.
-   Both the browser UI (/notes) and the Bearer JSON API (/api/notes) share
-   the exact same Midden-backed Sabra operations. *)
+   Note bodies live out-of-band in Midden CAS (sha256:<hex>, <= 1 MiB) as
+   `outline-v1` JSON trees (or legacy markdown, auto-parsed into foldable
+   outlines on view).  Both the human browser UI (/notes) and the Bearer
+   JSON API (/api/notes) share the exact same operations. *)
 
 open Tuna_store.Direct
 module Tree = Tuna.Tree
 module S = Tuna_store.Store
 module MC = Tuna_codec.Midden_codec
 module L = Layout
+module O = Outline
 module J = Yojson.Basic
 
 let note_schema = "note"
@@ -68,25 +70,23 @@ let iso_of_epoch (t : int64) =
     (tm.Unix.tm_year + 1900) (tm.Unix.tm_mon + 1) tm.Unix.tm_mday
     tm.Unix.tm_hour tm.Unix.tm_min tm.Unix.tm_sec
 
-(* Parse all [[slug]] or [[slug|label]] tokens in body; returns deduplicated
-   normalized target slugs in order of appearance. *)
-let extract_wikilinks (body : string) : string list =
-  let len = String.length body in
+let extract_wikilinks_raw (text : string) : string list =
+  let len = String.length text in
   let seen = Hashtbl.create 16 in
   let acc = ref [] in
   let rec scan i =
     if i + 3 >= len then List.rev !acc
-    else if body.[i] = '[' && body.[i + 1] = '[' then
+    else if text.[i] = '[' && text.[i + 1] = '[' then
       let rec find_close j =
         if j + 1 >= len then None
-        else if body.[j] = ']' && body.[j + 1] = ']' then Some j
-        else if body.[j] = '\n' || body.[j] = '[' then None
+        else if text.[j] = ']' && text.[j + 1] = ']' then Some j
+        else if text.[j] = '\n' || text.[j] = '[' then None
         else find_close (j + 1)
       in
       match find_close (i + 2) with
       | None -> scan (i + 2)
       | Some close ->
-          let inner = String.sub body (i + 2) (close - (i + 2)) in
+          let inner = String.sub text (i + 2) (close - (i + 2)) in
           let raw_target =
             match String.index_opt inner '|' with
             | Some pipe -> String.sub inner 0 pipe
@@ -101,8 +101,13 @@ let extract_wikilinks (body : string) : string list =
   in
   scan 0
 
-(* Render note body to safe HTML with clickable [[slug]] / [[slug|label]]
-   wiki-links and basic markdown headings/bullets. *)
+(* Extract deduplicated [[slug]] links from either an outline-v1 JSON envelope
+   or plain markdown/text. *)
+let extract_wikilinks (body : string) : string list =
+  match O.decode_envelope body with
+  | Some root -> extract_wikilinks_raw (O.collect_text root)
+  | None -> extract_wikilinks_raw body
+
 let render_inline_html (line : string) : string =
   let len = String.length line in
   let buf = Buffer.create (len + 32) in
@@ -133,7 +138,7 @@ let render_inline_html (line : string) : string =
             Buffer.add_string buf (L.esc (String.sub line i (close + 2 - i)))
           else
             Buffer.add_string buf
-              (Printf.sprintf {|<a class="wikilink" href="/notes/%s">[[%s]]</a>|}
+              (Printf.sprintf {|<a class="wikilink" href="/notes/%s">%s</a>|}
                  (L.esc slug) (L.esc (String.trim label)));
           go (close + 2)
     else (
@@ -162,7 +167,7 @@ let render_body_html (body : string) : string =
     else if String.length s >= 2 && (String.sub s 0 2 = "- " || String.sub s 0 2 = "* ") then
       Printf.sprintf "<div>&bull; %s</div>"
         (render_inline_html (String.sub s 2 (String.length s - 2)))
-    else if String.trim s = "" then "<div style=\"height:.6rem\"></div>"
+    else if String.trim s = "" then "<div style=\"height:.5rem\"></div>"
     else Printf.sprintf "<div>%s</div>" (render_inline_html s)
   in
   String.concat "\n" (List.map render_line lines)
@@ -215,6 +220,9 @@ type backlink_item = {
   to_slug : string;
   updated : int64;
 }
+
+let outline_of_note (n : note_item) : O.node =
+  O.decode_or_parse ~title:n.title n.body
 
 (* note_index columns (1..6):
    1=entity, 2=slug, 3=title, 4=folder, 5=who, 6=updated
@@ -270,8 +278,6 @@ let backlinks_of_tree t =
                updated = int64_of_tag fs 5 ~default:0L;
              })
 
-(* midden/get "note" returns Leaf or Fork(head, doc) where doc tags are
-   alphabetical schema order: 1=body, 2=folder, 3=slug, 4=title, 5=updated, 6=who *)
 let note_of_get_tree t =
   match t with
   | Tree.Leaf -> Ok None
@@ -472,7 +478,6 @@ let sync_links pool ~caller_id ~from_slug ~from_title ~new_targets ~now =
           let desired =
             List.filter (fun s -> s <> "" && s <> from_slug) new_targets
           in
-          (* Delete links that are no longer referenced, or whose title changed *)
           let to_del =
             List.filter
               (fun b ->
@@ -494,8 +499,7 @@ let sync_links pool ~caller_id ~from_slug ~from_title ~new_targets ~now =
             to_del;
           let remaining =
             List.filter
-              (fun s ->
-                not (List.exists (fun b -> b.to_slug = s) to_del))
+              (fun s -> not (List.exists (fun b -> b.to_slug = s) to_del))
               old_targets
           in
           let to_add =
@@ -522,7 +526,8 @@ let sync_links pool ~caller_id ~from_slug ~from_title ~new_targets ~now =
 
 let save_note pool ~caller_id ~caller_name ~slug ~title ?(folder = "general")
     ~body ?(prev_head = "") () :
-    (S.run * string * string list, [ `Bad_input of string | `Conflict of string | `Error of string ]) result =
+    (S.run * string * string list,
+     [ `Bad_input of string | `Conflict of string | `Error of string ]) result =
   let slug = normalize_slug slug in
   let title = String.trim title in
   let folder = normalize_folder folder in
@@ -563,6 +568,79 @@ let save_note pool ~caller_id ~caller_name ~slug ~title ?(folder = "general")
                       ~new_targets:links ~now
                     >>= fun () -> return (Ok (row, new_head, links))))
 
+let default_meta_for_slug slug =
+  if slug = "inbox" then ("Inbox", "inbox")
+  else if String.length slug >= 6 && String.sub slug 0 6 = "daily-" then
+    ("Daily " ^ String.sub slug 6 (String.length slug - 6), "daily")
+  else (slug, "general")
+
+(* Apply one structural outline operation to a note and commit via Midden CAS. *)
+let apply_outline_op pool ~caller_id ~caller_name ~slug ~op ?(node_id = "root")
+    ?title ?body ?prev_head () :
+    (S.run * string * string * O.node * string list,
+     [ `Bad_input of string | `Conflict of string | `Error of string ]) result =
+  let slug = normalize_slug slug in
+  if slug = "" then return (Error (`Bad_input "slug is required"))
+  else
+    get_note pool ~caller_id ~slug >>= function
+    | Error m -> return (Error (`Error m))
+    | Ok (_, existing_opt, _) -> (
+        let note_title, folder, cur_root, actual_head =
+          match existing_opt with
+          | Some n -> (n.title, n.folder, outline_of_note n, n.head)
+          | None ->
+              let t, f = default_meta_for_slug slug in
+              (t, f, O.empty ~title:t, "")
+        in
+        let expected_prev =
+          match prev_head with
+          | Some ph when String.trim ph <> "" -> String.trim ph
+          | _ -> actual_head
+        in
+        let nid = if String.trim node_id = "" then "root" else String.trim node_id in
+        let apply () =
+          match op with
+          | "add-child" ->
+              let t = String.trim (Option.value ~default:"New item" title) in
+              let t = if t = "" then "New item" else t in
+              let b = Option.value ~default:"" body in
+              let new_id, r = O.add_child ~parent_id:nid ~title:t ~body:b cur_root in
+              Ok (new_id, r)
+          | "add-sibling" ->
+              let t = String.trim (Option.value ~default:"New item" title) in
+              let t = if t = "" then "New item" else t in
+              let b = Option.value ~default:"" body in
+              let new_id, r = O.add_sibling ~target_id:nid ~title:t ~body:b cur_root in
+              Ok (new_id, r)
+          | "update" ->
+              let t_opt = Option.map String.trim title in
+              Ok (nid, O.update ~id:nid ?title:t_opt ?body cur_root)
+          | "toggle-collapse" -> Ok (nid, O.toggle_collapse ~id:nid cur_root)
+          | "cycle-todo" -> Ok (nid, O.cycle_todo ~id:nid cur_root)
+          | "archive" -> Ok (nid, O.archive ~id:nid cur_root)
+          | "unarchive" -> Ok (nid, O.unarchive ~id:nid cur_root)
+          | "promote" -> Ok (nid, O.promote ~id:nid cur_root)
+          | "demote" -> Ok (nid, O.demote ~id:nid cur_root)
+          | "move-up" -> Ok (nid, O.move_up ~id:nid cur_root)
+          | "move-down" -> Ok (nid, O.move_down ~id:nid cur_root)
+          | "delete" -> Ok (nid, O.delete ~id:nid cur_root)
+          | other -> Error ("unknown outline op: " ^ other)
+        in
+        match apply () with
+        | Error m -> return (Error (`Bad_input m))
+        | Ok (target_id, new_root) ->
+            let final_title =
+              if String.trim new_root.O.title <> "" then new_root.O.title
+              else note_title
+            in
+            let encoded = O.encode_envelope new_root in
+            save_note pool ~caller_id ~caller_name ~slug ~title:final_title
+              ~folder ~body:encoded ~prev_head:expected_prev ()
+            >>= function
+            | Ok (row, new_head, links) ->
+                return (Ok (row, new_head, target_id, new_root, links))
+            | Error e -> return (Error e))
+
 let capture_note pool ~caller_id ~caller_name ?(target_slug = "inbox") ~text () =
   let text = String.trim text in
   if text = "" then return (Error (`Bad_input "capture text is required"))
@@ -571,39 +649,14 @@ let capture_note pool ~caller_id ~caller_name ?(target_slug = "inbox") ~text () 
       let s = normalize_slug target_slug in
       if s = "" then "inbox" else s
     in
-    get_note pool ~caller_id ~slug >>= function
-    | Error m -> return (Error (`Error m))
-    | Ok (_, existing_opt, _) ->
-        let stamp = iso_of_epoch (Int64.of_float (Unix.time ())) in
-        let entry = Printf.sprintf "- [%s] (%s) %s" stamp caller_name text in
-        let title, folder, body, prev_head =
-          match existing_opt with
-          | None ->
-              let t =
-                if slug = "inbox" then "Inbox"
-                else if String.length slug >= 6 && String.sub slug 0 6 = "daily-"
-                then "Daily " ^ String.sub slug 6 (String.length slug - 6)
-                else slug
-              in
-              let f =
-                if slug = "inbox" then "inbox"
-                else if String.length slug >= 6 && String.sub slug 0 6 = "daily-"
-                then "daily"
-                else "general"
-              in
-              (t, f, entry, "")
-          | Some n ->
-              let b =
-                if String.trim n.body = "" then entry
-                else n.body ^ "\n" ^ entry
-              in
-              (n.title, n.folder, b, n.head)
-        in
-        save_note pool ~caller_id ~caller_name ~slug ~title ~folder ~body
-          ~prev_head ()
-        >>= function
-        | Ok (row, new_head, links) -> return (Ok (slug, row, new_head, links))
-        | Error e -> return (Error e)
+    let stamp = iso_of_epoch (Int64.of_float (Unix.time ())) in
+    let item_title = Printf.sprintf "[%s] (%s) %s" stamp caller_name text in
+    apply_outline_op pool ~caller_id ~caller_name ~slug ~op:"add-child"
+      ~node_id:"root" ~title:item_title ~body:"" ()
+    >>= function
+    | Ok (row, new_head, _nid, _root, links) ->
+        return (Ok (slug, row, new_head, links))
+    | Error e -> return (Error e)
 
 let delete_note pool ~caller_id ~slug =
   let slug = normalize_slug slug in
@@ -621,6 +674,133 @@ let delete_note pool ~caller_id ~slug =
             sync_links pool ~caller_id ~from_slug:slug ~from_title:""
               ~new_targets:[] ~now:(Int64.of_float (Unix.time ()))
             >>= fun () -> return (Ok row))
+
+(* -- Outline HTML renderer (htmx partial swap on #outline) ------------- *)
+
+let render_todo_badge = function
+  | "TODO" -> {|<span class="badge warn">TODO</span>|}
+  | "DONE" -> {|<span class="badge ok">DONE</span>|}
+  | "ARCHIVED" -> {|<span class="badge muted">ARCHIVED</span>|}
+  | _ -> ""
+
+let render_outline_fragment ~slug ~head ~show_archived (root : O.node) : string =
+  let esc_slug = L.esc slug in
+  let esc_head = L.esc head in
+  let show_q = if show_archived then "&show=archived" else "" in
+  let op_btn ~nid ~op ~label ~title_attr =
+    Printf.sprintf
+      {|<button type="button" title="%s" hx-post="/notes/%s/op?op=%s&node_id=%s&prev_head=%s%s" hx-target="#outline" hx-swap="outerHTML">%s</button>|}
+      (L.esc title_attr) esc_slug (L.esc op) (L.esc nid) esc_head show_q
+      (L.esc label)
+  in
+  let rec render_node (n : O.node) : string =
+    if n.O.todo = "ARCHIVED" && not show_archived then ""
+    else
+      let has_kids = n.O.kids <> [] in
+      let fold_ctrl =
+        if has_kids then
+          let sym = if n.O.collapsed then "&#9656;" else "&#9662;" in
+          Printf.sprintf
+            {|<button class="ol-fold" type="button" title="Fold/unfold" hx-post="/notes/%s/op?op=toggle-collapse&node_id=%s&prev_head=%s%s" hx-target="#outline" hx-swap="outerHTML">%s</button>|}
+            esc_slug (L.esc n.O.id) esc_head show_q sym
+        else {|<span class="ol-dot">&bull;</span>|}
+      in
+      let title_cls =
+        if n.O.todo = "DONE" || n.O.todo = "ARCHIVED" then "ol-title done"
+        else "ol-title"
+      in
+      let todo_html = render_todo_badge n.O.todo in
+      let arch_btn =
+        if n.O.todo = "ARCHIVED" then
+          op_btn ~nid:n.O.id ~op:"unarchive" ~label:"unarch" ~title_attr:"Unarchive"
+        else
+          op_btn ~nid:n.O.id ~op:"archive" ~label:"arch" ~title_attr:"Archive"
+      in
+      let controls =
+        Printf.sprintf
+          {|<span class="ol-controls">%s%s%s%s%s%s%s%s%s</span>|}
+          (op_btn ~nid:n.O.id ~op:"cycle-todo" ~label:"todo" ~title_attr:"Cycle TODO")
+          (op_btn ~nid:n.O.id ~op:"add-child" ~label:"+kid" ~title_attr:"Add child node")
+          (op_btn ~nid:n.O.id ~op:"add-sibling" ~label:"+sib" ~title_attr:"Add sibling node")
+          (op_btn ~nid:n.O.id ~op:"move-up" ~label:"↑" ~title_attr:"Move up")
+          (op_btn ~nid:n.O.id ~op:"move-down" ~label:"↓" ~title_attr:"Move down")
+          (op_btn ~nid:n.O.id ~op:"promote" ~label:"←" ~title_attr:"Outdent (promote)")
+          (op_btn ~nid:n.O.id ~op:"demote" ~label:"→" ~title_attr:"Indent (demote)")
+          arch_btn
+          (op_btn ~nid:n.O.id ~op:"delete" ~label:"×" ~title_attr:"Delete node")
+      in
+      let body_html =
+        if String.trim n.O.body = "" then ""
+        else
+          Printf.sprintf {|<div class="ol-body">%s</div>|}
+            (render_body_html n.O.body)
+      in
+      let edit_details =
+        Printf.sprintf
+          {|<details style="display:inline"><summary class="muted" style="cursor:pointer;font-size:.78rem;list-style:none;padding:.1rem .35rem;border-radius:4px">edit</summary><form class="ol-edit-box" hx-post="/notes/%s/op?op=update&node_id=%s&prev_head=%s%s" hx-target="#outline" hx-swap="outerHTML" method="post" action="/notes/%s/op?op=update&node_id=%s&prev_head=%s%s"><div style="margin-bottom:.4rem"><input name="title" value="%s" style="width:100%%" required></div><div style="margin-bottom:.4rem"><textarea name="body" rows="3" style="width:100%%" placeholder="Optional details (supports [[wiki-links]])">%s</textarea></div><button class="primary" type="submit">Save node</button></form></details>|}
+          esc_slug (L.esc n.O.id) esc_head show_q esc_slug (L.esc n.O.id)
+          esc_head show_q (L.esc n.O.title) (L.esc n.O.body)
+      in
+      let kids_html =
+        if (not has_kids) || n.O.collapsed then ""
+        else
+          let rendered =
+            List.map render_node n.O.kids
+            |> List.filter (fun s -> s <> "")
+          in
+          if rendered = [] then ""
+          else Printf.sprintf {|<ul class="ol-kids">%s</ul>|} (String.concat "" rendered)
+      in
+      let folded_hint =
+        if has_kids && n.O.collapsed then
+          Printf.sprintf {|<span class="muted" style="font-size:.8em">(%d hidden)</span>|}
+            (List.length n.O.kids)
+        else ""
+      in
+      Printf.sprintf
+        {|<li class="ol-node" data-id="%s"><div class="ol-row">%s%s<span class="%s">%s</span>%s%s%s</div>%s%s</li>|}
+        (L.esc n.O.id) fold_ctrl todo_html title_cls
+        (render_inline_html n.O.title) folded_hint edit_details controls
+        body_html kids_html
+  in
+  let root_body_html =
+    if String.trim root.O.body = "" then ""
+    else
+      Printf.sprintf {|<div class="ol-body" style="margin-left:0;margin-bottom:.75rem">%s</div>|}
+        (render_body_html root.O.body)
+  in
+  let rendered_kids =
+    List.map render_node root.O.kids |> List.filter (fun s -> s <> "")
+  in
+  let tree_html =
+    if rendered_kids = [] then
+      {|<p class="muted">Empty outline — add your first item below.</p>|}
+    else
+      Printf.sprintf {|<ul class="ol-tree">%s</ul>|}
+        (String.concat "" rendered_kids)
+  in
+  let toggle_arch_link =
+    if show_archived then
+      Printf.sprintf {|<a class="muted" href="/notes/%s">Hide archived</a>|} esc_slug
+    else
+      Printf.sprintf {|<a class="muted" href="/notes/%s?show=archived">Show archived</a>|} esc_slug
+  in
+  Printf.sprintf
+    {|<div id="outline" class="ol-wrap" data-id="root" data-head="%s">
+<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:.4rem">
+  <span class="muted">%d nodes &middot; %d open TODOs</span>
+  %s
+</div>
+%s
+%s
+<form class="ol-add-root" hx-post="/notes/%s/op?op=add-child&node_id=root&prev_head=%s%s" hx-target="#outline" hx-swap="outerHTML" method="post" action="/notes/%s/op?op=add-child&node_id=root&prev_head=%s%s">
+  <input name="title" placeholder="Add a top-level outline item (supports [[wiki-links]])..." style="flex:1" required>
+  <button class="primary" type="submit">+ Add item</button>
+</form>
+</div>|}
+    esc_head (O.count_nodes root - 1) (List.length (O.open_todos root))
+    toggle_arch_link root_body_html tree_html esc_slug esc_head show_q esc_slug
+    esc_head show_q
 
 (* -- HTML handlers (/notes) -------------------------------------------- *)
 
@@ -662,24 +842,27 @@ let view_index pool user req =
             (fun (n : note_item) ->
               contains_ci ~needle:q n.title
               || contains_ci ~needle:q n.slug
-              || contains_ci ~needle:q n.body)
+              || contains_ci ~needle:q n.folder
+              || contains_ci ~needle:q n.who)
             rows
       in
       let total =
         List.fold_left (fun acc (f : folder_count) -> Int64.add acc f.count) 0L folders
       in
-      let folder_links =
-        let all_link =
-          Printf.sprintf {|<a href="/notes">all (%Ld)</a>|} total
+      let folder_pills =
+        let active_all = if folder = "" then " active" else "" in
+        let all_pill =
+          Printf.sprintf {|<a class="pill%s" href="/notes">All (%Ld)</a>|} active_all total
         in
         let rest =
           List.map
             (fun (f : folder_count) ->
-              Printf.sprintf {|<a href="/notes?folder=%s">%s (%Ld)</a>|}
-                (L.esc f.folder) (L.esc f.folder) f.count)
+              let act = if normalize_slug folder = f.folder then " active" else "" in
+              Printf.sprintf {|<a class="pill%s" href="/notes?folder=%s">%s (%Ld)</a>|}
+                act (L.esc f.folder) (L.esc f.folder) f.count)
             folders
         in
-        String.concat " &middot; " (all_link :: rest)
+        String.concat "" (all_pill :: rest)
       in
       let render_row (n : note_item) =
         Printf.sprintf
@@ -689,10 +872,10 @@ let view_index pool user req =
       in
       let table =
         if filtered_rows = [] then
-          {|<p class="muted">no notes yet</p>|}
+          {|<div class="card"><p class="muted" style="margin:0">No notes yet.</p></div>|}
         else
           Printf.sprintf
-            {|<table><tr><th>note</th><th>folder</th><th>by</th><th>updated</th></tr>%s</table>|}
+            {|<table><tr><th>Note</th><th>Folder</th><th>Author</th><th>Updated</th></tr>%s</table>|}
             (String.concat "" (List.map render_row filtered_rows))
       in
       let pager =
@@ -701,60 +884,77 @@ let view_index pool user req =
             if folder = "" then "" else "folder=" ^ L.esc folder ^ "&"
           in
           Printf.sprintf
-            {|<p class="muted"><a href="/notes?%soffset=%d">older notes&hellip;</a></p>|}
+            {|<p class="muted"><a href="/notes?%soffset=%d">Older notes&hellip;</a></p>|}
             qs (offset + page_size)
         else ""
       in
       let daily_slug = today_daily_slug () in
-      L.page ~user ~title:"notes"
+      let subtitle =
+        if L.is_workspace () then
+          Printf.sprintf
+            {|<p class="muted">Outline notes &amp; research wiki. <a href="/notes/daily">Today's daily (%s)</a> &middot; <a href="/notes/inbox">Inbox</a></p>|}
+            (L.esc daily_slug)
+        else
+          Printf.sprintf
+            {|<p class="muted">Midden-backed Tree Outline Notes (notes v1). <a href="/notes/daily">today's daily (%s)</a> &middot; <a href="/notes/inbox">inbox</a></p>|}
+            (L.esc daily_slug)
+      in
+      let audit_footer =
+        if banner_html = "" then ""
+        else if L.is_workspace () then
+          Printf.sprintf {|<details class="treebox"><summary>Audit receipt</summary>%s</details>|} banner_html
+        else banner_html
+      in
+      L.page ~user ~title:"Notes"
         (Printf.sprintf
-           {|<h2>notes</h2>
-<p class="muted">every read and write on /notes is a sabra program run over journaled, grant-gated Midden prims (notes v0). <a href="/notes/daily">today's daily (%s)</a> &middot; <a href="/notes/inbox">inbox</a></p>
+           {|<h2>Notes</h2>
 %s
-<p class="muted">folders: %s</p>
-<section>
-<form method="get" action="/notes" style="margin-bottom:.6rem">
-  <input name="q" value="%s" placeholder="filter notes on page" style="width:32ch">
-  <input type="hidden" name="folder" value="%s">
-  <button type="submit">filter</button>
-</form>
-<form method="post" action="/notes/capture" style="margin-bottom:.8rem">
-  <input name="text" placeholder="quick capture to inbox (supports [[wiki-links]])" style="width:52ch" required>
-  <select name="slug"><option value="inbox">inbox</option><option value="%s">daily (%s)</option></select>
-  <button type="submit">capture</button>
-</form>
+<div class="pill-bar">%s</div>
+<section class="card">
+  <form method="post" action="/notes/capture" style="display:flex;flex-wrap:wrap;gap:.5rem;margin-bottom:.7rem">
+    <input name="text" placeholder="Quick capture to inbox or today's daily (supports [[wiki-links]])..." style="flex:1;min-width:240px" required>
+    <select name="slug"><option value="inbox">Inbox</option><option value="%s">Daily (%s)</option></select>
+    <button class="primary" type="submit">Capture</button>
+  </form>
+  <form method="get" action="/notes" style="display:flex;gap:.5rem">
+    <input name="q" value="%s" placeholder="Filter by title, slug, folder, or author..." style="flex:1">
+    <input type="hidden" name="folder" value="%s">
+    <button type="submit">Filter</button>
+  </form>
 </section>
 %s
 %s
-<section>
-<h3>new note</h3>
-<form method="post" action="/notes/save">
-  <div style="margin-bottom:.4rem">
-    <input name="slug" placeholder="slug (e.g. illinois-landscape)" style="width:28ch" required>
-    <input name="title" placeholder="title" style="width:34ch" required>
-    <input name="folder" placeholder="folder (default: general)" value="%s" style="width:20ch">
-  </div>
-  <div style="margin-bottom:.4rem">
-    <textarea name="body" rows="8" style="width:100%%" placeholder="Write outline or markdown notes. Link other notes with [[slug]] or [[slug|label]]."></textarea>
-  </div>
-  <button type="submit">create note</button>
-</form>
-</section>|}
-           (L.esc daily_slug) banner_html folder_links (L.esc q) (L.esc folder)
-           (L.esc daily_slug) (L.esc daily_slug) table pager (L.esc folder))
+<section class="card">
+  <h3>New outline note</h3>
+  <form method="post" action="/notes/save">
+    <div style="display:flex;flex-wrap:wrap;gap:.5rem;margin-bottom:.5rem">
+      <input name="slug" placeholder="slug (e.g. lake-county-plan)" style="flex:1;min-width:180px" required>
+      <input name="title" placeholder="Title" style="flex:1.5;min-width:220px" required>
+      <input name="folder" placeholder="Folder (e.g. illinois)" value="%s" style="width:180px">
+    </div>
+    <div style="margin-bottom:.5rem">
+      <textarea name="body" rows="5" style="width:100%%" placeholder="Optional starter outline or markdown (# headings and - bullets automatically become foldable tree nodes)."></textarea>
+    </div>
+    <button class="primary" type="submit">Create note</button>
+  </form>
+</section>
+%s|}
+           subtitle folder_pills (L.esc daily_slug) (L.esc daily_slug) (L.esc q)
+           (L.esc folder) table pager (L.esc folder) audit_footer)
 
 let view_note pool user req =
   let raw_slug = Web.param req "slug" in
   let slug = normalize_slug raw_slug in
   if slug = "" then L.not_found ~user "invalid note slug"
   else
+    let show_archived = Web.query req "show" = Some "archived" in
     let banner_html = banner pool req in
     get_note pool ~caller_id:user.S.i_id ~slug >>= function
     | Error m -> L.err_page ~user m
     | Ok (_row, note_opt, backlinks) ->
         let backlinks_html =
           if backlinks = [] then
-            {|<p class="muted">no backlinks yet</p>|}
+            {|<p class="muted" style="margin:0">No backlinks yet.</p>|}
           else
             let items =
               List.map
@@ -764,68 +964,121 @@ let view_note pool user req =
                     (L.esc b.from_slug) (L.esc b.from_title) (L.esc b.from_slug))
                 backlinks
             in
-            Printf.sprintf "<ul>%s</ul>" (String.concat "" items)
+            Printf.sprintf "<ul style=\"margin:.3rem 0 0;padding-left:1.25rem\">%s</ul>"
+              (String.concat "" items)
         in
-        let title, folder, body, prev_head, meta_html, rendered_html, del_html =
+        let title, folder, root, prev_head, meta_html, del_html =
           match note_opt with
           | None ->
-              ( slug,
-                (if slug = "inbox" then "inbox"
-                 else if String.length slug >= 6 && String.sub slug 0 6 = "daily-"
-                 then "daily"
-                 else "general"),
+              let t, f = default_meta_for_slug slug in
+              ( t,
+                f,
+                O.empty ~title:t,
                 "",
-                "",
-                {|<p class="muted">this note does not exist yet — save below to create it.</p>|},
-                "",
+                {|<p class="muted">This note does not exist yet — add an outline item below to create it.</p>|},
                 "" )
           | Some n ->
+              let r = outline_of_note n in
+              let meta =
+                if L.is_workspace () then
+                  Printf.sprintf
+                    {|<p class="muted"><a class="badge muted" href="/notes?folder=%s">%s</a> &middot; Updated %s by <strong>%s</strong></p>|}
+                    (L.esc n.folder) (L.esc n.folder)
+                    (L.esc (iso_of_epoch n.updated)) (L.esc n.who)
+                else
+                  Printf.sprintf
+                    {|<p class="muted">slug: <code>%s</code> &middot; folder: <a href="/notes?folder=%s">%s</a> &middot; updated %s by <code>%s</code> &middot; head <code>%s</code></p>|}
+                    (L.esc n.slug) (L.esc n.folder) (L.esc n.folder)
+                    (L.esc (iso_of_epoch n.updated)) (L.esc n.who)
+                    (L.esc (L.short_hash n.head))
+              in
               ( n.title,
                 n.folder,
-                n.body,
+                r,
                 n.head,
+                meta,
                 Printf.sprintf
-                  {|<p class="muted">slug: <code>%s</code> &middot; folder: <a href="/notes?folder=%s">%s</a> &middot; updated %s by <code>%s</code> &middot; head <code>%s</code></p>|}
-                  (L.esc n.slug) (L.esc n.folder) (L.esc n.folder)
-                  (L.esc (iso_of_epoch n.updated)) (L.esc n.who)
-                  (L.esc (L.short_hash n.head)),
-                Printf.sprintf
-                  {|<section style="border:1px solid #333;padding:.8rem;background:#161616">%s</section>|}
-                  (render_body_html n.body),
-                Printf.sprintf
-                  {|<form method="post" action="/notes/%s/del" style="margin-top:.8rem"><button type="submit">delete note</button></form>|}
+                  {|<form method="post" action="/notes/%s/del" style="margin-top:.75rem"><button type="submit">Delete note</button></form>|}
                   (L.esc n.slug) )
         in
-        L.page ~user ~title:("note: " ^ title)
+        let outline_html =
+          render_outline_fragment ~slug ~head:prev_head ~show_archived root
+        in
+        let md_export = O.to_markdown root in
+        let audit_footer =
+          if banner_html = "" then ""
+          else if L.is_workspace () then
+            Printf.sprintf {|<details class="treebox"><summary>Audit receipt</summary>%s</details>|} banner_html
+          else banner_html
+        in
+        L.page ~user ~title
           (Printf.sprintf
-             {|<p class="muted"><a href="/notes">&larr; all notes</a></p>
+             {|<p class="muted"><a href="/notes">&larr; All notes</a></p>
 <h2>%s</h2>
 %s
 %s
-%s
-<section>
-<h3>edit</h3>
-<form method="post" action="/notes/save">
-  <input type="hidden" name="slug" value="%s">
-  <input type="hidden" name="prev_head" value="%s">
-  <div style="margin-bottom:.4rem">
-    <input name="title" value="%s" style="width:42ch" required>
-    <input name="folder" value="%s" style="width:20ch">
-  </div>
-  <div style="margin-bottom:.4rem">
-    <textarea name="body" rows="14" style="width:100%%">%s</textarea>
-  </div>
-  <button type="submit">save</button>
-</form>
-%s
+<section class="card">
+  <h3>Backlinks (%d)</h3>
+  %s
 </section>
-<section>
-<h3>backlinks (%d)</h3>
-%s
-</section>|}
-             (L.esc title) meta_html banner_html rendered_html (L.esc slug)
-             (L.esc prev_head) (L.esc title) (L.esc folder) (L.esc body)
-             del_html (List.length backlinks) backlinks_html)
+<details class="card">
+  <summary style="cursor:pointer;font-weight:500">Note settings &amp; raw markdown editor</summary>
+  <form method="post" action="/notes/save" style="margin-top:.85rem">
+    <input type="hidden" name="slug" value="%s">
+    <input type="hidden" name="prev_head" value="%s">
+    <div style="display:flex;flex-wrap:wrap;gap:.5rem;margin-bottom:.5rem">
+      <input name="title" value="%s" style="flex:2;min-width:220px" required>
+      <input name="folder" value="%s" style="flex:1;min-width:140px">
+    </div>
+    <div style="margin-bottom:.5rem">
+      <textarea name="body" rows="12" style="width:100%%">%s</textarea>
+    </div>
+    <button class="primary" type="submit">Save markdown &amp; re-parse outline</button>
+  </form>
+  %s
+</details>
+%s|}
+             (L.esc title) meta_html outline_html (List.length backlinks)
+             backlinks_html (L.esc slug) (L.esc prev_head) (L.esc title)
+             (L.esc folder) (L.esc md_export) del_html audit_footer)
+
+let op_post pool user req =
+  let slug = normalize_slug (Web.param req "slug") in
+  let show_archived = Web.query req "show" = Some "archived" in
+  let op_q = Option.value ~default:"" (Web.query req "op") in
+  let nid_q = Option.value ~default:"root" (Web.query req "node_id") in
+  let ph_q = Option.value ~default:"" (Web.query req "prev_head") in
+  let parse_fields () =
+    match Web.form ~csrf:false req with
+    | `Ok fs -> fs
+    | `Wrong_content_type -> []
+  in
+  let fields = parse_fields () in
+  let field k default =
+    match List.assoc_opt k fields with
+    | Some v when v <> "" -> v
+    | _ -> default
+  in
+  let op = field "op" op_q in
+  let node_id = field "node_id" nid_q in
+  let prev_head = field "prev_head" ph_q in
+  let title = List.assoc_opt "title" fields in
+  let body = List.assoc_opt "body" fields in
+  apply_outline_op pool ~caller_id:user.S.i_id ~caller_name:user.S.i_name ~slug
+    ~op ~node_id ?title ?body ~prev_head ()
+  >>= function
+  | Ok (row, new_head, _nid, new_root, _links) ->
+      if L.is_htmx req then
+        Web.html (render_outline_fragment ~slug ~head:new_head ~show_archived new_root)
+      else
+        Web.redirect req
+          (Printf.sprintf "/notes/%s?run=%s%s" slug row.S.r_id
+             (if show_archived then "&show=archived" else ""))
+  | Error (`Bad_input m) -> L.err_page ~code:400 ~user m
+  | Error (`Conflict m) ->
+      L.err_page ~code:409 ~user
+        ("Conflict: another edit landed first — reload the page and retry (" ^ m ^ ")")
+  | Error (`Error m) -> L.err_page ~user m
 
 let daily_redirect _pool _user req =
   Web.redirect req ("/notes/" ^ today_daily_slug ())
@@ -838,10 +1091,14 @@ let save_post pool user req =
       let slug = get "slug" in
       let title = get "title" in
       let folder = get "folder" in
-      let body = get "body" in
+      let raw_body = get "body" in
       let prev_head = get "prev_head" in
+      (* Store new/edited notes as canonical outline-v1 JSON so tree structure
+         persists immediately *)
+      let outline = O.decode_or_parse ~title raw_body in
+      let encoded = O.encode_envelope outline in
       save_note pool ~caller_id:user.S.i_id ~caller_name:user.S.i_name ~slug
-        ~title ~folder ~body ~prev_head ()
+        ~title ~folder ~body:encoded ~prev_head ()
       >>= function
       | Ok (row, _head, _links) ->
           Web.redirect req
@@ -849,7 +1106,7 @@ let save_post pool user req =
       | Error (`Bad_input m) -> L.err_page ~code:400 ~user m
       | Error (`Conflict m) ->
           L.err_page ~code:409 ~user
-            ("conflict: another edit landed first — reload the note and retry (" ^ m ^ ")")
+            ("Conflict: another edit landed first — reload the note and retry (" ^ m ^ ")")
       | Error (`Error m) -> L.err_page ~user m
 
 let capture_post pool user req =
@@ -893,9 +1150,12 @@ let note_to_json ?(include_body = true) (n : note_item) =
   in
   let with_body =
     if include_body then
+      let outline = outline_of_note n in
       with_head
       @ [
           ("body", `String n.body);
+          ("markdown", `String (O.to_markdown outline));
+          ("outline", O.node_to_json outline);
           ("links", `List (List.map (fun s -> `String s) (extract_wikilinks n.body)));
         ]
     else with_head
@@ -979,6 +1239,36 @@ let api_put pool ~caller_id ~caller_name ~slug (j : J.t) =
   | Error (`Bad_input m) -> return (400, `Assoc [ ("error", `String m) ])
   | Error (`Conflict m) -> return (409, `Assoc [ ("error", `String m) ])
   | Error (`Error m) -> return (500, `Assoc [ ("error", `String m) ])
+
+let api_op pool ~caller_id ~caller_name ~slug (j : J.t) =
+  let str_opt k =
+    match J.Util.member k j with `String s -> Some s | _ -> None
+  in
+  match str_opt "op" with
+  | None -> return (400, `Assoc [ ("error", `String "missing \"op\"") ])
+  | Some op ->
+      let node_id = Option.value ~default:"root" (str_opt "node_id") in
+      let title = str_opt "title" in
+      let body = str_opt "body" in
+      let prev_head = str_opt "prev_head" in
+      apply_outline_op pool ~caller_id ~caller_name ~slug ~op ~node_id ?title
+        ?body ?prev_head ()
+      >>= function
+      | Ok (row, new_head, nid, new_root, links) ->
+          return
+            ( 200,
+              `Assoc
+                [
+                  ("slug", `String (normalize_slug slug));
+                  ("head", `String new_head);
+                  ("node_id", `String nid);
+                  ("run_id", `String row.S.r_id);
+                  ("links", `List (List.map (fun s -> `String s) links));
+                  ("outline", O.node_to_json new_root);
+                ] )
+      | Error (`Bad_input m) -> return (400, `Assoc [ ("error", `String m) ])
+      | Error (`Conflict m) -> return (409, `Assoc [ ("error", `String m) ])
+      | Error (`Error m) -> return (500, `Assoc [ ("error", `String m) ])
 
 let api_capture pool ~caller_id ~caller_name (j : J.t) =
   let str_opt k =

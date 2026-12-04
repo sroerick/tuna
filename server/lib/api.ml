@@ -3727,7 +3727,31 @@ let api_routes pool =
         ; Web.post "/api/notes/:slug/delete" (with_auth pool (fun auth req ->
             let slug = Web.param req "slug" in
             Notes.api_delete pool ~caller_id:auth.auth_id ~slug
-            >>= fun (code, out) -> j_ok ~code out)) ]
+            >>= fun (code, out) -> j_ok ~code out))
+        ; Web.post "/api/notes/:slug/op" (with_auth pool (fun auth req ->
+            let slug = Web.param req "slug" in
+            body_json req >>= function
+            | Error msg -> j_err msg
+            | Ok j ->
+                Notes.api_op pool ~caller_id:auth.auth_id
+                  ~caller_name:auth.auth_name ~slug j
+                >>= fun (code, out) -> j_ok ~code out))
+        (* coverage board (Midden jurisdiction tracker): agent JSON parity *)
+        ; Web.get "/api/coverage" (with_auth pool (fun auth req ->
+            Coverage.api_list pool ~caller_id:auth.auth_id req
+            >>= fun (code, out) -> j_ok ~code out))
+        ; Web.get "/api/coverage/:jid" (with_auth pool (fun auth req ->
+            let jid = Web.param req "jid" in
+            Coverage.api_get pool ~caller_id:auth.auth_id ~jid
+            >>= fun (code, out) -> j_ok ~code out))
+        ; Web.put "/api/coverage/:jid" (with_auth pool (fun auth req ->
+            let jid = Web.param req "jid" in
+            body_json req >>= function
+            | Error msg -> j_err msg
+            | Ok j ->
+                Coverage.api_put pool ~caller_id:auth.auth_id
+                  ~caller_name:auth.auth_name ~jid j
+                >>= fun (code, out) -> j_ok ~code out)) ]
 
 (* the public artifact directory (pp-slice T3): scripts/deploy/build-public.sh
    writes src.tgz here at boot/refresh; absent file is a plain 404 *)
@@ -3827,6 +3851,16 @@ let serve ~env ~sw ~port ~bootstrap_token =
   (* notes chapter (borg/notes.borg): seed the seven notes-* Sabra programs
      under the dedicated `notes` identity, matching Board_seed. *)
   Notes_seed.boot pool
+    ~execute:(fun ~caller ~command ->
+      match
+        Repl_cmd.execute pool ~caller ~command ~inputs:[] ~grant_ids:[]
+          ~fuel:1_000_000 ~size_cap:1_000_000
+          ~compile_deadline:(Run.compile_deadline_now ()) ()
+      with
+      | Ok _ -> Ok ()
+      | Error (code, msg) -> Error (Printf.sprintf "%d: %s" code msg))
+    ();
+  Coverage_seed.boot pool
     ~execute:(fun ~caller ~command ->
       match
         Repl_cmd.execute pool ~caller ~command ~inputs:[] ~grant_ids:[]
