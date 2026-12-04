@@ -14,7 +14,7 @@ module L = Layout
 module J = Yojson.Basic
 
 let schema_name = "jurisdiction"
-let page_size = 20
+let page_size = 10
 let run_fuel = 10_000_000
 let run_size_cap = 200_000
 
@@ -483,6 +483,20 @@ let view_board pool user req =
             valid_states
           |> String.concat ""
         in
+        let note_cta =
+          if it.state = "needs_human" then
+            Printf.sprintf
+              {|<a class="badge warn" href="/notes/%s" style="margin-left:.45rem">Why? Open brief &rarr;</a>|}
+              (L.esc it.jid)
+          else if it.state = "harvester_live" || it.state = "covered" then
+            Printf.sprintf
+              {|<a class="badge ok" href="/notes/%s" style="margin-left:.45rem">Meetings &rarr;</a>|}
+              (L.esc it.jid)
+          else
+            Printf.sprintf
+              {|<a class="muted" href="/notes/%s" style="margin-left:.45rem;font-size:.85rem">Note &rarr;</a>|}
+              (L.esc it.jid)
+        in
         Printf.sprintf
           {|<tr>
   <td><strong>%s</strong><div class="muted" style="font-size:.82em">%s &middot; %s</div></td>
@@ -496,13 +510,13 @@ let view_board pool user req =
       <select name="state" style="padding:.18rem .35rem;font-size:.82rem">%s</select>
       <button type="submit" style="padding:.18rem .45rem;font-size:.8rem">Save</button>
     </form>
-    <a class="muted" href="/notes/%s" style="margin-left:.45rem;font-size:.85rem">Note &rarr;</a>
+    %s
   </td>
 </tr>|}
           (L.esc it.name) (L.esc it.county) (L.esc it.jid)
           (L.esc (type_label it.unit_type)) size_str
           (state_badge_class it.state) (L.esc (state_label it.state)) link_html
-          it.meetings (L.esc it.jid) state_opts (L.esc it.jid)
+          it.meetings (L.esc it.jid) state_opts note_cta
       in
       let table =
         if rows = [] then

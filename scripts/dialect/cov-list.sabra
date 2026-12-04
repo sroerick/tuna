@@ -1,13 +1,14 @@
 ; cov-list.sabra — Paginated coverage board read + whole-board state & platform counts.
 ;
-; Queries `jurisdiction_index` (20 rows/page so ternary stays comfortably
-; under Prims.payload_cap), `jurisdiction_states`, and `jurisdiction_platforms`.
+; Queries `jurisdiction_index` (10 rows/page so even rows with long URLs stay
+; safely under Prims.payload_cap = 65,536 ternary bytes), `jurisdiction_states`,
+; and `jurisdiction_platforms`.
 
 (lambda (filter)
   (lambda (cursor)
     (lambda (counts_limit)
       (pair
-        (prim "midden/query" "jurisdiction_index" filter cursor "20")
+        (prim "midden/query" "jurisdiction_index" filter cursor "10")
         (pair
           (prim "midden/query" "jurisdiction_states" "" "" counts_limit)
           (prim "midden/query" "jurisdiction_platforms" "" "" counts_limit))))))
