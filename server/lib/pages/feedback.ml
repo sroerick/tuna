@@ -453,7 +453,7 @@ let view_board pool user req =
         in
         Printf.sprintf
           {|<tr>
-  <td>%s <a href="/feedback/%s"><strong>%s</strong></a><div class="muted" style="font-size:.82em">by %s &middot; %s</div></td>
+  <td>%s <a href="/feedback/%s"><strong>%s</strong></a><button type="button" class="ask-btn" data-ask-schema="feedback" data-ask-id="%s" data-ask-label="%s" title="Ask about this feedback item">?</button><div class="muted" style="font-size:.82em">by %s &middot; %s</div></td>
   <td><span class="badge %s">%s</span></td>
   <td>%s</td>
   <td style="white-space:nowrap">
@@ -464,7 +464,7 @@ let view_board pool user req =
     %s
   </td>
 </tr>|}
-          kind_badge (L.esc it.fid) (L.esc it.title) (L.esc it.who)
+          kind_badge (L.esc it.fid) (L.esc it.title) (L.esc it.fid) (L.esc it.title) (L.esc it.who)
           (L.esc (Notes.iso_of_epoch it.created))
           (status_badge_class it.status) (L.esc (status_label it.status))
           ctx_html (L.esc it.fid) status_opts rfc_html

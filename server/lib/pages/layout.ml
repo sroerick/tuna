@@ -76,8 +76,8 @@ let nav user =
       match user with
       | Some i ->
           Printf.sprintf
-            {|<div class="nav-right"><details class="engine-menu"><summary>Engine</summary><div class="engine-drop"><a href="/frag/runs">Runs</a><a href="/grants">Grants</a><a href="/identities">Identities</a><a href="/repl">REPL</a><a href="/prims">Prims</a><a href="/code">Code</a></div></details><span class="who">%s</span><a class="nav-quiet" href="/logout">Sign out</a></div>|}
-            (esc i.S.i_name)
+            {|<div class="nav-right"><button type="button" class="ask-nav-btn" data-ask-schema="workspace" data-ask-id="overview" data-ask-label="%s Workspace" title="Ask about this workspace">? Ask</button><details class="engine-menu"><summary>Engine</summary><div class="engine-drop"><a href="/frag/runs">Runs</a><a href="/grants">Grants</a><a href="/identities">Identities</a><a href="/repl">REPL</a><a href="/prims">Prims</a><a href="/code">Code</a></div></details><span class="who">%s</span><a class="nav-quiet" href="/logout">Sign out</a></div>|}
+            brand (esc i.S.i_name)
       | None -> {|<div class="nav-right"><a href="/login">Sign in</a></div>|}
     in
     let links =
@@ -335,7 +335,197 @@ svg.tsv { background: #161616; border: 1px solid #333; max-width: 100%; height: 
 .tsv-half, .tsv-fork { fill: #9ccfd8; }
 .tsv-box { fill: #1d2a33; stroke: #587d8c; stroke-width: 1.2; }
 .tsv-label { fill: #d8dee9; font: 13px monospace; text-anchor: middle; }
-details.treebox summary { cursor: pointer; color: var(--muted); font-size: .88rem; }|}
+details.treebox summary { cursor: pointer; color: var(--muted); font-size: .88rem; }
+/* Universal ? Ask / Provenance Drawer */
+.ask-nav-btn {
+  background: var(--accent-soft); color: var(--accent); border: 1px solid #fdba74;
+  border-radius: 999px; padding: .22rem .68rem; font-size: .83rem; font-weight: 600; cursor: pointer;
+}
+.ask-nav-btn:hover { background: #fed7aa; }
+.ask-btn {
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 1.45rem; height: 1.45rem; padding: 0; border-radius: 999px;
+  font-size: .78rem; font-weight: 700; line-height: 1;
+  background: var(--surface-alt); color: var(--muted); border: 1px solid var(--border);
+  cursor: pointer; vertical-align: middle; margin-left: .3rem;
+}
+.ask-btn:hover { background: var(--accent-soft); color: var(--accent); border-color: #fdba74; }
+#ask-backdrop {
+  display: none; position: fixed; inset: 0; background: rgba(28, 25, 23, .28); z-index: 90;
+}
+#ask-backdrop.open { display: block; }
+#ask-drawer {
+  position: fixed; top: 0; right: -460px; width: min(440px, 95vw); height: 100vh;
+  background: var(--surface); border-left: 1px solid var(--border);
+  box-shadow: -8px 0 28px rgba(0,0,0,.12); z-index: 100;
+  display: flex; flex-direction: column; transition: right .18s ease;
+}
+#ask-drawer.open { right: 0; }
+.ask-hd {
+  padding: .9rem 1.1rem; border-bottom: 1px solid var(--border);
+  display: flex; align-items: flex-start; justify-content: space-between; gap: .6rem;
+}
+.ask-hd h3 { margin: 0; font-size: 1rem; line-height: 1.3; }
+.ask-sub { font-size: .78rem; color: var(--muted); margin-top: .15rem; }
+.ask-body { padding: .95rem 1.1rem; overflow-y: auto; flex: 1; }
+.ask-facts {
+  display: grid; grid-template-columns: auto 1fr; gap: .28rem .7rem;
+  font-size: .83rem; background: var(--bg); border: 1px solid var(--border);
+  border-radius: 8px; padding: .65rem .8rem; margin-bottom: .8rem;
+}
+.ask-facts dt { color: var(--muted); font-weight: 500; }
+.ask-facts dd { margin: 0; word-break: break-word; }
+.ask-chips { display: flex; flex-wrap: wrap; gap: .35rem; margin-bottom: .75rem; }
+.ask-chip {
+  font-size: .78rem; padding: .22rem .55rem; border-radius: 999px;
+  background: var(--surface-alt); border: 1px solid var(--border); cursor: pointer;
+}
+.ask-chip:hover { background: var(--accent-soft); border-color: #fdba74; color: var(--accent); }
+.ask-answer {
+  white-space: pre-wrap; font-size: .89rem; line-height: 1.5;
+  background: #fffbeb; border: 1px solid #fde68a; border-radius: 8px;
+  padding: .75rem .85rem; margin-bottom: .8rem;
+}
+.ask-links { display: flex; flex-wrap: wrap; gap: .45rem; margin-bottom: .8rem; font-size: .82rem; }
+.ask-links a {
+  background: var(--surface-alt); padding: .22rem .55rem; border-radius: 6px; border: 1px solid var(--border);
+}
+.ask-ft {
+  padding: .75rem 1.1rem; border-top: 1px solid var(--border); background: var(--bg);
+}
+.ask-form { display: flex; gap: .45rem; }
+.ask-form input { flex: 1; font-size: .9rem; padding: .45rem .65rem; }|}
+
+let ask_drawer_html =
+  {|<div id="ask-backdrop"></div>
+<aside id="ask-drawer" aria-label="Ask about data element">
+  <div class="ask-hd">
+    <div>
+      <h3 id="ask-title">Ask Workspace</h3>
+      <div class="ask-sub" id="ask-sub">Midden provenance inspector</div>
+    </div>
+    <button type="button" id="ask-close" style="padding:.2rem .55rem;font-size:.85rem">&times;</button>
+  </div>
+  <div class="ask-body" id="ask-body">
+    <p class="muted" style="font-size:.88rem">Click <strong>?</strong> next to any jurisdiction, map entity, note, or feedback item to inspect its live Midden provenance and ask questions.</p>
+  </div>
+  <div class="ask-ft">
+    <form class="ask-form" id="ask-form">
+      <input type="text" id="ask-input" placeholder="Ask about this data element..." autocomplete="off">
+      <button type="submit" class="primary">Ask</button>
+    </form>
+  </div>
+</aside>
+<script>
+(function() {
+  const drawer = document.getElementById('ask-drawer');
+  const backdrop = document.getElementById('ask-backdrop');
+  const titleEl = document.getElementById('ask-title');
+  const subEl = document.getElementById('ask-sub');
+  const bodyEl = document.getElementById('ask-body');
+  const formEl = document.getElementById('ask-form');
+  const inputEl = document.getElementById('ask-input');
+  let cur = { schema: 'workspace', id: 'overview', label: 'Workspace' };
+
+  function esc(s) {
+    return String(s || '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+  }
+  function close() {
+    drawer.classList.remove('open');
+    backdrop.classList.remove('open');
+  }
+  function renderContext(ctx, answerObj) {
+    titleEl.textContent = ctx.title || cur.label || cur.id;
+    subEl.textContent = (ctx.schema || cur.schema) + ' · ' + (ctx.id || cur.id) +
+      (ctx.llm_enabled ? (' · LLM ' + (ctx.llm_model || '')) : ' · Grounded Midden');
+    let html = '';
+    if (answerObj && answerObj.answer) {
+      html += '<div class="ask-answer">' + esc(answerObj.answer) +
+        (answerObj.note ? ('<div class="muted" style="font-size:.76rem;margin-top:.45rem">' + esc(answerObj.note) + '</div>') : '') +
+        '</div>';
+    } else if (ctx.summary) {
+      html += '<p style="margin:0 0 .7rem 0;font-size:.9rem">' + esc(ctx.summary) + '</p>';
+    }
+    const chips = (ctx.schema === 'jurisdiction')
+      ? ['Why is it in this state?', 'What overlaps this body?', 'What notes or digests cite this?']
+      : (ctx.schema === 'note'
+          ? ['Summarize this note', 'What links here?', 'Any related bugs or RFCs?']
+          : ['Summarize current status', 'What needs attention next?']);
+    html += '<div class="ask-chips">' +
+      chips.map(c => '<button type="button" class="ask-chip" data-ask-q="' + esc(c) + '">' + esc(c) + '</button>').join('') +
+      '</div>';
+    if (ctx.facts && ctx.facts.length) {
+      html += '<dl class="ask-facts">' +
+        ctx.facts.map(f => '<dt>' + esc(f.label) + '</dt><dd>' + esc(f.value) + '</dd>').join('') +
+        '</dl>';
+    }
+    if (ctx.links && ctx.links.length) {
+      html += '<div class="ask-links">' +
+        ctx.links.map(l => '<a href="' + esc(l.url) + '"' + (l.url.startsWith('http') ? ' target="_blank" rel="noopener"' : '') + '>' + esc(l.label) + '</a>').join('') +
+        '</div>';
+    }
+    if (ctx.overlapping && ctx.overlapping.length) {
+      html += '<div style="margin-bottom:.75rem"><strong style="font-size:.82rem">Overlapping Governments (PostGIS)</strong><ul style="margin:.3rem 0 0 1.1rem;padding:0;font-size:.83rem">' +
+        ctx.overlapping.map(o => '<li>' + esc(o.name) + ' <span class="muted">(' + esc(o.unit_type) + ' · ' + esc(o.state || 'untracked') + ')</span></li>').join('') +
+        '</ul></div>';
+    }
+    if (ctx.backlinks && ctx.backlinks.length) {
+      html += '<div style="margin-bottom:.75rem"><strong style="font-size:.82rem">Cited In Notes</strong><div class="ask-links" style="margin-top:.3rem">' +
+        ctx.backlinks.map(b => '<a href="' + esc(b.url) + '">[[' + esc(b.slug) + ']]</a>').join('') +
+        '</div></div>';
+    }
+    if (ctx.excerpt) {
+      html += '<details><summary style="cursor:pointer;font-size:.83rem;color:var(--muted)">Linked note / provenance excerpt</summary>' +
+        '<pre style="white-space:pre-wrap;font-size:.8rem;margin:.4rem 0 0 0;background:var(--bg);padding:.6rem;border-radius:6px;border:1px solid var(--border)">' + esc(ctx.excerpt) + '</pre></details>';
+    }
+    bodyEl.innerHTML = html;
+  }
+  async function openAsk(schema, id, label) {
+    cur = { schema: schema || 'workspace', id: id || 'overview', label: label || id || 'Workspace' };
+    titleEl.textContent = cur.label;
+    subEl.textContent = 'Loading Midden provenance...';
+    bodyEl.innerHTML = '<p class="muted" style="font-size:.88rem">Loading live context from Midden...</p>';
+    drawer.classList.add('open');
+    backdrop.classList.add('open');
+    const resp = await fetch('/ask/context?schema=' + encodeURIComponent(cur.schema) + '&id=' + encodeURIComponent(cur.id));
+    const ctx = await resp.json();
+    renderContext(ctx, null);
+  }
+  async function submitQuestion(q) {
+    if (!q) return;
+    subEl.textContent = 'Answering from Midden...';
+    const resp = await fetch('/ask/query', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ schema: cur.schema, id: cur.id, question: q })
+    });
+    const data = await resp.json();
+    renderContext(data.context || {}, data);
+  }
+  document.addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-ask-schema]');
+    if (btn) {
+      e.preventDefault();
+      e.stopPropagation();
+      openAsk(btn.getAttribute('data-ask-schema'), btn.getAttribute('data-ask-id'), btn.getAttribute('data-ask-label'));
+      return;
+    }
+    const chip = e.target.closest('[data-ask-q]');
+    if (chip) {
+      inputEl.value = chip.getAttribute('data-ask-q');
+      submitQuestion(inputEl.value);
+    }
+  });
+  formEl.addEventListener('submit', (e) => {
+    e.preventDefault();
+    const q = inputEl.value.trim();
+    if (q) { submitQuestion(q); inputEl.value = ''; }
+  });
+  document.getElementById('ask-close').addEventListener('click', close);
+  backdrop.addEventListener('click', close);
+  document.addEventListener('keydown', (e) => { if (e.key === 'Escape') close(); });
+})();
+</script>|}
 
 (* Full document; [user] is the signed-in identity (None shows a login link). *)
 let page ?(code = 200) ?user ~title body =
@@ -343,6 +533,9 @@ let page ?(code = 200) ?user ~title body =
   let full_title =
     if is_workspace () then Printf.sprintf "%s — %s" title (workspace_name ())
     else title
+  in
+  let drawer =
+    if Option.is_some user && is_workspace () then ask_drawer_html else ""
   in
   Web.html ~code
     (Printf.sprintf
@@ -362,9 +555,10 @@ let page ?(code = 200) ?user ~title body =
 <main>
 %s
 </main>
+%s
 </body>
 </html>|}
-       (esc full_title) css (nav user) body)
+       (esc full_title) css (nav user) body drawer)
 
 (* 404 rendered inside the shell (no-JS navigable error surface). *)
 let not_found ?(user : S.identity option) what =

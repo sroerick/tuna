@@ -17,6 +17,7 @@ module Coverage = Tuna_server.Coverage
 module Coverage_seed = Tuna_server.Coverage_seed
 module Feedback = Tuna_server.Feedback
 module Geo = Tuna_server.Geo
+module Ask = Tuna_server.Ask
 module Feedback_seed = Tuna_server.Feedback_seed
 module Notes_seed = Tuna_server.Notes_seed
 module Stdlib_seed = Tuna_server.Stdlib_seed
@@ -405,7 +406,18 @@ let test_roundtrip_and_backlinks () =
     (List.length J.Util.(hit |> member "matches" |> to_list));
   let miss = Geo.contains_json pool ~lat:40.0 ~lon:(-89.0) in
   Alcotest.(check int) "point outside polygon misses" 0
-    (List.length J.Util.(miss |> member "matches" |> to_list))
+    (List.length J.Util.(miss |> member "matches" |> to_list));
+
+  (* 13. Universal ? Ask / Midden provenance context + grounded query *)
+  let ask_ctx = Ask.context_json pool ~schema:"jurisdiction" ~id:"il-muni-mundelein" in
+  Alcotest.(check string) "ask context title matches jurisdiction" "VILLAGE OF MUNDELEIN"
+    J.Util.(ask_ctx |> member "title" |> to_string);
+  let ask_ans =
+    Ask.answer_query pool ~schema:"jurisdiction" ~id:"il-muni-mundelein"
+      ~question:"Why is it in this state and what overlaps it?"
+  in
+  Alcotest.(check bool) "ask answer non-empty" true
+    (String.length J.Util.(ask_ans |> member "answer" |> to_string) > 20)
 
 let () =
   Tuna_test_eio.run "notes"
