@@ -1,0 +1,6 @@
+; pipe-put.sabra — Midden-backed CAS pipeline item upsert.
+
+(lambda (entity)
+  (lambda (prev)
+    (lambda (doc)
+      (prim "midden/put" "pipe_item" entity prev doc))))

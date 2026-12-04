@@ -1,0 +1,14 @@
+; pipe-list.sabra — Paginated generic pipeline board read (10 rows/page,
+; payload_cap safe) + per-pipeline stage/status counts + pipeline directory.
+
+(lambda (filter)
+  (lambda (cursor)
+    (lambda (pipe_filter)
+      (lambda (counts_limit)
+        (pair
+          (prim "midden/query" "pipe_item_index" filter cursor "10")
+          (pair
+            (prim "midden/query" "pipe_stages" pipe_filter "" counts_limit)
+            (pair
+              (prim "midden/query" "pipe_statuses" pipe_filter "" counts_limit)
+              (prim "midden/query" "pipe_pipelines" "" "" counts_limit))))))))
