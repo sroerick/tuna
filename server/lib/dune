@@ -61,3 +61,16 @@
   (with-stdout-to %{target}
    (run python3 %{workspace_root}/tools/stdprobe/embed_coverage.py
      %{workspace_root}))))
+
+; feedback board (Bugs -> Factory, Feature Requests -> RFC review)
+(rule
+ (target feedback_embed.ml)
+ (deps
+  ../../scripts/dialect/fb-list.sabra
+  ../../scripts/dialect/fb-get.sabra
+  ../../scripts/dialect/fb-put.sabra
+  ../../tools/stdprobe/embed_feedback.py)
+ (action
+  (with-stdout-to %{target}
+   (run python3 %{workspace_root}/tools/stdprobe/embed_feedback.py
+     %{workspace_root}))))

@@ -1,0 +1,11 @@
+; fb-list.sabra — Paginated feedback board read (12 rows/page, payload_cap safe)
+; + whole-board kind counts and status counts.
+
+(lambda (filter)
+  (lambda (cursor)
+    (lambda (counts_limit)
+      (pair
+        (prim "midden/query" "feedback_index" filter cursor "12")
+        (pair
+          (prim "midden/query" "feedback_counts" "" "" counts_limit)
+          (prim "midden/query" "feedback_statuses" "" "" counts_limit))))))
