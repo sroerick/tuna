@@ -1,0 +1,4 @@
+; fb-get.sabra — Fetch one feedback record `(pair head doc)` or `%0`.
+
+(lambda (entity)
+  (prim "midden/get" "feedback" entity))

@@ -3751,6 +3751,28 @@ let api_routes pool =
             | Ok j ->
                 Coverage.api_put pool ~caller_id:auth.auth_id
                   ~caller_name:auth.auth_name ~jid j
+                >>= fun (code, out) -> j_ok ~code out))
+        (* feedback board (Bugs -> Factory, Feature Requests -> RFC review) *)
+        ; Web.get "/api/feedback" (with_auth pool (fun auth req ->
+            Feedback.api_list pool ~caller_id:auth.auth_id req
+            >>= fun (code, out) -> j_ok ~code out))
+        ; Web.post "/api/feedback" (with_auth pool (fun auth req ->
+            body_json req >>= function
+            | Error msg -> j_err msg
+            | Ok j ->
+                Feedback.api_create pool ~caller_id:auth.auth_id
+                  ~caller_name:auth.auth_name j
+                >>= fun (code, out) -> j_ok ~code out))
+        ; Web.get "/api/feedback/:fid" (with_auth pool (fun auth req ->
+            let fid = Web.param req "fid" in
+            Feedback.api_get pool ~caller_id:auth.auth_id ~fid
+            >>= fun (code, out) -> j_ok ~code out))
+        ; Web.post "/api/feedback/:fid/status" (with_auth pool (fun auth req ->
+            let fid = Web.param req "fid" in
+            body_json req >>= function
+            | Error msg -> j_err msg
+            | Ok j ->
+                Feedback.api_status pool ~caller_id:auth.auth_id ~fid j
                 >>= fun (code, out) -> j_ok ~code out)) ]
 
 (* the public artifact directory (pp-slice T3): scripts/deploy/build-public.sh
@@ -3861,6 +3883,16 @@ let serve ~env ~sw ~port ~bootstrap_token =
       | Error (code, msg) -> Error (Printf.sprintf "%d: %s" code msg))
     ();
   Coverage_seed.boot pool
+    ~execute:(fun ~caller ~command ->
+      match
+        Repl_cmd.execute pool ~caller ~command ~inputs:[] ~grant_ids:[]
+          ~fuel:1_000_000 ~size_cap:1_000_000
+          ~compile_deadline:(Run.compile_deadline_now ()) ()
+      with
+      | Ok _ -> Ok ()
+      | Error (code, msg) -> Error (Printf.sprintf "%d: %s" code msg))
+    ();
+  Feedback_seed.boot pool
     ~execute:(fun ~caller ~command ->
       match
         Repl_cmd.execute pool ~caller ~command ~inputs:[] ~grant_ids:[]

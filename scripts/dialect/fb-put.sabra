@@ -1,0 +1,6 @@
+; fb-put.sabra — Midden-backed CAS feedback upsert.
+
+(lambda (entity)
+  (lambda (prev)
+    (lambda (doc)
+      (prim "midden/put" "feedback" entity prev doc))))

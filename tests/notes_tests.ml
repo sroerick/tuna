@@ -15,6 +15,8 @@ module Notes = Tuna_server.Notes
 module Outline = Tuna_server.Outline
 module Coverage = Tuna_server.Coverage
 module Coverage_seed = Tuna_server.Coverage_seed
+module Feedback = Tuna_server.Feedback
+module Feedback_seed = Tuna_server.Feedback_seed
 module Notes_seed = Tuna_server.Notes_seed
 module Stdlib_seed = Tuna_server.Stdlib_seed
 module Repl_cmd = Tuna_server.Repl_cmd
@@ -42,6 +44,7 @@ let setup () =
   Stdlib_seed.boot pool ~execute ();
   Notes_seed.boot pool ~execute ();
   Coverage_seed.boot pool ~execute ();
+  Feedback_seed.boot pool ~execute ();
   let user =
     match S.fetch_identity_by_name pool "roerick" with
     | Some i -> i
@@ -311,7 +314,43 @@ let test_roundtrip_and_backlinks () =
   in
   Alcotest.(check int) "1 coverage row" 1 (List.length cov_rows);
   Alcotest.(check bool) "states projection populated" true (cov_states <> []);
-  Alcotest.(check bool) "platforms projection populated" true (cov_plats <> [])
+  Alcotest.(check bool) "platforms projection populated" true (cov_plats <> []);
+
+  (* 11. Feedback board: Bug (open) + Feature Request (needs_review + auto RFC outline note) *)
+  let bug_code, bug_j =
+    Feedback.api_create pool ~caller_id:cid ~caller_name:cname
+      (`Assoc
+         [
+           ("kind", `String "bug");
+           ("title", `String "Pager loses filter");
+           ("context_url", `String "/coverage?state=seeded");
+           ("details", `String "Clicking Next 10 drops query string.");
+         ])
+  in
+  Alcotest.(check int) "bug create 201" 201 bug_code;
+  Alcotest.(check string) "bug defaults open" "open"
+    J.Util.(bug_j |> member "item" |> member "status" |> to_string);
+  let feat_code, feat_j =
+    Feedback.api_create pool ~caller_id:cid ~caller_name:cname
+      (`Assoc
+         [
+           ("kind", `String "feature");
+           ("title", `String "Add zoning email alerts");
+           ("details", `String "Notify buyers when Lake County boards discuss variances.");
+         ])
+  in
+  Alcotest.(check int) "feature create 201" 201 feat_code;
+  Alcotest.(check string) "feature defaults needs_review" "needs_review"
+    J.Util.(feat_j |> member "item" |> member "status" |> to_string);
+  let rfc_slug = J.Util.(feat_j |> member "item" |> member "rfc_slug" |> to_string) in
+  let rfc_code, _ = Notes.api_get pool ~caller_id:cid ~slug:rfc_slug in
+  Alcotest.(check int) "auto-seeded RFC outline note exists" 200 rfc_code;
+  let feat_fid = J.Util.(feat_j |> member "item" |> member "fid" |> to_string) in
+  let st_code, _ =
+    Feedback.api_status pool ~caller_id:cid ~fid:feat_fid
+      (`Assoc [ ("status", `String "approved") ])
+  in
+  Alcotest.(check int) "feature status approved 200" 200 st_code
 
 let () =
   Tuna_test_eio.run "notes"
