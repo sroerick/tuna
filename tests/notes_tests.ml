@@ -16,6 +16,7 @@ module Outline = Tuna_server.Outline
 module Coverage = Tuna_server.Coverage
 module Coverage_seed = Tuna_server.Coverage_seed
 module Feedback = Tuna_server.Feedback
+module Geo = Tuna_server.Geo
 module Feedback_seed = Tuna_server.Feedback_seed
 module Notes_seed = Tuna_server.Notes_seed
 module Stdlib_seed = Tuna_server.Stdlib_seed
@@ -350,7 +351,61 @@ let test_roundtrip_and_backlinks () =
     Feedback.api_status pool ~caller_id:cid ~fid:feat_fid
       (`Assoc [ ("status", `String "approved") ])
   in
-  Alcotest.(check int) "feature status approved 200" 200 st_code
+  Alcotest.(check int) "feature status approved 200" 200 st_code;
+
+  (* 12. Geo spatial projection: CAS GeoJSON import, live coverage join, ST_Contains / bbox lookup *)
+  let g_code, g_j =
+    Geo.import_features pool
+      (`Assoc
+         [
+           ("layer", `String "lake-places");
+           ("source_hash", `String "sha256:test-tiger");
+           ( "features",
+             `List
+               [
+                 `Assoc
+                   [
+                     ("feature_id", `String "il-muni-mundelein");
+                     ("jid", `String "il-muni-mundelein");
+                     ("county", `String "LAKE");
+                     ("name", `String "VILLAGE OF MUNDELEIN");
+                     ("unit_type", `String "municipality");
+                     ( "geometry",
+                       `Assoc
+                         [
+                           ("type", `String "Polygon");
+                           ( "coordinates",
+                             `List
+                               [
+                                 `List
+                                   [
+                                     `List [ `Float (-88.05); `Float 42.24 ];
+                                     `List [ `Float (-87.95); `Float 42.24 ];
+                                     `List [ `Float (-87.95); `Float 42.30 ];
+                                     `List [ `Float (-88.05); `Float 42.30 ];
+                                     `List [ `Float (-88.05); `Float 42.24 ];
+                                   ];
+                               ] );
+                         ] );
+                   ];
+               ] );
+         ])
+  in
+  Alcotest.(check int) "geo import 200" 200 g_code;
+  Alcotest.(check int) "1 feature imported" 1
+    J.Util.(g_j |> member "imported" |> to_int);
+  let fc = Geo.features_geojson pool ~layer:"lake-places" () in
+  let feats = J.Util.(fc |> member "features" |> to_list) in
+  Alcotest.(check int) "1 geojson feature returned" 1 (List.length feats);
+  let props = J.Util.(List.hd feats |> member "properties") in
+  Alcotest.(check string) "geo joins live coverage state" "portal_mapped"
+    J.Util.(props |> member "state" |> to_string);
+  let hit = Geo.contains_json pool ~lat:42.265 ~lon:(-88.00) in
+  Alcotest.(check int) "point inside polygon matches" 1
+    (List.length J.Util.(hit |> member "matches" |> to_list));
+  let miss = Geo.contains_json pool ~lat:40.0 ~lon:(-89.0) in
+  Alcotest.(check int) "point outside polygon misses" 0
+    (List.length J.Util.(miss |> member "matches" |> to_list))
 
 let () =
   Tuna_test_eio.run "notes"

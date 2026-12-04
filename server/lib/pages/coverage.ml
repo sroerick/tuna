@@ -554,8 +554,14 @@ let view_board pool user req =
       in
       L.page ~user ~title:"Coverage"
         (Printf.sprintf
-           {|<h2>Illinois Coverage Board</h2>
-<p class="muted">Live acquisition status for every tracked county, municipality, and school board. Click <strong>Note &rarr;</strong> on any body to open its linked outline workspace.</p>
+           {|<div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:.75rem;margin-bottom:.35rem">
+  <h2 style="margin:0">Illinois Coverage Board</h2>
+  <div class="pill-bar" style="margin:0">
+    <a class="pill active" href="/coverage">Table View</a>
+    <a class="pill" href="/coverage/map">Map View</a>
+  </div>
+</div>
+<p class="muted">Live acquisition status for every tracked county, municipality, and school board. Click <strong>Note &rarr;</strong> on any body to open its linked outline workspace, or switch to <strong>Map View</strong> for PostGIS boundaries.</p>
 <div class="stat-grid">
   <div class="stat-card"><div class="stat-val">%Ld</div><div class="stat-lbl">Total Bodies Tracked</div></div>
   <div class="stat-card"><div class="stat-val">%Ld <span class="muted" style="font-size:.9rem">(%d%%)</span></div><div class="stat-lbl">Portals Mapped</div></div>
