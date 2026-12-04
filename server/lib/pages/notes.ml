@@ -1014,7 +1014,7 @@ let view_note pool user req =
         L.page ~user ~title
           (Printf.sprintf
              {|<p class="muted"><a href="/notes">&larr; All notes</a></p>
-<h2>%s</h2>
+<h2>%s <button type="button" class="ask-btn" data-ask-schema="note" data-ask-id="%s" data-ask-label="%s" title="Ask about this note">?</button></h2>
 %s
 %s
 <section class="card">
@@ -1038,7 +1038,7 @@ let view_note pool user req =
   %s
 </details>
 %s|}
-             (L.esc title) meta_html outline_html (List.length backlinks)
+             (L.esc title) (L.esc slug) (L.esc title) meta_html outline_html (List.length backlinks)
              backlinks_html (L.esc slug) (L.esc prev_head) (L.esc title)
              (L.esc folder) (L.esc md_export) del_html audit_footer)
 

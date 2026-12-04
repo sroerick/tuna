@@ -925,7 +925,9 @@ let view_map pool user _req =
       else if (m.website) links.push('<a href="' + esc(m.website) + '" target="_blank" rel="noopener">Website &#8599;</a>');
       if (m.jid) links.push('<a class="muted" href="/coverage?county=' + encodeURIComponent(m.county || '') + '">Coverage</a>');
       html += '<div class="geo-match">' +
-        '<div class="geo-match-top"><strong>' + esc(m.name) + '</strong><span class="badge ' + stCls + '">' + esc(stLbl) + '</span></div>' +
+        '<div class="geo-match-top"><strong>' + esc(m.name) +
+        (m.jid ? (' <button type="button" class="ask-btn" data-ask-schema="jurisdiction" data-ask-id="' + esc(m.jid) + '" data-ask-label="' + esc(m.name) + '" title="Ask about this jurisdiction">?</button>') : '') +
+        '</strong><span class="badge ' + stCls + '">' + esc(stLbl) + '</span></div>' +
         '<div class="geo-match-meta">' + esc(meta.join(' · ')) +
         (m.geojson_ref ? ('<br><code style="font-size:.76rem">' + esc(m.geojson_ref.slice(0, 19)) + '&hellip;</code>') : '') +
         '</div>' +

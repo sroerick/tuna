@@ -3830,7 +3830,15 @@ let api_routes pool =
             body_json req >>= function
             | Error msg -> j_err msg
             | Ok j ->
-                Geo.json_import pool j >>= fun (code, out) -> j_ok ~code out)) ]
+                Geo.json_import pool j >>= fun (code, out) -> j_ok ~code out))
+        (* universal ? ask / Midden provenance drawer *)
+        ; Web.get "/api/ask/context" (with_auth pool (fun _auth req ->
+            Ask.json_context pool req >>= fun (code, out) -> j_ok ~code out))
+        ; Web.post "/api/ask/query" (with_auth pool (fun _auth req ->
+            body_json req >>= function
+            | Error msg -> j_err msg
+            | Ok j ->
+                Ask.json_query pool j >>= fun (code, out) -> j_ok ~code out)) ]
 
 (* the public artifact directory (pp-slice T3): scripts/deploy/build-public.sh
    writes src.tgz here at boot/refresh; absent file is a plain 404 *)

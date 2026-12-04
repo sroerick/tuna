@@ -17,6 +17,7 @@ module Coverage = Tuna_server.Coverage
 module Coverage_seed = Tuna_server.Coverage_seed
 module Feedback = Tuna_server.Feedback
 module Geo = Tuna_server.Geo
+module Ask = Tuna_server.Ask
 module Feedback_seed = Tuna_server.Feedback_seed
 module Pipe_seed = Tuna_server.Pipe_seed
 module Pipes = Tuna_server.Pipes
@@ -446,7 +447,18 @@ let test_roundtrip_and_backlinks () =
   Alcotest.(check bool) "data-acquisition listed in pipe_pipelines projection" true
     (List.exists
        (fun b -> J.Util.(b |> member "key" |> to_string) = "data-acquisition")
-       J.Util.(lp_j |> member "pipelines" |> to_list))
+       J.Util.(lp_j |> member "pipelines" |> to_list));
+
+  (* 14. Universal ? Ask / Midden provenance context + grounded query *)
+  let ask_ctx = Ask.context_json pool ~schema:"jurisdiction" ~id:"il-muni-mundelein" in
+  Alcotest.(check string) "ask context title matches jurisdiction" "VILLAGE OF MUNDELEIN"
+    J.Util.(ask_ctx |> member "title" |> to_string);
+  let ask_ans =
+    Ask.answer_query pool ~schema:"jurisdiction" ~id:"il-muni-mundelein"
+      ~question:"Why is it in this state and what overlaps it?"
+  in
+  Alcotest.(check bool) "ask answer non-empty" true
+    (String.length J.Util.(ask_ans |> member "answer" |> to_string) > 20)
 
 let () =
   Tuna_test_eio.run "notes"

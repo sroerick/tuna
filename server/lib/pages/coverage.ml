@@ -499,7 +499,7 @@ let view_board pool user req =
         in
         Printf.sprintf
           {|<tr>
-  <td><strong>%s</strong><div class="muted" style="font-size:.82em">%s &middot; %s</div></td>
+  <td><strong>%s</strong><button type="button" class="ask-btn" data-ask-schema="jurisdiction" data-ask-id="%s" data-ask-label="%s" title="Ask about this jurisdiction">?</button><div class="muted" style="font-size:.82em">%s &middot; %s</div></td>
   <td><span class="badge muted">%s</span></td>
   <td style="text-align:right;white-space:nowrap">%s</td>
   <td><span class="badge %s">%s</span></td>
@@ -513,8 +513,8 @@ let view_board pool user req =
     %s
   </td>
 </tr>|}
-          (L.esc it.name) (L.esc it.county) (L.esc it.jid)
-          (L.esc (type_label it.unit_type)) size_str
+          (L.esc it.name) (L.esc it.jid) (L.esc it.name) (L.esc it.county)
+          (L.esc it.jid) (L.esc (type_label it.unit_type)) size_str
           (state_badge_class it.state) (L.esc (state_label it.state)) link_html
           it.meetings (L.esc it.jid) state_opts note_cta
       in
