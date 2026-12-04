@@ -74,3 +74,16 @@
   (with-stdout-to %{target}
    (run python3 %{workspace_root}/tools/stdprobe/embed_feedback.py
      %{workspace_root}))))
+
+; generic declarative pipeline board (/pipes/:pipeline, Midden pipe_item)
+(rule
+ (target pipe_embed.ml)
+ (deps
+  ../../scripts/dialect/pipe-list.sabra
+  ../../scripts/dialect/pipe-get.sabra
+  ../../scripts/dialect/pipe-put.sabra
+  ../../tools/stdprobe/embed_pipe.py)
+ (action
+  (with-stdout-to %{target}
+   (run python3 %{workspace_root}/tools/stdprobe/embed_pipe.py
+     %{workspace_root}))))

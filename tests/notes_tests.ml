@@ -18,6 +18,8 @@ module Coverage_seed = Tuna_server.Coverage_seed
 module Feedback = Tuna_server.Feedback
 module Geo = Tuna_server.Geo
 module Feedback_seed = Tuna_server.Feedback_seed
+module Pipe_seed = Tuna_server.Pipe_seed
+module Pipes = Tuna_server.Pipes
 module Notes_seed = Tuna_server.Notes_seed
 module Stdlib_seed = Tuna_server.Stdlib_seed
 module Repl_cmd = Tuna_server.Repl_cmd
@@ -46,6 +48,7 @@ let setup () =
   Notes_seed.boot pool ~execute ();
   Coverage_seed.boot pool ~execute ();
   Feedback_seed.boot pool ~execute ();
+  Pipe_seed.boot pool ~execute ();
   let user =
     match S.fetch_identity_by_name pool "roerick" with
     | Some i -> i
@@ -405,7 +408,45 @@ let test_roundtrip_and_backlinks () =
     (List.length J.Util.(hit |> member "matches" |> to_list));
   let miss = Geo.contains_json pool ~lat:40.0 ~lon:(-89.0) in
   Alcotest.(check int) "point outside polygon misses" 0
-    (List.length J.Util.(miss |> member "matches" |> to_list))
+    (List.length J.Util.(miss |> member "matches" |> to_list));
+
+  (* 13. Generic /pipes rim: Midden pipe_item upsert, auto-seeded waiting_human note,
+     live stage/status projections, and authenticated human verdict *)
+  let p_code, p_j =
+    Pipes.api_put pool ~caller_id:cid ~caller_name:cname
+      ~pipeline:"data-acquisition" ~item_id:"il-muni-indian-creek"
+      (`Assoc
+         [
+           ("stage", `String "tier2-triage");
+           ("status", `String "waiting_human");
+           ("attempt", `Int 1);
+           ("cost_usd", `Float 0.042);
+           ("payload", `Assoc [ ("name", `String "VILLAGE OF INDIAN CREEK") ]);
+           ("receipts", `List []);
+         ])
+  in
+  Alcotest.(check int) "pipe item put 200" 200 p_code;
+  let p_note = J.Util.(p_j |> member "item" |> member "note_slug" |> to_string) in
+  let pn_code, _ = Notes.api_get pool ~caller_id:cid ~slug:p_note in
+  Alcotest.(check int) "auto-seeded waiting_human outline note exists" 200 pn_code;
+  let v_code, v_j =
+    Pipes.api_verdict pool ~caller_id:cid ~caller_name:cname
+      ~pipeline:"data-acquisition" ~item_id:"il-muni-indian-creek"
+      (`Assoc [ ("verdict", `String "approve"); ("note", `String "Approved shift") ])
+  in
+  Alcotest.(check int) "pipe human verdict 200" 200 v_code;
+  Alcotest.(check string) "last_verdict recorded" "approve"
+    J.Util.(v_j |> member "item" |> member "last_verdict" |> to_string);
+  let receipts_len =
+    List.length J.Util.(v_j |> member "item" |> member "receipts" |> to_list)
+  in
+  Alcotest.(check int) "human verdict appended to receipts" 1 receipts_len;
+  let lp_code, lp_j = Pipes.api_list_pipelines pool ~caller_id:cid in
+  Alcotest.(check int) "list pipelines 200" 200 lp_code;
+  Alcotest.(check bool) "data-acquisition listed in pipe_pipelines projection" true
+    (List.exists
+       (fun b -> J.Util.(b |> member "key" |> to_string) = "data-acquisition")
+       J.Util.(lp_j |> member "pipelines" |> to_list))
 
 let () =
   Tuna_test_eio.run "notes"

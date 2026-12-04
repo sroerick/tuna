@@ -3788,6 +3788,37 @@ let api_routes pool =
                 Assistant.api_put_policy pool ~is_admin:auth.auth_is_admin
                   ~caller_name:auth.auth_name j
                 >>= fun (code, out) -> j_ok ~code out))
+        (* generic declarative pipeline rim (/api/pipes/:pipeline) *)
+        ; Web.get "/api/pipes" (with_auth pool (fun auth _req ->
+            Pipes.api_list_pipelines pool ~caller_id:auth.auth_id
+            >>= fun (code, out) -> j_ok ~code out))
+        ; Web.get "/api/pipes/:pipeline" (with_auth pool (fun auth req ->
+            let pipeline = Web.param req "pipeline" in
+            Pipes.api_list pool ~caller_id:auth.auth_id ~pipeline req
+            >>= fun (code, out) -> j_ok ~code out))
+        ; Web.get "/api/pipes/:pipeline/:item_id" (with_auth pool (fun auth req ->
+            let pipeline = Web.param req "pipeline" in
+            let item_id = Web.param req "item_id" in
+            Pipes.api_get pool ~caller_id:auth.auth_id ~pipeline ~item_id
+            >>= fun (code, out) -> j_ok ~code out))
+        ; Web.put "/api/pipes/:pipeline/:item_id" (with_auth pool (fun auth req ->
+            let pipeline = Web.param req "pipeline" in
+            let item_id = Web.param req "item_id" in
+            body_json req >>= function
+            | Error msg -> j_err msg
+            | Ok j ->
+                Pipes.api_put pool ~caller_id:auth.auth_id
+                  ~caller_name:auth.auth_name ~pipeline ~item_id j
+                >>= fun (code, out) -> j_ok ~code out))
+        ; Web.post "/api/pipes/:pipeline/:item_id/verdict" (with_auth pool (fun auth req ->
+            let pipeline = Web.param req "pipeline" in
+            let item_id = Web.param req "item_id" in
+            body_json req >>= function
+            | Error msg -> j_err msg
+            | Ok j ->
+                Pipes.api_verdict pool ~caller_id:auth.auth_id
+                  ~caller_name:auth.auth_name ~pipeline ~item_id j
+                >>= fun (code, out) -> j_ok ~code out))
         (* geo / PostGIS spatial projection (CAS GeoJSON + ST_Contains) *)
         ; Web.get "/api/geo/status" (with_auth pool (fun _auth req ->
             Geo.json_status pool req >>= fun (code, out) -> j_ok ~code out))
@@ -3919,6 +3950,16 @@ let serve ~env ~sw ~port ~bootstrap_token =
       | Error (code, msg) -> Error (Printf.sprintf "%d: %s" code msg))
     ();
   Feedback_seed.boot pool
+    ~execute:(fun ~caller ~command ->
+      match
+        Repl_cmd.execute pool ~caller ~command ~inputs:[] ~grant_ids:[]
+          ~fuel:1_000_000 ~size_cap:1_000_000
+          ~compile_deadline:(Run.compile_deadline_now ()) ()
+      with
+      | Ok _ -> Ok ()
+      | Error (code, msg) -> Error (Printf.sprintf "%d: %s" code msg))
+    ();
+  Pipe_seed.boot pool
     ~execute:(fun ~caller ~command ->
       match
         Repl_cmd.execute pool ~caller ~command ~inputs:[] ~grant_ids:[]
