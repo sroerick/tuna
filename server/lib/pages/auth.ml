@@ -100,17 +100,17 @@ let login_get ?(chatgpt_enabled = false) req =
       (Printf.sprintf
          {|<div class="login-card">
 <h2>Sign in to %s</h2>
-<p class="muted">Paste your access token (or use username &amp; password) to open the workspace.</p>
+<p class="muted">Enter your username and password to open the workspace.</p>
 <form method="post" action="/login" style="margin-bottom:1.25rem">
-  <label class="muted">Access token<br/><input type="password" name="token" placeholder="Paste your token" autocomplete="current-password" required/></label>
-  <div style="margin-top:.75rem"><button class="primary" type="submit" style="width:100%%">Sign in</button></div>
+  <label class="muted">Username<br/><input name="username" placeholder="e.g. marko" autocomplete="username" required/></label><br/><br/>
+  <label class="muted">Password<br/><input type="password" name="password" placeholder="Password" autocomplete="current-password" required/></label>
+  <div style="margin-top:.85rem"><button class="primary" type="submit" style="width:100%%">Sign in</button></div>
 </form>
 <details>
-  <summary class="muted" style="cursor:pointer">Sign in with username &amp; password</summary>
+  <summary class="muted" style="cursor:pointer">Sign in with access token</summary>
   <form method="post" action="/login" style="margin-top:.75rem">
-    <label class="muted">Username<br/><input name="username"/></label><br/><br/>
-    <label class="muted">Password<br/><input type="password" name="password"/></label><br/><br/>
-    <button type="submit">Sign in</button>
+    <label class="muted">Access token<br/><input type="password" name="token" placeholder="Paste your token" autocomplete="off"/></label>
+    <div style="margin-top:.65rem"><button type="submit">Sign in with token</button></div>
   </form>
 </details>
 </div>|}

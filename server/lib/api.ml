@@ -1618,6 +1618,34 @@ let post_identity_rotate pool auth req =
                    ; ("is_admin", `Bool i.Store.i_is_admin)
                    ; ("token", `String token) ])))
 
+let post_identity_password pool auth req =
+  let id = String.trim (Web.param req "id") in
+  if auth.auth_id <> id && not auth.auth_is_admin then
+    (j_err ~code:403 "you may set a password only for yourself (or as admin)")
+  else
+    body_json req
+    >>= function
+    | Error msg -> j_err msg
+    | Ok j -> (
+        match get_string_opt j "password" with
+        | Some pw when String.length (String.trim pw) >= 8 -> (
+            Store.fetch_identity pool id
+            >>= function
+            | None -> j_err ~code:404 "no such identity"
+            | Some i ->
+                Store.set_password pool ~identity_id:i.Store.i_id
+                  ~password:(String.trim pw)
+                >>= fun () ->
+                Store.log_auth pool ~identity_id:i.Store.i_id ~kind:"password"
+                  ~success:true ()
+                >>= fun () ->
+                j_ok
+                  (`Assoc
+                    [ ("ok", `Bool true)
+                    ; ("id", `String i.Store.i_id)
+                    ; ("name", `String i.Store.i_name) ]))
+        | _ -> j_err ~code:400 "password must be a string of at least 8 characters")
+
 
 (* -- runner tokens (0016, todo/g2-parity-identities): the glochid
    issue-token precedent.  The OPERATOR (admin) issues a named,
@@ -3581,6 +3609,8 @@ let api_routes pool =
       ; Web.post "/api/signup" (post_signup pool)
       ; Web.post "/api/identities/:id/rotate"
           (with_auth pool (post_identity_rotate pool))
+      ; Web.post "/api/identities/:id/password"
+          (with_auth pool (post_identity_password pool))
       ; Web.post "/api/identities/:id/tokens"
           (with_auth pool (post_identity_token pool))
       ; Web.get "/api/identities/:id/tokens"
