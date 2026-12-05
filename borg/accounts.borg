@@ -215,10 +215,12 @@
     (test "Spec section tuna/borg/accounts.borg#accounts/public-rim is implemented and verified; project gate (dune runtest --root=tuna) passes."))
    (details
     (doc (|
-      The hard-public face is reserved (routes.borg law 2 list grew
+      The public face is reserved (routes.borg law 2 list grew
       by this book change: welcome, code, agent.txt, src.tgz,
       .well-known, identities), so a route record can never shadow
-      it.  All anonymous, matching before the route dispatcher:
+      it.  Tuna ships private by default (anonymous requests redirect
+      to /login or return 404/401); setting TUNA_PUBLIC=1 enables the
+      anonymous public rim (used on public habitats like tuna.town):
 
       /welcome   front page: what tuna is, the calculus in two
                  lines, links to /code, the manifests, /src.tgz,

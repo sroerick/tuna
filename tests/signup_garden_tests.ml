@@ -80,13 +80,44 @@ let test_charset () =
 (* -- the env gate (DB-free) ------------------------------------------ *)
 
 let test_signup_env_gate () =
+  let module L = Tuna_server.Layout in
+  let clear () =
+    Unix.putenv "TUNA_PUBLIC" "";
+    Unix.putenv "TUNA_PRIVATE" "";
+    Unix.putenv "TUNA_UI_MODE" "";
+    Unix.putenv "TUNA_SIGNUP" ""
+  in
+  clear ();
+  (* Private by default: even TUNA_SIGNUP=1 stays off unless TUNA_PUBLIC=1 *)
+  Alcotest.(check bool) "private by default" true (L.is_private ());
+  Alcotest.(check bool) "public off by default" false (L.is_public ());
+  Unix.putenv "TUNA_SIGNUP" "1";
+  Alcotest.(check bool) "TUNA_SIGNUP=1 without TUNA_PUBLIC=1 stays off" false
+    (Api.signup_enabled ());
+  (* Explicit public opt-in (e.g. tuna.town) *)
+  Unix.putenv "TUNA_PUBLIC" "1";
+  Alcotest.(check bool) "TUNA_PUBLIC=1 opens public mode" true (L.is_public ());
+  Alcotest.(check bool) "TUNA_PUBLIC=1 clears private" false (L.is_private ());
   Unix.putenv "TUNA_SIGNUP" "";
   Alcotest.(check bool) "empty value disables" false (Api.signup_enabled ());
   Unix.putenv "TUNA_SIGNUP" "0";
   Alcotest.(check bool) "0 disables" false (Api.signup_enabled ());
   Unix.putenv "TUNA_SIGNUP" "1";
-  Alcotest.(check bool) "1 enables" true (Api.signup_enabled ());
-  Unix.putenv "TUNA_SIGNUP" ""
+  Alcotest.(check bool) "1 enables when TUNA_PUBLIC=1" true
+    (Api.signup_enabled ());
+  (* Fail-closed overrides: TUNA_PRIVATE=1 and workspace mode override TUNA_PUBLIC=1 *)
+  Unix.putenv "TUNA_PRIVATE" "1";
+  Alcotest.(check bool) "TUNA_PRIVATE=1 overrides TUNA_PUBLIC=1" true
+    (L.is_private ());
+  Alcotest.(check bool) "signup off when TUNA_PRIVATE=1" false
+    (Api.signup_enabled ());
+  Unix.putenv "TUNA_PRIVATE" "";
+  Unix.putenv "TUNA_UI_MODE" "workspace";
+  Alcotest.(check bool) "workspace mode overrides TUNA_PUBLIC=1" true
+    (L.is_private ());
+  Alcotest.(check bool) "signup off in workspace mode" false
+    (Api.signup_enabled ());
+  clear ()
 
 (* -- the anti-spam gate (DB-free) -------------------------------------- *)
 

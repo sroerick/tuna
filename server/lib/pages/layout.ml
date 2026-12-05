@@ -59,18 +59,29 @@ let tree_outline (t : Tuna.Tree.t) : string =
   go ~pre:"" ~cont:"" t;
   Buffer.contents buf
 
+let env_truthy name =
+  match Sys.getenv_opt name with
+  | Some s ->
+      let v = String.lowercase_ascii (String.trim s) in
+      v = "1" || v = "true" || v = "yes"
+  | None -> false
+
 let is_workspace () =
   match Sys.getenv_opt "TUNA_UI_MODE" with
   | Some m -> String.lowercase_ascii (String.trim m) = "workspace"
   | None -> false
 
-let is_private () =
-  is_workspace ()
-  || match Sys.getenv_opt "TUNA_PRIVATE" with
-     | Some s ->
-         let v = String.lowercase_ascii (String.trim s) in
-         v = "1" || v = "true" || v = "yes"
-     | None -> false
+(* Private by default: anonymous access to public/garden surfaces is
+   disabled unless an operator explicitly opts in with TUNA_PUBLIC=1
+   (e.g. for public habitats like tuna.town).  TUNA_PRIVATE=1 or
+   TUNA_UI_MODE=workspace always forces private mode even if TUNA_PUBLIC
+   is set. *)
+let is_public () =
+  env_truthy "TUNA_PUBLIC"
+  && (not (env_truthy "TUNA_PRIVATE"))
+  && (not (is_workspace ()))
+
+let is_private () = not (is_public ())
 
 let workspace_name () =
   match Sys.getenv_opt "TUNA_WORKSPACE_NAME" with
@@ -97,6 +108,8 @@ let nav user =
     Printf.sprintf
       {|<header class="ws-header"><nav class="ws-nav"><a class="ws-brand" href="/">%s</a>%s%s</nav></header>|}
       brand links right
+  else if is_private () && Option.is_none user then
+    {|<nav><strong>tuna</strong> <a href="/login">login</a></nav>|}
   else
     let who =
       match user with

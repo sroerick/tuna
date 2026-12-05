@@ -4,9 +4,9 @@
 #   TUNA_HTTP_PORT (default 18092), TUNA_DEV_DIR (default /tmp/tuna-pp-dev),
 #   TUNA_PUBLIC_DIR (default /tmp/tuna-pp-public).
 #
-# Runs against a server started by scripts/serve.sh (or dev.sh with the
-# same TUNA_* env).  Requires the operator/root bearer token from
-# $TUNA_DEV_DIR/bootstrap.token (or TUNA_SMOKE_TOKEN).
+# Runs against a server started with TUNA_PUBLIC=1 by scripts/serve.sh (or
+# dev.sh with the same TUNA_* env).  Requires the operator/root bearer token
+# from $TUNA_DEV_DIR/bootstrap.token (or TUNA_SMOKE_TOKEN).
 set -e
 
 BASE="http://127.0.0.1:${TUNA_HTTP_PORT:-18092}"

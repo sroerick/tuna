@@ -31,7 +31,8 @@ module P = Prims
    broken, and an operator who turns the route off should not leave the
    invitation standing.  So the page asks the same question the route
    does, and renders one honest state. *)
-let signup_on () = Sys.getenv_opt "TUNA_SIGNUP" = Some "1"
+let signup_on () =
+  (not (L.is_private ())) && Sys.getenv_opt "TUNA_SIGNUP" = Some "1"
 
 (* The page is served from whatever host reached it (tuna.town,
    pricklypear.club, a laptop on :18093), so a copied curl line must
@@ -216,22 +217,20 @@ inside).  the book (<code>tuna.borg</code> + <code>borg/*.borg</code>)
 is the source of truth.</p></section>|}
        signup_block)
 
-(* the front door: TU1 — GET / is the filmstrip.  Anonymous GET / answers
-   200 with the strip of public app tiles (Pages.Filmstrip owns the list;
-   no layout edit to add a tile), and a session gets the same strip with
-   the dashboard under it.  Nothing here is private: the strip is the
-   public face, so this page never redirects. *)
+(* the front door: private by default (anonymous GET / redirects to
+   /login unless TUNA_PUBLIC=1).  When public (e.g. tuna.town), anonymous
+   GET / answers 200 with the filmstrip of public app tiles, and a
+   session gets the strip with the dashboard under it.  In workspace
+   mode an authenticated session lands on /coverage. *)
 let home pool req =
-  if L.is_workspace () then
-    A.identity_of_req pool req
-    >>= function
-    | None -> Web.redirect req "/login"
-    | Some _ -> Web.redirect req "/coverage"
-  else
-    A.identity_of_req pool req
-    >>= function
-    | None -> return (Filmstrip.render ())
-    | Some user ->
+  A.identity_of_req pool req
+  >>= function
+  | None ->
+      if L.is_private () then Web.redirect req "/login"
+      else return (Filmstrip.render ())
+  | Some user ->
+      if L.is_workspace () then Web.redirect req "/coverage"
+      else
         Dashboard.runs_table pool
         >>= fun table -> return (Filmstrip.render_with ~user table)
 

@@ -3038,18 +3038,20 @@ let dispatch_route pool req =
   in
   let meth = Web.method_to_string (Web.method_ req) in
   authenticate pool req >>= fun auth ->
-  Store.fetch_identity_by_name pool "root" >>= fun service ->
-  (match service with
-   | None -> (j_err ~code:500 "service identity missing (root)")
-   | Some d ->
-       guard (fun () ->
-    (Routes.dispatch pool ~service:d.Store.i_id ~meth ~site_path ~query
-            ~body ~actor:(Option.map (fun a -> a.auth_id) auth)
-          >>= fun r ->
-          Web.respond ~code:r.Routes.code
-            ~headers:(("Content-Type", r.Routes.content_type) :: r.Routes.headers)
-            r.Routes.body))
-)
+  if Layout.is_private () && Option.is_none auth then
+    Web.text ~code:404 "not found"
+  else
+    Store.fetch_identity_by_name pool "root" >>= fun service ->
+    (match service with
+     | None -> (j_err ~code:500 "service identity missing (root)")
+     | Some d ->
+         guard (fun () ->
+      (Routes.dispatch pool ~service:d.Store.i_id ~meth ~site_path ~query
+              ~body ~actor:(Option.map (fun a -> a.auth_id) auth)
+            >>= fun r ->
+            Web.respond ~code:r.Routes.code
+              ~headers:(("Content-Type", r.Routes.content_type) :: r.Routes.headers)
+              r.Routes.body)))
 (* POST /api/runs/:id/gc — retention GC (journal.retention-gc): delete
    the run's journal rows behind the cited tombstone.  Verifiers report
    GONE for this run afterwards, never VERIFIED.  Body: {"policy": str}. *)
@@ -3900,6 +3902,8 @@ let router ?(static_dir = "server/static") pool =
 (* Boot + serve under an ambient Eio context (the eio mainloop lives in
    bin/main.ml).  Direct style throughout: no Lwt_main, no promise. *)
 let serve ~env ~sw ~port ~bootstrap_token =
+  Web.log "boot: access mode = %s"
+    (if Layout.is_public () then "public (TUNA_PUBLIC=1)" else "private (default)");
   (* oidc sign-in (0018): the outbound HTTPS client needs the boot net *)
   Chatgpt.boot ~net:(Eio.Stdenv.net env :> [ `Generic ] Eio.Net.ty Eio.Std.r);
   let cfg = Db.config_from_env () in

@@ -62,6 +62,25 @@ identity and browser session itself; no agent needed.</p>
 |}
     else ""
   in
+  let signup_section =
+    if (not (L.is_private ())) && Sys.getenv_opt "TUNA_SIGNUP" = Some "1" then
+      Printf.sprintf {|<h3>no identity yet? signup is open</h3>
+<p><strong>human reading this with your AI agent next to you?</strong> just
+tell it: "sign me up on tuna" — the POST below is all it takes, and it can
+hand you the token.</p>
+<p>one POST, self-serve — the answer carries your bearer token
+<strong>once</strong>:</p>
+<pre class="code">curl -sS -H 'Content-Type: application/json' \
+  -d '{"name":"your-name"}' %s/api/signup</pre>
+<p>→ <code>201 {"id":…,"name":…,"is_admin":false,"token":…}</code>.  the
+signup seeds your garden (<code>u.&lt;name&gt;.</code>, tree/put) and is
+rate-limited to 5/hour/address.  paste the token into the form above for a
+  browser session.  agents: <a href="/agent.txt">/agent.txt</a> has the full
+  walkthrough; <a href="/agent">/agent</a> is its HTML twin.</p>|}
+        origin
+    else
+      {|<p class="muted">Private instance — sign in with an account or bearer token issued by an administrator.</p>|}
+  in
   Printf.sprintf {|<h2>login</h2>
 <p>sign in with username + password.  Or paste an identity bearer token
 (the credential accepted as an API <code>Authorization: Bearer</code>)
@@ -77,21 +96,9 @@ and a session is minted for it.</p>
 <button type="submit">sign in by token</button>
 </form>
 %s
-<h3>no identity yet? signup is open</h3>
-<p><strong>human reading this with your AI agent next to you?</strong> just
-tell it: "sign me up on tuna" — the POST below is all it takes, and it can
-hand you the token.</p>
-<p>one POST, self-serve — the answer carries your bearer token
-<strong>once</strong>:</p>
-<pre class="code">curl -sS -H 'Content-Type: application/json' \
-  -d '{"name":"your-name"}' %s/api/signup</pre>
-<p>→ <code>201 {"id":…,"name":…,"is_admin":false,"token":…}</code>.  the
-signup seeds your garden (<code>u.&lt;name&gt;.</code>, tree/put) and is
-rate-limited to 5/hour/address.  paste the token into the form above for a
-  browser session.  agents: <a href="/agent.txt">/agent.txt</a> has the full
-  walkthrough; <a href="/agent">/agent</a> is its HTML twin.</p>|}
+%s|}
     chatgpt_button
-    origin
+    signup_section
 
 let login_get ?(chatgpt_enabled = false) req =
   if L.is_workspace () then

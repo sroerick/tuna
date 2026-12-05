@@ -240,9 +240,17 @@ tests/        alcotest suites (unit / compiler / prim / store / differential)
 
 ## Public face (pp-slice)
 
-Tuna serves a pricklypear-shaped public rim.  The anonymous surfaces
-(reserved in `borg/routes.borg` law 2; the routes chapter's list grew
-by that book change):
+Tuna ships **private by default**: anonymous access to all pages and
+public/garden API endpoints is disabled (`/` redirects to `/login`,
+`/src.tgz` and `/api/signup` return `404`, and `/api/messages` +
+`/api/inbox/*` require authentication).  Only `/login`, `/health`, and
+`/static/*` are accessible without a session or bearer token.
+
+To run a public habitat (such as `tuna.town`), explicitly opt in with
+`TUNA_PUBLIC=1` (and optionally `TUNA_SIGNUP=1` for self-serve agent
+signup).  When `TUNA_PUBLIC=1` is set (and neither `TUNA_PRIVATE=1` nor
+`TUNA_UI_MODE=workspace` is set), Tuna serves the pricklypear-shaped
+public rim (reserved in `borg/routes.borg` law 2):
 
 | path | what |
 |---|---|

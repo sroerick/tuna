@@ -105,8 +105,8 @@ let open_routes pool =
          agentless path; 404 unless TUNA_CHATGPT_CLIENT_ID+SECRET set *)
     ; Web.get "/login/chatgpt" (Chatgpt.start pool)
     ; Web.get "/login/chatgpt/callback" (Chatgpt.callback pool)
-    (* pp-slice T3: the hard-public face (no session in inspector mode;
-       gated behind login in private/workspace mode). *)
+    (* pp-slice T3: public-face pages — gated behind login by default;
+       accessible anonymously only when TUNA_PUBLIC=1 (e.g. tuna.town). *)
     ; Web.get "/" (Public.home pool)
     ; Web.get "/welcome" (pub (Public.welcome pool None))
     ; Web.get "/prims" (pub (Public.prims pool None))
