@@ -64,6 +64,14 @@ let is_workspace () =
   | Some m -> String.lowercase_ascii (String.trim m) = "workspace"
   | None -> false
 
+let is_private () =
+  is_workspace ()
+  || match Sys.getenv_opt "TUNA_PRIVATE" with
+     | Some s ->
+         let v = String.lowercase_ascii (String.trim s) in
+         v = "1" || v = "true" || v = "yes"
+     | None -> false
+
 let workspace_name () =
   match Sys.getenv_opt "TUNA_WORKSPACE_NAME" with
   | Some s when String.trim s <> "" -> String.trim s
