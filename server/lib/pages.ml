@@ -93,6 +93,11 @@ let routes pool =
     ; (`Post, "/ask/query", Ask.web_query pool) ]
 
 let open_routes pool =
+  let pub h =
+    fun req ->
+      if L.is_private () then A.require_auth pool (fun _user r -> h r) req
+      else h req
+  in
   [ Web.get "/login" (A.login_get ~chatgpt_enabled:(Chatgpt.enabled ()))
   ; Web.post "/login" (A.login_post pool)
   ; Web.get "/logout" (A.logout_get pool)
@@ -100,36 +105,32 @@ let open_routes pool =
          agentless path; 404 unless TUNA_CHATGPT_CLIENT_ID+SECRET set *)
     ; Web.get "/login/chatgpt" (Chatgpt.start pool)
     ; Web.get "/login/chatgpt/callback" (Chatgpt.callback pool)
-    (* pp-slice T3: the hard-public face (no session).  Reserved
-       surfaces match before the route dispatcher (routes.borg law 2).
-       2026-10-27 revamp: the anonymous front door (/), the prim
-       registry, and the claims registry + minting guide. *)
+    (* pp-slice T3: the hard-public face (no session in inspector mode;
+       gated behind login in private/workspace mode). *)
     ; Web.get "/" (Public.home pool)
-    ; Web.get "/welcome" (Public.welcome pool None)
-    ; Web.get "/prims" (Public.prims pool None)
-    ; Web.get "/claims" (Public.claims pool None)
+    ; Web.get "/welcome" (pub (Public.welcome pool None))
+    ; Web.get "/prims" (pub (Public.prims pool None))
+    ; Web.get "/claims" (pub (Public.claims pool None))
     (* a claim is identified by its PATH, not by an opaque id: the path IS
        the assertion, and it contains dots and slashes-in-name only, so a
        trailing ** capture carries it verbatim (no encoding round-trip on a
        URL a human types).  Registered after the exact /claims so the
        registry still wins its own request. *)
-    ; Web.get "/claims/**" (Public.claim_detail pool None)
-    ; Web.get "/code" (Public.code pool None)
+    ; Web.get "/claims/**" (pub (Public.claim_detail pool None))
+    ; Web.get "/code" (pub (Public.code pool None))
     (* 2026-10-28 operator-console homepage (SWARM-2 port): the public
-       console page + its htmx feed fragments, anonymous by design
-       (routes.borg law 2 book change). *)
-    ; Web.get "/console" (Console.console pool None)
-    ; Web.get "/console/feed/claims" (Console.feed_claims pool None)
-    ; Web.get "/console/feed/stats" (Console.feed_stats pool None)
-    ; Web.get "/console/feed/code" (Console.feed_code pool None)
-    ; Web.get "/console/feed/charts" (Console.feed_charts pool None)
-    (* TU2: the home strip's gidget feed - the same tile markup GET / bakes,
-       re-rendered with live counts and stamps.  Same-origin, anonymous,
-       read-only GET (routes.borg law 2: reserved surface pinned here). *)
-    ; Web.get "/console/feed/strip" (Filmstrip.feed pool None)
-    ; Web.get "/agent.txt" (Public.agent_txt pool)
-      ; Web.get "/agent" (Public.agent_page pool)
-    ; Web.get "/.well-known/agent.json" (Public.agent_json pool)
+       console page + its htmx feed fragments (gated behind login in
+       private/workspace mode). *)
+    ; Web.get "/console" (pub (Console.console pool None))
+    ; Web.get "/console/feed/claims" (pub (Console.feed_claims pool None))
+    ; Web.get "/console/feed/stats" (pub (Console.feed_stats pool None))
+    ; Web.get "/console/feed/code" (pub (Console.feed_code pool None))
+    ; Web.get "/console/feed/charts" (pub (Console.feed_charts pool None))
+    (* TU2: the home strip's gidget feed *)
+    ; Web.get "/console/feed/strip" (pub (Filmstrip.feed pool None))
+    ; Web.get "/agent.txt" (pub (Public.agent_txt pool))
+    ; Web.get "/agent" (pub (Public.agent_page pool))
+    ; Web.get "/.well-known/agent.json" (pub (Public.agent_json pool))
   ; Web.get "/programs/lookup"
       (A.require_auth pool (fun _user req ->
            let hash =

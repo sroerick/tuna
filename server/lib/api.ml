@@ -1490,7 +1490,8 @@ let get_identities pool _auth _req =
    answers 404 unless TUNA_SIGNUP=1: it can deploy safely before the
    anti-spam decision. *)
 
-let signup_enabled () = Sys.getenv_opt "TUNA_SIGNUP" = Some "1"
+let signup_enabled () =
+  (not (Layout.is_private ())) && Sys.getenv_opt "TUNA_SIGNUP" = Some "1"
 
 (* -- anti-spam: per-address fixed window --------------------------------
 
@@ -3641,9 +3642,15 @@ let api_routes pool =
       ; Web.get "/api/route/get" (with_auth pool (get_route_get pool))
         ; Web.get "/api/route/list" (with_auth pool (get_route_list pool))
         ; Web.post "/api/msg" (with_auth pool (post_msg pool))
-        ; Web.get "/api/messages" (get_messages pool)
-        ; Web.get "/api/inbox/:name/status" (get_inbox_status pool)
-        ; Web.get "/api/inbox/:name" (get_inbox pool)
+        ; Web.get "/api/messages" (fun req ->
+            if Layout.is_private () then with_auth pool (fun _auth r -> get_messages pool r) req
+            else get_messages pool req)
+        ; Web.get "/api/inbox/:name/status" (fun req ->
+            if Layout.is_private () then with_auth pool (fun _auth r -> get_inbox_status pool r) req
+            else get_inbox_status pool req)
+        ; Web.get "/api/inbox/:name" (fun req ->
+            if Layout.is_private () then with_auth pool (fun _auth r -> get_inbox pool r) req
+            else get_inbox pool req)
         ; Web.post "/api/cron/runs" (with_auth pool (post_cron_runs pool))
         ; Web.get "/api/cron/runs" (with_auth pool (get_cron_runs pool))
         ; Web.post "/api/cron/jobs" (with_auth pool (post_cron_jobs pool))
@@ -3881,7 +3888,9 @@ let public_dir () =
 let router ?(static_dir = "server/static") pool =
   Web.router
     (Web.get "/health" (health pool)
-    :: Web.get "/src.tgz" (Web.from_filesystem (public_dir ()) "src.tgz")
+    :: Web.get "/src.tgz" (fun req ->
+         if Layout.is_private () then Web.text ~code:404 "not found"
+         else Web.from_filesystem (public_dir ()) "src.tgz" req)
     :: api_routes pool
     @ Pages.open_routes pool
     @ Pages.routes pool
