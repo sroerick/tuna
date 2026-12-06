@@ -15,6 +15,7 @@ open Tuna_store.Direct
 module Db = Tuna_store.Db
 module S = Tuna_store.Store
 module Api = Tuna_server.Api
+module Web = Tuna_server.Web
 module J = Yojson.Basic
 
 let setup () =
@@ -983,6 +984,11 @@ let test_f3_peer_write_and_grant_scope () =
   let peer_name = "fed-peer-" ^ peer_slug in
   let ns = "ns/" ^ peer_slug ^ "/" in
   peer p peer_name >>= fun pe ->
+  let peer_auth = auth_of pe in
+  let path = ns ^ "attr-a" in
+  (* Before seeding the grant, Api.tree_allowed refuses the peer *)
+  Api.tree_allowed p peer_auth path >>= fun pre_allowed ->
+  Alcotest.(check bool) "peer path denied before grant" false pre_allowed;
   (* Admin seeds a covering grant scoped to the peer's namespace *)
   Api.grant_mint_core p (auth_of me)
     (`Assoc
@@ -992,15 +998,27 @@ let test_f3_peer_write_and_grant_scope () =
   >>= fun (code, _) ->
   Alcotest.(check int) "admin seeds peer namespace grant" 201 code;
   (* Peer cannot widen its grant outside its namespace *)
-  Api.grant_mint_core p (auth_of pe)
+  Api.grant_mint_core p peer_auth
     (`Assoc
       [ ("prim", `String "tree/put")
       ; ("path_prefix", `String "elsewhere/") ])
   >>= fun (widen_code, _) ->
   Alcotest.(check int) "peer cannot mint grant outside ns" 403 widen_code;
-  (* Peer writes inside its namespace: actor and owner must be the peer *)
-  let path = ns ^ "attr-a" in
-  seed_path p ~actor:pe.S.i_id ~path ~ternary:"10" >>= fun vh ->
+  (* API boundary authorization: in-namespace allowed, out-of-namespace denied *)
+  Api.tree_allowed p peer_auth path >>= fun in_ns_allowed ->
+  Alcotest.(check bool) "seeded grant allows peer path" true in_ns_allowed;
+  Api.tree_allowed p peer_auth "elsewhere/attr-b" >>= fun out_ns_allowed ->
+  Alcotest.(check bool) "out-of-ns path denied at API boundary" false
+    out_ns_allowed;
+  (* Peer writes inside its namespace through Api.tree_put_write:
+     actor and owner must be derived from peer_auth, never admin *)
+  let ternary = "10" in
+  let vh = Tuna.Hash.hex_of_trits ternary in
+  S.value_put p ~hash:vh ~ternary >>= fun () ->
+  Api.tree_put_write p peer_auth ~path ~hash:vh
+    ~expected_version:None ~expected_hash:None
+  >>= fun resp ->
+  Alcotest.(check int) "api tree_put_write returns 201" 201 resp.Web.status;
   S.path_get p ~path >>= (function
     | Some e ->
         Alcotest.(check string) "path owner is the peer" pe.S.i_id e.S.tp_owner;
@@ -1085,8 +1103,11 @@ let test_f3_out_of_ns_refused_and_journaled () =
   let peer_name = "fed-peer-" ^ peer_slug in
   let foreign_ns = "ns/other-" ^ peer_slug ^ "/" in
   peer p peer_name >>= fun pe ->
-  let ternary = "2202102000" in
+  (* Fresh ternary value not inserted by earlier tests *)
+  let ternary = "2210210100" in
   let vh = Tuna.Hash.hex_of_trits ternary in
+  S.value_present p vh >>= fun before_present ->
+  Alcotest.(check bool) "fresh test value not pre-existing" false before_present;
   let prev = String.make 64 '0' in
   let src_path = "src/x" in
   let src_op =
@@ -1129,6 +1150,8 @@ let test_f3_out_of_ns_refused_and_journaled () =
   Alcotest.(check int) "out-of-ns apply refused (403)" 403 code;
   S.path_get p ~path:(foreign_ns ^ "x") >>= fun planted ->
   Alcotest.(check bool) "nothing planted on refused apply" true (planted = None);
+  S.value_present p vh >>= fun after_present ->
+  Alcotest.(check bool) "refused value not stored" false after_present;
   ops_with p ~op:"fed-apply" ~path:foreign_ns >>= (function
     | [ o ] ->
         Alcotest.(check string) "refusal journaled to peer" pe.S.i_id
