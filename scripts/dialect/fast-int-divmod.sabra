@@ -1,0 +1,205 @@
+;; fast-int-divmod.sabra — Total (`para-run`, zero `rec-fix`, certified by `check-total`)
+;; signed integer division & remainder (`fast-int-divmod a b -> pair q r`) speaking
+;; the exact `stdlib/v1` signed-integer wire format ("int law 5").
+;;
+;; Truncating-toward-zero semantics (matching OCaml `/` and `mod`):
+;;   - `b == 0`: returns `pair +0 +0` (total, never diverges!)
+;;   - `b != 0`: `a = q * b + r`, `0 <= |r| < |b|`, `sign(r) = sign(a)` (if `r != 0`).
+;;
+;; Algorithm (`mag-divmod` via pure structural `para-run` over LSB-first `a`):
+;;   - `a = %0` -> `pair %0 %0`
+;;   - `a = Fork(abit, arest)`:
+;;       1. `(q_hi, r_hi) = rec-rest unit d`
+;;       2. `r2 = cons-bit abit r_hi` (`= 2 * r_hi + abit`, canonical!)
+;;       3. Compare `r2` vs `d` via alien 17-node `cmp-bits` `mag-cmp`:
+;;          - LT: `(cons-bit %0 q_hi, r2)`
+;;          - EQ: `(pair %10 q_hi, %0)` (skips subtraction!)
+;;          - GT: `(pair %10 q_hi, mag-sub r2 d %0)` (via alien 3-step `xor3`/`borrow3`!)
+
+(let ((lazy-call (lambda (fn unit) ((pair %0 fn) unit)))
+
+      (mk-para (lambda (spec)
+        (pair (%0 (pair (%0 (pair %0 (%0 (%0 para-run)))) %10))
+              (pair %0 spec))))
+
+      ;; Rocq-verified MCSP alien arithmetic silicon (`proofs/Superopt.v`)
+      (bit-xor  %222200012102000)                  ;; 15n, 2..3 steps
+      (xor3     %22222200012102000122210200012000) ;; 32n, 3..4 steps
+      (borrow3  %2222220001210001220012000)        ;; 25n, 3 exact steps
+      (cmp-bits %22221020001211000)                ;; 17n, 2..3 steps
+
+      (int-zero (pair %0 %0))
+      (cmp-lt   %0)
+      (cmp-eq   %10)
+      (cmp-gt   %110)
+
+      ;; Smart bit cons: drops trailing zero (`cons-bit %0 %0 = %0`), keeping magnitudes canonical.
+      (cons-bit (lambda (bit tail)
+        (match tail
+          ((leaf)
+           (match bit
+             ((leaf)             %0)
+             ((stem ign)         (pair %10 %0))
+             ((fork ign-l ign-r) %0)))
+          ((stem ign)         (pair bit tail))
+          ((fork ign-l ign-r) (pair bit tail)))))
+
+      ;; Canonicalize a bit-list (strip trailing zeros, normalize bits to `%0`/`%10`).
+      (mag-canon
+        (mk-para
+          (pair
+            (pair %0 (lambda (ign rec-ign) %0))
+            (lambda (bit rest rec-bit rec-rest)
+              (let ((norm-bit (match bit
+                                ((leaf)             %0)
+                                ((stem ign)         %10)
+                                ((fork ign-l ign-r) %0))))
+                (cons-bit norm-bit (rec-rest %0)))))))
+
+      ;; Subtract two canonical bit-lists with `a >= b` (`mag-sub a b borrow`) via `para-run`.
+      (mag-sub
+        (mk-para
+          (pair
+            (pair
+              (lambda (other borrow) %0)
+              (lambda (ign rec-ign other borrow) %0))
+            (lambda (abit arest rec-b rec-rest other borrow)
+              ((match other
+                 ((leaf)
+                  (lambda (unit)
+                    ((match borrow
+                       ((leaf) (lambda (unit2) (pair abit arest)))
+                       ((stem ign)
+                        (lambda (unit2)
+                          ((match abit
+                             ((leaf)             (lambda (unit3) (pair %10 (rec-rest unit3 %0 %10))))
+                             ((stem ign2)        (lambda (unit3) (cons-bit %0 arest)))
+                             ((fork ign-l ign-r) (lambda (unit3) (pair %10 (rec-rest unit3 %0 %10)))))
+                           unit2)))
+                       ((fork ign-l ign-r) (lambda (unit2) (pair abit arest))))
+                     unit)))
+                 ((stem ign) (lambda (unit) (pair abit arest)))
+                 ((fork bbit brest)
+                  (lambda (unit)
+                    (cons-bit (xor3 abit bbit borrow)
+                              (rec-rest unit brest (borrow3 abit bbit borrow))))))
+               %0)))))
+
+      ;; Compare two canonical bit-lists: `%0` (LT), `%10` (EQ), `%110` (GT).
+      (mag-cmp
+        (mk-para
+          (pair
+            (pair
+              (lambda (other)
+                (match other
+                  ((leaf)             cmp-eq)
+                  ((stem ign)         cmp-eq)
+                  ((fork ign-l ign-r) cmp-lt)))
+              (lambda (ign rec-ign other) cmp-eq))
+            (lambda (abit arest rec-b rec-rest other)
+              ((match other
+                 ((leaf)     (lambda (unit) cmp-gt))
+                 ((stem ign) (lambda (unit) cmp-gt))
+                 ((fork bbit brest)
+                  (lambda (unit)
+                    (match (rec-rest unit brest)
+                      ((leaf) cmp-lt)
+                      ((stem cmp-tail)
+                       (match cmp-tail
+                         ((leaf)             (cmp-bits abit bbit))
+                         ((stem ign)         cmp-gt)
+                         ((fork ign-l ign-r) cmp-gt)))
+                      ((fork ign-l ign-r) cmp-gt)))))
+               %0)))))
+
+      ;; Binary restoring long division (`mag-divmod a d -> pair q r`) for `d > 0` via `para-run`.
+      (mag-divmod
+        (mk-para
+          (pair
+            (pair
+              (lambda (divisor) (pair %0 %0))
+              (lambda (ign rec-ign divisor) (pair %0 %0)))
+            (lambda (abit arest rec-b rec-rest divisor)
+              (match (rec-rest %0 divisor)
+                ((leaf)     (pair %0 %0))
+                ((stem ign) (pair %0 %0))
+                ((fork q-hi r-hi)
+                 (let ((r2 (cons-bit abit r-hi)))
+                   ((match (mag-cmp r2 divisor)
+                      ((leaf)
+                       (lambda (unit) (pair (cons-bit %0 q-hi) r2)))
+                      ((stem cmp-tail)
+                       (lambda (unit)
+                         ((match cmp-tail
+                            ((leaf)
+                             (lambda (unit2) (pair (pair %10 q-hi) %0)))
+                            ((stem ign2)
+                             (lambda (unit2)
+                               (pair (pair %10 q-hi) ((lazy-call mag-sub unit2) r2 divisor %0))))
+                            ((fork ign-l ign-r)
+                             (lambda (unit2) (pair (cons-bit %0 q-hi) r2))))
+                          unit)))
+                      ((fork ign-l ign-r)
+                       (lambda (unit) (pair (cons-bit %0 q-hi) r2))))
+                    %0))))))))
+
+      ;; Canonicalize a signed integer `num` into `pair sign mag` (with `+0 = pair %0 %0`).
+      (int-canon (lambda (num)
+        (match num
+          ((leaf)     int-zero)
+          ((stem ign) int-zero)
+          ((fork sign mag)
+           ((match mag
+              ((leaf)     (lambda (unit) int-zero))
+              ((stem ign) (lambda (unit) int-zero))
+              ((fork mhd mtl)
+               (lambda (unit)
+                 (let ((canon-mag ((lazy-call mag-canon unit) mag)))
+                   (match canon-mag
+                     ((leaf)     int-zero)
+                     ((stem ign) int-zero)
+                     ((fork hd tl)
+                      (let ((canon-sign (match sign
+                                          ((leaf)             %0)
+                                          ((stem ign)         %10)
+                                          ((fork ign-l ign-r) %0))))
+                        (pair canon-sign canon-mag))))))))
+            %0)))))
+
+      ;; Attach sign to a canonical magnitude, ensuring zero is always `+0`.
+      (mk-signed (lambda (sign mag)
+        (match mag
+          ((leaf)     int-zero)
+          ((stem ign) int-zero)
+          ((fork hd tl) (pair sign mag))))))
+
+  ;; Entry point: `fast-int-divmod a b -> pair q r`.
+  (lambda (a b)
+    ((lambda (canon)
+       (match (canon b)
+         ((leaf)     (pair int-zero int-zero))
+         ((stem ign) (pair int-zero int-zero))
+         ((fork sb mb)
+          ((match mb
+             ((leaf)     (lambda (unit) (pair int-zero int-zero)))
+             ((stem ign) (lambda (unit) (pair int-zero int-zero)))
+             ((fork bhd btl)
+              (lambda (unit)
+                (match (canon a)
+                  ((leaf)     (pair int-zero int-zero))
+                  ((stem ign) (pair int-zero int-zero))
+                  ((fork sa ma)
+                   ((match ma
+                      ((leaf)     (lambda (unit2) (pair int-zero int-zero)))
+                      ((stem ign) (lambda (unit2) (pair int-zero int-zero)))
+                      ((fork ahd atl)
+                       (lambda (unit2)
+                         (match ((lazy-call mag-divmod unit2) ma mb)
+                           ((leaf)     (pair int-zero int-zero))
+                           ((stem ign2) (pair int-zero int-zero))
+                           ((fork q-mag r-mag)
+                            (pair (mk-signed (bit-xor sa sb) q-mag)
+                                  (mk-signed sa r-mag)))))))
+                    unit))))))
+           %0))))
+     int-canon)))
