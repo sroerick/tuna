@@ -942,3 +942,40 @@
  (action
   (bash
    "bash %{workspace_root}/scripts/test-store.sh %{exe:notes_tests.exe} ../migrations tuna_test_notes")))
+
+; Track 2: Intensional Equality Saturation (E-Graph) Superoptimizer & Self-Optimization
+(executable
+ (name egraph_opt_tests)
+ (modules egraph_opt_tests)
+ (libraries tuna tuna_compiler unix))
+
+(rule
+ (alias runtest)
+ (deps egraph_opt_tests.exe ../stdlib/v1/trees
+       ../scripts/dialect/para-run.sabra
+       ../scripts/dialect/eval-fuel.sabra
+       ../scripts/dialect/eq-para.sabra
+       ../scripts/dialect/check-total.sabra
+       ../scripts/dialect/check-total-typed.sabra
+       ../scripts/dialect/intensional-opt.sabra
+       ../scripts/dialect/reverse-compose.sabra
+       ../scripts/dialect/bracket-compile.sabra)
+ (action
+  (run %{exe:egraph_opt_tests.exe})))
+
+; Track 3: Certified Static v0 Step Bounds & Proof-Carrying Optimization Verifier
+(executable
+ (name certified_track3_tests)
+ (modules certified_track3_tests)
+ (libraries tuna tuna_compiler unix))
+
+(rule
+ (alias runtest)
+ (deps certified_track3_tests.exe ../stdlib/v1/trees
+       ../scripts/dialect/para-run.sabra
+       ../scripts/dialect/eq-para.sabra
+       ../scripts/dialect/check-total.sabra
+       ../scripts/dialect/certify-bounds.sabra
+       ../scripts/dialect/check-opt-proof.sabra)
+ (action
+  (run %{exe:certified_track3_tests.exe})))

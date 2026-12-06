@@ -1,0 +1,156 @@
+;; certify-bounds.sabra — Total `para-run` Static `v0` Step-Bound Certifier.
+;; Exact in-tree mirror of `static_bound` proved axiom-free in `proofs/StepBounds.v`:
+;;   `static_bound f = Some B -> forall x, exists k v, k <= B /\ EvalCost f x k v`.
+;;
+;; Signature: `certify-bounds tree -> option peano_nat`
+;;   - `Leaf` (`%0`)          = None (unbounded / unrecognized)
+;;   - `Stem n` (`(%0 n)`)    = Some n (exact worst-case `v0` step bound `n`
+;;                                      encoded in Peano: `%0`=0, `%10`=1, `%110`=2, ...)
+
+(let ((mk-para (lambda (spec)
+        (pair (%0 (pair (%0 (pair %0 (%0 (%0 para-run)))) %10))
+              (pair %0 spec))))
+
+      (lazy-call (lambda (fn unit) ((pair %0 fn) unit)))
+
+      (nat-add
+        (mk-para
+          (pair
+            (pair
+              (lambda (b) b)
+              (lambda (p rec-p b) (%0 (rec-p %0 b))))
+            (lambda (l r rl rr b) b))))
+
+      (nat-max
+        (mk-para
+          (pair
+            (pair
+              (lambda (b) b)
+              (lambda (p rec-p b)
+                ((match b
+                   ((leaf)       (lambda (u) (%0 p)))
+                   ((stem bp)    (lambda (u) (%0 (rec-p %0 bp))))
+                   ((fork x y)   (lambda (u) (%0 p))))
+                 %0)))
+            (lambda (l r rl rr b) b))))
+
+      (opt-add2 (lambda (ob1 ob2)
+        (match ob1
+          ((leaf) %0)
+          ((stem b1)
+           (match ob2
+             ((leaf) %0)
+             ((stem b2) (%0 (%0 (%0 (nat-add b1 b2)))))
+             ((fork x y) %0)))
+          ((fork x y) %0))))
+
+      (is-id-21100 (lambda (l r)
+        (match r
+          ((leaf)
+           (match l
+             ((leaf) %0)
+             ((stem sl)
+              (match sl
+                ((leaf) %0)
+                ((stem ssl) (is-leaf ssl))
+                ((fork a b) %0)))
+             ((fork a b) %0)))
+          ((stem u) %0)
+          ((fork a b) %0))))
+
+      ;; Main bottom-up structural bound analyzer on `para-run`.
+      ;; Each `para-run` step receives `(l, r, rec-l, rec-r)` where `rec-l` / `rec-r`
+      ;; lazily compute the static bound of `l` / `r`.
+      ;; Wait: in `Fork(Stem(Fork(Leaf, f)), g)`, `f` is a grandchild of `l`, and in
+      ;; `Fork(Fork(a, b), Fork(Leaf, c1))`, `b` is a child of `l` and `c1` is a child of `r`.
+      ;; So we return a 2-tuple `(pair self-bound children-bounds)` from each node!
+      ;;   - Leaf:       `pair (Some 0) %0`
+      ;;   - Stem a:     `pair (Some 0) (rec-a %0)`
+      ;;   - Fork(l, r): computes `self-bound` using `l`, `r`, and their cached sub-bounds!
+      (analyze
+        (mk-para
+          (pair
+            (pair
+              ;; Leaf -> Some 0, no child payload
+              (pair (%0 %0) %0)
+              ;; Stem a -> Some 0, payload = lazy child info `(rec-a %0)`
+              (lambda (a rec-a)
+                (pair (%0 %0) (pair a rec-a))))
+            ;; Fork(l, r) -> compute self-bound + preserve lazy child infos
+            (lambda (l r rec-l rec-r)
+              (let ((self-b
+                      ((match l
+                         ;; K r = Fork(Leaf, r) -> Some 1
+                         ((leaf) (lambda (u) (%0 %10)))
+                         ;; S sl r = Fork(Stem sl, r)
+                         ((stem sl)
+                          (lambda (u)
+                            ((match sl
+                               ((leaf) (lambda (u2) %0))
+                               ((stem ssl)
+                                ;; id_21100 = Fork(Stem(Stem Leaf), Leaf) -> Some 2
+                                (lambda (u2)
+                                  (match (is-id-21100 l r)
+                                    ((leaf) %0)
+                                    ((stem ign) (%0 (%0 %10)))
+                                    ((fork x y) %0))))
+                               ;; B f g = Fork(Stem(Fork(Leaf, f)), g) -> Some (2 + bg + bf)
+                               ((fork sll f)
+                                (lambda (u2)
+                                  ((match sll
+                                     ((leaf)
+                                      (lambda (u3)
+                                        (let ((l-info (rec-l %0))
+                                              (r-info (rec-r %0)))
+                                          (let ((sl-rec (second (second l-info))))
+                                            (let ((sl-info (sl-rec %0)))
+                                              (let ((f-rec (second (second sl-info))))
+                                                (let ((f-info (f-rec %0)))
+                                                  (opt-add2 (first f-info) (first r-info)))))))))
+                                     ((stem i) (lambda (u3) %0))
+                                     ((fork x y) (lambda (u3) %0)))
+                                   %0))))
+                             %0)))
+                         ;; Triage a b c = Fork(Fork(a, b), c)
+                         ((fork a b)
+                          (lambda (u)
+                            (let ((l-info (rec-l %0)))
+                              (let ((b-rec (second (second l-info))))
+                                (let ((b-info (b-rec %0)))
+                                  ((match (first b-info)
+                                     ((leaf) (lambda (u2) %0))
+                                     ((stem bb)
+                                      (lambda (u2)
+                                        ((match r
+                                           ;; c = Leaf -> 1 + max bb 0 = 1 + bb
+                                           ((leaf) (lambda (u3) (%0 (%0 bb))))
+                                           ;; c = Stem Leaf -> 1 + max bb 1
+                                           ((stem sr)
+                                            (lambda (u3)
+                                              (match sr
+                                                ((leaf) (%0 (%0 (nat-max bb %10))))
+                                                ((stem i) %0)
+                                                ((fork x y) %0))))
+                                           ;; c = Fork(Leaf, c1) -> 1 + max bb (1 + bc1)
+                                           ((fork rl c1)
+                                            (lambda (u3)
+                                              ((match rl
+                                                 ((leaf)
+                                                  (lambda (u4)
+                                                    (let ((r-info (rec-r %0)))
+                                                      (let ((c1-rec (second (second r-info))))
+                                                        (let ((c1-info (c1-rec %0)))
+                                                          (match (first c1-info)
+                                                            ((leaf) %0)
+                                                            ((stem bc1) (%0 (%0 (nat-max bb (%0 bc1)))))
+                                                            ((fork x y) %0)))))))
+                                                 ((stem i) (lambda (u4) %0))
+                                                 ((fork x y) (lambda (u4) %0)))
+                                               %0))))
+                                         %0)))
+                                     ((fork x y) (lambda (u2) %0)))
+                                   %0)))))))
+                       %0)))
+                (pair self-b (pair rec-l rec-r))))))))
+
+  (lambda (tree) (first (analyze tree))))

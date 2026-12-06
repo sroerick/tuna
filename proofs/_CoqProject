@@ -12,3 +12,6 @@ Arbor.v
 TypedTotal.v
 Intensional.v
 DemandSharing.v
+EGraphSound.v
+BracketCompile.v
+StepBounds.v

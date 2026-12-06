@@ -1,0 +1,480 @@
+;; check-opt-proof.sabra — Total `para-run` Proof-Carrying Optimization Verifier.
+;; Exact in-tree mirror of `check_opt_cert` proved axiom-free in `proofs/EGraphSound.v`:
+;;   `check_opt_cert cert t1 t2 = true -> ext_equiv t1 t2` (bidirectional `v0` soundness!).
+;;
+;; Signature: `check-opt-proof (pair cert (pair t1 t2)) -> bool (%10 / %0)`
+;;
+;; Certificate tree encoding (disjoint tags for structural `para-run` recursion):
+;;   Base certificates (`Leaf` or `Stem tag`):
+;;     - `%0`       (Leaf)        = OC_Refl
+;;     - `(%0 %0)`  (Stem 0)      = OC_Rule1  (`21100 -> 22000`)
+;;     - `(%0 %10)` (Stem 1)      = OC_Rule2  (`S (K Leaf) (K y) -> K (Stem y)`)
+;;     - `(%0 %110)`(Stem 2)      = OC_Rule3  (`S (K (Stem a)) (K b) -> K (Fork a b)`)
+;;     - `(%0 %1110)`(Stem 3)     = OC_Rule4  (`S (K (K y)) (K b) -> K y`)
+;;     - `(%0 %11110)`(Stem 4)    = OC_Rule5  (`B id_22000 f -> f`)
+;;     - `(%0 %111110)`(Stem 5)   = OC_Rule6  (`Triage a (K a) (K (K a)) -> K a`)
+;;     - `(%0 %1111110)`(Stem 6)  = OC_Rule7  (`S (K (Triage a b c)) (K Leaf) -> K a`)
+;;     - `(%0 %11111110)`(Stem 7) = OC_Rule8  (`B f id_22000 -> f`)
+;;     - `(%0 %111111110)`(Stem 8)= OC_Rule9  (`S (K (K y)) total_g -> K y`)
+;;     - `(%0 %1111111110)`(Stem 9)=OC_Rule10 (`S K total_g -> id_22000`)
+;;     - `(%0 %11111111110)`(Stem 10)=OC_Rule11(`B (B f g) h -> B f (B g h)`)
+;;   Compound certificates (`Fork (tag, payload)`):
+;;     - `Fork (%0, c)`                  = OC_Sym c
+;;     - `Fork (%10, Fork (mid, Fork (c1, c2)))` -> wait: for strict `para-run`
+;;       structural descent on `cert`, children `c1` and `c2` must be direct
+;;       subtrees! So we encode compound certs directly as:
+;;     - `Fork (Leaf, c)`                = OC_Sym c
+;;     - `Fork (Fork (Leaf, mid), Fork (c1, c2))` -> wait: `rec-r` operates on `Fork(c1, c2)`!
+;;       Even cleaner: put `(c1, c2)` as `(left, right)` of a `Fork`!
+;;       - `Fork (Stem Leaf, c)`                   = OC_Sym c            (rec on right = `c`)
+;;       - `Fork (Fork (Leaf, c1), Fork (mid, c2))`= OC_Trans mid c1 c2  -> use 2-level helper!
+;;       Simplest clean 1-level `para-run` layout (every sub-cert is a direct child!):
+;;         Let `cert` return a function `fn (t1, t2) -> bool`!
+;;         For any `Fork(l, r)`:
+;;           - `l = Leaf`           -> `OC_Sym` on `r` (calls `rec-r %0 t2 t1`)
+;;           - `l = Stem %0`        -> `OC_Trans`: `r = Fork(mid, Fork(c1, c2))`? No,
+;;             put `c1` in `l` and `c2` in `r`:
+;;               - `Fork (Fork (Leaf, c1), Fork (mid, c2))` doesn't need nested rec if
+;;                 every node returns BOTH its own verifier AND `(pair rec-l rec-r)`!
+;;         Exact clean 2-tuple return `(pair verify-fn (pair rec-l rec-r))`:
+;;           - `OC_Sym c`         = `Fork (Leaf, c)`
+;;           - `OC_CongS ca cb`   = `Fork (Stem %0, Fork (ca, cb))`
+;;           - `OC_CongB cf cg`   = `Fork (Stem %10, Fork (cf, cg))`
+;;           - `OC_CongTri cb cc` = `Fork (Stem %110, Fork (cb, cc))`
+;;           - `OC_CongTriK cb cc1`= `Fork (Stem %1110, Fork (cb, cc1))`
+;;           - `OC_Trans mid c1 c2`= `Fork (Fork (Leaf, mid), Fork (c1, c2))`
+
+(let ((mk-para (lambda (spec)
+        (pair (%0 (pair (%0 (pair %0 (%0 (%0 para-run)))) %10))
+              (pair %0 spec))))
+
+      (id-22000 (pair (pair %0 %0) %0))
+      (id-21100 (pair (%0 (%0 %0)) %0))
+
+      (mk-compose (lambda (f g) (pair (%0 (pair %0 f)) g)))
+
+      (is-provably-total (lambda (g)
+        (match g
+          ((leaf) %10)
+          ((stem a) %10)
+          ((fork gl gr)
+           (match gl
+             ((leaf) %10)
+             ((stem u) (bool-or (eq-para g id-22000) (eq-para g id-21100)))
+             ((fork a b) (bool-or (eq-para g id-22000) (eq-para g id-21100))))))))
+
+      ;; Check atomic rule by Peano tag `tag`:
+      (check-rule (lambda (tag t1 t2)
+        (match tag
+          ;; 0: Rule 1 (`21100 -> 22000`)
+          ((leaf) (bool-and (eq-para t1 id-21100) (eq-para t2 id-22000)))
+          ((stem t1p)
+           (match t1p
+             ;; 1: Rule 2 (`S (K Leaf) (K y) -> K (Stem y)`)
+             ((leaf)
+              (match t1
+                ((leaf) %0) ((stem u) %0)
+                ((fork l r)
+                 (match l
+                   ((leaf) %0) ((fork a b) %0)
+                   ((stem sl)
+                    (match sl
+                      ((leaf) %0) ((stem u) %0)
+                      ((fork sll slr)
+                       (match sll
+                         ((leaf)
+                          (match slr
+                            ((leaf)
+                             (match r
+                               ((leaf) %0) ((stem u) %0)
+                               ((fork rl y)
+                                (match rl
+                                  ((leaf) (eq-para (pair %0 (%0 y)) t2))
+                                  ((stem u) %0) ((fork a b) %0)))))
+                            ((stem u) %0) ((fork a b) %0)))
+                         ((stem u) %0) ((fork a b) %0)))))))))
+             ((stem t2p)
+              (match t2p
+                ;; 2: Rule 3 (`S (K (Stem a)) (K b) -> K (Fork a b)`)
+                ((leaf)
+                 (match t1
+                   ((leaf) %0) ((stem u) %0)
+                   ((fork l r)
+                    (match l
+                      ((leaf) %0) ((fork a b) %0)
+                      ((stem sl)
+                       (match sl
+                         ((leaf) %0) ((stem u) %0)
+                         ((fork sll slr)
+                          (match sll
+                            ((leaf)
+                             (match slr
+                               ((leaf) %0) ((fork a b) %0)
+                               ((stem a)
+                                (match r
+                                  ((leaf) %0) ((stem u) %0)
+                                  ((fork rl b)
+                                   (match rl
+                                     ((leaf) (eq-para (pair %0 (pair a b)) t2))
+                                     ((stem u) %0) ((fork x y) %0)))))))
+                            ((stem u) %0) ((fork a b) %0)))))))))
+                ((stem t3p)
+                 (match t3p
+                   ;; 3: Rule 4 (`S (K (K y)) (K b) -> K y`)
+                   ((leaf)
+                    (match t1
+                      ((leaf) %0) ((stem u) %0)
+                      ((fork l r)
+                       (match l
+                         ((leaf) %0) ((fork a b) %0)
+                         ((stem sl)
+                          (match sl
+                            ((leaf) %0) ((stem u) %0)
+                            ((fork sll slr)
+                             (match sll
+                               ((leaf)
+                                (match slr
+                                  ((leaf) %0) ((stem u) %0)
+                                  ((fork fl y)
+                                   (match fl
+                                     ((leaf)
+                                      (match r
+                                        ((leaf) %0) ((stem u) %0)
+                                        ((fork rl b)
+                                         (match rl
+                                           ((leaf) (eq-para (pair %0 y) t2))
+                                           ((stem u) %0) ((fork x y2) %0)))))
+                                     ((stem u) %0) ((fork x y2) %0)))))
+                               ((stem u) %0) ((fork x y2) %0)))))))))
+                   ((stem t4p)
+                    (match t4p
+                      ;; 4: Rule 5 (`B id_22000 f -> f`)
+                      ((leaf)
+                       (match t1
+                         ((leaf) %0) ((stem u) %0)
+                         ((fork l f)
+                          (match l
+                            ((leaf) %0) ((fork a b) %0)
+                            ((stem sl)
+                             (match sl
+                               ((leaf) %0) ((stem u) %0)
+                               ((fork sll slr)
+                                (match sll
+                                  ((leaf) (bool-and (eq-para slr id-22000) (eq-para f t2)))
+                                  ((stem u) %0) ((fork x y) %0)))))))))
+                      ((stem t5p)
+                       (match t5p
+                         ;; 5: Rule 6 (`Triage a (K a) (K (K a)) -> K a`)
+                         ((leaf)
+                          (match t1
+                            ((leaf) %0) ((stem u) %0)
+                            ((fork l r)
+                             (match l
+                               ((leaf) %0) ((stem u) %0)
+                               ((fork a b)
+                                (match b
+                                  ((leaf) %0) ((stem u) %0)
+                                  ((fork bl a2)
+                                   (match bl
+                                     ((leaf)
+                                      (match r
+                                        ((leaf) %0) ((stem u) %0)
+                                        ((fork rl rr)
+                                         (match rl
+                                           ((leaf)
+                                            (match rr
+                                              ((leaf) %0) ((stem u) %0)
+                                              ((fork rrl a3)
+                                               (match rrl
+                                                 ((leaf)
+                                                  (bool-and (eq-para a a2)
+                                                    (bool-and (eq-para a a3)
+                                                              (eq-para (pair %0 a) t2))))
+                                                 ((stem u) %0) ((fork x y) %0)))))
+                                           ((stem u) %0) ((fork x y) %0)))))
+                                     ((stem u) %0) ((fork x y) %0)))))))))
+                         ((stem t6p)
+                          (match t6p
+                            ;; 6: Rule 7 (`S (K (Triage a b c)) (K Leaf) -> K a`)
+                            ((leaf)
+                             (match t1
+                               ((leaf) %0) ((stem u) %0)
+                               ((fork l r)
+                                (match l
+                                  ((leaf) %0) ((fork x y) %0)
+                                  ((stem sl)
+                                   (match sl
+                                     ((leaf) %0) ((stem u) %0)
+                                     ((fork sll slr)
+                                      (match sll
+                                        ((leaf)
+                                         (match slr
+                                           ((leaf) %0) ((stem u) %0)
+                                           ((fork ab c)
+                                            (match ab
+                                              ((leaf) %0) ((stem u) %0)
+                                              ((fork a b)
+                                               (bool-and (eq-para r (pair %0 %0))
+                                                         (eq-para (pair %0 a) t2)))))))
+                                        ((stem u) %0) ((fork x y) %0)))))))))
+                            ((stem t7p)
+                             (match t7p
+                               ;; 7: Rule 8 (`B f id_22000 -> f`)
+                               ((leaf)
+                                (match t1
+                                  ((leaf) %0) ((stem u) %0)
+                                  ((fork l r)
+                                   (match l
+                                     ((leaf) %0) ((fork x y) %0)
+                                     ((stem sl)
+                                      (match sl
+                                        ((leaf) %0) ((stem u) %0)
+                                        ((fork sll f)
+                                         (match sll
+                                           ((leaf) (bool-and (eq-para r id-22000) (eq-para f t2)))
+                                           ((stem u) %0) ((fork x y) %0)))))))))
+                               ((stem t8p)
+                                (match t8p
+                                  ;; 8: Rule 9 (`S (K (K y)) total_g -> K y`)
+                                  ((leaf)
+                                   (match t1
+                                     ((leaf) %0) ((stem u) %0)
+                                     ((fork l g)
+                                      (match l
+                                        ((leaf) %0) ((fork x y) %0)
+                                        ((stem sl)
+                                         (match sl
+                                           ((leaf) %0) ((stem u) %0)
+                                           ((fork sll slr)
+                                            (match sll
+                                              ((leaf)
+                                               (match slr
+                                                 ((leaf) %0) ((stem u) %0)
+                                                 ((fork fl y)
+                                                  (match fl
+                                                    ((leaf)
+                                                     (bool-and (is-provably-total g)
+                                                               (eq-para (pair %0 y) t2)))
+                                                    ((stem u) %0) ((fork x y2) %0)))))
+                                              ((stem u) %0) ((fork x y) %0)))))))))
+                                  ((stem t9p)
+                                   (match t9p
+                                     ;; 9: Rule 10 (`S K total_g -> id_22000`)
+                                     ((leaf)
+                                      (match t1
+                                        ((leaf) %0) ((stem u) %0)
+                                        ((fork l g)
+                                         (match l
+                                           ((leaf) %0) ((fork x y) %0)
+                                           ((stem sl)
+                                            (match sl
+                                              ((leaf) %0) ((fork x y) %0)
+                                              ((stem ssl)
+                                               (match ssl
+                                                 ((leaf)
+                                                  (bool-and (is-provably-total g)
+                                                            (eq-para t2 id-22000)))
+                                                 ((stem u) %0) ((fork x y) %0)))))))))
+                                     ((stem t10p)
+                                      ;; 10: Rule 11 (`B (B f g) h -> B f (B g h)`)
+                                      (match t10p
+                                        ((leaf)
+                                         (match t1
+                                           ((leaf) %0) ((stem u) %0)
+                                           ((fork l h)
+                                            (match l
+                                              ((leaf) %0) ((fork x y) %0)
+                                              ((stem sl)
+                                               (match sl
+                                                 ((leaf) %0) ((stem u) %0)
+                                                 ((fork sll bfg)
+                                                  (match sll
+                                                    ((leaf)
+                                                     (match bfg
+                                                       ((leaf) %0) ((stem u) %0)
+                                                       ((fork bl g)
+                                                        (match bl
+                                                          ((leaf) %0) ((fork x y) %0)
+                                                          ((stem bsl)
+                                                           (match bsl
+                                                             ((leaf) %0) ((stem u) %0)
+                                                             ((fork bsll f)
+                                                              (match bsll
+                                                                ((leaf)
+                                                                 (eq-para (mk-compose f (mk-compose g h)) t2))
+                                                                ((stem u) %0) ((fork x y) %0)))))))))
+                                                    ((stem u) %0) ((fork x y) %0)))))))))
+                                        ((stem u) %0) ((fork x y) %0)))
+                                     ((fork x y) %0)))
+                                  ((fork x y) %0)))
+                               ((fork x y) %0)))
+                            ((fork x y) %0)))
+                         ((fork x y) %0)))
+                      ((fork x y) %0)))
+                   ((fork x y) %0)))
+                ((fork x y) %0)))
+             ((fork x y) %0)))
+          ((fork x y) %0))))
+
+      ;; Structural `para-run` verifier returning `(pair verify-fn (pair rec-l rec-r))`
+      (compile-cert
+        (mk-para
+          (pair
+            (pair
+              ;; Leaf -> OC_Refl
+              (pair (lambda (t1 t2) (eq-para t1 t2)) %0)
+              ;; Stem tag -> atomic rule `tag`
+              (lambda (tag rec-tag)
+                (pair (lambda (t1 t2) (check-rule tag t1 t2)) %0)))
+            ;; Fork(l, r) -> compound cert
+            (lambda (l r rec-l rec-r)
+              (let ((vfn
+                      (lambda (t1 t2)
+                        ((match l
+                           ;; Fork(Leaf, c) = OC_Sym c
+                           ((leaf)
+                            (lambda (u)
+                              (let ((r-info (rec-r %0)))
+                                ((first r-info) t2 t1))))
+                           ;; Fork(Stem kind, Fork(c1, c2)) = OC_Cong*
+                           ((stem kind)
+                            (lambda (u)
+                              (let ((r-info (rec-r %0)))
+                                (let ((c1-rec (first (second r-info)))
+                                      (c2-rec (second (second r-info))))
+                                  ((match kind
+                                     ;; Stem %0 -> OC_CongS
+                                     ((leaf)
+                                      (lambda (u2)
+                                        (match t1
+                                          ((leaf) %0) ((stem x) %0)
+                                          ((fork l1 r1)
+                                           (match l1
+                                             ((leaf) %0) ((fork x y) %0)
+                                             ((stem a1)
+                                              (match t2
+                                                ((leaf) %0) ((stem x) %0)
+                                                ((fork l2 r2)
+                                                 (match l2
+                                                   ((leaf) %0) ((fork x y) %0)
+                                                   ((stem a2)
+                                                    (bool-and
+                                                      ((first (c1-rec %0)) a1 a2)
+                                                      ((first (c2-rec %0)) r1 r2))))))))))))
+                                     ((stem k1)
+                                      (lambda (u2)
+                                        ((match k1
+                                           ;; Stem %10 -> OC_CongB
+                                           ((leaf)
+                                            (lambda (u3)
+                                              (match t1
+                                                ((leaf) %0) ((stem x) %0)
+                                                ((fork l1 g1)
+                                                 (match l1
+                                                   ((leaf) %0) ((fork x y) %0)
+                                                   ((stem sl1)
+                                                    (match sl1
+                                                      ((leaf) %0) ((stem x) %0)
+                                                      ((fork sll1 f1)
+                                                       (match sll1
+                                                         ((leaf)
+                                                          (match t2
+                                                            ((leaf) %0) ((stem x) %0)
+                                                            ((fork l2 g2)
+                                                             (match l2
+                                                               ((leaf) %0) ((fork x y) %0)
+                                                               ((stem sl2)
+                                                                (match sl2
+                                                                  ((leaf) %0) ((stem x) %0)
+                                                                  ((fork sll2 f2)
+                                                                   (match sll2
+                                                                     ((leaf)
+                                                                      (bool-and
+                                                                        ((first (c1-rec %0)) f1 f2)
+                                                                        ((first (c2-rec %0)) g1 g2)))
+                                                                     ((stem x) %0) ((fork x y) %0)))))))))
+                                                         ((stem x) %0) ((fork x y) %0))))))))))
+                                           ((stem k2)
+                                            (lambda (u3)
+                                              ((match k2
+                                                 ;; Stem %110 -> OC_CongTri
+                                                 ((leaf)
+                                                  (lambda (u4)
+                                                    (match t1
+                                                      ((leaf) %0) ((stem x) %0)
+                                                      ((fork l1 c1)
+                                                       (match l1
+                                                         ((leaf) %0) ((stem x) %0)
+                                                         ((fork a1 b1)
+                                                          (match t2
+                                                            ((leaf) %0) ((stem x) %0)
+                                                            ((fork l2 c2)
+                                                             (match l2
+                                                               ((leaf) %0) ((stem x) %0)
+                                                               ((fork a2 b2)
+                                                                (bool-and (eq-para a1 a2)
+                                                                  (bool-and
+                                                                    ((first (c1-rec %0)) b1 b2)
+                                                                    ((first (c2-rec %0)) c1 c2)))))))))))))
+                                                 ;; Stem %1110 -> OC_CongTriK
+                                                 ((stem k3)
+                                                  (lambda (u4)
+                                                    (match k3
+                                                      ((leaf)
+                                                       (match t1
+                                                         ((leaf) %0) ((stem x) %0)
+                                                         ((fork l1 r1)
+                                                          (match l1
+                                                            ((leaf) %0) ((stem x) %0)
+                                                            ((fork a1 b1)
+                                                             (match r1
+                                                               ((leaf) %0) ((stem x) %0)
+                                                               ((fork rl1 kc1)
+                                                                (match rl1
+                                                                  ((leaf)
+                                                                   (match t2
+                                                                     ((leaf) %0) ((stem x) %0)
+                                                                     ((fork l2 r2)
+                                                                      (match l2
+                                                                        ((leaf) %0) ((stem x) %0)
+                                                                        ((fork a2 b2)
+                                                                         (match r2
+                                                                           ((leaf) %0) ((stem x) %0)
+                                                                           ((fork rl2 kc2)
+                                                                            (match rl2
+                                                                              ((leaf)
+                                                                               (bool-and (eq-para a1 a2)
+                                                                                 (bool-and
+                                                                                   ((first (c1-rec %0)) b1 b2)
+                                                                                   ((first (c2-rec %0)) kc1 kc2))))
+                                                                              ((stem x) %0) ((fork x y) %0)))))))))
+                                                                  ((stem x) %0) ((fork x y) %0)))))))))
+                                                      ((stem x) %0) ((fork x y) %0))))
+                                                 ((fork x y) (lambda (u4) %0)))
+                                               %0)))
+                                           ((fork x y) (lambda (u3) %0)))
+                                         %0)))
+                                     ((fork x y) (lambda (u2) %0)))
+                                   %0)))))
+                           ;; Fork(Fork(Leaf, mid), Fork(c1, c2)) = OC_Trans mid c1 c2
+                           ((fork tl mid)
+                            (lambda (u)
+                              ((match tl
+                                 ((leaf)
+                                  (lambda (u2)
+                                    (let ((r-info (rec-r %0)))
+                                      (let ((c1-rec (first (second r-info)))
+                                            (c2-rec (second (second r-info))))
+                                        (bool-and
+                                          ((first (c1-rec %0)) t1 mid)
+                                          ((first (c2-rec %0)) mid t2))))))
+                                 ((stem x) (lambda (u2) %0))
+                                 ((fork x y) (lambda (u2) %0)))
+                               %0))))
+                         %0))))
+                (pair vfn (pair rec-l rec-r))))))))
+
+  (lambda (req)
+    (let ((cert (first req))
+          (pair-ts (second req)))
+      ((first (compile-cert cert)) (first pair-ts) (second pair-ts)))))
