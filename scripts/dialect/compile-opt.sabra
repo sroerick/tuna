@@ -1,0 +1,261 @@
+;; compile-opt.sabra — pure, structurally-recursive tree-to-tree optimizing
+;; compiler in Sabra (zero prims).
+;;
+;; Respects tree-calculus data vs. function positions AND unpacks wait / rec-fix
+;; + curried composition Stem(Stem(K fn)) so it enters and optimizes INSIDE
+;; recursive loop bodies (including its own body on compile @ compile):
+;;   - Leaf, Fork (Leaf, val) [K val]: untouched (may hold returned data)
+;;   - Stem (Stem (Fork (Leaf, fn))) [\g -> fn o g]: optimize fn; collapse I o g -> I
+;;   - Fork (Fork (f0, f1), f2) [triage]: preserve f0 data; optimize arms f1, f2
+;;   - Fork (Stem stem-arg, right) [S stem-arg right]:
+;;       * wait[fn, body] folding:
+;;           wait[Leaf, body]   -> Stem body
+;;           wait[Stem u, body] -> self (Fork (u, body))  (incl. wait[K,K] -> K1 K)
+;;           wait[I, body]      -> self body
+;;           wait[K v, body]    -> self v
+;;           wait[sa-k, body]   -> wait[sa-k, self body]  (rec-fix: unpacks loop body!)
+;;       * S-rules:
+;;           S (K I) arg          -> arg                  (left identity)
+;;           S (K fn) I           -> fn                   (right identity / eta)
+;;           S (K Leaf) (K val)   -> K (Stem val)
+;;           S (K (Stem u))(K val)-> K (Fork (u, val))
+;;           S (K (K v)) safe     -> K v                  (dead-arg elim)
+;;           S (Stem Leaf) safe   -> I
+;;
+;; All closed helpers take `self` LAST so untaken branches stay zero-cost
+;; constant trees (K helper).
+
+(let (;; True iff `tree` is the identity combinator I = Fork (Stem (Stem Leaf), Leaf).
+      (is-identity (lambda (tree)
+        (match tree
+          ((leaf) %0)
+          ((stem unused) %0)
+          ((fork left right)
+           (match left
+             ((leaf) %0)
+             ((stem inner)
+              (match inner
+                ((leaf) %0)
+                ((stem innermost)
+                 (match innermost
+                   ((leaf)             (is-leaf right))
+                   ((stem unused)      %0)
+                   ((fork ign-l ign-r) %0)))
+                ((fork ign-l ign-r) %0)))
+             ((fork ign-l ign-r) %0))))))
+
+      ;; True iff `tree` is `Stem Leaf` (%10).
+      (is-stem-leaf (lambda (tree)
+        (match tree
+          ((leaf)             %0)
+          ((stem child)       (is-leaf child))
+          ((fork ign-l ign-r) %0))))
+
+      ;; True iff `tree` is `sa-k` = Fork (Stem I, Stem Leaf) (used by `rec-fix`).
+      (is-sa-k (lambda (tree)
+        (match tree
+          ((leaf) %0)
+          ((stem unused) %0)
+          ((fork left right)
+           (match left
+             ((leaf) %0)
+             ((stem left-child)
+              (match (is-identity left-child)
+                ((leaf)             %0)
+                ((stem ign)         (is-stem-leaf right))
+                ((fork ign-l ign-r) %0)))
+             ((fork ign-l ign-r) %0))))))
+
+      ;; If `fn` is `K payload` = Fork (Leaf, payload), return `K payload`; else `fallback`.
+      (keep-k-or (lambda (fn fallback)
+        (match fn
+          ((leaf)        fallback)
+          ((stem unused) fallback)
+          ((fork fn-l fn-r)
+           (match fn-l
+             ((leaf)             (pair %0 fn-r))
+             ((stem unused)      fallback)
+             ((fork ign-l ign-r) fallback))))))
+
+      ;; Simplify `S (K fn) arg`.
+      (simplify-s-k (lambda (fn arg)
+        (let ((original (pair (%0 (pair %0 fn)) arg)))
+          ((match (is-identity fn)
+             ((leaf) (lambda (unit1)
+               ((match (is-identity arg)
+                  ((leaf) (lambda (unit2)
+                    (match arg
+                      ((leaf)        (keep-k-or fn original))
+                      ((stem unused) (keep-k-or fn original))
+                      ((fork arg-l arg-r)
+                       ((match arg-l
+                          ((leaf) (lambda (unit3)
+                            (match fn
+                              ((leaf)       (pair %0 (%0 arg-r)))
+                              ((stem inner) (pair %0 (pair inner arg-r)))
+                              ((fork fn-l fn-r)
+                               (match fn-l
+                                 ((leaf)             (pair %0 fn-r))
+                                 ((stem unused)      original)
+                                 ((fork ign-l ign-r) original))))))
+                          ((stem unused)      (lambda (unit3) original))
+                          ((fork ign-l ign-r) (lambda (unit3) original)))
+                        %0)))))
+                  ((stem ign)         (lambda (unit2) fn))
+                  ((fork ign-l ign-r) (lambda (unit2) fn)))
+                %0)))
+             ((stem ign)         (lambda (unit1) arg))
+             ((fork ign-l ign-r) (lambda (unit1) arg)))
+           %0))))
+
+      ;; Simplify `S (Stem inner) arg`: if `inner = Leaf` and `arg` is safe, collapse to I.
+      (simplify-s-stem (lambda (stem-arg inner arg1)
+        (let ((original (pair (%0 stem-arg) arg1)))
+          ((match inner
+             ((leaf) (lambda (unit)
+               (match arg1
+                 ((leaf)        %21100)
+                 ((stem unused) %21100)
+                 ((fork arg-l arg-r)
+                  (match arg-l
+                    ((leaf)             %21100)
+                    ((stem unused)      original)
+                    ((fork ign-l ign-r) original))))))
+             ((stem unused)      (lambda (unit) original))
+             ((fork ign-l ign-r) (lambda (unit) original)))
+           %0))))
+
+      ;; Build `wait[fn, body]`.
+      (mk-wait (lambda (fn body)
+        (pair (%0 (pair (%0 (pair %0 (%0 (%0 fn)))) %10))
+              (pair %0 body))))
+
+      ;; If `node` is `Fork (Leaf, Stem (Stem fn))`, return `Some fn` (%0 fn); else `None` (%0).
+      (extract-wait-fn (lambda (node)
+        (match node
+          ((leaf)        %0)
+          ((stem unused) %0)
+          ((fork node-l node-r)
+           (match node-l
+             ((leaf)
+              (match node-r
+                ((leaf) %0)
+                ((stem s1)
+                 (match s1
+                   ((leaf)             %0)
+                   ((stem fn)          (%0 fn))
+                   ((fork ign-l ign-r) %0)))
+                ((fork ign-l ign-r) %0)))
+             ((stem unused)      %0)
+             ((fork ign-l ign-r) %0))))))
+
+      ;; If `tree` is `Fork (Leaf, payload)`, return `Some payload` (%0 payload); else `None` (%0).
+      (extract-k (lambda (tree)
+        (match tree
+          ((leaf)        %0)
+          ((stem unused) %0)
+          ((fork left right)
+           (match left
+             ((leaf)             (%0 right))
+             ((stem unused)      %0)
+             ((fork ign-l ign-r) %0))))))
+
+      ;; Fold `wait[fn, body]`.
+      (opt-wait (lambda (fn body self)
+        ((match fn
+           ((leaf)       (lambda (unit) (%0 body)))
+           ((stem inner) (lambda (unit) (self (pair inner body))))
+           ((fork fn-l fn-r)
+            (lambda (unit)
+              ((match fn-l
+                 ((leaf) (lambda (unit2) (self fn-r)))
+                 ((stem unused) (lambda (unit2)
+                   ((match (is-identity fn)
+                      ((leaf) (lambda (unit3)
+                        ((match (is-sa-k fn)
+                           ((leaf)             (lambda (unit4) (mk-wait (self fn) body)))
+                           ((stem ign)         (lambda (unit4) (mk-wait fn (self body))))
+                           ((fork ign-l ign-r) (lambda (unit4) (mk-wait fn (self body)))))
+                         %0)))
+                      ((stem ign)         (lambda (unit3) (self body)))
+                      ((fork ign-l ign-r) (lambda (unit3) (self body))))
+                    %0)))
+                 ((fork ign-l ign-r) (lambda (unit2) (mk-wait (self fn) body))))
+               %0))))
+         %0)))
+
+      ;; Check whether `S (Stem (Fork (Stem wait-l, arg-r))) right1` is a `wait[fn, body]`.
+      (try-wait (lambda (wait-l arg-r stem-arg right1 self)
+        (let ((fallback (lambda (unit) (pair (%0 (self stem-arg)) right1))))
+          ((match (is-stem-leaf arg-r)
+             ((leaf) fallback)
+             ((stem ign) (lambda (unit)
+               ((match (extract-wait-fn wait-l)
+                  ((leaf) fallback)
+                  ((stem fn) (lambda (unit2)
+                    ((match (extract-k right1)
+                       ((leaf)             fallback)
+                       ((stem body)        (lambda (unit3) (opt-wait fn body self)))
+                       ((fork ign-l ign-r) fallback))
+                     %0)))
+                  ((fork ign-l ign-r) fallback))
+                %0)))
+             ((fork ign-l ign-r) fallback))
+           %0))))
+
+      ;; Optimize `S stem-arg right` = `Fork (Stem stem-arg, right)`.
+      (opt-s (lambda (stem-arg right self)
+        (let ((right1 (self right)))
+          ((match stem-arg
+             ((leaf)       (lambda (unit) (pair (%0 %0) right1)))
+             ((stem inner) (lambda (unit) (simplify-s-stem stem-arg inner right1)))
+             ((fork arg-l arg-r)
+              (lambda (unit)
+                ((match arg-l
+                   ((leaf)             (lambda (unit2) (simplify-s-k (self arg-r) right1)))
+                   ((stem wait-l)      (lambda (unit2) (try-wait wait-l arg-r stem-arg right1 self)))
+                   ((fork ign-l ign-r) (lambda (unit2) (pair (%0 (self stem-arg)) right1))))
+                 %0))))
+           %0))))
+
+      ;; Optimize triage `Fork (Fork (f0, f1), right)`: preserve `f0`, optimize `f1` and `right`.
+      (opt-triage (lambda (f0 f1 right self)
+        (pair (pair f0 (self f1)) (self right))))
+
+      (opt-fork (lambda (left right self)
+        ((match left
+           ((leaf)       (lambda (unit) (pair %0 right)))
+           ((stem arg)   (lambda (unit) (opt-s arg right self)))
+           ((fork f0 f1) (lambda (unit) (opt-triage f0 f1 right self))))
+         %0)))
+
+      ;; Optimize `Stem child`: recognize curried composition `Stem (Stem (K fn))`.
+      (opt-stem (lambda (child self)
+        ((match child
+           ((leaf) (lambda (unit) (%0 child)))
+           ((stem inner) (lambda (unit)
+             ((match inner
+                ((leaf)        (lambda (unit2) (%0 child)))
+                ((stem unused) (lambda (unit2) (%0 child)))
+                ((fork fn-l fn)
+                 (lambda (unit2)
+                   ((match fn-l
+                      ((leaf) (lambda (unit3)
+                        (let ((fn1 (self fn)))
+                          (match (is-identity fn1)
+                            ((leaf)             (%0 (%0 (pair %0 fn1))))
+                            ((stem ign)         %21100)
+                            ((fork ign-l ign-r) %21100)))))
+                      ((stem unused)      (lambda (unit3) (%0 child)))
+                      ((fork ign-l ign-r) (lambda (unit3) (%0 child))))
+                    %0))))
+              %0)))
+           ((fork ign-l ign-r) (lambda (unit) (%0 child))))
+         %0))))
+
+  (rec-fix
+    (lambda (self tree)
+      (match tree
+        ((leaf)            %0)
+        ((stem child)      (opt-stem child self))
+        ((fork left right) (opt-fork left right self))))))
