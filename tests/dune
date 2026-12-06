@@ -553,7 +553,8 @@
  (alias runtest)
  (deps total_compile_tests.exe ../scripts/dialect/para-run.sabra
   ../scripts/dialect/eq-para.sabra ../scripts/dialect/check-total.sabra
-  ../scripts/dialect/compile-total.sabra ../stdlib/v1/trees)
+  ../scripts/dialect/compile-total.sabra ../scripts/dialect/compile-opt.sabra
+  ../reference/jay-typing-rules/fut-trees ../stdlib/v1/trees)
  (action
   (run %{exe:total_compile_tests.exe})))
 

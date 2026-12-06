@@ -39,6 +39,20 @@ let load_stdlib () =
    with End_of_file -> close_in ic);
   !acc
 
+let load_fut_trees () =
+  let acc = ref [] in
+  let ic = open_in_bin "../reference/jay-typing-rules/fut-trees" in
+  (try
+     while true do
+       let line = String.trim (input_line ic) in
+       if line <> "" && line.[0] <> '#' then
+         match String.split_on_char ' ' line with
+         | name :: tern :: _ -> acc := (name, Tuna.Canon.parse tern) :: !acc
+         | _ -> ()
+     done
+   with End_of_file -> close_in ic);
+  !acc
+
 let host ~site:_ ~name ~args:_ = `Error ("prim " ^ name)
 
 let run ?(fuel = 10_000_000) ?(cap = 2_000_000) prog args =
@@ -105,6 +119,31 @@ let () =
             (Printf.sprintf "steps=%d want=%d res=%s" st want_steps (enc v))
       | None, st -> check label false (Printf.sprintf "no normal form at %d" st))
     chk_cases;
+
+  (* 1b. Jay's Futamura programs are Z-defined, but their trees carry neither
+     sa-k nor self_apply, so check-total accepts them.  Step counts pinned
+     from the measured run, not assumed. *)
+  let fut = load_fut_trees () in
+  let get_fut name = List.assoc name fut in
+  List.iter
+    (fun (name, want_steps) ->
+      let label = "check-total @ " ^ name ^ " == true" in
+      match run ~fuel:20_000_000 chk [ get_fut name ] with
+      | Some v, st ->
+          check label (v = tru && st = want_steps)
+            (Printf.sprintf "steps=%d want=%d res=%s" st want_steps (enc v))
+      | None, st -> check label false (Printf.sprintf "no normal form at %d" st))
+    [ ("mix", 644724); ("interp", 181721); ("c_gen", 645695) ];
+
+  (* boundary: the rec-fix compiler is outside the sanctioned subset *)
+  let co_art = compile stdlib "../scripts/dialect/compile-opt.sabra" in
+  (match run ~fuel:20_000_000 chk [ co_art.tree ] with
+   | Some v, st ->
+       check "check-total @ compile-opt (rec-fix) == false" (v = fls && st = 4006)
+         (Printf.sprintf "steps=%d res=%s" st (enc v))
+   | None, st ->
+       check "check-total @ compile-opt (rec-fix) == false" false
+         (Printf.sprintf "no normal form at %d" st));
 
   (* 2. compile-total unit + wait + triage checks *)
   let opt_cases =
