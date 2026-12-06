@@ -676,7 +676,7 @@
  (action
   (run %{exe:translation_val_tests.exe})))
 
-; Fast total (para-run) drop-in signed integer addition vs stdlib int-add
+; Fast total (para-run) drop-in signed integer addition & multiplication vs stdlib
 (executable
  (name fast_int_tests)
  (modules fast_int_tests)
@@ -690,6 +690,18 @@
   ../stdlib/v1/trees)
  (action
   (run %{exe:fast_int_tests.exe})))
+
+; Observational-equivalence MCSP synthesizer (all 256 3-bit bools + alien arithmetic silicon)
+(executable
+ (name mcsp_synth)
+ (modules mcsp_synth)
+ (libraries tuna tuna_interp))
+
+(rule
+ (alias runtest)
+ (deps mcsp_synth.exe)
+ (action
+  (run %{exe:mcsp_synth.exe})))
 
 ; the overnight sweep: 4x the generated cases
 (rule

@@ -14,9 +14,9 @@
 ;;   2. MSB short-circuit: when `arest = %0` (top `1`-bit of canonical `a`), returns
 ;;      `b` immediately with zero recursion, zero shifts, and zero additions!
 ;;      Powers of two (`2^k * b`) run in O(k) with ZERO additions.
-;;   3. Uses Rocq-verified MCSP alien gates (`proofs/Superopt.v`):
-;;      `bit-xor` (%222200012102000, 15n/2-3st) and `bit-mux` (%22120000, 8n/2st)
-;;      for both sign computation and the 2-gate full-adder inside `mag-add`.
+;;   3. Uses Rocq-verified MCSP 3-bit alien silicon (`tests/mcsp_synth.ml` + `proofs/Superopt.v`):
+;;      `bit-xor` (%222200012102000, 15n/2-3st), `xor3` (%22222200012102000122210200012000, 32n/3-4st),
+;;      and `maj` (%2222200120001222000121000, 25n/3st) with zero `let` overhead inside `mag-add`.
 ;;   4. Zero helper duplication: `int-canon`, `mag-add`, and `mag-mul` each appear ONCE.
 
 (let ((lazy-call (lambda (fn unit) ((pair %0 fn) unit)))
@@ -25,9 +25,10 @@
         (pair (%0 (pair (%0 (pair %0 (%0 (%0 para-run)))) %10))
               (pair %0 spec))))
 
-      ;; Rocq-verified MCSP alien boolean combinators (`proofs/Superopt.v`)
-      (bit-xor %222200012102000)  ;; 15n, 2..3 steps
-      (bit-mux %22120000)         ;; 8n, 2 steps (`if a then b else c` on bools)
+      ;; Rocq-verified MCSP alien arithmetic silicon (`tests/mcsp_synth.ml` + `proofs/Superopt.v`)
+      (bit-xor %222200012102000)                  ;; 15n, 2..3 steps (sign XOR)
+      (xor3    %22222200012102000122210200012000) ;; 32n, 3..4 steps (full-adder sum)
+      (maj     %2222200120001222000121000)        ;; 25n, 3 exact steps (carry-out)
 
       (int-zero (pair %0 %0))
 
@@ -91,9 +92,8 @@
                  ((stem ign) (lambda (unit) (pair abit arest)))
                  ((fork bbit brest)
                   (lambda (unit)
-                    (let ((xor-ab (bit-xor abit bbit)))
-                      (pair (bit-xor xor-ab carry)
-                            (rec-rest unit brest (bit-mux xor-ab carry abit)))))))
+                    (pair (xor3 abit bbit carry)
+                          (rec-rest unit brest (maj abit bbit carry))))))
                %0)))))
 
       ;; Multiply two canonical NONZERO bit-lists (`mag-mul a b`) via `para-run` over `a`:

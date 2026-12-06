@@ -383,3 +383,148 @@ Proof.
   - eexists. eexists. repeat split; solve_eval.
   - intro u. eexists. eexists. repeat split; solve_eval.
 Qed.
+
+(* ========================================================================
+ * 11. Observational-Equivalence MCSP Alien Arithmetic Silicon
+ *     (`tests/mcsp_synth.ml`, all 256 3-bit Booleans + fused arithmetic):
+ *     - `maj_25`:        25 nodes, EXACTLY 3 steps on every triple!
+ *     - `xor3_32`:       32 nodes, 3..4 steps on every triple!
+ *     - `borrow3_25`:    25 nodes, EXACTLY 3 steps on every triple!
+ *     - `cmp_bits_17`:   17 nodes, 2..3 steps on every pair!
+ *     - `full_adder_51`: 51 nodes, 3..4 steps -> Fork (sum, carry)!
+ *     - `full_sub_53`:   53 nodes, 3..4 steps -> Fork (diff, borrow)!
+ * ======================================================================== *)
+
+Ltac step_ec :=
+  match goal with
+  | |- EvalCost Leaf _ _ _ => apply EC_Leaf
+  | |- EvalCost (Stem _) _ _ _ => apply EC_Stem
+  | |- EvalCost (Fork Leaf _) _ _ _ => apply EC_K
+  | |- EvalCost (Fork (Stem _) _) _ _ _ => eapply EC_S; step_ec
+  | |- EvalCost (Fork (Fork _ _) _) Leaf _ _ => apply EC_Tri_Leaf
+  | |- EvalCost (Fork (Fork _ _) _) (Stem _) _ _ => eapply EC_Tri_Stem; step_ec
+  | |- EvalCost (Fork (Fork _ _) _) (Fork _ _) _ _ => eapply EC_Tri_Fork; step_ec
+  end.
+
+Definition maj_25 : tree :=
+  Fork (Fork (Fork (Fork (Fork Leaf Leaf) (Stem (Fork Leaf Leaf))) Leaf)
+             (Stem (Fork (Fork (Fork Leaf Leaf) Leaf) (Stem (Fork (Stem Leaf) Leaf)))))
+       Leaf.
+
+(* Theorem 38: `maj_25` (25 nodes) computes 3-input Majority / Carry-Out
+ * `(a && b) || (a && c) || (b && c)` in EXACTLY 3 `v0` steps on EVERY triple! *)
+Theorem superopt_maj_3steps : forall a b c : bool,
+  EvalCost3 maj_25 (bool_to_tree a) (bool_to_tree b) (bool_to_tree c)
+            3 (bool_to_tree (orb (andb a b) (orb (andb a c) (andb b c)))).
+Proof.
+  intros [ | ] [ | ] [ | ];
+    (unfold EvalCost3, maj_25, bool_to_tree, t_true, t_false; simpl;
+     do 5 eexists; repeat split; [ | step_ec | step_ec | step_ec ]; reflexivity).
+Qed.
+
+Definition xor3_32 : tree :=
+  Fork (Fork (Fork (Fork (Fork (Fork Leaf Leaf) Leaf)
+                         (Stem (Fork (Stem Leaf) (Fork Leaf Leaf)))) Leaf)
+             (Stem (Fork (Fork (Fork (Stem Leaf) (Fork Leaf Leaf)) Leaf)
+                         (Stem (Fork Leaf Leaf)))))
+       Leaf.
+
+(* Theorem 39: `xor3_32` (32 nodes) computes 3-input Parity / Full-Adder Sum
+ * `xorb (xorb a b) c` in 3..4 exact `v0` steps on EVERY triple! *)
+Theorem superopt_xor3_exact : forall a b c : bool,
+  exists k, k <= 4 /\
+    EvalCost3 xor3_32 (bool_to_tree a) (bool_to_tree b) (bool_to_tree c)
+              k (bool_to_tree (xorb (xorb a b) c)).
+Proof.
+  intros [ | ] [ | ] [ | ];
+    (unfold EvalCost3, xor3_32, bool_to_tree, t_true, t_false; simpl;
+     eexists; split;
+     [ | do 5 eexists; split; [ reflexivity | split; [ step_ec | split; [ step_ec | step_ec ] ] ] ];
+     simpl; repeat constructor).
+Qed.
+
+Definition borrow3_25 : tree :=
+  Fork (Fork (Fork (Fork (Fork (Fork Leaf Leaf) Leaf) (Stem (Fork (Stem Leaf) Leaf))) Leaf)
+             (Stem (Fork (Fork Leaf Leaf) (Stem (Fork Leaf Leaf)))))
+       Leaf.
+
+(* Theorem 40: `borrow3_25` (25 nodes) computes Full-Subtractor Borrow-Out
+ * `((negb a) && (b || w)) || (b && w)` in EXACTLY 3 `v0` steps on EVERY triple! *)
+Theorem superopt_borrow3_3steps : forall a b w : bool,
+  EvalCost3 borrow3_25 (bool_to_tree a) (bool_to_tree b) (bool_to_tree w)
+            3 (bool_to_tree (orb (andb (negb a) (orb b w)) (andb b w))).
+Proof.
+  intros [ | ] [ | ] [ | ];
+    (unfold EvalCost3, borrow3_25, bool_to_tree, t_true, t_false; simpl;
+     do 5 eexists; repeat split; [ | step_ec | step_ec | step_ec ]; reflexivity).
+Qed.
+
+Definition cmp_bits_17 : tree :=
+  Fork (Fork (Fork (Fork (Stem Leaf) (Fork Leaf Leaf)) Leaf)
+             (Stem (Fork (Stem (Stem Leaf)) Leaf)))
+       Leaf.
+
+(* Theorem 41: `cmp_bits_17` (17 nodes) computes 2-bit comparison
+ * (LT = Leaf, EQ = Stem Leaf, GT = Stem (Stem Leaf)) in 2..3 exact `v0` steps! *)
+Theorem superopt_cmp_bits_exact : forall a b : bool,
+  exists k, k <= 3 /\
+    EvalCost2 cmp_bits_17 (bool_to_tree a) (bool_to_tree b) k
+              (match a, b with
+               | false, false => Stem Leaf
+               | false, true  => Leaf
+               | true,  false => Stem (Stem Leaf)
+               | true,  true  => Stem Leaf
+               end).
+Proof.
+  intros [ | ] [ | ];
+    (unfold EvalCost2, cmp_bits_17, bool_to_tree, t_true, t_false; simpl;
+     eexists; split;
+     [ | do 3 eexists; split; [ reflexivity | split; [ step_ec | step_ec ] ] ];
+     simpl; repeat constructor).
+Qed.
+
+Definition full_adder_51 : tree :=
+  Fork (Fork (Fork (Fork (Fork (Fork (Fork Leaf Leaf) (Stem (Stem Leaf))) Leaf)
+                         (Stem (Fork (Fork (Stem Leaf) Leaf) (Fork (Stem Leaf) Leaf)))) Leaf)
+             (Stem (Fork (Fork (Fork (Fork (Stem Leaf) Leaf) (Fork (Stem Leaf) Leaf)) Leaf)
+                         (Stem (Fork (Fork Leaf (Stem Leaf))
+                                     (Fork Leaf (Fork (Stem Leaf) (Stem Leaf))))))))
+       Leaf.
+
+(* Theorem 42: `full_adder_51` (51 nodes) computes fused 2-output Full-Adder
+ * `(a, b, c) -> Fork (sum, carry)` in 3..4 exact `v0` steps on EVERY triple! *)
+Theorem superopt_full_adder_exact : forall a b c : bool,
+  exists k, k <= 4 /\
+    EvalCost3 full_adder_51 (bool_to_tree a) (bool_to_tree b) (bool_to_tree c) k
+              (Fork (bool_to_tree (xorb (xorb a b) c))
+                    (bool_to_tree (orb (andb a b) (orb (andb a c) (andb b c))))).
+Proof.
+  intros [ | ] [ | ] [ | ];
+    (unfold EvalCost3, full_adder_51, bool_to_tree, t_true, t_false; simpl;
+     eexists; split;
+     [ | do 5 eexists; split; [ reflexivity | split; [ step_ec | split; [ step_ec | step_ec ] ] ] ];
+     simpl; repeat constructor).
+Qed.
+
+Definition full_sub_53 : tree :=
+  Fork (Fork (Fork (Fork (Fork (Fork (Fork Leaf Leaf) (Fork Leaf (Fork (Stem Leaf) (Stem Leaf)))) Leaf)
+                         (Stem (Fork (Fork (Stem Leaf) (Stem Leaf)) (Fork (Stem Leaf) Leaf)))) Leaf)
+             (Stem (Fork (Fork (Fork (Fork (Stem Leaf) Leaf) (Stem Leaf)) Leaf)
+                         (Stem (Fork (Fork Leaf Leaf)
+                                     (Fork Leaf (Fork (Stem Leaf) (Stem Leaf))))))))
+       Leaf.
+
+(* Theorem 43: `full_sub_53` (53 nodes) computes fused 2-output Full-Subtractor
+ * `(a, b, w) -> Fork (diff, borrow)` in 3..4 exact `v0` steps on EVERY triple! *)
+Theorem superopt_full_sub_exact : forall a b w : bool,
+  exists k, k <= 4 /\
+    EvalCost3 full_sub_53 (bool_to_tree a) (bool_to_tree b) (bool_to_tree w) k
+              (Fork (bool_to_tree (xorb (xorb a b) w))
+                    (bool_to_tree (orb (andb (negb a) (orb b w)) (andb b w)))).
+Proof.
+  intros [ | ] [ | ] [ | ];
+    (unfold EvalCost3, full_sub_53, bool_to_tree, t_true, t_false; simpl;
+     eexists; split;
+     [ | do 5 eexists; split; [ reflexivity | split; [ step_ec | split; [ step_ec | step_ec ] ] ] ];
+     simpl; repeat constructor).
+Qed.
