@@ -1,0 +1,113 @@
+;; validate-opt.sabra — Total (`para-run`, zero `rec-fix`, certified by `check-total`)
+;; in-calculus Translation Validator!
+;;
+;; Signature: `validate-opt (pair pf-orig pf-opt)`
+;;   1. Verifies `pf-orig` via `check-proof` -> `Some (fn1, (arg1, (k1, v1)))`
+;;   2. Verifies `pf-opt`  via `check-proof` -> `Some (fn2, (arg2, (k2, v2)))`
+;;   3. Checks `arg1 == arg2` and `v1 == v2` via `eq-para` (exact extensional agreement!)
+;;   4. Checks `k2 < k1` on canonical LSB-first binary step counts via total `para-run`
+;;   Returns `(%0 (pair k1 k2))` [Some (k1, k2)] iff BOTH proofs are valid,
+;;   inputs & outputs agree, AND the optimized program is strictly faster (`k2 < k1`)!
+;;   Returns `%0` [None] on any forgery, wrong answer, or non-speedup (`k2 >= k1`).
+
+(let ((lazy-call (lambda (fn unit) ((pair %0 fn) unit)))
+
+      (mk-para (lambda (spec)
+        (pair (%0 (pair (%0 (pair %0 (%0 (%0 para-run)))) %10))
+              (pair %0 spec))))
+
+      ;; Canonical LSB-first binary three-way comparator via `para-run`:
+      ;;   returns `%0` (LT), `%10` (EQ), `%110` (GT).
+      ;;   Since LSB is outermost, compare the more-significant tails FIRST;
+      ;;   if tails are equal, compare the current LSB (0 < 1).
+      (cmp-lt %0)
+      (cmp-eq %10)
+      (cmp-gt %110)
+
+      (bin-is-nonzero (lambda (b)
+        (match b
+          ((leaf)             %0)
+          ((stem ign)         %10)
+          ((fork ign-l ign-r) %10))))
+
+      (bin-cmp
+        (mk-para
+          (pair
+            (pair
+              ;; a = 0: if b = 0 then EQ else LT
+              (lambda (other)
+                (match (bin-is-nonzero other)
+                  ((leaf)             cmp-eq)
+                  ((stem ign)         cmp-lt)
+                  ((fork ign-l ign-r) cmp-lt)))
+              ;; a = 2*ha (LSB = 0)
+              (lambda (ha cmp-ha other)
+                ((match other
+                   ((leaf) (lambda (unit) cmp-gt))
+                   ((stem hb) (lambda (unit) (cmp-ha unit hb)))
+                   ((fork tag-b hb) (lambda (unit)
+                     (match (cmp-ha unit hb)
+                       ((leaf) cmp-lt)
+                       ((stem m)
+                        (match m
+                          ((leaf)             cmp-lt)  ;; tails equal, 0 < 1
+                          ((stem ign)         cmp-gt)
+                          ((fork ign-l ign-r) cmp-gt)))
+                       ((fork ign-l ign-r) cmp-gt)))))
+                 %0)))
+            ;; a = 2*ha + 1 (LSB = 1)
+            (lambda (tag-a ha cmp-tag cmp-ha other)
+              ((match other
+                 ((leaf) (lambda (unit) cmp-gt))
+                 ((stem hb) (lambda (unit)
+                   (match (cmp-ha unit hb)
+                     ((leaf) cmp-lt)
+                     ((stem m)
+                      (match m
+                        ((leaf)             cmp-gt)  ;; tails equal, 1 > 0
+                        ((stem ign)         cmp-gt)
+                        ((fork ign-l ign-r) cmp-gt)))
+                     ((fork ign-l ign-r) cmp-gt))))
+                 ((fork tag-b hb) (lambda (unit) (cmp-ha unit hb))))
+               %0)))))
+
+      ;; True (`%10`) iff canonical binary `a < b`.
+      (bin-lt (lambda (a b)
+        (match (bin-cmp a b)
+          ((leaf)             %10)
+          ((stem ign)         %0)
+          ((fork ign-l ign-r) %0)))))
+
+  (lambda (proof-pair)
+    (let ((pf-orig (first proof-pair))
+          (pf-opt  (second proof-pair)))
+      ((match (check-proof pf-orig)
+         ((leaf) (lambda (unit) %0))
+         ((stem cl1) (lambda (unit)
+           ((match ((lazy-call check-proof unit) pf-opt)
+              ((leaf) (lambda (unit2) %0))
+              ((stem cl2) (lambda (unit2)
+                (let ((r1   (second cl1))
+                      (arg1 (first r1))
+                      (kv1  (second r1))
+                      (k1   (first kv1))
+                      (v1   (second kv1))
+                      (r2   (second cl2))
+                      (arg2 (first r2))
+                      (kv2  (second r2))
+                      (k2   (first kv2))
+                      (v2   (second kv2)))
+                  ((match ((lazy-call eq-para unit2) (pair arg1 v1) (pair arg2 v2))
+                     ((leaf) (lambda (unit3) %0))
+                     ((stem ign) (lambda (unit3)
+                       ((match ((lazy-call bin-lt unit3) k2 k1)
+                          ((leaf)             (lambda (unit4) %0))
+                          ((stem ign2)        (lambda (unit4) (%0 (pair k1 k2))))
+                          ((fork ign-l ign-r) (lambda (unit4) (%0 (pair k1 k2)))))
+                        unit3)))
+                     ((fork ign-l ign-r) (lambda (unit3) %0)))
+                   unit2))))
+              ((fork ign-l ign-r) (lambda (unit2) %0)))
+            unit)))
+         ((fork ign-l ign-r) (lambda (unit) %0)))
+       %0))))

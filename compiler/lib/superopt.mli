@@ -8,6 +8,7 @@
     - stdlib [bool-and] (30 nodes)   -> [2220012000] (10 nodes, 5.75x faster)
     - stdlib [bool-or]  (35 nodes)   -> [2222000121000] (13 nodes, 6.75x faster)
     - stdlib [bool-xor] (68 nodes)   -> [222200012102000] (15 nodes, 13.3x faster)
+    - stdlib [if]       (41 nodes)   -> [21201120210200212011021201010] (29 nodes, 1.44x faster)
     - stdlib [second]   (13 nodes)   -> [2202002022000] (13 nodes, 1.2x faster)
     - stdlib [nat-pred] (10 nodes)   -> [2202200010] (10 nodes, 1.5x faster)
 
@@ -20,6 +21,7 @@ type stats = {
   and_rewrites : int;
   or_rewrites : int;
   xor_rewrites : int;
+  if_rewrites : int;
   second_rewrites : int;
   nat_pred_rewrites : int;
   nodes_before : int;
@@ -30,6 +32,7 @@ val id_1step : Tuna.Tree.t
 val bool_and_fast : Tuna.Tree.t
 val bool_or_fast : Tuna.Tree.t
 val bool_xor_fast : Tuna.Tree.t
+val if_fast : Tuna.Tree.t
 val second_fast : Tuna.Tree.t
 val nat_pred_fast : Tuna.Tree.t
 val swap_fast : Tuna.Tree.t

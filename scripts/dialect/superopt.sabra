@@ -1,0 +1,78 @@
+;; superopt.sabra — Total (`para-run`, zero `rec-fix`, certified by `check-total`)
+;; in-calculus tree-calculus superoptimizer.
+;;
+;; Applies all 7 Rocq-verified (`proofs/Superopt.v`) alien peephole rewrites
+;; purely as a tree inside tuna (zero OCaml in the optimization pass!):
+;;   - `21100` (S K K identity) -> `22000` (1-step universal identity, 2x faster)
+;;   - stdlib `bool-and` (30n)  -> `2220012000` (10n, 5.8x faster)
+;;   - stdlib `bool-or`  (35n)  -> `2222000121000` (13n, 6.8x faster)
+;;   - stdlib `bool-xor` (68n)  -> `222200012102000` (15n, 13.3x faster)
+;;   - stdlib `if`       (41n)  -> `21201120210200212011021201010` (29n, 1.44x faster)
+;;   - stdlib `second`   (13n)  -> `2202002022000` (13n, 1.2x faster)
+;;   - stdlib `nat-pred` (10n)  -> `2202200010` (10n, 1.5x faster)
+
+(let ((lazy-call (lambda (fn unit) ((pair %0 fn) unit)))
+
+      (mk-para (lambda (spec)
+        (pair (%0 (pair (%0 (pair %0 (%0 (%0 para-run)))) %10))
+              (pair %0 spec))))
+
+      ;; If `eq-para tree pat` holds return `replacement`, else call `fallback unit`.
+      (try-rule (lambda (tree pat replacement fallback unit)
+        ((match (eq-para tree pat)
+           ((leaf)             (lambda (unit2) ((lazy-call fallback unit2) unit2)))
+           ((stem ign)         (lambda (unit2) replacement))
+           ((fork ign-l ign-r) (lambda (unit2) replacement)))
+         unit)))
+
+      ;; Check S-rooted targets (`21...`): `21100`, `bool-and`, `bool-or`, `bool-xor`, `if`.
+      (check-s-rules (lambda (tree recurse-fn unit)
+        (try-rule tree %21100 %22000
+          (lambda (u1)
+            (try-rule tree bool-and %2220012000
+              (lambda (u2)
+                (try-rule tree bool-or %2222000121000
+                  (lambda (u3)
+                    (try-rule tree bool-xor %222200012102000
+                      (lambda (u4)
+                        (try-rule tree if %21201120210200212011021201010
+                          recurse-fn u4))
+                      u3))
+                  u2))
+              u1))
+          unit)))
+
+      ;; Check Leaf-triage targets (`220...`): `second`, `nat-pred`.
+      (check-tri-leaf-rules (lambda (tree recurse-fn unit)
+        (try-rule tree second %2202002022000
+          (lambda (u1)
+            (try-rule tree nat-pred %2202200010 recurse-fn u1))
+          unit)))
+
+      (on-leaf %0)
+
+      (on-stem (lambda (child rec-child)
+        (%0 (rec-child %0))))
+
+      (on-fork (lambda (left right rec-left rec-right)
+        (let ((whole (pair left right))
+              (recurse (lambda (unit) (pair (rec-left unit) (rec-right unit)))))
+          ((match left
+             ;; K-form `Fork (Leaf, right)`: none of our targets start with `20...`
+             ((leaf) (lambda (unit) (pair %0 (rec-right unit))))
+             ;; S-form `Fork (Stem _, right)`: test S-rooted targets, else recurse
+             ((stem inner) (lambda (unit)
+               ((lazy-call check-s-rules unit) whole recurse unit)))
+             ;; Triage `Fork (Fork (a, b), right)`: only test if `a` is Leaf (`220...`)
+             ((fork a b) (lambda (unit)
+               ((match a
+                  ((leaf) (lambda (unit2)
+                    ((lazy-call check-tri-leaf-rules unit2) whole recurse unit2)))
+                  ((stem ign) (lambda (unit2) (recurse unit2)))
+                  ((fork ign-l ign-r) (lambda (unit2) (recurse unit2))))
+                unit))))
+           %0))))
+
+      (spec (pair (pair on-leaf on-stem) on-fork)))
+
+  (mk-para spec))
