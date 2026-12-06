@@ -686,7 +686,8 @@
  (alias runtest)
  (deps fast_int_tests.exe ../scripts/dialect/para-run.sabra
   ../scripts/dialect/eq-para.sabra ../scripts/dialect/check-total.sabra
-  ../scripts/dialect/fast-int-add.sabra ../stdlib/v1/trees)
+  ../scripts/dialect/fast-int-add.sabra ../scripts/dialect/fast-int-mul.sabra
+  ../stdlib/v1/trees)
  (action
   (run %{exe:fast_int_tests.exe})))
 

@@ -78,10 +78,14 @@ let () =
   let dict2 = ("eq-para", eq_art.tree) :: dict1 in
   let chk_art = compile dict2 "../scripts/dialect/check-total.sabra" in
   let fia_art = compile dict1 "../scripts/dialect/fast-int-add.sabra" in
+  let fim_art = compile dict1 "../scripts/dialect/fast-int-mul.sabra" in
 
   let std_add = List.assoc "int-add" stdlib in
   let fast_add = fia_art.tree in
   let fast_add_opt = Tuna_compiler.Superopt.optimize fast_add in
+  let std_mul = List.assoc "int-mul" stdlib in
+  let fast_mul = fim_art.tree in
+  let fast_mul_opt = Tuna_compiler.Superopt.optimize fast_mul in
 
   Printf.printf "stdlib int-add:      size=%d\nfast-int-add:        size=%d hash=%s (%.1fx smaller!)\nfast-int-add (opt):  size=%d\n%!"
     (T.size std_add) (T.size fast_add) fia_art.hash_hex
@@ -155,6 +159,89 @@ let () =
             ss sf (float_of_int ss /. float_of_int sf))
    | _ -> check "non-canonical inputs" false "failed");
 
+  (* ==================== fast-int-mul ==================== *)
+  Printf.printf "\nstdlib int-mul:      size=%d\nfast-int-mul:        size=%d hash=%s (%.2fx smaller!)\nfast-int-mul (opt):  size=%d\n%!"
+    (T.size std_mul) (T.size fast_mul) fim_art.hash_hex
+    (float_of_int (T.size std_mul) /. float_of_int (T.size fast_mul))
+    (T.size fast_mul_opt);
+
+  check "fast-int-mul is smaller than stdlib int-mul"
+    (T.size fast_mul < T.size std_mul)
+    (Printf.sprintf "%d vs %d nodes (%.2fx smaller)"
+       (T.size fast_mul) (T.size std_mul)
+       (float_of_int (T.size std_mul) /. float_of_int (T.size fast_mul)));
+
+  (* 5. Totality certification of fast-int-mul *)
+  (match run ~fuel:15_000_000 chk_art.tree [ fast_mul ] with
+   | Some v, st ->
+       check "check-total @ fast-int-mul == true" (v = T.Stem T.Leaf)
+         (Printf.sprintf "steps=%d res=%s" st (Tuna.Canon.encode v))
+   | None, st ->
+       check "check-total @ fast-int-mul == true" false (Printf.sprintf "no nf at %d" st));
+
+  (* 6. Exhaustive 225-pair multiplication grid [-7..+7]^2 *)
+  let mul_grid_ok = ref true in
+  let mul_fast_tot = ref 0 and mul_opt_tot = ref 0 in
+  for a = -7 to 7 do
+    for b = -7 to 7 do
+      let ta = encode_int a and tb = encode_int b and exp = encode_int (a * b) in
+      match run fast_mul [ ta; tb ], run fast_mul_opt [ ta; tb ] with
+      | (Some v1, s1), (Some v2, s2) when v1 = exp && v2 = exp ->
+          mul_fast_tot := !mul_fast_tot + s1;
+          mul_opt_tot := !mul_opt_tot + s2;
+          if abs a <= 3 && abs b <= 3 then
+            (match run std_mul [ ta; tb ] with
+             | Some vs, _ when vs = exp -> ()
+             | _ -> mul_grid_ok := false)
+      | _ ->
+          Printf.printf "  MUL MISMATCH on %d * %d\n%!" a b;
+          mul_grid_ok := false
+    done
+  done;
+  check "225-pair mul grid [-7..+7]^2 exact (fast + opt)" !mul_grid_ok
+    (Printf.sprintf "avg fast=%d st  avg opt=%d st" (!mul_fast_tot / 225) (!mul_opt_tot / 225));
+
+  (* 7. Head-to-head multiplication benchmarks vs stdlib int-mul *)
+  let bench_mul ?(std_fuel = 10_000_000) label a b =
+    let ta = encode_int a and tb = encode_int b and exp = encode_int (a * b) in
+    let vf, sf = match run fast_mul [ ta; tb ] with Some v, s -> (v, s) | _ -> failwith ("fast_mul " ^ label) in
+    let vo, so = match run fast_mul_opt [ ta; tb ] with Some v, s -> (v, s) | _ -> failwith ("opt_mul " ^ label) in
+    match run ~fuel:std_fuel std_mul [ ta; tb ] with
+    | Some vs, ss ->
+        let ok = vs = exp && vf = exp && vo = exp && sf < ss in
+        check label ok
+          (Printf.sprintf "std=%7d st -> fast=%5d st (opt=%5d st) [%.1fx faster!]"
+             ss sf so (float_of_int ss /. float_of_int so))
+    | None, ss ->
+        let ok = vf = exp && vo = exp in
+        check label ok
+          (Printf.sprintf "std=EXHAUSTED@%d st -> fast=%5d st (opt=%5d st) [>%.0fx faster!]"
+             ss sf so (float_of_int ss /. float_of_int so))
+  in
+  bench_mul "3 * 7 = 21" 3 7;
+  bench_mul "15 * 15 = 225 (4 ones)" 15 15;
+  bench_mul ~std_fuel:1_000_000 "31 * 31 = 961 (5 ones)" 31 31;
+  bench_mul ~std_fuel:1_000_000 "63 * 63 = 3969 (6 ones)" 63 63;
+  bench_mul ~std_fuel:1_000_000 "127 * 127 = 16129 (7 ones)" 127 127;
+  bench_mul ~std_fuel:1_000_000 "255 * 255 = 65025 (8 ones — exp vs poly!)" 255 255;
+  bench_mul ~std_fuel:1_000_000 "-1024 * 1024 = -1048576 (pow2 shift)" (-1024) 1024;
+  bench_mul ~std_fuel:1_000_000 "0 * 255 = 0 (zero short-circuit)" 0 255;
+  bench_mul ~std_fuel:1_000_000 "12345 * (-6789) = -83810205" 12345 (-6789);
+
+  (* 8. Non-canonical multiplication inputs *)
+  let neg_three_trail =
+    T.Fork (T.Stem T.Leaf,
+      T.Fork (T.Stem T.Leaf, T.Fork (T.Stem T.Leaf, T.Fork (T.Leaf, T.Fork (T.Leaf, T.Leaf)))))
+  in
+  (match run std_mul [ neg_zero; neg_three_trail ], run fast_mul [ neg_zero; neg_three_trail ],
+         run std_mul [ neg_three_trail; neg_three_trail ], run fast_mul [ neg_three_trail; neg_three_trail ] with
+   | (Some vs0, _), (Some vf0, sf0), (Some vs9, ss9), (Some vf9, sf9) ->
+       check "non-canonical mul (-0)*(-3)=0 & (-3)*(-3)=9"
+         (vs0 = encode_int 0 && vf0 = encode_int 0 && vs9 = encode_int 9 && vf9 = encode_int 9)
+         (Printf.sprintf "0-case=%d st; (-3)*(-3): std=%d -> fast=%d st (%.1fx faster!)"
+            sf0 ss9 sf9 (float_of_int ss9 /. float_of_int sf9))
+   | _ -> check "non-canonical mul inputs" false "failed");
+
   (if Array.length Sys.argv = 3 && Sys.argv.(1) = "--dump" then begin
      let dir = Sys.argv.(2) in
      let write name tree =
@@ -162,20 +249,25 @@ let () =
        output_string oc (Tuna.Canon.encode tree);
        close_out oc
      in
-     let pair_wrap =
-       let d = ("fast-int-add", fast_add_opt) :: stdlib in
+     let pair_wrap name fn =
+       let d = (name, fn) :: stdlib in
        let art =
          Tuna_compiler.Bracket.compile_source ~dictionary:d
-           "(lambda (pair-arg) (match pair-arg ((leaf) %200) ((stem ign) %200) ((fork a b) (fast-int-add a b))))"
+           (Printf.sprintf "(lambda (pair-arg) (match pair-arg ((leaf) %%200) ((stem ign) %%200) ((fork a b) (%s a b))))" name)
        in
        Tuna_compiler.Superopt.optimize art.tree
      in
      write "fast_int_add.tern" fast_add;
      write "fast_int_add_opt.tern" fast_add_opt;
-     write "fast_int_add_pair.tern" pair_wrap;
+     write "fast_int_add_pair.tern" (pair_wrap "fast-int-add" fast_add_opt);
+     write "fast_int_mul.tern" fast_mul;
+     write "fast_int_mul_opt.tern" fast_mul_opt;
+     write "fast_int_mul_pair.tern" (pair_wrap "fast-int-mul" fast_mul_opt);
      write "check_total.tern" chk_art.tree;
      write "pair_255_1.tern" (T.Fork (encode_int 255, encode_int 1));
      write "pair_m1024_1024.tern" (T.Fork (encode_int (-1024), encode_int 1024));
+     write "pair_255_255.tern" (T.Fork (encode_int 255, encode_int 255));
+     write "pair_12345_m6789.tern" (T.Fork (encode_int 12345, encode_int (-6789)));
      exit 0
    end);
 
@@ -183,4 +275,4 @@ let () =
     Printf.printf "%d FAILURE(S)\n%!" !failures;
     exit 1
   end;
-  Printf.printf "all fast-int-add checks passed\n%!"
+  Printf.printf "all fast-int-add & fast-int-mul checks passed\n%!"
