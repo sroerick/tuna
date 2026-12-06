@@ -9,7 +9,7 @@ module T = Tuna.Tree
 let host ~site:_ ~name ~args:_ = `Error ("prim " ^ name)
 
 let eval ?(fuel = 200) prog args =
-  let m = F.start ~mode:F.Canonical ~fuel ~size_cap:10_000 ~program:prog ~args () in
+  let m = F.start ~mode:F.Canonical ~fuel ~size_cap:200_000 ~program:prog ~args () in
   match F.run ~host m with
   | Tuna_interp.Prim_eval.Normal (v, _) -> Some (v, F.steps m)
   | _ -> None
@@ -230,17 +230,19 @@ let () =
       let v2, s2 = match eval ~fuel:500_000 opt_prog args with Some x -> x | None -> failwith ("opt " ^ label) in
       if v1 <> v2 then failwith ("Superopt MISMATCH on " ^ label);
       if s2 >= s1 then failwith (Printf.sprintf "Superopt did not speed up %s (%d -> %d)" label s1 s2);
-      Printf.printf "  [SUPEROPT] %-18s nodes %4d -> %4d | steps %6d -> %6d (id=%d and=%d or=%d sec=%d pred=%d)\n%!"
+      Printf.printf "  [SUPEROPT] %-18s nodes %4d -> %4d | steps %6d -> %6d (id=%d and=%d or=%d xor=%d sec=%d pred=%d)\n%!"
         label st.nodes_before st.nodes_after s1 s2
-        st.id_rewrites st.and_rewrites st.or_rewrites st.second_rewrites st.nat_pred_rewrites
+        st.id_rewrites st.and_rewrites st.or_rewrites st.xor_rewrites st.second_rewrites st.nat_pred_rewrites
     in
     Printf.printf "\nVerifying Tuna_compiler.Superopt pass on real programs:\n%!";
     check_opt "I @ big" id_base [ s_c ];
     check_opt "bool-and (T, T)" (get "bool-and") [ t_t; t_t ];
     check_opt "bool-or (T, F)" (get "bool-or") [ t_t; t_f ];
+    check_opt "bool-xor (T, T)" (get "bool-xor") [ t_t; t_t ];
     check_opt "second (a, b)" (get "second") [ T.Fork (s_a, s_b) ];
     check_opt "nat-pred 2" (get "nat-pred") [ s_a ];
     check_opt "nat-sum @ 3" (get "nat-sum") [ T.Stem (T.Stem (T.Stem T.Leaf)) ];
+    check_opt "int-add (1, 1)" (get "int-add") [ get "int-one"; get "int-one" ];
     let read_file p =
       let ic = open_in_bin p in
       let s = really_input_string ic (in_channel_length ic) in

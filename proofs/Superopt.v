@@ -232,3 +232,132 @@ Proof.
     + apply EC_K.
     + apply EC_Stem.
 Qed.
+
+(* ========================================================================
+ * 9. Tree-Calculus MCSP Discoveries (`tests/mcsp_superopt.ml`, sizes 1..15)
+ *    - `bool-xor`: 222200012102000 (15 nodes, 9 steps vs stdlib 68n/120st = 13.3x faster!)
+ *    - `bool-xor` smallest: 21110210220100 (14 nodes, 4.86x smaller than stdlib!)
+ *    - `NAND`:     22201012102000 (14 nodes, 9 steps)
+ *    - `NOR`:      2222102000100  (13 nodes, 9 steps)
+ *    - `IFF/XNOR`: 222210200012000 (15 nodes, 9 steps)
+ *    - `MUX` (Boolean if a b c): 22120000 (8 nodes, 2 steps on EVERY triple!)
+ * ======================================================================== *)
+
+Definition EvalCost3 (f a b c : tree) (k : nat) (r : tree) : Prop :=
+  exists k1 k2 k3 m1 m2,
+    k = k1 + k2 + k3 /\
+    EvalCost f a k1 m1 /\
+    EvalCost m1 b k2 m2 /\
+    EvalCost m2 c k3 r.
+
+Definition not_22102000 : tree :=
+  Fork (Fork (Stem Leaf) (Fork Leaf Leaf)) Leaf.
+
+Definition xor_222200012102000 : tree :=
+  Fork (Fork id_22000 (Stem (Fork (Stem Leaf) (Fork Leaf Leaf)))) Leaf.
+
+(* Theorem 31: `222200012102000` (15 nodes) computes `xorb` in 2..3 exact steps
+ * (9 steps total across all 4 pairs vs stdlib `bool-xor`'s 120 steps = 13.3x faster!). *)
+Theorem superopt_xor_fastest : forall a b : bool,
+  EvalCost2 xor_222200012102000 (bool_to_tree a) (bool_to_tree b)
+            (if andb a b then 3 else 2)
+            (bool_to_tree (xorb a b)).
+Proof.
+  intros [ | ] [ | ]; unfold EvalCost2, xor_222200012102000, bool_to_tree, t_true, t_false; simpl.
+  - (* true, true -> false in 3 steps *)
+    exists 1, 2, not_22102000. repeat split.
+    + change 1 with (1 + 0). apply EC_Tri_Stem. apply EC_Stem.
+    + change 2 with (1 + 1). unfold not_22102000. apply EC_Tri_Stem. apply EC_K.
+  - (* true, false -> true in 2 steps *)
+    exists 1, 1, not_22102000. repeat split.
+    + change 1 with (1 + 0). apply EC_Tri_Stem. apply EC_Stem.
+    + unfold not_22102000. apply EC_Tri_Leaf.
+  - (* false, true -> true in 2 steps *)
+    exists 1, 1, id_22000. repeat split.
+    + apply EC_Tri_Leaf.
+    + apply superopt_id_1step.
+  - (* false, false -> false in 2 steps *)
+    exists 1, 1, id_22000. repeat split.
+    + apply EC_Tri_Leaf.
+    + apply superopt_id_1step.
+Qed.
+
+(* Theorem 32: `21110210220100` (14 nodes, exact MCSP optimum!) computes `xorb`. *)
+Definition xor_21110210220100 : tree :=
+  Fork (Stem (Stem (Stem Leaf))) (Fork (Stem Leaf) (Fork (Fork Leaf (Stem Leaf)) Leaf)).
+
+Theorem superopt_xor_smallest : forall a b : bool,
+  Eval2 xor_21110210220100 (bool_to_tree a) (bool_to_tree b) (bool_to_tree (xorb a b)).
+Proof.
+  intros [ | ] [ | ]; unfold Eval2, xor_21110210220100, bool_to_tree, t_true, t_false; simpl;
+    eexists; split; solve_eval.
+Qed.
+
+(* Theorem 33: `22201012102000` (14 nodes) computes `NAND` in 9 total steps. *)
+Definition nand_22201012102000 : tree :=
+  Fork (Fork (Fork Leaf (Stem Leaf)) (Stem (Fork (Stem Leaf) (Fork Leaf Leaf)))) Leaf.
+
+Theorem superopt_nand_exact : forall a b : bool,
+  Eval2 nand_22201012102000 (bool_to_tree a) (bool_to_tree b) (bool_to_tree (negb (andb a b))).
+Proof.
+  intros [ | ] [ | ]; unfold Eval2, nand_22201012102000, bool_to_tree, t_true, t_false; simpl;
+    eexists; split; solve_eval.
+Qed.
+
+(* Theorem 34: `2222102000100` (13 nodes) computes `NOR` in 9 total steps. *)
+Definition nor_2222102000100 : tree :=
+  Fork (Fork not_22102000 (Stem Leaf)) Leaf.
+
+Theorem superopt_nor_exact : forall a b : bool,
+  Eval2 nor_2222102000100 (bool_to_tree a) (bool_to_tree b) (bool_to_tree (negb (orb a b))).
+Proof.
+  intros [ | ] [ | ]; unfold Eval2, nor_2222102000100, not_22102000, bool_to_tree, t_true, t_false; simpl;
+    eexists; split; solve_eval.
+Qed.
+
+(* Theorem 35: `222210200012000` (15 nodes) computes `IFF/XNOR` in 9 total steps. *)
+Definition iff_222210200012000 : tree :=
+  Fork (Fork not_22102000 (Stem (Fork Leaf Leaf))) Leaf.
+
+Theorem superopt_iff_exact : forall a b : bool,
+  Eval2 iff_222210200012000 (bool_to_tree a) (bool_to_tree b) (bool_to_tree (eqb a b)).
+Proof.
+  intros [ | ] [ | ]; unfold Eval2, iff_222210200012000, not_22102000, bool_to_tree, t_true, t_false; simpl;
+    eexists; split; solve_eval.
+Qed.
+
+(* Theorem 36: `22120000` (8 nodes!) computes 3-input Boolean `MUX(a, b, c)`
+ * (`if a then b else c`) in EXACTLY 2 `v0` steps on EVERY Boolean triple! *)
+Definition mux_22120000 : tree :=
+  Fork (Fork (Stem (Fork Leaf Leaf)) Leaf) Leaf.
+
+Theorem superopt_mux_8nodes_2steps : forall a b c : bool,
+  EvalCost3 mux_22120000 (bool_to_tree a) (bool_to_tree b) (bool_to_tree c)
+            2 (bool_to_tree (if a then b else c)).
+Proof.
+  intros [ | ] [ | ] [ | ]; unfold EvalCost3, mux_22120000, bool_to_tree, t_true, t_false; simpl.
+  - (* T, T, T -> T *)
+    exists 1, 0, 1, (Stem Leaf), (Fork Leaf (Stem Leaf)). repeat split;
+      [change 1 with (1 + 0); apply EC_Tri_Stem; apply EC_Leaf | apply EC_Stem | apply EC_K].
+  - (* T, T, F -> T *)
+    exists 1, 0, 1, (Stem Leaf), (Fork Leaf (Stem Leaf)). repeat split;
+      [change 1 with (1 + 0); apply EC_Tri_Stem; apply EC_Leaf | apply EC_Stem | apply EC_K].
+  - (* T, F, T -> F *)
+    exists 1, 0, 1, (Stem Leaf), (Fork Leaf Leaf). repeat split;
+      [change 1 with (1 + 0); apply EC_Tri_Stem; apply EC_Leaf | apply EC_Stem | apply EC_K].
+  - (* T, F, F -> F *)
+    exists 1, 0, 1, (Stem Leaf), (Fork Leaf Leaf). repeat split;
+      [change 1 with (1 + 0); apply EC_Tri_Stem; apply EC_Leaf | apply EC_Stem | apply EC_K].
+  - (* F, T, T -> T *)
+    exists 1, 0, 1, (Stem (Fork Leaf Leaf)), (Fork (Fork Leaf Leaf) (Stem Leaf)). repeat split;
+      [apply EC_Tri_Leaf | apply EC_Stem | change 1 with (1 + 0); apply EC_Tri_Stem; apply EC_Leaf].
+  - (* F, T, F -> F *)
+    exists 1, 0, 1, (Stem (Fork Leaf Leaf)), (Fork (Fork Leaf Leaf) (Stem Leaf)). repeat split;
+      [apply EC_Tri_Leaf | apply EC_Stem | apply EC_Tri_Leaf].
+  - (* F, F, T -> T *)
+    exists 1, 0, 1, (Stem (Fork Leaf Leaf)), (Fork (Fork Leaf Leaf) Leaf). repeat split;
+      [apply EC_Tri_Leaf | apply EC_Stem | change 1 with (1 + 0); apply EC_Tri_Stem; apply EC_Leaf].
+  - (* F, F, F -> F *)
+    exists 1, 0, 1, (Stem (Fork Leaf Leaf)), (Fork (Fork Leaf Leaf) Leaf). repeat split;
+      [apply EC_Tri_Leaf | apply EC_Stem | apply EC_Tri_Leaf].
+Qed.

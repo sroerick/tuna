@@ -7,6 +7,7 @@ type stats = {
   id_rewrites : int;
   and_rewrites : int;
   or_rewrites : int;
+  xor_rewrites : int;
   second_rewrites : int;
   nat_pred_rewrites : int;
   nodes_before : int;
@@ -19,6 +20,7 @@ let parse = Tuna.Canon.parse
 let id_old       = parse "21100"
 let bool_and_old = parse "212011212120212001010202020010"
 let bool_or_old  = parse "21201121212120112000202010202020010"
+let bool_xor_old = parse "21201121212021212002120021201120021201102120101020200221020002110010"
 let second_old   = parse "2202002021100"
 let nat_pred_old = parse "2202110010"
 
@@ -26,21 +28,25 @@ let nat_pred_old = parse "2202110010"
 let id_1step      = parse "22000"
 let bool_and_fast = parse "2220012000"
 let bool_or_fast  = parse "2222000121000"
+let bool_xor_fast = parse "222200012102000"
 let second_fast   = parse "2202002022000"
 let nat_pred_fast = parse "2202200010"
 let swap_fast     = parse "2200212011010"
+let mux_bool_fast = parse "22120000"
 
 let optimize_with_stats (root : T.t) : T.t * stats =
   let id_n = ref 0
   and and_n = ref 0
   and or_n = ref 0
+  and xor_n = ref 0
   and sec_n = ref 0
   and pred_n = ref 0 in
 
   (* Match larger stdlib shapes top-down BEFORE rewriting inner `21100` nodes,
      then recurse into children and rewrite remaining `21100` -> `22000`. *)
   let rec go (t : T.t) : T.t =
-    if t = bool_and_old then (incr and_n; bool_and_fast)
+    if t = bool_xor_old then (incr xor_n; bool_xor_fast)
+    else if t = bool_and_old then (incr and_n; bool_and_fast)
     else if t = bool_or_old then (incr or_n; bool_or_fast)
     else if t = second_old then (incr sec_n; second_fast)
     else if t = nat_pred_old then (incr pred_n; nat_pred_fast)
@@ -59,6 +65,7 @@ let optimize_with_stats (root : T.t) : T.t * stats =
     id_rewrites = !id_n;
     and_rewrites = !and_n;
     or_rewrites = !or_n;
+    xor_rewrites = !xor_n;
     second_rewrites = !sec_n;
     nat_pred_rewrites = !pred_n;
     nodes_before = T.size root;

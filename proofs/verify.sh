@@ -44,12 +44,18 @@ Print Assumptions superopt_or_smallest.
 Print Assumptions superopt_second_exact.
 Print Assumptions superopt_nat_pred_exact.
 Print Assumptions superopt_swap_exact.
+Print Assumptions superopt_xor_fastest.
+Print Assumptions superopt_xor_smallest.
+Print Assumptions superopt_nand_exact.
+Print Assumptions superopt_nor_exact.
+Print Assumptions superopt_iff_exact.
+Print Assumptions superopt_mux_8nodes_2steps.
 EOF
 )
 echo "$OUT"
 COUNT=$(echo "$OUT" | grep -c "Closed under the global context" || true)
-if [ "$COUNT" -ne 30 ]; then
-  echo "FAIL: expected 30 axiom-free theorems, got $COUNT" >&2
+if [ "$COUNT" -ne 36 ]; then
+  echo "FAIL: expected 36 axiom-free theorems, got $COUNT" >&2
   exit 1
 fi
-echo "OK: all 30 Rocq theorems verified axiom-free (Closed under the global context)."
+echo "OK: all 36 Rocq theorems verified axiom-free (Closed under the global context)."
