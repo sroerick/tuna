@@ -1,0 +1,88 @@
+;; sat-verify.sabra — Total (`para-run`, zero `rec-fix`) Boolean CNF SAT verifier.
+;;
+;; Signature: `sat-verify formula assign -> %10 (true) | %0 (false)`
+;;
+;; Encoding:
+;;   - `assign` is read as an LSB-first bit vector (canonical binary nat):
+;;       Leaf            -> [F, F, F, ...]  (0)
+;;       Stem rest       -> [F, ...rest]    (2k)
+;;       Fork _ rest     -> [T, ...rest]    (2k + 1)
+;;   - `literal` = `pair sign var_idx`
+;;       sign    = %0 (negated: NOT x_i) | non-Leaf (positive: x_i)
+;;       var_idx = Peano nat (%0 = x_0, %10 = x_1, %110 = x_2, ...)
+;;   - `clause`  = right-nested list of literals (`%0` = empty = false)
+;;   - `formula` = right-nested list of clauses (`%0` = empty = true)
+
+(let ((lazy-call (lambda (fn unit) ((pair %0 fn) unit)))
+
+      (mk-para (lambda (spec)
+        (pair (%0 (pair (%0 (pair %0 (%0 (%0 para-run)))) %10))
+              (pair %0 spec))))
+
+      (bool-false %0)
+      (bool-true  %10)
+
+      (bool-not (lambda (b)
+        (match b
+          ((leaf)             bool-true)
+          ((stem ign)         bool-false)
+          ((fork ign-l ign-r) bool-false))))
+
+      ;; Extract bit `var_idx` (Peano) from LSB-first binary tree `assign`.
+      (get-bit
+        (mk-para
+          (pair
+            (pair
+              (lambda (assign)
+                (match assign
+                  ((leaf)             bool-false)
+                  ((stem rest)        bool-false)
+                  ((fork tag rest)    bool-true)))
+              (lambda (prev rec-prev assign)
+                ((match assign
+                   ((leaf)          (lambda (unit) bool-false))
+                   ((stem rest)     (lambda (unit) ((lazy-call rec-prev unit) unit rest)))
+                   ((fork tag rest) (lambda (unit) ((lazy-call rec-prev unit) unit rest))))
+                 %0)))
+            (lambda (ign-l ign-r rec-l rec-r assign) bool-false))))
+
+      ;; Evaluate one literal `(sign, var_idx)` under `assign`.
+      (eval-lit (lambda (lit assign)
+        (let ((sign    (first lit))
+              (var-idx (second lit))
+              (bit     (get-bit var-idx assign)))
+          (match sign
+            ((leaf)             (bool-not bit))
+            ((stem ign)         bit)
+            ((fork ign-l ign-r) bit)))))
+
+      ;; Evaluate a clause (OR of literals) via `para-run`.
+      (eval-clause
+        (mk-para
+          (pair
+            (pair
+              (lambda (assign) bool-false)
+              (lambda (ign rec-ign assign) bool-false))
+            (lambda (lit rest rec-lit rec-rest assign)
+              ((match (eval-lit lit assign)
+                 ((leaf)             (lambda (unit) ((lazy-call rec-rest unit) unit assign)))
+                 ((stem ign)         (lambda (unit) bool-true))
+                 ((fork ign-l ign-r) (lambda (unit) bool-true)))
+               %0)))))
+
+      ;; Evaluate a CNF formula (AND of clauses) via `para-run`.
+      (eval-formula
+        (mk-para
+          (pair
+            (pair
+              (lambda (assign) bool-true)
+              (lambda (ign rec-ign assign) bool-false))
+            (lambda (clause rest rec-clause rec-rest assign)
+              ((match (eval-clause clause assign)
+                 ((leaf)             (lambda (unit) bool-false))
+                 ((stem ign)         (lambda (unit) ((lazy-call rec-rest unit) unit assign)))
+                 ((fork ign-l ign-r) (lambda (unit) ((lazy-call rec-rest unit) unit assign))))
+               %0))))))
+
+  ;; Entry point: `sat-verify formula assign`.
+  (lambda (formula assign) (eval-formula formula assign)))

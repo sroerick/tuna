@@ -1,0 +1,107 @@
+;; eval-fuel.sabra — Total (`para-run`, zero `rec-fix`) fuel-bounded `v0`
+;; evaluator for tree calculus.
+;;
+;; Signature: `eval-fuel fuel (pair fn arg)`
+;;   - `fuel` is a Peano natural (`%0` = 0, `(%0 n)` = n + 1).
+;;   - Returns `(%0 val)` [Some val] iff `fn @ arg` reaches normal form `val`
+;;     in `<= fuel` exact `v0` reduction steps (matching `interpreter/lib/flat.ml`).
+;;   - Returns `%0` [None] if `fn @ arg` requires `> fuel` steps (including
+;;     diverging terms like `omega = S I I @ S I I`, which return `%0` cleanly!).
+;;
+;; Technique (zero `rec-fix`, certified total by `check-total`):
+;;   `build-fuel-list fuel` constructs `[step-eval, ..., step-eval, base-eval]`
+;;   of length `fuel + 1` via `para-run`. Every reduction step pops one element
+;;   from the list and calls `(first next-list)`, strictly decreasing list length
+;;   until `base-eval` handles 0-step rules (`Leaf`, `Stem`) or returns `%0`.
+
+(let ((lazy-call (lambda (fn unit) ((pair %0 fn) unit)))
+
+      (mk-para (lambda (spec)
+        (pair (%0 (pair (%0 (pair %0 (%0 (%0 para-run)))) %10))
+              (pair %0 spec))))
+
+      ;; 0-fuel evaluator: only 0-step rules (Leaf, Stem) succeed; any Fork fails.
+      (base-eval (lambda (flist pair-arg)
+        (let ((fn  (first pair-arg))
+              (arg (second pair-arg)))
+          (match fn
+            ((leaf)            (%0 (pair (%0 arg) flist)))
+            ((stem a)          (%0 (pair (pair a arg) flist)))
+            ((fork left right) %0)))))
+
+      ;; Helper: `Fork (Stem a, b) @ arg` spends 1 step + threads remaining fuel list.
+      (step-s (lambda (a b arg rem-list)
+        (let ((eval1 (first rem-list)))
+          ((match (eval1 rem-list (pair a arg))
+             ((leaf) (lambda (unit) %0))
+             ((stem res1) (lambda (unit)
+               (let ((val-l  (first res1))
+                     (list2  (second res1))
+                     (eval2  (first list2)))
+                 ((match ((lazy-call eval2 unit) list2 (pair b arg))
+                    ((leaf) (lambda (unit2) %0))
+                    ((stem res2) (lambda (unit2)
+                      (let ((val-r (first res2))
+                            (list3 (second res2))
+                            (eval3 (first list3)))
+                        ((lazy-call eval3 unit2) list3 (pair val-l val-r)))))
+                    ((fork ign-l ign-r) (lambda (unit2) %0)))
+                  %0))))
+             ((fork ign-l ign-r) (lambda (unit) %0)))
+           %0))))
+
+      ;; Helper: `Fork (Fork (a, b), c) @ arg` spends 1 step + threads fuel list.
+      (step-tri (lambda (a b c arg rem-list)
+        ((match arg
+           ((leaf) (lambda (unit) (%0 (pair a rem-list))))
+           ((stem child) (lambda (unit)
+             (let ((eval1 (first rem-list)))
+               ((lazy-call eval1 unit) rem-list (pair b child)))))
+           ((fork u v) (lambda (unit)
+             (let ((eval1 (first rem-list)))
+               ((match ((lazy-call eval1 unit) rem-list (pair c u))
+                  ((leaf) (lambda (unit2) %0))
+                  ((stem res1) (lambda (unit2)
+                    (let ((val-l (first res1))
+                          (list2 (second res1))
+                          (eval2 (first list2)))
+                      ((lazy-call eval2 unit2) list2 (pair val-l v)))))
+                  ((fork ign-l ign-r) (lambda (unit2) %0)))
+                %0)))))
+         %0)))
+
+      ;; Helper: dispatch on `Fork (left, right) @ arg` (spends 1 step from `flist`).
+      (step-fork (lambda (left right arg rem-list)
+        ((match left
+           ((leaf)     (lambda (unit) (%0 (pair right rem-list))))
+           ((stem a)   (lambda (unit) ((lazy-call step-s unit) a right arg rem-list)))
+           ((fork a b) (lambda (unit) ((lazy-call step-tri unit) a b right arg rem-list))))
+         %0)))
+
+      ;; Non-zero-fuel evaluator: 0-step rules keep `flist`; Forks pop to `second flist`.
+      (step-eval (lambda (flist pair-arg)
+        (let ((fn  (first pair-arg))
+              (arg (second pair-arg)))
+          ((match fn
+             ((leaf)            (lambda (unit) (%0 (pair (%0 arg) flist))))
+             ((stem a)          (lambda (unit) (%0 (pair (pair a arg) flist))))
+             ((fork left right) (lambda (unit)
+               ((lazy-call step-fork unit) left right arg (second flist)))))
+           %0))))
+
+      ;; Build `[step-eval, ..., step-eval, base-eval]` of length `fuel + 1` via `para-run`.
+      (build-fuel-list
+        (mk-para
+          (pair
+            (pair
+              (pair base-eval %0)
+              (lambda (prev rec-prev) (pair step-eval (rec-prev %0))))
+            (lambda (ign-l ign-r rec-l rec-r) (pair base-eval %0))))))
+
+  ;; Entry point: `eval-fuel fuel (pair fn arg) -> Some val | None`.
+  (lambda (fuel pair-arg)
+    (let ((flist (build-fuel-list fuel)))
+      (match ((first flist) flist pair-arg)
+        ((leaf)             %0)
+        ((stem val-and-rem) (%0 (first val-and-rem)))
+        ((fork ign-l ign-r) %0)))))

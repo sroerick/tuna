@@ -1,0 +1,215 @@
+;; levin-search.sabra — True Levin Universal Search in pure tree calculus.
+;;
+;; Signature: `levin-search verify input`
+;;   - `verify` takes `input` and `candidate_output`, returning `%10` (true) or `%0` (false).
+;;   - Enumerates EVERY finite binary tree `T` in exact bottom-up Motzkin size order
+;;     (`size 1, 2, 3, ...`, each tree appearing once and only once).
+;;   - Runs in phases `p = 1, 2, 3, ...`:
+;;       In phase `p`, every binary tree `T` of size `s` (`1 <= s <= p`) is evaluated
+;;       on `input` via fuel-bounded `v0` evaluation with fuel budget `4^(p - s)`.
+;;       Since at most `3^(s-1)` binary trees have size `s`, total phase-`p` fuel is
+;;       `< 4^p`, giving genuine constant-factor Levin optimality:
+;;         Total steps <= (16/3) * 4^|S*| * T(input) = O(4^|S*| * T(input))
+;;       (proved axiom-free in `proofs/LevinOptimal.v`).
+;;   - Returns `pair winning_tree (pair winning_output phase)` as soon as any
+;;     tree `T` halts within its fuel slice and passes `verify input output`.
+
+(let ((lazy-call (lambda (fn unit) ((pair %0 fn) unit)))
+
+      (mk-para (lambda (spec)
+        (pair (%0 (pair (%0 (pair %0 (%0 (%0 para-run)))) %10))
+              (pair %0 spec))))
+
+      ;; Multiply a Peano natural by 4 (`4 * n`) via `para-run`.
+      (peano-mul4
+        (mk-para
+          (pair
+            (pair
+              %0
+              (lambda (prev rec-prev) (%0 (%0 (%0 (%0 (rec-prev %0)))))))
+            (lambda (ign-l ign-r rec-l rec-r) %0))))
+
+      ;; Helper: bounded `S`-rule `Fork (Stem a, b) @ arg` (spends 1 step + threads fuel).
+      (eval-b-s (lambda (a b arg rem self)
+        ((match (self rem (pair a arg))
+           ((leaf) (lambda (unit) %0))
+           ((stem res1) (lambda (unit)
+             ((match ((lazy-call self unit) (second res1) (pair b arg))
+                ((leaf) (lambda (unit2) %0))
+                ((stem res2) (lambda (unit2)
+                  ((lazy-call self unit2) (second res2) (pair (first res1) (first res2)))))
+                ((fork x y) (lambda (unit2) %0)))
+              %0)))
+           ((fork x y) (lambda (unit) %0)))
+         %0)))
+
+      ;; Helper: bounded triage `Fork (Fork (a, b), c) @ arg` (spends 1 step + threads fuel).
+      (eval-b-tri (lambda (a b c arg rem self)
+        ((match arg
+           ((leaf) (lambda (unit) (%0 (pair a rem))))
+           ((stem child) (lambda (unit) ((lazy-call self unit) rem (pair b child))))
+           ((fork u v) (lambda (unit)
+             ((match ((lazy-call self unit) rem (pair c u))
+                ((leaf) (lambda (unit2) %0))
+                ((stem res1) (lambda (unit2)
+                  ((lazy-call self unit2) (second res1) (pair (first res1) v))))
+                ((fork x y) (lambda (unit2) %0)))
+              %0))))
+         %0)))
+
+      ;; Helper: dispatch bounded `Fork (left, right) @ arg` with non-zero fuel `rem`.
+      (eval-b-fork (lambda (left right arg rem self)
+        ((match left
+           ((leaf)     (lambda (unit) (%0 (pair right rem))))
+           ((stem a)   (lambda (unit) ((lazy-call eval-b-s unit) a right arg rem self)))
+           ((fork a b) (lambda (unit) ((lazy-call eval-b-tri unit) a b right arg rem self))))
+         %0)))
+
+      ;; Exact `v0` fuel-bounded evaluator (O(1) space per fuel unit on `v0`):
+      ;;   `eval-bounded fuel (pair fn arg) -> Some (pair val rem_fuel) | None`
+      (eval-bounded
+        (rec-fix
+          (lambda (self fuel pair-arg)
+            (let ((fn  (first pair-arg))
+                  (arg (second pair-arg)))
+              ((match fn
+                 ((leaf)   (lambda (unit) (%0 (pair (%0 arg) fuel))))
+                 ((stem a) (lambda (unit) (%0 (pair (pair a arg) fuel))))
+                 ((fork left right)
+                  (lambda (unit)
+                    ((match fuel
+                       ((leaf) (lambda (unit2) %0))
+                       ((stem rem) (lambda (unit2)
+                         ((lazy-call eval-b-fork unit2) left right arg rem self)))
+                       ((fork x y) (lambda (unit2) %0)))
+                     unit))))
+               %0)))))
+
+      ;; List reverse with accumulator (`rev-acc xs acc`) via `para-run`.
+      (rev-acc
+        (mk-para
+          (pair
+            (pair
+              (lambda (acc) acc)
+              (lambda (ign rec-ign acc) acc))
+            (lambda (head tail rec-head rec-tail acc)
+              (rec-tail %0 (pair head acc))))))
+
+      (list-reverse (lambda (xs) (rev-acc xs %0)))
+
+      ;; Map `Stem` over a list of trees, prepending onto `acc`.
+      (map-stem-acc
+        (mk-para
+          (pair
+            (pair
+              (lambda (acc) acc)
+              (lambda (ign rec-ign acc) acc))
+            (lambda (tree tail rec-tree rec-tail acc)
+              (pair (%0 tree) (rec-tail %0 acc))))))
+
+      ;; Cartesian `Fork` of one left tree `l` with every `r` in `rs`, prepended onto `acc`.
+      (fork-one-with
+        (mk-para
+          (pair
+            (pair
+              (lambda (left-tree acc) acc)
+              (lambda (ign rec-ign left-tree acc) acc))
+            (lambda (right-tree tail rec-r rec-tail left-tree acc)
+              (pair (pair left-tree right-tree) (rec-tail %0 left-tree acc))))))
+
+      ;; Cartesian `Fork` of every `l` in `ls` with every `r` in `rs`, prepended onto `acc`.
+      (fork-product
+        (mk-para
+          (pair
+            (pair
+              (lambda (rs acc) acc)
+              (lambda (ign rec-ign rs acc) acc))
+            (lambda (left-tree tail rec-l rec-tail rs acc)
+              (fork-one-with rs left-tree (rec-tail %0 rs acc))))))
+
+      ;; Zip `fwd = [S_1, ..., S_{p-1}]` with `bwd = [S_{p-1}, ..., S_1]` to build
+      ;; all `Fork (l, r)` trees of size `p + 1` (so `size l + size r = p`).
+      (zip-fork-products
+        (mk-para
+          (pair
+            (pair
+              (lambda (bwd acc) acc)
+              (lambda (ign rec-ign bwd acc) acc))
+            (lambda (ls fwd-tail rec-ls rec-tail bwd acc)
+              ((match bwd
+                 ((leaf)     (lambda (unit) acc))
+                 ((stem ign) (lambda (unit) acc))
+                 ((fork rs bwd-tail) (lambda (unit)
+                   (fork-product ls rs ((lazy-call rec-tail unit) unit bwd-tail acc)))))
+               %0)))))
+
+      ;; Given `rev-sizes = [S_p, S_{p-1}, ..., S_1]`, construct `S_{p+1}`:
+      ;;   all `Stem u` (u in S_p) ++ all `Fork (l, r)` (size l + size r = p).
+      (next-size-bucket (lambda (rev-sizes)
+        (let ((prev-bucket (first rev-sizes))
+              (bwd         (second rev-sizes))
+              (fwd         (list-reverse bwd))
+              (forks       (zip-fork-products fwd bwd %0)))
+          (map-stem-acc prev-bucket forks))))
+
+      ;; Test every tree in one size bucket with given Peano `fuel`.
+      ;; Returns `Some (pair tree output)` on first match, else `%0` (None).
+      (try-bucket
+        (mk-para
+          (pair
+            (pair
+              (lambda (fuel verify input) %0)
+              (lambda (ign rec-ign fuel verify input) %0))
+            (lambda (cand tail rec-cand rec-tail fuel verify input)
+              ((match (eval-bounded fuel (pair cand input))
+                 ((leaf) (lambda (unit)
+                   ((lazy-call rec-tail unit) unit fuel verify input)))
+                 ((stem val-and-rem) (lambda (unit)
+                   (let ((out (first val-and-rem)))
+                     ((match (verify input out)
+                        ((leaf) (lambda (unit2)
+                          ((lazy-call rec-tail unit2) unit2 fuel verify input)))
+                        ((stem ign) (lambda (unit2)
+                          (%0 (pair cand out))))
+                        ((fork ign-l ign-r) (lambda (unit2)
+                          (%0 (pair cand out)))))
+                      unit))))
+                 ((fork ign-l ign-r) (lambda (unit)
+                   ((lazy-call rec-tail unit) unit fuel verify input))))
+               %0)))))
+
+      ;; Run one Levin phase over `rev-sizes = [S_p, S_{p-1}, ..., S_1]`,
+      ;; starting with `fuel = 1` (%10) for `S_p` and multiplying by 4 each bucket
+      ;; so bucket `S_s` receives exact fuel `4^(p - s)`.
+      (run-phase
+        (mk-para
+          (pair
+            (pair
+              (lambda (fuel verify input) %0)
+              (lambda (ign rec-ign fuel verify input) %0))
+            (lambda (bucket older-buckets rec-b rec-older fuel verify input)
+              ((match (try-bucket bucket fuel verify input)
+                 ((leaf) (lambda (unit)
+                   ((lazy-call rec-older unit) unit (peano-mul4 fuel) verify input)))
+                 ((stem hit) (lambda (unit) (%0 hit)))
+                 ((fork ign-l ign-r) (lambda (unit) %0)))
+               %0)))))
+
+      ;; Unbounded Levin phase loop (`p = 1, 2, 3, ...`):
+      ;;   phase `p` searches `rev-sizes = [S_p, ..., S_1]` with fuel `4^(p - s)`.
+      (phase-loop
+        (rec-fix
+          (lambda (self phase rev-sizes verify input)
+            ((match (run-phase rev-sizes %10 verify input)
+               ((leaf) (lambda (unit)
+                 (let ((next-bucket (next-size-bucket rev-sizes)))
+                   ((lazy-call self unit) (%0 phase) (pair next-bucket rev-sizes) verify input))))
+               ((stem hit) (lambda (unit)
+                 (pair (first hit) (pair (second hit) phase))))
+               ((fork ign-l ign-r) (lambda (unit) %0)))
+             %0)))))
+
+  ;; Entry point: `levin-search verify input -> (winning_tree, (winning_output, phase))`.
+  ;; Starts at phase 1 (`%10`) with `rev-sizes = [ [Leaf] ]`.
+  (lambda (verify input)
+    (phase-loop %10 (pair (pair %0 %0) %0) verify input)))
