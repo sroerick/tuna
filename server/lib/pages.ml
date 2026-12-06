@@ -117,6 +117,8 @@ let open_routes pool =
        URL a human types).  Registered after the exact /claims so the
        registry still wins its own request. *)
     ; Web.get "/claims/**" (pub (Public.claim_detail pool None))
+    ; Web.get "/p" (pub (Notes.view_public_index pool))
+    ; Web.get "/p/:slug" (pub (Notes.view_public_note pool))
     ; Web.get "/code" (pub (Public.code pool None))
     (* 2026-10-28 operator-console homepage (SWARM-2 port): the public
        console page + its htmx feed fragments (gated behind login in

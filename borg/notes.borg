@@ -65,6 +65,13 @@
          Setting `TUNA_UI_MODE=workspace` switches the shell to a clean
          non-developer workspace UI (Coverage, Notes, Tasks) while keeping
          inspector mode as default for tuna.town.
+
+      N6 PUBLIC NOTES. Any note placed in the `public` folder is readable
+         without authentication at `/p` (index) and `/p/:slug` (clean read-only
+         markdown/outline view) whenever `TUNA_PUBLIC=1` (via `open_routes`
+         `pub` gating). Non-public notes return 404 on `/p/:slug` and never
+         appear on `/p`; reads still execute through `notes-get`/`notes-list`
+         under the non-admin `notes` seed identity with per-request grants.
     |))))
  )
 )

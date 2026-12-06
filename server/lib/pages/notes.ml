@@ -19,6 +19,7 @@ module J = Yojson.Basic
 
 let note_schema = "note"
 let link_schema = "note_link"
+let public_folder = "public"
 let page_size = 24
 let run_fuel = 10_000_000
 let run_size_cap = 200_000
@@ -171,6 +172,301 @@ let render_body_html (body : string) : string =
     else Printf.sprintf "<div>%s</div>" (render_inline_html s)
   in
   String.concat "\n" (List.map render_line lines)
+
+(* Clean read-only markdown renderer for public notes (/p/:slug).
+   Supports headings, fenced code blocks, tables, bullet/numbered lists,
+   inline code, **bold**, *italic*, [label](url), bare https:// URLs, and
+   [[wikilinks]] (pointing to /p/:slug). All text is HTML-escaped. *)
+let is_safe_href (u : string) : bool =
+  let u = String.trim u in
+  let starts pre =
+    let n = String.length pre in
+    String.length u >= n && String.sub u 0 n = pre
+  in
+  starts "https://" || starts "http://" || starts "/"
+
+let render_public_inline (line : string) : string =
+  let len = String.length line in
+  let buf = Buffer.create (len + 32) in
+  let starts_at i pre =
+    let n = String.length pre in
+    i + n <= len && String.sub line i n = pre
+  in
+  let rec find_char c j =
+    if j >= len then None else if line.[j] = c then Some j else find_char c (j + 1)
+  in
+  let rec find_str sub j =
+    let n = String.length sub in
+    if j + n > len then None
+    else if String.sub line j n = sub then Some j
+    else find_str sub (j + 1)
+  in
+  let is_url_char = function
+    | 'a' .. 'z' | 'A' .. 'Z' | '0' .. '9'
+    | '-' | '_' | '.' | '~' | ':' | '/' | '?' | '#' | '@' | '!' | '$' | '&'
+    | '+' | ';' | '=' | '%' -> true
+    | _ -> false
+  in
+  let rec go i =
+    if i >= len then Buffer.contents buf
+    else if line.[i] = '`' then
+      match find_char '`' (i + 1) with
+      | Some close ->
+          let inner = String.sub line (i + 1) (close - i - 1) in
+          Buffer.add_string buf (Printf.sprintf "<code>%s</code>" (L.esc inner));
+          go (close + 1)
+      | None ->
+          Buffer.add_char buf '`';
+          go (i + 1)
+    else if starts_at i "**" then
+      match find_str "**" (i + 2) with
+      | Some close when close > i + 2 ->
+          let inner = String.sub line (i + 2) (close - i - 2) in
+          Buffer.add_string buf (Printf.sprintf "<strong>%s</strong>" (L.esc inner));
+          go (close + 2)
+      | _ ->
+          Buffer.add_string buf "**";
+          go (i + 2)
+    else if line.[i] = '*' && (i + 1 < len && line.[i + 1] <> ' ') then
+      match find_char '*' (i + 1) with
+      | Some close when close > i + 1 ->
+          let inner = String.sub line (i + 1) (close - i - 1) in
+          Buffer.add_string buf (Printf.sprintf "<em>%s</em>" (L.esc inner));
+          go (close + 1)
+      | _ ->
+          Buffer.add_char buf '*';
+          go (i + 1)
+    else if starts_at i "[[" then
+      match find_str "]]" (i + 2) with
+      | Some close ->
+          let inner = String.sub line (i + 2) (close - i - 2) in
+          let raw_target, label =
+            match String.index_opt inner '|' with
+            | Some pipe ->
+                ( String.sub inner 0 pipe,
+                  String.sub inner (pipe + 1) (String.length inner - pipe - 1) )
+            | None -> (inner, inner)
+          in
+          let slug = normalize_slug raw_target in
+          if slug = "" then
+            Buffer.add_string buf (L.esc (String.sub line i (close + 2 - i)))
+          else
+            Buffer.add_string buf
+              (Printf.sprintf {|<a href="/p/%s">%s</a>|}
+                 (L.esc slug) (L.esc (String.trim label)));
+          go (close + 2)
+      | None ->
+          Buffer.add_string buf "[[";
+          go (i + 2)
+    else if line.[i] = '[' then
+      match find_char ']' (i + 1) with
+      | Some rb when rb + 1 < len && line.[rb + 1] = '(' -> (
+          match find_char ')' (rb + 2) with
+          | Some rp ->
+              let label = String.sub line (i + 1) (rb - i - 1) in
+              let href = String.trim (String.sub line (rb + 2) (rp - rb - 2)) in
+              if is_safe_href href then
+                Buffer.add_string buf
+                  (Printf.sprintf {|<a href="%s">%s</a>|} (L.esc href) (L.esc label))
+              else Buffer.add_string buf (L.esc label);
+              go (rp + 1)
+          | None ->
+              Buffer.add_char buf '[';
+              go (i + 1))
+      | _ ->
+          Buffer.add_char buf '[';
+          go (i + 1)
+    else if starts_at i "https://" || starts_at i "http://" then
+      let rec scan_end j =
+        if j < len && is_url_char line.[j] then scan_end (j + 1) else j
+      in
+      let j0 = scan_end i in
+      let j =
+        let rec trim_punct k =
+          if k > i && (line.[k - 1] = '.' || line.[k - 1] = ',' || line.[k - 1] = ';' || line.[k - 1] = ':')
+          then trim_punct (k - 1)
+          else k
+        in
+        trim_punct j0
+      in
+      let url = String.sub line i (j - i) in
+      Buffer.add_string buf
+        (Printf.sprintf {|<a href="%s">%s</a>|} (L.esc url) (L.esc url));
+      go j
+    else (
+      Buffer.add_string buf (L.esc (String.make 1 line.[i]));
+      go (i + 1))
+  in
+  go 0
+
+let render_public_markdown (body : string) : string =
+  let md =
+    match O.decode_envelope body with
+    | Some root -> O.to_markdown root
+    | None -> body
+  in
+  let strip_cr s =
+    let n = String.length s in
+    if n > 0 && s.[n - 1] = '\r' then String.sub s 0 (n - 1) else s
+  in
+  let lines = List.map strip_cr (String.split_on_char '\n' md) in
+  let buf = Buffer.create (String.length md + 256) in
+  let is_fence s =
+    let t = String.trim s in
+    String.length t >= 3 && String.sub t 0 3 = "```"
+  in
+  let is_hr s =
+    let t = String.trim s in
+    t = "---" || t = "***"
+  in
+  let is_table_row s =
+    let t = String.trim s in
+    String.length t >= 2 && t.[0] = '|' && String.contains_from t 1 '|'
+  in
+  let split_cells s =
+    let t = String.trim s in
+    let inner =
+      let a = if String.length t > 0 && t.[0] = '|' then 1 else 0 in
+      let b =
+        if String.length t > a && t.[String.length t - 1] = '|' then
+          String.length t - 1
+        else String.length t
+      in
+      String.sub t a (b - a)
+    in
+    List.map String.trim (String.split_on_char '|' inner)
+  in
+  let is_table_sep s =
+    is_table_row s
+    && List.for_all
+         (fun c ->
+           String.length c >= 3
+           && String.for_all (fun ch -> ch = '-' || ch = ':' || ch = ' ') c)
+         (split_cells s)
+  in
+  let is_ul s =
+    let t = String.trim s in
+    String.length t >= 2 && (String.sub t 0 2 = "- " || String.sub t 0 2 = "* ")
+  in
+  let ul_text s =
+    let t = String.trim s in
+    String.sub t 2 (String.length t - 2)
+  in
+  let ol_split s =
+    let t = String.trim s in
+    let n = String.length t in
+    let rec digits i =
+      if i < n && t.[i] >= '0' && t.[i] <= '9' then digits (i + 1) else i
+    in
+    let d = digits 0 in
+    if d > 0 && d + 1 < n && t.[d] = '.' && t.[d + 1] = ' ' then
+      Some (String.sub t (d + 2) (n - d - 2))
+    else None
+  in
+  let rec loop = function
+    | [] -> Buffer.contents buf
+    | ln :: rest when String.trim ln = "" -> loop rest
+    | ln :: rest when is_fence ln ->
+        let rec take_code acc = function
+          | [] -> (List.rev acc, [])
+          | x :: xs when is_fence x -> (List.rev acc, xs)
+          | x :: xs -> take_code (x :: acc) xs
+        in
+        let code_lines, rem = take_code [] rest in
+        Buffer.add_string buf
+          (Printf.sprintf "<pre class=\"code\">%s</pre>\n"
+             (L.esc (String.concat "\n" code_lines)));
+        loop rem
+    | ln :: rest when is_hr ln ->
+        Buffer.add_string buf "<hr style=\"border:0;border-top:1px solid #333;margin:1.25rem 0\">\n";
+        loop rest
+    | ln :: rest when String.length ln >= 5 && String.sub ln 0 5 = "#### " ->
+        Buffer.add_string buf
+          (Printf.sprintf "<h5>%s</h5>\n"
+             (render_public_inline (String.sub ln 5 (String.length ln - 5))));
+        loop rest
+    | ln :: rest when String.length ln >= 4 && String.sub ln 0 4 = "### " ->
+        Buffer.add_string buf
+          (Printf.sprintf "<h4>%s</h4>\n"
+             (render_public_inline (String.sub ln 4 (String.length ln - 4))));
+        loop rest
+    | ln :: rest when String.length ln >= 3 && String.sub ln 0 3 = "## " ->
+        Buffer.add_string buf
+          (Printf.sprintf "<h3 style=\"margin-top:1.4rem\">%s</h3>\n"
+             (render_public_inline (String.sub ln 3 (String.length ln - 3))));
+        loop rest
+    | ln :: rest when String.length ln >= 2 && String.sub ln 0 2 = "# " ->
+        Buffer.add_string buf
+          (Printf.sprintf "<h2>%s</h2>\n"
+             (render_public_inline (String.sub ln 2 (String.length ln - 2))));
+        loop rest
+    | hdr :: sep :: rest when is_table_row hdr && is_table_sep sep ->
+        let rec take_rows acc = function
+          | r :: xs when is_table_row r -> take_rows (split_cells r :: acc) xs
+          | xs -> (List.rev acc, xs)
+        in
+        let rows, rem = take_rows [] rest in
+        let ths =
+          String.concat ""
+            (List.map (fun c -> Printf.sprintf "<th>%s</th>" (render_public_inline c)) (split_cells hdr))
+        in
+        let trs =
+          String.concat "\n"
+            (List.map
+               (fun cols ->
+                 Printf.sprintf "<tr>%s</tr>"
+                   (String.concat ""
+                      (List.map (fun c -> Printf.sprintf "<td>%s</td>" (render_public_inline c)) cols)))
+               rows)
+        in
+        Buffer.add_string buf
+          (Printf.sprintf "<table><thead><tr>%s</tr></thead><tbody>%s</tbody></table>\n" ths trs);
+        loop rem
+    | ln :: rest when is_ul ln ->
+        let rec take_ul acc = function
+          | x :: xs when is_ul x -> take_ul (ul_text x :: acc) xs
+          | xs -> (List.rev acc, xs)
+        in
+        let items, rem = take_ul [ ul_text ln ] rest in
+        Buffer.add_string buf "<ul style=\"padding-left:1.35rem\">\n";
+        List.iter
+          (fun it -> Buffer.add_string buf (Printf.sprintf "<li>%s</li>\n" (render_public_inline it)))
+          items;
+        Buffer.add_string buf "</ul>\n";
+        loop rem
+    | ln :: rest when ol_split ln <> None ->
+        let rec take_ol acc = function
+          | x :: xs -> (
+              match ol_split x with
+              | Some t -> take_ol (t :: acc) xs
+              | None -> (List.rev acc, x :: xs))
+          | [] -> (List.rev acc, [])
+        in
+        let first_t = Option.get (ol_split ln) in
+        let items, rem = take_ol [ first_t ] rest in
+        Buffer.add_string buf "<ol style=\"padding-left:1.35rem\">\n";
+        List.iter
+          (fun it -> Buffer.add_string buf (Printf.sprintf "<li>%s</li>\n" (render_public_inline it)))
+          items;
+        Buffer.add_string buf "</ol>\n";
+        loop rem
+    | ln :: rest ->
+        let is_block_start x =
+          String.trim x = "" || is_fence x || is_hr x || is_ul x || is_table_row x
+          || ol_split x <> None
+          || (String.length x >= 2 && x.[0] = '#')
+        in
+        let rec take_para acc = function
+          | x :: xs when not (is_block_start x) -> take_para (x :: acc) xs
+          | xs -> (List.rev acc, xs)
+        in
+        let para_lines, rem = take_para [ ln ] rest in
+        Buffer.add_string buf
+          (Printf.sprintf "<p>%s</p>\n"
+             (render_public_inline (String.concat " " (List.map String.trim para_lines))));
+        loop rem
+  in
+  loop lines
 
 (* -- result-tree decoding (draw only) ---------------------------------- *)
 
@@ -979,16 +1275,23 @@ let view_note pool user req =
                 "" )
           | Some n ->
               let r = outline_of_note n in
+              let pub_badge =
+                if n.folder = public_folder then
+                  Printf.sprintf
+                    {| &middot; <a class="badge ok" href="/p/%s">Public: /p/%s</a>|}
+                    (L.esc n.slug) (L.esc n.slug)
+                else ""
+              in
               let meta =
                 if L.is_workspace () then
                   Printf.sprintf
-                    {|<p class="muted"><a class="badge muted" href="/notes?folder=%s">%s</a> &middot; Updated %s by <strong>%s</strong></p>|}
-                    (L.esc n.folder) (L.esc n.folder)
+                    {|<p class="muted"><a class="badge muted" href="/notes?folder=%s">%s</a>%s &middot; Updated %s by <strong>%s</strong></p>|}
+                    (L.esc n.folder) (L.esc n.folder) pub_badge
                     (L.esc (iso_of_epoch n.updated)) (L.esc n.who)
                 else
                   Printf.sprintf
-                    {|<p class="muted">slug: <code>%s</code> &middot; folder: <a href="/notes?folder=%s">%s</a> &middot; updated %s by <code>%s</code> &middot; head <code>%s</code></p>|}
-                    (L.esc n.slug) (L.esc n.folder) (L.esc n.folder)
+                    {|<p class="muted">slug: <code>%s</code> &middot; folder: <a href="/notes?folder=%s">%s</a>%s &middot; updated %s by <code>%s</code> &middot; head <code>%s</code></p>|}
+                    (L.esc n.slug) (L.esc n.folder) (L.esc n.folder) pub_badge
                     (L.esc (iso_of_epoch n.updated)) (L.esc n.who)
                     (L.esc (L.short_hash n.head))
               in
@@ -1303,3 +1606,72 @@ let api_delete pool ~caller_id ~slug =
               ("slug", `String (normalize_slug slug));
               ("run_id", `String row.S.r_id);
             ] )
+
+(* -- public read-only notes (/p and /p/:slug, folder = "public") ------- *)
+
+let list_public_notes pool ?(offset = 0) () =
+  Notes_seed.ensure_identity pool >>= fun ident ->
+  list_notes pool ~caller_id:ident.S.i_id ~folder:public_folder ~offset ()
+
+let get_public_note pool ~slug =
+  let slug = normalize_slug slug in
+  if slug = "" then return (Ok None)
+  else
+    Notes_seed.ensure_identity pool >>= fun ident ->
+    get_note pool ~caller_id:ident.S.i_id ~slug >>= function
+    | Error m -> return (Error m)
+    | Ok (_row, Some n, _backlinks) when n.folder = public_folder ->
+        return (Ok (Some n))
+    | Ok _ -> return (Ok None)
+
+let view_public_index pool req =
+  let offset =
+    match Web.query req "offset" with
+    | Some s -> ( match int_of_string_opt s with Some n when n >= 0 -> n | _ -> 0)
+    | None -> 0
+  in
+  list_public_notes pool ~offset () >>= function
+  | Error m -> L.err_page ~code:500 m
+  | Ok (_row, rows, _folders) ->
+      let body =
+        if rows = [] then
+          {|<p class="muted">No public notes published yet.</p>|}
+        else
+          let items =
+            List.map
+              (fun (n : note_item) ->
+                Printf.sprintf
+                  {|<tr><td><a href="/p/%s"><strong>%s</strong></a></td><td class="muted"><code>%s</code></td><td class="muted">%s</td><td class="muted">%s</td></tr>|}
+                  (L.esc n.slug) (L.esc n.title) (L.esc n.slug)
+                  (L.esc n.who) (L.esc (iso_of_epoch n.updated)))
+              rows
+          in
+          Printf.sprintf
+            {|<table><thead><tr><th>Title</th><th>Slug</th><th>Author</th><th>Updated</th></tr></thead><tbody>%s</tbody></table>|}
+            (String.concat "\n" items)
+      in
+      L.page ~title:"Public notes"
+        (Printf.sprintf
+           {|<h2>Public notes</h2>
+<p class="muted">Read-only notes published in the <code>public</code> folder on tuna.</p>
+%s|}
+           body)
+
+let view_public_note pool req =
+  let slug = normalize_slug (Web.param req "slug") in
+  if slug = "" then L.not_found "public note"
+  else
+    get_public_note pool ~slug >>= function
+    | Error m -> L.err_page ~code:500 m
+    | Ok None -> L.not_found ("public note " ^ slug)
+    | Ok (Some n) ->
+        let rendered = render_public_markdown n.body in
+        L.page ~title:n.title
+          (Printf.sprintf
+             {|<p class="muted"><a href="/p">&larr; Public notes</a> &middot; <a href="/claims">Claims</a></p>
+<article style="max-width:52rem;line-height:1.55">
+<p class="muted">slug: <code>%s</code> &middot; updated %s by <code>%s</code> &middot; head <code>%s</code></p>
+%s
+</article>|}
+             (L.esc n.slug) (L.esc (iso_of_epoch n.updated)) (L.esc n.who)
+             (L.esc (L.short_hash n.head)) rendered)

@@ -102,7 +102,26 @@ let test_pure_helpers () =
   let env = Outline.encode_envelope r5 in
   (match Outline.decode_envelope env with
    | Some rt -> Alcotest.(check int) "envelope roundtrip node count" (Outline.count_nodes r5) (Outline.count_nodes rt)
-   | None -> Alcotest.fail "outline envelope failed to decode")
+   | None -> Alcotest.fail "outline envelope failed to decode");
+  (* Public markdown renderer: headings, code, tables, links, HTML escaping *)
+  let has_sub sub hay =
+    let n = String.length sub and h = String.length hay in
+    let rec find i =
+      if i + n > h then false
+      else if String.sub hay i n = sub then true
+      else find (i + 1)
+    in
+    find 0
+  in
+  let pub_html =
+    Notes.render_public_markdown
+      "# Title\n\nSee [tuna](https://tuna.town/claims) & <script>alert(1)</script>\n\n```ocaml\ntype t = Leaf\n```\n\n| A | B |\n| --- | --- |\n| 1 | `ok` |\n"
+  in
+  Alcotest.(check bool) "public md heading" true (has_sub "<h2>Title</h2>" pub_html);
+  Alcotest.(check bool) "public md link" true (has_sub {|href="https://tuna.town/claims"|} pub_html);
+  Alcotest.(check bool) "public md escapes script" false (has_sub "<script>" pub_html);
+  Alcotest.(check bool) "public md code block" true (has_sub "<pre class=\"code\">type t = Leaf</pre>" pub_html);
+  Alcotest.(check bool) "public md table" true (has_sub "<table><thead><tr><th>A</th><th>B</th></tr></thead>" pub_html)
 
 let test_roundtrip_and_backlinks () =
   let pool, user = setup () in
@@ -458,7 +477,34 @@ let test_roundtrip_and_backlinks () =
       ~question:"Why is it in this state and what overlaps it?"
   in
   Alcotest.(check bool) "ask answer non-empty" true
-    (String.length J.Util.(ask_ans |> member "answer" |> to_string) > 20)
+    (String.length J.Util.(ask_ans |> member "answer" |> to_string) > 20);
+
+  (* 15. Public notes (/p and /p/:slug): only folder="public" notes are visible *)
+  (match Notes.get_public_note pool ~slug:"illinois-landscape" with
+   | Ok None -> ()
+   | Ok (Some _) -> Alcotest.fail "private note must not be visible via get_public_note"
+   | Error m -> Alcotest.fail ("get_public_note private errored: " ^ m));
+  let _pub_run, _pub_head, _pub_links =
+    match
+      Notes.save_note pool ~caller_id:cid ~caller_name:cname
+        ~slug:"leibniz-note" ~title:"Leibniz Public Note" ~folder:"public"
+        ~body:"# Hello\n\nPublic prose." ()
+    with
+    | Ok x -> x
+    | Error _ -> Alcotest.fail "create public note failed"
+  in
+  (match Notes.get_public_note pool ~slug:"leibniz-note" with
+   | Ok (Some n) ->
+       Alcotest.(check string) "public note title" "Leibniz Public Note" n.Notes.title
+   | Ok None -> Alcotest.fail "expected public note to be visible"
+   | Error m -> Alcotest.fail ("get_public_note errored: " ^ m));
+  (match Notes.list_public_notes pool () with
+   | Ok (_row, rows, _folders) ->
+       Alcotest.(check bool) "public note in public list" true
+         (List.exists (fun (n : Notes.note_item) -> n.Notes.slug = "leibniz-note") rows);
+       Alcotest.(check bool) "private note absent from public list" false
+         (List.exists (fun (n : Notes.note_item) -> n.Notes.slug = "illinois-landscape") rows)
+   | Error m -> Alcotest.fail ("list_public_notes errored: " ^ m))
 
 let () =
   Tuna_test_eio.run "notes"
