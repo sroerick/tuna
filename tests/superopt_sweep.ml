@@ -222,5 +222,38 @@ let () =
     must "second (all trees)" "2202002022000";
     must "nat-pred (all)"     "2202200010";
     must "swap (pairs)"       "2200212011010";
-    Printf.printf "\nall 6 Rocq-verified superoptimizer shortcuts confirmed (sizes 1..%d)\n%!" max_size
+
+    (* End-to-end verification of `Tuna_compiler.Superopt.optimize_with_stats` *)
+    let check_opt label prog args =
+      let opt_prog, st = Tuna_compiler.Superopt.optimize_with_stats prog in
+      let v1, s1 = match eval ~fuel:500_000 prog args with Some x -> x | None -> failwith ("orig " ^ label) in
+      let v2, s2 = match eval ~fuel:500_000 opt_prog args with Some x -> x | None -> failwith ("opt " ^ label) in
+      if v1 <> v2 then failwith ("Superopt MISMATCH on " ^ label);
+      if s2 >= s1 then failwith (Printf.sprintf "Superopt did not speed up %s (%d -> %d)" label s1 s2);
+      Printf.printf "  [SUPEROPT] %-18s nodes %4d -> %4d | steps %6d -> %6d (id=%d and=%d or=%d sec=%d pred=%d)\n%!"
+        label st.nodes_before st.nodes_after s1 s2
+        st.id_rewrites st.and_rewrites st.or_rewrites st.second_rewrites st.nat_pred_rewrites
+    in
+    Printf.printf "\nVerifying Tuna_compiler.Superopt pass on real programs:\n%!";
+    check_opt "I @ big" id_base [ s_c ];
+    check_opt "bool-and (T, T)" (get "bool-and") [ t_t; t_t ];
+    check_opt "bool-or (T, F)" (get "bool-or") [ t_t; t_f ];
+    check_opt "second (a, b)" (get "second") [ T.Fork (s_a, s_b) ];
+    check_opt "nat-pred 2" (get "nat-pred") [ s_a ];
+    check_opt "nat-sum @ 3" (get "nat-sum") [ T.Stem (T.Stem (T.Stem T.Leaf)) ];
+    let read_file p =
+      let ic = open_in_bin p in
+      let s = really_input_string ic (in_channel_length ic) in
+      close_in ic; s
+    in
+    let pr = (Tuna_compiler.Bracket.compile_source ~dictionary:stdlib (read_file "../scripts/dialect/para-run.sabra")).tree in
+    let dict1 = ("para-run", pr) :: stdlib in
+    let bs = (Tuna_compiler.Bracket.compile_source ~dictionary:dict1 (read_file "../scripts/dialect/bubblesort.sabra")).tree in
+    let ms = (Tuna_compiler.Bracket.compile_source ~dictionary:dict1 (read_file "../scripts/dialect/mergesort.sabra")).tree in
+    let rec peano n = if n <= 0 then T.Leaf else T.Stem (peano (n - 1)) in
+    let mk_list xs = List.fold_right (fun n acc -> T.Fork (peano n, acc)) xs T.Leaf in
+    check_opt "bubblesort [4..1]" bs [ mk_list [4; 3; 2; 1] ];
+    check_opt "mergesort  [4..1]" ms [ mk_list [4; 3; 2; 1] ];
+
+    Printf.printf "\nall 6 Rocq-verified superoptimizer shortcuts + Tuna_compiler.Superopt pass confirmed\n%!"
   end

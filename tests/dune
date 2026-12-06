@@ -642,7 +642,9 @@
 
 (rule
  (alias runtest)
- (deps superopt_sweep.exe ../stdlib/v1/trees)
+ (deps superopt_sweep.exe ../stdlib/v1/trees
+  ../scripts/dialect/para-run.sabra
+  ../scripts/dialect/bubblesort.sabra ../scripts/dialect/mergesort.sabra)
  (action
   (run %{exe:superopt_sweep.exe} 13)))
 
