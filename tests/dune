@@ -750,6 +750,25 @@
  (modules self_verify_superopt)
  (libraries tuna tuna_interp))
 
+; Rocq-extracted certified evaluator differential test (borg/metatheory.borg Rung 3)
+(library
+ (name extracted_eval)
+ (modules extracted_eval)
+ (flags (:standard -w -39)))
+
+(executable
+ (name extracted_eval_tests)
+ (modules extracted_eval_tests)
+ (libraries tuna tuna_interp tuna_compiler extracted_eval alcotest))
+
+(rule
+ (alias runtest)
+ (deps extracted_eval_tests.exe (source_tree ../scripts/diff-corpus)
+  ../stdlib/v1/trees ../scripts/dialect/para-run.sabra
+  ../scripts/dialect/fast-int-add.sabra ../scripts/dialect/fast-int-mul.sabra)
+ (action
+  (run %{exe:extracted_eval_tests.exe})))
+
 (rule
  (alias runtest)
  (deps self_verify_superopt.exe ../proofs/TreeCalc.v ../proofs/ParaTotal.v
