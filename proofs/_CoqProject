@@ -5,3 +5,4 @@ BracketEquiv.v
 CostEquiv.v
 ProofCheck.v
 LevinOptimal.v
+Superopt.v
