@@ -1,4 +1,4 @@
 (library
  (name tuna_compiler)
- (modules sexp ir bracket provenance superopt lazy_opt)
+ (modules sexp ir bracket provenance superopt lazy_opt native_codegen)
  (libraries tuna unix))

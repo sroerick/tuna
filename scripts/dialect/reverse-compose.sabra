@@ -1,0 +1,26 @@
+;; reverse-compose.sabra — Iconic Barry Jay / treecalcul.us intensional
+;; function reversal (100% total, zero `rec-fix`, certified by BOTH
+;; `check-total` and `check-total-typed`, verified in `proofs/Intensional.v`).
+;;
+;; Given ANY compiled function composition `B f g = S (K f) g = Fork (Stem (Fork Leaf f)) g`,
+;; inspects its binary tree structure and returns `B g f = S (K g) f`, reversing the
+;; execution order from `x -> f (g x)` to `x -> g (f x)`!
+;; Impossible in pure lambda calculus; direct intensional reflection in Tree Calculus.
+
+(lambda (fn)
+  (match fn
+    ((leaf) %0)
+    ((stem i) (%0 i))
+    ((fork l g)
+     (match l
+       ((leaf) (pair %0 g))
+       ((fork a b) (pair (pair a b) g))
+       ((stem sl)
+        (match sl
+          ((leaf) (pair (%0 %0) g))
+          ((stem i) (pair (%0 (%0 i)) g))
+          ((fork tag f)
+           (match tag
+             ((leaf) (pair (%0 (pair %0 g)) f))
+             ((stem i) (pair (%0 (pair (%0 i) f)) g))
+             ((fork a b) (pair (%0 (pair (pair a b) f)) g))))))))))

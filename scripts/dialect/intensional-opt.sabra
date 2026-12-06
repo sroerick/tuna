@@ -1,0 +1,181 @@
+;; intensional-opt.sabra — 100% total (`para-run`, zero `rec-fix`, certified by
+;; BOTH `check-total` and `check-total-typed`) general algebraic intensional
+;; tree-calculus optimizer, verified axiom-free in `proofs/Intensional.v`.
+;;
+;; Applies all 6 parametric extensional-preserving tree-calculus rewrites
+;; bottom-up on ANY binary tree (safe even when subterms or arguments diverge):
+;;   1. `21100` (S K K)             -> `22000` (1-step universal identity)
+;;   2. `S (K Leaf) (K y)`          -> `K (Stem y)`
+;;   3. `S (K (Stem a)) (K b)`      -> `K (Fork a b)`
+;;   4. `S (K (K y)) (K b)`         -> `K y`
+;;   5. `S (K 22000) f`             -> `f`
+;;   6. `Triage a (K a) (K (K a))`  -> `K a`
+
+(let ((lazy-call (lambda (fn unit) ((pair %0 fn) unit)))
+
+      (mk-para (lambda (spec)
+        (pair (%0 (pair (%0 (pair %0 (%0 (%0 para-run)))) %10))
+              (pair %0 spec))))
+
+      ;; True iff `t` is `id_22000 = Fork (Fork Leaf Leaf) Leaf`.
+      (is-id22000 (lambda (t)
+        (match t
+          ((leaf) %0) ((stem i) %0)
+          ((fork l r)
+           (match r
+             ((stem i) %0) ((fork a b) %0)
+             ((leaf)
+              (match l
+                ((leaf) %0) ((stem i) %0)
+                ((fork ll lr)
+                 (match ll
+                   ((stem i) %0) ((fork a b) %0)
+                   ((leaf) (is-leaf lr)))))))))))
+
+      ;; Local algebraic rewrite step on an already-optimized `Fork (ol, or_)`
+      (opt-step (lambda (ol or_)
+        (let ((fallback (pair ol or_)))
+          ((match ol
+             ;; Fork (Leaf, or_): already K-form
+             ((leaf) (lambda (u) fallback))
+
+             ;; Fork (Stem sl, or_): S-form rules 1..5
+             ((stem sl)
+              (lambda (u)
+                ((match sl
+                   ((leaf) (lambda (u2) fallback))
+                   ;; Rule 1: `Fork (Stem (Stem Leaf), Leaf)` -> `22000`
+                   ((stem ssl)
+                    (lambda (u2)
+                      (match ssl
+                        ((stem i) fallback) ((fork a b) fallback)
+                        ((leaf)
+                         (match or_
+                           ((leaf) %22000)
+                           ((stem i) fallback)
+                           ((fork a b) fallback))))))
+                   ;; `Fork (Stem (Fork sll slr), or_)`
+                   ((fork sll slr)
+                    (lambda (u2)
+                      ((match sll
+                         ((stem i) (lambda (u3) fallback))
+                         ((fork a b) (lambda (u3) fallback))
+                         ((leaf)
+                          ;; `S (K slr) or_`
+                          (lambda (u3)
+                            ((match slr
+                               ;; Rule 2: `S (K Leaf) (K y)` -> `K (Stem y)`
+                               ((leaf)
+                                (lambda (u4)
+                                  (match or_
+                                    ((leaf) fallback) ((stem i) fallback)
+                                    ((fork rl rr)
+                                     (match rl
+                                       ((leaf) (pair %0 (%0 rr)))
+                                       ((stem i) fallback)
+                                       ((fork a b) fallback))))))
+                               ;; Rule 3: `S (K (Stem a)) (K b)` -> `K (Fork a b)`
+                               ((stem a)
+                                (lambda (u4)
+                                  (match or_
+                                    ((leaf) fallback) ((stem i) fallback)
+                                    ((fork rl rr)
+                                     (match rl
+                                       ((leaf) (pair %0 (pair a rr)))
+                                       ((stem i) fallback)
+                                       ((fork c d) fallback))))))
+                               ;; Rules 4 & 5: `slr = Fork fl fr`
+                               ((fork fl fr)
+                                (lambda (u4)
+                                  ((match fl
+                                     ;; Rule 4: `S (K (K fr)) (K b)` -> `K fr`
+                                     ((leaf)
+                                      (lambda (u5)
+                                        (match or_
+                                          ((leaf) fallback) ((stem i) fallback)
+                                          ((fork rl rr)
+                                           (match rl
+                                             ((leaf) (pair %0 fr))
+                                             ((stem i) fallback)
+                                             ((fork c d) fallback))))))
+                                     ((stem i) (lambda (u5) fallback))
+                                     ;; Rule 5: `S (K 22000) f` -> `f`
+                                     ((fork fll flr)
+                                      (lambda (u5)
+                                        ((match ((lazy-call is-id22000 u5) (pair (pair fll flr) fr))
+                                           ((leaf) (lambda (u6) fallback))
+                                           ((stem i) (lambda (u6) or_))
+                                           ((fork a b) (lambda (u6) or_)))
+                                         u5))))
+                                   u4))))
+                             u3))))
+                       u2))))
+                 u)))
+
+             ;; Fork (Fork ll lr, or_): Rule 6 (Constant Triage Collapse)
+             ;; `Fork (Fork a (Fork Leaf a2), Fork Leaf (Fork Leaf a3))` with a == a2 == a3 -> `Fork Leaf a`
+             ((fork ll lr)
+              (lambda (u)
+                ((match lr
+                   ((leaf) (lambda (u2) fallback))
+                   ((stem i) (lambda (u2) fallback))
+                   ((fork lrl lrr)
+                    (lambda (u2)
+                      ((match lrl
+                         ((stem i) (lambda (u3) fallback))
+                         ((fork a b) (lambda (u3) fallback))
+                         ((leaf)
+                          (lambda (u3)
+                            ((match or_
+                               ((leaf) (lambda (u4) fallback))
+                               ((stem i) (lambda (u4) fallback))
+                               ((fork rl rr)
+                                (lambda (u4)
+                                  ((match rl
+                                     ((stem i) (lambda (u5) fallback))
+                                     ((fork a b) (lambda (u5) fallback))
+                                     ((leaf)
+                                      (lambda (u5)
+                                        ((match rr
+                                           ((leaf) (lambda (u6) fallback))
+                                           ((stem i) (lambda (u6) fallback))
+                                           ((fork rrl rrr)
+                                            (lambda (u6)
+                                              ((match rrl
+                                                 ((stem i) (lambda (u7) fallback))
+                                                 ((fork a b) (lambda (u7) fallback))
+                                                 ((leaf)
+                                                  (lambda (u7)
+                                                    ((match ((lazy-call eq-para u7) ll lrr)
+                                                       ((leaf) (lambda (u8) fallback))
+                                                       ((stem i)
+                                                        (lambda (u8)
+                                                          ((match ((lazy-call eq-para u8) ll rrr)
+                                                             ((leaf) (lambda (u9) fallback))
+                                                             ((stem j) (lambda (u9) (pair %0 ll)))
+                                                             ((fork a b) (lambda (u9) (pair %0 ll))))
+                                                           u8)))
+                                                       ((fork a b)
+                                                        (lambda (u8)
+                                                          ((match ((lazy-call eq-para u8) ll rrr)
+                                                             ((leaf) (lambda (u9) fallback))
+                                                             ((stem j) (lambda (u9) (pair %0 ll)))
+                                                             ((fork a b) (lambda (u9) (pair %0 ll))))
+                                                           u8))))
+                                                     u7))))
+                                               u6))))
+                                         u5))))
+                                   u4))))
+                             u3))))
+                       u2))))
+                 u))))
+           %0))))
+
+      (on-leaf %0)
+      (on-stem (lambda (child rec-child) (%0 (rec-child %0))))
+      (on-fork (lambda (left right rec-left rec-right)
+        (opt-step (rec-left %0) (rec-right %0))))
+
+      (spec (pair (pair on-leaf on-stem) on-fork)))
+
+  (mk-para spec))

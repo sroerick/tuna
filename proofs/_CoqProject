@@ -9,3 +9,6 @@ Superopt.v
 Complexity.v
 ExtractEval.v
 Arbor.v
+TypedTotal.v
+Intensional.v
+DemandSharing.v

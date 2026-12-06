@@ -35,8 +35,8 @@ let load_stdlib () =
 
 let host ~site:_ ~name ~args:_ = `Error ("prim " ^ name)
 
-let run ?(fuel = 20_000_000) ?(cap = 16_000_000) prog args =
-  let m = F.start ~mode:F.Canonical ~fuel ~size_cap:cap ~program:prog ~args () in
+let run ?(mode = F.Canonical) ?(fuel = 20_000_000) ?(cap = 16_000_000) prog args =
+  let m = F.start ~mode ~fuel ~size_cap:cap ~program:prog ~args () in
   match F.run ~host m with
   | Tuna_interp.Prim_eval.Normal (v, _) -> (Some v, F.steps m)
   | Tuna_interp.Prim_eval.Loop n ->
@@ -97,14 +97,21 @@ let () =
 
   let small_dict_entries =
     [ ("pair", T.Leaf);
+      ("is-leaf", lookup "is-leaf");
       ("bool-and", lookup "bool-and");
-      ("para-run", para_run) ]
+      ("bool-or", lookup "bool-or");
+      ("first", lookup "first");
+      ("second", lookup "second");
+      ("para-run", para_run);
+      ("eq-para", eq_para) ]
   in
   let encoded_small_dict = encode_dict small_dict_entries in
   let compile_dict = small_dict_entries @ stdlib in
 
   let not_src = "(lambda (x) (match x ((leaf) %10) ((stem u) %0) ((fork l r) %0)))" in
   let not_req = T.Fork (encoded_small_dict, encode_bytes not_src) in
+  let eq_para_src = read_file "../scripts/dialect/eq-para.sabra" in
+  let eq_para_req = T.Fork (encoded_small_dict, encode_bytes eq_para_src) in
 
   if Array.length Sys.argv >= 3 && Sys.argv.(1) = "--dump" then begin
     let dir = Sys.argv.(2) in
@@ -116,9 +123,10 @@ let () =
     write_tern "sexp_parse" sexp_parse;
     write_tern "sabra_compile" sabra_compile;
     write_tern "not_req" not_req;
+    write_tern "eq_para_req" eq_para_req;
     write_tern "not_expected"
       (Tuna_compiler.Bracket.compile_source ~dictionary:compile_dict not_src).tree;
-    Printf.printf "Dumped sexp_parse, sabra_compile, not_req, not_expected to %s\n" dir;
+    Printf.printf "Dumped sexp_parse, sabra_compile, not_req, eq_para_req, not_expected to %s\n" dir;
     exit 0
   end;
 
@@ -133,13 +141,15 @@ let () =
       Printf.eprintf "FAIL: check-total rejected sexp-parse!\n";
       exit 1);
 
-  (* 2. Bit-for-bit compiler equivalence on 6 real Sabra programs *)
+  (* 2. Bit-for-bit compiler equivalence on 7 real Sabra programs (incl. comments + multi-let + match + wait[para-run]) *)
   let cases =
     [ ("ternary-true", "%10");
       ("id", "(lambda (x) x)");
       ("not", not_src);
       ("let-pair", "(let ((k %10)) (pair k %0))");
       ("bool-and-app", "(lambda (x) (bool-and x %10))");
+      ("comments-multi-let",
+       ";; comment line\n(let ((a %10) ; inline comment\n      (b %0))\n  (match a ((leaf) b) ((stem u) (pair u b)) ((fork l r) l)))");
       ("para-wait",
        "(let ((spec (pair (pair %0 (lambda (v r) (%0 v))) (lambda (l r rl rr) %0)))) (pair (%0 (pair (%0 (pair %0 (%0 (%0 para-run)))) %10)) (pair %0 spec)))") ]
   in
@@ -155,15 +165,35 @@ let () =
           else begin
             Printf.eprintf "FAIL: sabra-compile(%s) mismatch (%d steps)! expected=%s actual=%s\n"
               label steps expected.hash_hex (Tuna.Canon.encode actual);
-            (match run sexp_parse [ req ] with
-             | Some ast, st2 -> Printf.eprintf "  sexp-parse(%s) (%d steps) = %s\n" label st2 (Tuna.Canon.encode ast)
-             | None, _ -> Printf.eprintf "  sexp-parse(%s) failed\n" label);
-            (match run sexp_parse [ T.Fork (T.Leaf, encode_bytes "%10") ] with
-             | Some ast, st3 -> Printf.eprintf "  sexp-parse(empty-dict, %%10) (%d steps) = %s\n" st3 (Tuna.Canon.encode ast)
-             | None, _ -> Printf.eprintf "  sexp-parse(empty-dict, %%10) failed\n");
             exit 1
           end
       | None, _ ->
           Printf.eprintf "FAIL: sabra-compile(%s) did not terminate\n" label;
           exit 1)
-    cases
+    cases;
+
+  (* 3. Optional `--full` mode: full-file raw-ASCII compilation of eq-para.sabra in v0 (11,056,509 steps) *)
+  if Array.length Sys.argv >= 2 && Sys.argv.(1) = "--full" then begin
+    let check_full_file ~mode ~fuel ~cap label path expected_tree =
+      let src = read_file path in
+      let req = T.Fork (encoded_small_dict, encode_bytes src) in
+      let mode_s = match mode with F.Canonical -> "v0" | F.Sharing -> "v1" in
+      match run ~mode ~fuel ~cap sabra_compile [ req ] with
+      | Some actual, steps ->
+          if actual = expected_tree then
+            Printf.printf "PASS: [%s] sabra-compile(ASCII %s, %d bytes) == OCaml bit-for-bit (%s, %d steps)\n%!"
+              mode_s label (String.length src)
+              (String.sub (Tuna.Hash.hex_of_tree actual) 0 12) steps
+          else begin
+            Printf.eprintf "FAIL: [%s] sabra-compile(ASCII %s) mismatch (%d steps)!\n%!"
+              mode_s label steps;
+            exit 1
+          end
+      | None, steps ->
+          Printf.eprintf "FAIL: [%s] sabra-compile(ASCII %s) did not terminate (steps=%d)\n%!"
+            mode_s label steps;
+          exit 1
+    in
+    check_full_file ~mode:F.Canonical ~fuel:60_000_000 ~cap:32_000_000
+      "eq-para.sabra" "../scripts/dialect/eq-para.sabra" eq_para
+  end

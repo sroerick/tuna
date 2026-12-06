@@ -80,7 +80,7 @@ type frame =
 type mode = Prim_eval.mode = Canonical | Sharing
 
 type sharing = {
-  node_digests : (t, string) Hashtbl.t
+  node_digests : string Prim_eval.Phys_map.t
       (* physical node -> raw content digest, once per object *)
 ; answers : (string * string, t) Hashtbl.t
       (* firing pair -> completed answer (THIS run's clean firings) *)
@@ -116,7 +116,7 @@ type machine = {
 (* -- physical-node digest cache (same content law as the memo keys) --- *)
 
 let rec digest_of s (t : t) =
-  match Hashtbl.find_opt s.node_digests t with
+  match Prim_eval.Phys_map.find_opt s.node_digests t with
   | Some d -> d
   | None ->
       let d =
@@ -130,7 +130,7 @@ let rec digest_of s (t : t) =
             Digestif.SHA256.digest_string ("\x02" ^ digest_of s a ^ digest_of s c)
             |> Digestif.SHA256.to_raw_string
       in
-      Hashtbl.replace s.node_digests t d;
+      Prim_eval.Phys_map.replace s.node_digests t d;
       d
 
 (* -- start ------------------------------------------------------------- *)
@@ -158,7 +158,7 @@ let start_core ?(mode = Canonical) ?trace ?(garden = []) ?accel ~fuel ~size_cap
             | Error _ -> ())
           garden;
         Some
-          { node_digests = Hashtbl.create 4096
+          { node_digests = Prim_eval.Phys_map.create 4096
           ; answers = Hashtbl.create 4096
           ; inflight = Hashtbl.create 64
           ; host_tick = 0
