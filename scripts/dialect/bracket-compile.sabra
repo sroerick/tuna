@@ -1,0 +1,245 @@
+;; bracket-compile.sabra — self-hosting Sabra bracket-abstraction compiler
+;; (star abstraction with eta-reduction), built strictly on `para-run`.
+;;
+;; Mirrors `compiler/lib/bracket.ml` bit-for-bit on pure Sabra IR, with zero
+;; raw `rec-fix` (certified total by `check-total`).
+;;
+;; AST encoding (every AST node is a Fork, so `App` subterms are direct children):
+;;   Lit tree       = Fork (Leaf, tree)              [closed normal-form tree]
+;;   Var level      = Fork (Stem Leaf, level)        [De Bruijn level: %0, %10, ...]
+;;   Lam (lvl, body)= Fork (Stem (Stem lvl), body)   [lambda binder + body]
+;;   App (fn, arg)  = Fork (fn, arg)                 [both fn and arg are Forks]
+;;
+;; Key invariant: `mk-app`, `mk-k`, and `mk-s` eagerly fold closed `Lit`
+;; applications via native tree calculus reduction. Thus every closed subterm
+;; collapses immediately to a single `Lit` node, and eliminating all lambdas
+;; yields `Lit compiled-tree` directly with no separate `to_tree` pass.
+
+(let (;; Wrap a `para-run` spec in `wait[para-run, spec]` so `para-run` stays
+      ;; intact as a single combinator node (certified by `check-total`).
+      (mk-para (lambda (spec)
+        (pair (%0 (pair (%0 (pair %0 (%0 (%0 para-run)))) %10))
+              (pair %0 spec))))
+
+      ;; Prevent bracket abstraction from hoisting a call out of a lazy arm.
+      (lazy-call (lambda (fn unit) ((pair %0 fn) unit)))
+
+      ;; Peano natural-number equality (`%0`, `%10`, `%110`, ...) on `para-run`.
+      (nat-eq
+        (mk-para
+          (pair
+            (pair
+              (lambda (other) (is-leaf other))
+              (lambda (prev eq-prev other)
+                ((match other
+                   ((leaf)             (lambda (unit) %0))
+                   ((stem other-prev)  (lambda (unit) (eq-prev unit other-prev)))
+                   ((fork ign-l ign-r) (lambda (unit) %0)))
+                 %0)))
+            (lambda (ign-l ign-r ign-rl ign-rr other) %0))))
+
+      ;; AST constructor for a closed normal-form tree literal.
+      (mk-lit (lambda (tree) (pair %0 tree)))
+
+      ;; Smart application: if both sides are closed `Lit`s, apply natively
+      ;; (lazily guarded by `unit` so `(fn-val arg-val)` only fires on `Lit @ Lit`).
+      (mk-app (lambda (fn arg)
+        (let ((keep (lambda (unit) (pair fn arg))))
+          ((match fn
+             ((leaf)     keep)
+             ((stem ign) keep)
+             ((fork fn-tag fn-val)
+              (match fn-tag
+                ((leaf)
+                 (match arg
+                   ((leaf)     keep)
+                   ((stem ign) keep)
+                   ((fork arg-tag arg-val)
+                    (match arg-tag
+                      ((leaf)             (lambda (unit) (mk-lit ((lazy-call fn-val unit) arg-val))))
+                      ((stem ign2)        keep)
+                      ((fork ign-l ign-r) keep)))))
+                ((stem ign2)        keep)
+                ((fork ign-l ign-r) keep))))
+           %0))))
+
+      ;; Smart K combinator: `K (Lit t) -> Lit (Fork (Leaf, t))`, else `App (Lit %10, term)`.
+      (mk-k (lambda (term)
+        (let ((open-k (pair (mk-lit %10) term)))
+          (match term
+            ((leaf)     open-k)
+            ((stem ign) open-k)
+            ((fork tag val)
+             (match tag
+               ((leaf)             (mk-lit (pair %0 val)))
+               ((stem ign2)        open-k)
+               ((fork ign-l ign-r) open-k)))))))
+
+      ;; Smart S combinator: matches `bracket.ml`'s `s u v = ((0 (0 u)) v)`
+      ;; while eagerly folding closed `Lit` operands.
+      (mk-s (lambda (left right)
+        (let ((open-s (pair (pair (mk-lit %0) (pair (mk-lit %0) left)) right)))
+          (match left
+            ((leaf)     open-s)
+            ((stem ign) open-s)
+            ((fork l-tag l-val)
+             (match l-tag
+               ((leaf)
+                (let ((semi-s (pair (mk-lit (%0 (%0 l-val))) right)))
+                  (match right
+                    ((leaf)     semi-s)
+                    ((stem ign) semi-s)
+                    ((fork r-tag r-val)
+                     (match r-tag
+                       ((leaf)             (mk-lit (pair (%0 l-val) r-val)))
+                       ((stem ign2)        semi-s)
+                       ((fork ign-l ign-r) semi-s))))))
+               ((stem ign2)        open-s)
+               ((fork ign-l ign-r) open-s)))))))
+
+      ;; True iff `ast` is `Var _` = `Fork (Stem Leaf, _)`.
+      (is-var (lambda (ast)
+        (match ast
+          ((leaf)     %0)
+          ((stem ign) %0)
+          ((fork tag val)
+           (match tag
+             ((leaf)             %0)
+             ((stem inner)       (is-leaf inner))
+             ((fork ign-l ign-r) %0))))))
+
+      ;; True iff `tree` is a 4-stem chain `Stem^4 Leaf` (prim gate head).
+      (is-stem4 (lambda (tree)
+        (match tree
+          ((leaf) %0)
+          ((stem s1)
+           (match s1
+             ((leaf) %0)
+             ((stem s2)
+              (match s2
+                ((leaf) %0)
+                ((stem s3)
+                 (match s3
+                   ((leaf)             %0)
+                   ((stem s4)          (is-leaf s4))
+                   ((fork ign-l ign-r) %0)))
+                ((fork ign-l ign-r) %0)))
+             ((fork ign-l ign-r) %0)))
+          ((fork ign-l ign-r) %0))))
+
+      ;; True iff `ast` is a prim gate literal `Lit (Fork (Stem^4 Leaf, _))`.
+      ;; Never eta-reduced, matching `bracket.ml`'s `is_gate_lit`.
+      (is-gate-ast (lambda (ast)
+        (match ast
+          ((leaf)     %0)
+          ((stem ign) %0)
+          ((fork tag val)
+           (match tag
+             ((leaf)
+              (match val
+                ((leaf)              %0)
+                ((stem ign2)         %0)
+                ((fork gate payload) (is-stem4 gate))))
+             ((stem ign2)        %0)
+             ((fork ign-l ign-r) %0))))))
+
+      ;; Combine left/right abstraction results for `App (left, right)`,
+      ;; applying eta-reduction when `target` only occurs as `right = Var target`
+      ;; and `left` is not a prim gate.
+      (combine-app (lambda (left right left-res right-res)
+        (match left-res
+          ((leaf)
+           (match right-res
+             ((leaf) %0)
+             ((stem abs-right)
+              (let ((fallback (%0 (mk-s (mk-k left) abs-right))))
+                (match (is-var right)
+                  ((leaf) fallback)
+                  ((stem ign)
+                   (match (is-gate-ast left)
+                     ((leaf)             (%0 left))
+                     ((stem ign2)        fallback)
+                     ((fork ign-l ign-r) fallback)))
+                  ((fork ign-l ign-r) fallback))))
+             ((fork ign-l ign-r) %0)))
+          ((stem abs-left)
+           (match right-res
+             ((leaf)             (%0 (mk-s abs-left (mk-k right))))
+             ((stem abs-right)   (%0 (mk-s abs-left abs-right)))
+             ((fork ign-l ign-r) %0)))
+          ((fork ign-l ign-r) %0))))
+
+      ;; Single-pass bracket abstraction over a lambda-free AST on `para-run`.
+      ;; Returns `%0` (None) if `target` does not occur, else `(%0 abstracted)`.
+      (abs-step
+        (mk-para
+          (pair
+            (pair
+              (lambda (target) %0)
+              (lambda (child rec-child target) %0))
+            (lambda (left right rec-left rec-right target)
+              ((match left
+                 ;; Lit right: closed, so target never occurs.
+                 ((leaf) (lambda (unit) %0))
+
+                 ;; Var right: if target == right, return Some (Lit I); else None.
+                 ((stem tag-inner)
+                  (lambda (unit)
+                    ((match tag-inner
+                       ((leaf) (lambda (unit2)
+                         (match ((lazy-call nat-eq unit2) target right)
+                           ((leaf)             %0)
+                           ((stem ign)         (%0 (mk-lit %21100)))
+                           ((fork ign-l ign-r) (%0 (mk-lit %21100))))))
+                       ((stem ign)         (lambda (unit2) %0))
+                       ((fork ign-l ign-r) (lambda (unit2) %0)))
+                     unit)))
+
+                 ;; App (left, right): recurse on both sides and combine.
+                 ((fork fn-l fn-r)
+                  (lambda (unit)
+                    (combine-app left right
+                                 (rec-left unit target)
+                                 (rec-right unit target)))))
+               %0)))))
+
+      ;; Abstract `target` out of a lambda-free `body`.
+      (abstract (lambda (target body)
+        (match (abs-step body target)
+          ((leaf)             (mk-k body))
+          ((stem abstracted)  abstracted)
+          ((fork ign-l ign-r) (mk-k body)))))
+
+      ;; Bottom-up lambda elimination on `para-run`.
+      (elim
+        (mk-para
+          (pair
+            (pair
+              %0
+              (lambda (child rec-child) (%0 child)))
+            (lambda (left right rec-left rec-right)
+              ((match left
+                 ;; Lit right: already closed.
+                 ((leaf) (lambda (unit) (pair %0 right)))
+
+                 ;; Var or Lam: distinguish by tag-inner.
+                 ((stem tag-inner)
+                  (lambda (unit)
+                    ((match tag-inner
+                       ((leaf)             (lambda (unit2) (pair (%0 %0) right)))
+                       ((stem param)       (lambda (unit2) (abstract param (rec-right unit2))))
+                       ((fork ign-l ign-r) (lambda (unit2) (pair left right))))
+                     unit)))
+
+                 ;; App (left, right): eliminate both sides and smart-apply.
+                 ((fork fn-l fn-r)
+                  (lambda (unit)
+                    (mk-app (rec-left unit) (rec-right unit)))))
+               %0))))))
+
+  ;; Entry point: eliminate all lambdas and unwrap `Lit compiled-tree`.
+  (lambda (ast)
+    (match (elim ast)
+      ((leaf)              %0)
+      ((stem ign)          %0)
+      ((fork tag compiled) compiled))))

@@ -558,6 +558,21 @@
  (action
   (run %{exe:total_compile_tests.exe})))
 
+; Level 2B + Level 3: self-hosting bracket-abstraction compiler (Stage 1 == Stage 2)
+(executable
+ (name self_host_tests)
+ (modules self_host_tests)
+ (libraries tuna tuna_interp tuna_compiler))
+
+(rule
+ (alias runtest)
+ (deps self_host_tests.exe ../scripts/dialect/para-run.sabra
+  ../scripts/dialect/eq-para.sabra ../scripts/dialect/check-total.sabra
+  ../scripts/dialect/compile-total.sabra ../scripts/dialect/bracket-compile.sabra
+  ../stdlib/v1/trees)
+ (action
+  (run %{exe:self_host_tests.exe})))
+
 ; the overnight sweep: 4x the generated cases
 (rule
  (alias mode-diff-full)
