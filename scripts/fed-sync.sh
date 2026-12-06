@@ -62,9 +62,42 @@ while read -r hash; do
     -o "$tmp/value.json" || { echo "fed-sync: peer has no value $hash" >&2; exit 1; }
   python3 - "$tmp/value.json" > "$tmp/value.bin" <<'PY'
 import base64, json, sys
+
+def tpack_trits(s):
+    if not s:
+        raise ValueError("empty tree ternary")
+    slots, acc, cnt, out = 1, 0, 0, bytearray()
+    for i, ch in enumerate(s):
+        if slots == 0:
+            raise ValueError(f"trailing characters at {i}")
+        if ch == "0":
+            slots -= 1; t = 0
+        elif ch == "1":
+            t = 1
+        elif ch == "2":
+            slots += 1; t = 2
+        else:
+            raise ValueError(f"bad trit {ch!r} at {i}")
+        acc = acc * 3 + t
+        cnt += 1
+        if cnt == 5:
+            out.append(acc); acc = 0; cnt = 0
+    if slots != 0:
+        raise ValueError("incomplete tree ternary")
+    if cnt > 0:
+        while cnt < 5:
+            acc *= 3; cnt += 1
+        out.append(acc)
+    return bytes(out)
+
 v = json.load(open(sys.argv[1]))
-sys.stdout.buffer.write(v["payload"].encode() if v["kind"] == "tree"
-                        else base64.b64decode(v["payload"]))
+if v["kind"] == "tree":
+    raw = tpack_trits(v["payload"])
+elif v["kind"] == "bytes":
+    raw = base64.b64decode(v["payload"], validate=True)
+else:
+    raise ValueError(f"unknown kind {v['kind']!r}")
+sys.stdout.buffer.write(raw)
 PY
   got=$(openssl dgst -sha256 -r < "$tmp/value.bin" | cut -d' ' -f1)
   [ "$got" = "$hash" ] || {

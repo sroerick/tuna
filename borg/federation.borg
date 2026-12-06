@@ -48,7 +48,7 @@
     body carries values inline ({hash,kind,payload}), rehashed at the
     boundary, so a peer needs no separate value-put grant and a value
     slice is self-contained.|) *)
- (status in-progress)
+ (status implemented)
  (convention ocaml-dune)
  (* agent note (|2026-10-02 FED3 DISPOSITION (remainder pass): FED1/FED2 are
     implemented and refereed; FED3 is NOT shippable from this repo alone.
@@ -140,10 +140,37 @@
         (deny-all floor + per-runner allowlists are drivable end to
         end).|) *)
  (section federation
-  (doc "Three phases, each independently shippable, each with pre-registered failure. FED1 implemented 2026-09-18; FED2 implemented 2026-10-01; FED3 re-opened 2026-10-13 (PP acted_by shipped; tuna half rehearsed live; PP half = bearer parity + the prims library).")
-  (status in-progress)
+  (doc "Three phases, each independently shippable, each with pre-registered failure. FED1 implemented 2026-09-18; FED2 implemented 2026-10-01; FED3 implemented 2026-12-06 (PP acted_by + bearer parity by calling identity + libs/tuna v1 /api/tree/* and /api/fed/* with strict Base-243 Tpack/Base64/op_hash rehash-verify-and-reject; tuna attribution and revocable runner token proofs pinned in fed_tests.ml and verify-14-f3-attribution.sh).")
+  (status implemented)
   (subsection phases
-   (status in-progress)
+   (status implemented)
+   (* agent note (|2026-12-06 FED3 IMPLEMENTED (feat/tuna-federation-fed3).
+      PP HALF (pp/ boundary): added strict crypto rehash primitives
+      base64-decode and tpack-encode (Base-243 5-trits/byte with Polish
+      slot-counting matching tuna/common/lib/tpack.ml) to
+      pp/image/lib/prims_crypto.ml + primitives.ml + lisp/lib/effect.ml;
+      upgraded pp/libs/tuna/lib.pp from v0 to v1 with identity-mapped bearer
+      parity resolved strictly by calling identity ((current-actor)/(whoami):
+      tuna/caller-identity, tuna/cfg-from-map, tuna/cfg-bind!,
+      tuna/cfg-for-caller), cross-store citation (tuna/cite-ref), and the
+      complete /api/fed/* client surface (tuna/fed-value, tuna/fed-ops,
+      tuna/fed-apply plus pure tuna/hash-tree, tuna/hash-bytes,
+      tuna/verify-value, tuna/op-concat, tuna/verify-op,
+      tuna/verify-ops-window) enforcing FED1/FED2 rehash-verify-and-reject
+      without ever absorbing mismatches or setting actor fields on writes.
+      Pinned by pp/image/test/tuna_bridge_test.ml (5/5 green),
+      primitives_test.ml, and prim_catalog_test.ml.
+      TUNA HALF (tuna/ boundary): updated scripts/fed-pull.sh and
+      scripts/fed-sync.sh from pre-2026-11-27 ASCII trit hashing to Base-243
+      Tpack hashing; added fed3-bridge-attribution group to
+      tuna/tests/fed_tests.ml (4 new PG-backed cases covering peer write
+      attribution + grant narrowing refusal, spoofed-actor boundary
+      re-attribution on fed_apply_core, out-of-namespace refusal + journaling
+      with zero planted state, and revocable runner token bearer parity
+      lifecycle), verified via full dune runtest --root=tuna against an
+      isolated local Postgres (fed_tests 25/25 green) plus local HTTP fixture
+      checks of scripts/fed-pull.sh (tree Base-243 Tpack, bytes, tamper
+      mismatch, 404).|) *)
    (execution
     (scope m1)
     (kind code))
