@@ -1,0 +1,36 @@
+;; eq-para.sabra — total structural tree equality built strictly on para-run
+;; (zero raw rec-fix).
+;;
+;; Compares two trees by structural recursion (`para-run`) on the first tree
+;; and `match` on the second. Returns %10 (true) or %0 (false).
+;;
+;; Branches return `(lambda (unit) ...)` thunks forced with `%0` so `match`
+;; only runs the taken arm; threading `unit` into `eq-child`/`eq-left`/`eq-right`
+;; stops bracket abstraction from hoisting recursive calls ahead of `other`.
+
+(let ((on-leaf (lambda (other) (is-leaf other)))
+
+      (on-stem (lambda (child eq-child other)
+        ((match other
+           ((leaf)                 (lambda (unit) %0))
+           ((stem other-child)     (lambda (unit) (eq-child unit other-child)))
+           ((fork other-l other-r) (lambda (unit) %0)))
+         %0)))
+
+      (on-fork (lambda (left right eq-left eq-right other)
+        ((match other
+           ((leaf)                 (lambda (unit) %0))
+           ((stem other-child)     (lambda (unit) %0))
+           ((fork other-l other-r) (lambda (unit)
+             ;; Short-circuit AND: only compare right subtrees if left matched.
+             ((match (eq-left unit other-l)
+                ((leaf)             (lambda (next-unit) %0))
+                ((stem ign)         (lambda (next-unit) (eq-right next-unit other-r)))
+                ((fork ign-l ign-r) (lambda (next-unit) (eq-right next-unit other-r))))
+              %0))))
+         %0)))
+
+      (spec (pair (pair on-leaf on-stem) on-fork)))
+  ;; wait[para-run, spec] — keeps `para-run` intact as a single combinator
+  (pair (%0 (pair (%0 (pair %0 (%0 (%0 para-run)))) %10))
+        (pair %0 spec)))

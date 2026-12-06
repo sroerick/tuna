@@ -1,0 +1,117 @@
+;; check-total.sabra — pure Sabra structural-totality checker built strictly on
+;; para-run + eq-para (zero raw rec-fix, zero self_apply).
+;;
+;; Accepts any tree built only from recursion-free terms and the ONE sanctioned
+;; paramorphism combinator `para-run`; rejects raw `sa-k` (%212110010, used by
+;; `rec-fix`) and raw `self_apply` (%212110021100, S I I) anywhere outside
+;; `para-run`.
+;;
+;; Self-certifying: check-total @ check-total ==> %10 (true).
+
+(let (;; Prevent bracket abstraction from hoisting a call out of a lazy branch:
+      ;; `((lazy-call fn unit) arg)` reduces to `(fn arg)` only once `unit` arrives.
+      (lazy-call (lambda (fn unit) ((pair %0 fn) unit)))
+
+      ;; True iff `tree` is the identity combinator I = Fork (Stem (Stem Leaf), Leaf).
+      (is-identity (lambda (tree)
+        (match tree
+          ((leaf) %0)
+          ((stem unused) %0)
+          ((fork left right)
+           (match left
+             ((leaf) %0)
+             ((stem inner)
+              (match inner
+                ((leaf) %0)
+                ((stem innermost)
+                 (match innermost
+                   ((leaf)             (is-leaf right))
+                   ((stem unused)      %0)
+                   ((fork ign-l ign-r) %0)))
+                ((fork ign-l ign-r) %0)))
+             ((fork ign-l ign-r) %0))))))
+
+      ;; True iff `tree` is `Stem Leaf` (%10).
+      (is-stem-leaf (lambda (tree)
+        (match tree
+          ((leaf)             %0)
+          ((stem child)       (is-leaf child))
+          ((fork ign-l ign-r) %0))))
+
+      ;; True iff `Fork (Stem left-child, right)` is either:
+      ;;   - `sa-k`       = S I (Stem Leaf)  (used by `rec-fix`)
+      ;;   - `self_apply` = S I I            (unbounded self-application)
+      (is-forbidden-s (lambda (left-child right)
+        ((match (is-identity left-child)
+           ((leaf) (lambda (unit) %0))
+           ((stem unused) (lambda (unit)
+             ((match ((lazy-call is-stem-leaf unit) right)
+                ((leaf)             (lambda (unit2) ((lazy-call is-identity unit2) right)))
+                ((stem ign)         (lambda (unit2) %10))
+                ((fork ign-l ign-r) (lambda (unit2) %10)))
+              %0)))
+           ((fork ign-l ign-r) (lambda (unit) %0)))
+         %0)))
+
+      ;; Fast O(1) prefilter for `para-run`'s top-left shape: Fork (Leaf, Fork (Leaf, Leaf)).
+      (looks-like-para-run (lambda (left-left left-right)
+        (match left-left
+          ((leaf)
+           (match left-right
+             ((leaf)        %0)
+             ((stem unused) %0)
+             ((fork a b)    (bool-and (is-leaf a) (is-leaf b)))))
+          ((stem unused)      %0)
+          ((fork ign-l ign-r) %0))))
+
+      ;; Short-circuit AND over two child recursion thunks.
+      (both-ok (lambda (check-left check-right unit)
+        ((match (check-left unit)
+           ((leaf)             (lambda (unit2) %0))
+           ((stem ign)         (lambda (unit2) (check-right unit2)))
+           ((fork ign-l ign-r) (lambda (unit2) (check-right unit2))))
+         %0)))
+
+      (on-leaf %10)
+
+      (on-stem (lambda (child check-child)
+        (check-child %0)))
+
+      (on-fork (lambda (left right check-left check-right)
+        ((match left
+           ;; K-payload `Fork (Leaf, right)`: left is a leaf, only check right.
+           ((leaf)
+            (lambda (unit) (check-right unit)))
+
+           ;; S-form `Fork (Stem left-child, right)`: reject `sa-k` and `S I I`.
+           ((stem left-child)
+            (lambda (unit)
+              ((match ((lazy-call is-forbidden-s unit) left-child right)
+                 ((leaf)             (lambda (unit2) (both-ok check-left check-right unit2)))
+                 ((stem ign)         (lambda (unit2) %0))
+                 ((fork ign-l ign-r) (lambda (unit2) %0)))
+               %0)))
+
+           ;; Triage / general fork: if it equals the sanctioned `para-run`, allow it;
+           ;; otherwise recursively check both subtrees.
+           ((fork left-left left-right)
+            (lambda (unit)
+              ((match ((lazy-call looks-like-para-run unit) left-left left-right)
+                 ((leaf)
+                  (lambda (unit2) (both-ok check-left check-right unit2)))
+                 ((stem ign)
+                  (lambda (unit2)
+                    ((match ((lazy-call eq-para unit2) (pair left right) para-run)
+                       ((leaf)             (lambda (unit3) (both-ok check-left check-right unit3)))
+                       ((stem ign2)        (lambda (unit3) %10))
+                       ((fork ign-l ign-r) (lambda (unit3) %10)))
+                     %0)))
+                 ((fork ign-l ign-r)
+                  (lambda (unit2) (both-ok check-left check-right unit2))))
+               %0))))
+         %0)))
+
+      (spec (pair (pair on-leaf on-stem) on-fork)))
+  ;; wait[para-run, spec] — keeps `para-run` intact as a single combinator
+  (pair (%0 (pair (%0 (pair %0 (%0 (%0 para-run)))) %10))
+        (pair %0 spec)))

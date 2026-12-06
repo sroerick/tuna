@@ -1,0 +1,31 @@
+;; para-run.sabra — single sanctioned lazy structural-recursion (paramorphism)
+;; combinator over binary trees.
+;;
+;; Applied to spec = Fork (Fork (on-leaf, on-stem), on-fork) and tree:
+;;   Leaf              -> on-leaf
+;;   Stem child        -> on-stem child (thunk self child)
+;;   Fork (left, right)-> on-fork left right (thunk self left) (thunk self right)
+;;
+;; Thunks delay `(self child)` until forced with a dummy argument, so untaken
+;; branches pay zero recursive work and every recursive call strictly descends
+;; to a direct child of the input tree.
+
+(let ((thunk (lambda (recurse child unit)
+               (((pair %0 recurse) unit) child))))
+  (lambda (spec)
+    (match spec
+      ((leaf)        %0)
+      ((stem unused) %0)
+      ((fork leaf-and-stem on-fork)
+       (match leaf-and-stem
+         ((leaf)        %0)
+         ((stem unused) %0)
+         ((fork on-leaf on-stem)
+          (rec-fix
+            (lambda (self tree)
+              (match tree
+                ((leaf)            on-leaf)
+                ((stem child)      (on-stem child (thunk self child)))
+                ((fork left right) (on-fork left right
+                                            (thunk self left)
+                                            (thunk self right))))))))))))

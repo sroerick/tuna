@@ -19,16 +19,20 @@
               target_s_tru    target_s @ tru ==> tru
               target_s_fls    target_s @ fls ==> fls
 
-   The FIRST PROJECTION is the one reproduced end to end: mix @
-   (interp @ source_s) is a 42-node residual that must be EXACTLY Jay's
-   [target_s_shape] (his Example, 'S2['S2['KI '* 'K, 'K1 'KI], 'K1 'K]).
+   The THREE FUTAMURA PROJECTIONS are reproduced end to end:
 
-   NOT asserted here (measured, not yet reproduced): the 2nd/3rd
-   projections (compiler = mix @ (mix 'C interp), cogen) normalise on v0
-   (188,935 and 146,572 steps) and are extensionally stable, but the
-   residual of `compiler @ source_s` did not equal target_s, so the 'C
-   composition encoding needs checking before those are pinned.  See the
-   spike receipt for the measurement. *)
+     1st: target_s = mix @ (interp @ source_s) = Jay's 42-node target_s_shape
+          target   = mix @ (interp @ source)   (differs from interp @ source;
+                     answers fls on tru and fls)
+     2nd: compiler = mix @ (mix 'C interp)     (= mix 'C interp;
+                     compiler @ source_s = target_s,
+                     compiler @ source   = target)
+     3rd: cogen    = mix @ (mix 'C c_gen)      (= mix 'C c_gen;
+                     cogen @ interp = compiler,
+                     (cogen @ interp) @ source_s = target_s,
+                     (cogen @ interp) @ source   = target)
+
+   where [f 'C g = S2[K1 f, g] = Fork (Stem (Fork (Leaf, f)), g)]. *)
 
 module F = Tuna_interp.Flat
 module T = Tuna.Tree
@@ -128,15 +132,57 @@ let () =
    | None, st ->
        incr failures;
        Printf.printf "  [FAIL] target_s @ fls: no normal form at %d\n%!" st);
-  (* measured, not asserted: the 2nd/3rd projection normalise and their
-     residuals stay stable. *)
-  let compose f g = T.Fork (T.Fork (T.Leaf, f), g) in
-  (match fst (run (tree "mix") [ compose (tree "mix") (tree "interp") ]) with
-   | Some compiler ->
-       Printf.printf "  (info) compiler = mix @ (mix 'C interp): size=%d\n%!" (T.size compiler)
-   | None -> ());
+  (* Helper for checking equality + exact v0 step count *)
+  let check_eq name prog args want want_steps =
+    match run prog args with
+    | Some v, st ->
+        let ok = v = want && (want_steps < 0 || st = want_steps) in
+        if not ok then incr failures;
+        Printf.printf "  [%s] %-34s steps=%-8d want=%-8d size=%-4d %s\n%!"
+          (if ok then "OK" else "FAIL") name st want_steps (T.size v)
+          (if v = want then "" else "RESULT MISMATCH");
+        v
+    | None, st ->
+        incr failures;
+        Printf.printf "  [FAIL] %-34s NO NORMAL FORM at %d steps\n%!" name st;
+        T.Leaf
+  in
+
+  (* First projection on full [source]: target = mix @ (interp @ source) *)
+  let interp_source = match fst (run (tree "interp") [ tree "source" ]) with
+    | Some v -> v | None -> failwith "interp @ source: no normal form" in
+  let target, target_steps =
+    match run (tree "mix") [ interp_source ] with
+    | Some v, st -> (v, st)
+    | None, _ -> failwith "mix @ (interp @ source): no normal form"
+  in
+  let target_differs = target <> interp_source in
+  let target_ok = target_differs && target_steps = 1563842 in
+  if not target_ok then incr failures;
+  Printf.printf "  [%s] %-34s steps=%-8d want=%-8d size=%-4d (differs=%b)\n%!"
+    (if target_ok then "OK" else "FAIL") "target = mix @ (interp @ source)"
+    target_steps 1563842 (T.size target) target_differs;
+  ignore (check_eq "target @ tru" target [ tree "tru" ] (tree "fls") 55);
+  ignore (check_eq "target @ fls" target [ tree "fls" ] (tree "fls") 55);
+
+  (* Jay's composition combinator: f 'C g = S2[K1 f, g] = Fork (Stem (Fork (Leaf, f)), g) *)
+  let compose f g = T.Fork (T.Stem (T.Fork (T.Leaf, f)), g) in
+
+  (* Second projection: compiler = mix @ (mix 'C interp) *)
+  let mix_c_interp = compose (tree "mix") (tree "interp") in
+  let compiler = check_eq "compiler = mix @ (mix 'C interp)" (tree "mix") [ mix_c_interp ] mix_c_interp 229252 in
+  ignore (check_eq "compiler @ source_s = target_s" compiler [ tree "source_s" ] target_s 246326);
+  ignore (check_eq "compiler @ source = target" compiler [ tree "source" ] target 1563971);
+
+  (* Third projection: cogen = mix @ (mix 'C c_gen) *)
+  let mix_c_cgen = compose (tree "mix") (tree "c_gen") in
+  let cogen = check_eq "cogen = mix @ (mix 'C c_gen)" (tree "mix") [ mix_c_cgen ] mix_c_cgen 290552 in
+  let compiler_from_cogen = check_eq "cogen @ interp = compiler" cogen [ tree "interp" ] compiler 229254 in
+  ignore (check_eq "(cogen @ interp) @ source_s" compiler_from_cogen [ tree "source_s" ] target_s 246326);
+  ignore (check_eq "(cogen @ interp) @ source" compiler_from_cogen [ tree "source" ] target 1563971);
+
   if !failures > 0 then begin
     Printf.printf "%d FAILURE(S)\n%!" !failures;
     exit 1
   end;
-  Printf.printf "all Futamura vectors agree with Jay's stated results\n%!"
+  Printf.printf "all Futamura projections (1st, 2nd, 3rd) agree with Jay's stated results\n%!"
