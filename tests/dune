@@ -604,6 +604,21 @@
  (action
   (run %{exe:sort_algo_tests.exe})))
 
+; Mathematics as trees: total in-calculus EvalCost proof kernel + meta-proof
+(executable
+ (name proof_check_tests)
+ (modules proof_check_tests)
+ (libraries tuna tuna_interp tuna_compiler))
+
+(rule
+ (alias runtest)
+ (deps proof_check_tests.exe ../scripts/dialect/para-run.sabra
+  ../scripts/dialect/eq-para.sabra ../scripts/dialect/check-total.sabra
+  ../scripts/dialect/check-proof.sabra ../scripts/dialect/prove-eval.sabra
+  ../stdlib/v1/trees)
+ (action
+  (run %{exe:proof_check_tests.exe})))
+
 ; the overnight sweep: 4x the generated cases
 (rule
  (alias mode-diff-full)

@@ -1,0 +1,214 @@
+;; check-proof.sabra — "Mathematics as trees": minimal, pure, total (`para-run`)
+;; proof kernel for tree-calculus `EvalCost` derivations inside tuna.
+;;
+;; Given any derivation tree `pf`, checks every rule and premise equality using
+;; `eq-para` (zero Rocq, zero OCaml in the checking loop!). Returns:
+;;   - `(%0 (pair fn (pair arg (pair steps val))))`  [Some claim] if valid
+;;   - `%0`                                          [None]       if invalid/forged
+;;
+;; Minimal non-redundant derivation encoding (no duplicated subterms!):
+;;   P_Leaf (arg)              = Stem (Fork (Leaf, arg))
+;;   P_Stem (a, arg)           = Stem (Fork (Stem a, arg))
+;;   P_K (a, arg)              = Stem (Fork (Fork (Leaf, a), arg))
+;;   P_TriLeaf (a, b, c)       = Stem (Fork (Fork (Stem a, b), c))
+;;   P_TriStem (a, c, d1)      = Fork (Fork (Leaf, Fork (a, c)), d1)
+;;   P_TriFork (a, b, d1, d2)  = Fork (Fork (Stem a, b), Fork (d1, d2))
+;;   P_S (d1, d2, d3)          = Fork (Fork (Fork (Leaf, Leaf), Leaf), Fork (d1, Fork (d2, d3)))
+;;
+;; Built strictly on `para-run` (zero raw `rec-fix`, certified total by `check-total`)
+;; using 3 Peano modes: %0 = single proof, %10 = pair (d1, d2), %110 = triple (d1, (d2, d3)).
+
+(let ((lazy-call (lambda (fn unit) ((pair %0 fn) unit)))
+
+      (mk-para (lambda (spec)
+        (pair (%0 (pair (%0 (pair %0 (%0 (%0 para-run)))) %10))
+              (pair %0 spec))))
+
+      (bin-zero %0)
+      (bin-one  (pair %0 %0))
+
+      ;; Canonical binary increment (`n + 1`) on `para-run`.
+      (bin-inc
+        (mk-para
+          (pair
+            (pair
+              bin-one
+              (lambda (half inc-half) (pair %0 half)))
+            (lambda (tag half inc-tag inc-half)
+              (%0 (inc-half %0))))))
+
+      ;; Canonical binary addition (`a + b`) on `para-run`.
+      (bin-add
+        (mk-para
+          (pair
+            (pair
+              (lambda (other) other)
+              (lambda (half-a add-half other)
+                ((match other
+                   ((leaf) (lambda (unit) (%0 half-a)))
+                   ((stem half-b) (lambda (unit) (%0 (add-half unit half-b))))
+                   ((fork tag-b half-b) (lambda (unit) (pair %0 (add-half unit half-b)))))
+                 %0)))
+            (lambda (tag-a half-a add-tag add-half other)
+              ((match other
+                 ((leaf) (lambda (unit) (pair %0 half-a)))
+                 ((stem half-b) (lambda (unit) (pair %0 (add-half unit half-b))))
+                 ((fork tag-b half-b) (lambda (unit) (%0 (bin-inc (add-half unit half-b))))))
+               %0)))))
+
+      ;; Build `Some (fn, (arg, (steps, val)))`.
+      (mk-claim (lambda (fn arg steps val)
+        (%0 (pair fn (pair arg (pair steps val))))))
+
+      ;; If `eq-para lhs rhs` is true, return `claim`; else `%0` (None).
+      (check-eq-then (lambda (lhs rhs claim)
+        (match (eq-para lhs rhs)
+          ((leaf)             %0)
+          ((stem ign)         claim)
+          ((fork ign-l ign-r) claim))))
+
+      ;; Check base derivation `Stem payload` (0 sub-proofs).
+      (check-base (lambda (payload)
+        (match payload
+          ((leaf)     %0)
+          ((stem ign) %0)
+          ((fork tag right)
+           (match tag
+             ;; P_Leaf (arg): Leaf @ arg ==[0]==> Stem arg
+             ((leaf) (mk-claim %0 right bin-zero (%0 right)))
+             ;; P_Stem (a, arg): Stem a @ arg ==[0]==> Fork (a, arg)
+             ((stem a) (mk-claim (%0 a) right bin-zero (pair a right)))
+             ((fork sub-tag sub-val)
+              (match sub-tag
+                ;; P_K (a, arg): Fork (Leaf, a) @ arg ==[1]==> a
+                ((leaf) (mk-claim (pair %0 sub-val) right bin-one sub-val))
+                ;; P_TriLeaf (a, b, c): Fork (Fork (a, b), c) @ Leaf ==[1]==> a
+                ((stem a) (mk-claim (pair (pair a sub-val) right) %0 bin-one a))
+                ((fork ign-l ign-r) %0))))))))
+
+      ;; Verify `P_TriStem (a, c, d1)`: if `d1` proves `b @ u ==[k1]==> v1`,
+      ;; concludes `Fork (Fork (a, b), c) @ (Stem u) ==[1+k1]==> v1`.
+      (verify-tri-stem (lambda (ac sub-opt)
+        ((match sub-opt
+           ((leaf) (lambda (unit) %0))
+           ((stem cl1) (lambda (unit)
+             (let ((a   (first ac))
+                   (c   (second ac))
+                   (b   (first cl1))
+                   (r1  (second cl1))
+                   (u   (first r1))
+                   (kv1 (second r1)))
+               (mk-claim (pair (pair a b) c) (%0 u) (bin-inc (first kv1)) (second kv1)))))
+           ((fork ign-l ign-r) (lambda (unit) %0)))
+         %0)))
+
+      ;; Verify `P_TriFork (a, b, d1, d2)`:
+      ;;   d1 proves `c @ u ==[k1]==> l`, d2 proves `f2 @ v ==[k2]==> res`.
+      ;;   Checks `f2 == l`, concludes `Fork (Fork (a, b), c) @ Fork (u, v) ==[1+k1+k2]==> res`.
+      (verify-tri-fork (lambda (a b sub-pair)
+        ((match (first sub-pair)
+           ((leaf) (lambda (unit) %0))
+           ((stem cl1) (lambda (unit)
+             ((match (second sub-pair)
+                ((leaf) (lambda (unit2) %0))
+                ((stem cl2) (lambda (unit2)
+                  (let ((c   (first cl1))
+                        (r1  (second cl1))
+                        (u   (first r1))
+                        (kv1 (second r1))
+                        (f2  (first cl2))
+                        (r2  (second cl2))
+                        (v   (first r2))
+                        (kv2 (second r2)))
+                    ((lazy-call check-eq-then unit2)
+                      f2
+                      (second kv1)
+                      (mk-claim (pair (pair a b) c) (pair u v)
+                                (bin-inc (bin-add (first kv1) (first kv2)))
+                                (second kv2))))))
+                ((fork ign-l ign-r) (lambda (unit2) %0)))
+              %0)))
+           ((fork ign-l ign-r) (lambda (unit) %0)))
+         %0)))
+
+      ;; Verify `P_S (d1, d2, d3)`:
+      ;;   d1: a @ arg1 ==[k1]==> l, d2: b @ arg2 ==[k2]==> r, d3: f3 @ a3 ==[k3]==> v.
+      ;;   Checks `arg1 == arg2`, `f3 == l`, `a3 == r`;
+      ;;   concludes `Fork (Stem a, b) @ arg1 ==[1+k1+k2+k3]==> v`.
+      (verify-s (lambda (sub-triple)
+        ((match (first sub-triple)
+           ((leaf) (lambda (unit) %0))
+           ((stem cl1) (lambda (unit)
+             (let ((p23 (second sub-triple)))
+               ((match (first p23)
+                  ((leaf) (lambda (unit2) %0))
+                  ((stem cl2) (lambda (unit2)
+                    ((match (second p23)
+                       ((leaf) (lambda (unit3) %0))
+                       ((stem cl3) (lambda (unit3)
+                         (let ((a    (first cl1))
+                               (r1   (second cl1))
+                               (arg1 (first r1))
+                               (kv1  (second r1))
+                               (b    (first cl2))
+                               (r2   (second cl2))
+                               (arg2 (first r2))
+                               (kv2  (second r2))
+                               (f3   (first cl3))
+                               (r3   (second cl3))
+                               (a3   (first r3))
+                               (kv3  (second r3)))
+                           ((lazy-call check-eq-then unit3)
+                             (pair arg1 (pair f3 a3))
+                             (pair arg2 (pair (second kv1) (second kv2)))
+                             (mk-claim (pair (%0 a) b) arg1
+                                       (bin-inc (bin-add (first kv1) (bin-add (first kv2) (first kv3))))
+                                       (second kv3))))))
+                       ((fork ign-l ign-r) (lambda (unit3) %0)))
+                     %0)))
+                  ((fork ign-l ign-r) (lambda (unit2) %0)))
+                %0))))
+           ((fork ign-l ign-r) (lambda (unit) %0)))
+         %0)))
+
+      ;; Recursive proof dispatch on `Fork (meta, sub)` in mode %0.
+      (check-rec (lambda (meta rec-sub unit)
+        ((match meta
+           ((leaf)     (lambda (unit1) %0))
+           ((stem ign) (lambda (unit1) %0))
+           ((fork tag rest)
+            (lambda (unit1)
+              ((match tag
+                 ((leaf)     (lambda (unit2) (verify-tri-stem rest (rec-sub unit2 %0))))
+                 ((stem a)   (lambda (unit2) (verify-tri-fork a rest (rec-sub unit2 %10))))
+                 ((fork x y) (lambda (unit2) (verify-s (rec-sub unit2 %110)))))
+               unit1))))
+         unit)))
+
+      (on-leaf (lambda (mode) %0))
+
+      (on-stem (lambda (payload rec-payload mode)
+        (match mode
+          ((leaf)             (check-base payload))
+          ((stem ign)         %0)
+          ((fork ign-l ign-r) %0))))
+
+      (on-fork (lambda (left right rec-left rec-right mode)
+        ((match mode
+           ((leaf) (lambda (unit) (check-rec left rec-right unit)))
+           ((stem m1) (lambda (unit)
+             ((match m1
+                ((leaf) (lambda (unit1)
+                  (pair (rec-left unit1 %0) (rec-right unit1 %0))))
+                ((stem m2) (lambda (unit1)
+                  (pair (rec-left unit1 %0) (rec-right unit1 %10))))
+                ((fork ign-l ign-r) (lambda (unit1) %0)))
+              unit)))
+           ((fork ign-l ign-r) (lambda (unit) %0)))
+         %0)))
+
+      (spec (pair (pair on-leaf on-stem) on-fork))
+      (runner (mk-para spec)))
+
+  ;; Entry point: check derivation tree `pf` starting in mode %0.
+  (lambda (pf) (runner pf %0)))

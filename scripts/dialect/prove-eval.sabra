@@ -1,0 +1,58 @@
+;; prove-eval.sabra — proof-producing `v0` tree-calculus evaluator.
+;;
+;; Given `pair fn arg`, evaluates `fn @ arg` under tuna's exact `v0` rules AND
+;; synthesizes a minimal non-redundant derivation tree `pf` proving
+;; `EvalCost fn arg steps val`, returning `pair val pf`.
+;;
+;; Every synthesized `pf` is independently verified by the total (`para-run`)
+;; proof kernel `check-proof.sabra` inside tree calculus itself!
+
+(let ((lazy-call (lambda (fn unit) ((pair %0 fn) unit)))
+
+      ;; Minimal derivation constructors matching `check-proof.sabra` verbatim.
+      (p-leaf (lambda (arg) (%0 (pair %0 arg))))
+      (p-stem (lambda (a arg) (%0 (pair (%0 a) arg))))
+      (p-k    (lambda (a arg) (%0 (pair (pair %0 a) arg))))
+      (p-tri-leaf (lambda (a b c) (%0 (pair (pair (%0 a) b) c))))
+      (p-tri-stem (lambda (a c d1)
+        (pair (pair %0 (pair a c)) d1)))
+      (p-tri-fork (lambda (a b d1 d2)
+        (pair (pair (%0 a) b) (pair d1 d2))))
+      (p-s (lambda (d1 d2 d3)
+        (pair (pair (pair %0 %0) %0) (pair d1 (pair d2 d3)))))
+
+      (prove-s (lambda (a b arg self)
+        (let ((r1 (self (pair a arg)))
+              (r2 (self (pair b arg)))
+              (r3 (self (pair (first r1) (first r2)))))
+          (pair (first r3)
+                (p-s (second r1) (second r2) (second r3))))))
+
+      (prove-tri (lambda (a b c arg self)
+        ((match arg
+           ((leaf) (lambda (unit) (pair a (p-tri-leaf a b c))))
+           ((stem u) (lambda (unit)
+             (let ((r1 ((lazy-call self unit) (pair b u))))
+               (pair (first r1) (p-tri-stem a c (second r1))))))
+           ((fork u v) (lambda (unit)
+             (let ((r1 ((lazy-call self unit) (pair c u)))
+                   (r2 (self (pair (first r1) v))))
+               (pair (first r2) (p-tri-fork a b (second r1) (second r2)))))))
+         %0)))
+
+      (prove-fork (lambda (left right arg self)
+        ((match left
+           ((leaf)     (lambda (unit) (pair right (p-k right arg))))
+           ((stem a)   (lambda (unit) ((lazy-call prove-s unit) a right arg self)))
+           ((fork a b) (lambda (unit) ((lazy-call prove-tri unit) a b right arg self))))
+         %0))))
+
+  (rec-fix
+    (lambda (self pair-arg)
+      (let ((fn  (first pair-arg))
+            (arg (second pair-arg)))
+        ((match fn
+           ((leaf)            (lambda (unit) (pair (%0 arg) (p-leaf arg))))
+           ((stem a)          (lambda (unit) (pair (pair a arg) (p-stem a arg))))
+           ((fork left right) (lambda (unit) ((lazy-call prove-fork unit) left right arg self))))
+         %0)))))
