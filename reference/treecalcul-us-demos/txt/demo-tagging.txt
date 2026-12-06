@@ -1,0 +1,33 @@
+triage = \a \b \c △ (△ a b) c
+
+
+tag = \tag \f \x △ △ (f x) tag
+tag △ △
+tag (△ △) △
+tag △ (△ △)
+
+untag = triage △ △ (\x \_ triage △ (triage △ △ (\_ \x x)) △ x)
+untag
+untag $ tag △ △
+untag $ tag △ (△ △)
+
+get_tag = triage △ △ (\_ triage △ △ (\_ \x x))
+get_tag
+get_tag $ tag △ △
+get_tag $ tag (△ △) △
+
+
+tag = \tag \f \x f $ △ △ x tag
+tag △ △
+tag (△ △) △
+tag △ (△ △)
+
+untag = triage △ △ (\x \_ triage △ (triage △ △ (\_ \x x)) △ x)
+untag
+untag $ tag △ △
+untag $ tag △ (△ △)
+
+get_tag = triage △ △ (\_ triage △ △ (\_ triage △ △ (\_ \x x)))
+get_tag
+get_tag $ tag △ △
+get_tag $ tag (△ △) △

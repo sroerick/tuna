@@ -1,0 +1,251 @@
+# Basics
+_ = △
+id = \x x
+id2 = \a \b \c △ (△ a) (△ △ c) b
+compose = \f \g \x f (g x)
+let = \x \f f x
+fix = let (\x x x) $ \m
+      \f id2 m (\x f (id2 m x))
+# - Reflection
+triage = \a \b \c △ (△ a b) c
+match_bool = \ot \of triage of (\_ ot) △
+match_list = \oe \oc triage oe △ oc
+match_pair = \op triage △ △ op
+# - Booleans
+false = △
+true = △ △
+and = match_bool id (\_ false)
+or  = match_bool (\_ true) id
+not = match_bool false true
+# - Natural numbers
+succ = fix $ \self match_list 1 (\hd \tl match_bool (\self \tl △ false $ self tl) (\_ △ true) hd self tl)
+pred = fix $ \self match_list 0 (\hd \tl match_bool (\_ match_list △ (\hd \tl △ false $ △ hd tl)) (\self \tl △ true $ self tl) hd self tl)
+# - Lists
+foldr = \f \x fix $ \self match_list x (\hd \tl f hd (self tl))
+foldl = \f fix $ \self \x match_list x (\hd \tl self (f x hd) tl)
+reverse = foldl (\a \b △ b a) []
+map = \f foldr (\e \a △ (f e) a) []
+filter = \f foldr (\e \a triage id (\_ △ e) △ (f e) a) []
+length = foldr (\_ succ) 0
+concat = \a \b foldr △ b a
+concat_list = foldr concat ""
+drop = fix $ \self triage (\l l) △ (\nhd \ntl match_list [] (\hd \tl self (pred $ △ nhd ntl) tl))
+take = fix $ \self triage (\_ []) △ (\nhd \ntl match_list [] (\hd \tl △ hd $ self (pred $ △ nhd ntl) tl))
+# - Polymorphic helpers
+size = \x (fix $ \self \x compose succ $ triage id self (\x \y compose (self x) (self y)) x) x 0
+equal = fix $ \self triage
+    (triage true (\_ false) (\_ \_ false))
+    (\ax triage false (self ax) (\_ \_ false))
+    (\ax \ay triage false (\_ false) (\bx \by and (self ax bx) (self ay by)))
+
+# Arithmetic on natural numbers
+is_zero = match_list true (\_ \_ false)
+zip = fix $ \self \l1 \l2
+    (match_list
+        (\l2 map (\item2 △ △ item2))
+        (\h1 \t1 match_list (map (\item1 △ item1 △)) (\h2 \t2 △ (△ h1 h2)))
+        l1 l2)
+    (match_list
+        (\l2 l2)
+        (\h1 \t1 match_list (△ h1 t1) (\h2 \t2 self t1 t2))
+        l1 l2)
+add_3bits =
+  match_bool
+    (match_bool
+        (\c △ c true)
+        (\c △ (not c) c))
+    (match_bool
+        (\c △ (not c) c)
+        (\c △ c false))
+_add = fix $ \self
+      match_list
+        (match_bool (△ true △) false)
+        (\hd \tl \c match_pair (\s \c △ s (self tl c)) (match_pair (add_3bits c) hd))
+add = \a \b _add (zip a b) false
+sum = foldl add 0
+_sub = fix $ \self
+      match_list
+        (\c false)
+        (\hd \tl \c match_pair (\s \c △ s (self tl c)) (match_pair (\a \b add_3bits c a (not b)) hd))
+sub = \a \b let (foldr (\h \acc match_bool (△ h acc) 0 (or (match_list false (\_ \_ true) acc) h)) 0) $ \canonicalize
+            canonicalize $ _sub (zip a b) true
+double = \a match_list 0 (\_ \_ △ false a) a
+mul = \a \b foldr (\h \s add (double s) (match_bool b 0 h)) 0 a
+is_lte = \a \b foldl
+    (\acc match_pair (match_bool (match_bool acc false) (match_bool true acc)))
+    true
+    (zip a b)
+_divmod = fix $ \self id2 $ match_list (\small 0) (\_ \big \small △ small (self big (double small)))
+divmod = \a \b foldr
+    (\h \acc match_pair
+        (\div \mod 
+            \b match_bool
+                (\div \mod \b △ (succ div) (sub mod b))
+                (\div \mod \b △ div mod)
+                (is_lte b mod)
+                (double div)
+                mod
+                b
+        )
+        acc
+        h
+    )
+    (△ 0 a)
+    (_divmod a b)
+div = \a \b match_pair (\div \mod div) $ divmod a b
+mod = \a \b match_pair (\div \mod mod) $ divmod a b
+
+# Converting natural numbers to and from strings
+_nat_to_str = fix $ \self match_list 
+    id
+    (\hd \tl \acc match_pair (\div \mod self div (△ (add '0' mod) acc)) (divmod (△ hd tl) 10))
+nat_to_str = \n match_bool "0" (_nat_to_str n "") (is_zero n)
+str_to_nat = foldl (\i \c add (mul i 10) (sub c '0')) 0
+
+
+# Quest 1
+
+## Part 1
+num_potions = \char
+  let (equal 'C' char) $ match_bool 3 $
+  let (equal 'B' char) $ match_bool 1 $
+  0
+num_potions = \str sum $ map num_potions str
+num_potions "ABBAC"
+q_1_1 = num_potions
+
+## Part 2
+num_potions = \char
+  let (equal 'D' char) $ match_bool (add 5) $
+  let (equal 'C' char) $ match_bool (add 3) $
+  let (equal 'B' char) $ match_bool (add 1) $
+  let (equal 'x' char) $ match_bool (\n pred $ pred n) $
+  id
+num_potions = fix $ \self \str
+  let str $ match_list 0 $ \c1 \str
+  let str $ match_list 0 $ \c2 \str
+  let (num_potions c1) $ \c1
+  let (num_potions c2) $ \c2
+  let (c1 $ c2 $ 2) $ \c
+  add c $ self str
+num_potions "AxBCDDCAxD"
+q_1_2 = num_potions
+
+## Part 3
+num_potions = \char
+  let (equal 'D' char) $ match_bool (add 5) $
+  let (equal 'C' char) $ match_bool (add 3) $
+  let (equal 'B' char) $ match_bool (add 1) $
+  id
+extra_cost = \c1 \c2 \c3
+  let (\c match_bool id succ $ equal 'x' c) $ \monster
+  let (monster c1 $ monster c2 $ monster c3 $ 0) $ \monsters
+  mul monsters (pred monsters)
+
+num_potions = fix $ \self \str
+  let str $ match_list 0 $ \c1 \str
+  let str $ match_list 0 $ \c2 \str
+  let str $ match_list 0 $ \c3 \str
+  let (extra_cost c1 c2 c3) $ \c
+  let (num_potions c1) $ \c1
+  let (num_potions c2) $ \c2
+  let (num_potions c3) $ \c3
+  let (c1 $ c2 $ c3 $ c) $ \c
+  add c $ self str
+num_potions "xBxAAABCDxCC"
+q_1_3 = num_potions
+
+# Quest 2
+
+## Part 1
+str_split_left = \c fix $ \self
+  match_list
+    (△ [] [])
+    (\h \t
+        match_bool
+            (\self △ [] t)
+            (\self match_pair (\fst \snd △ (△ h fst) snd) $ self t)
+            (equal c h)
+            self
+    )
+str_split = \c foldr (\hd match_bool (match_pair $ \p \ps △ "" (△ p ps)) (match_pair $ \p \ps △ (△ hd p) ps) $ equal c hd) (△ "" [])
+parse = \str
+  let (str_split_left 10 str) $ match_pair $ \words \sentence
+  let (str_split_left ':' words) $ match_pair $ \_ \words
+  let (str_split ',' words) $ \words
+  △ words sentence
+is_prefix = fix $ \self match_list (\str true) (\prefix_hd \prefix_tl match_list false (\str_hd \str_tl match_bool self (\prefix_tl \str_tl false) (equal prefix_hd str_hd) prefix_tl str_tl))
+count = \word fix $ \self match_list id $ \hd \tl \n self tl $ match_bool succ id (is_prefix word $ △ hd tl) $ n
+count_all = \words \str foldr compose id $ map (\word count word str) words
+count_all ["THE","OWE","MES","ROD","HER"] "AWAKEN THE POWER ADORNED WITH THE FLAMES BRIGHT IRE" 0
+count_all ["THE","OWE","MES","ROD","HER"] "THE FLAME SHIELDED THE HEART OF THE KINGS" 0
+count_all ["THE","OWE","MES","ROD","HER"] "POWE PO WER P OWE R" 0
+count_all ["THE","OWE","MES","ROD","HER"] "THERE IS THE END" 0
+
+q_2_1 = \str
+  let (parse str) $ match_pair $ \words \str
+  count_all words str 0
+q_2_1 "WORDS:THE,OWE,MES,ROD,HER
+  
+  AWAKEN THE POWER ADORNED WITH THE FLAMES BRIGHT IRE"
+
+## Part 2
+max = \a \b match_bool b a $ is_lte a b
+is_not_empty = match_list false (\_ \_ true)
+count_symbols = \words fix $ \self match_list (\ctr 0) $ \hd \tl \ctr
+  let (foldl (\ctr \word match_bool (max ctr $ length word) ctr $ is_prefix word $ △ hd tl) ctr words) $ \ctr
+  let (self tl (pred ctr)) $ \tlres
+  match_list tlres (\_ \_ succ tlres) ctr
+q_2_2 = \str
+  let (parse str) $ match_pair $ \words \str
+  let (concat words $ map reverse words) $ \words
+  count_symbols words str 0
+q_2_2 "WORDS:THE,OWE,MES,ROD,HER,QAQ
+  
+  AWAKEN THE POWE ADORNED WITH THE FLAMES BRIGHT IRE
+  THE FLAME SHIELDED THE HEART OF THE KINGS
+  POWE PO WER P OWE R
+  THERE IS THE END
+  QAQAQ"
+
+## Part 3
+parse = \str
+  let (parse str) $ match_pair $ \words \str
+  let (str_split 10 str) $ \strs
+  let (map (\str concat_list $ str_split ' ' str) strs) $ \strs
+  △ words strs
+count_symbols_virtual = \words fix $ \self match_list (\virt_str \ctr △ ctr) $ \hd \tl \virt_str \ctr
+  let (foldl (\ctr \word match_bool (max ctr $ length word) ctr $ is_prefix word virt_str) ctr words) $ \ctr
+  let (self tl (match_list _ (\hd \tl tl) virt_str) (pred ctr)) $ \tlres
+  △ (match_list false (\_ \_ true) ctr) tlres
+count_symbols_virtual = \words \str \virt_str
+  let (count_symbols_virtual words str virt_str 0) $ \res
+  let (fix (\self triage _ (△ []) (\hd \tl match_pair (\tl \ctr △ (△ hd tl) ctr) $ self tl)) res) $ match_pair $ \res \ctr
+  fix (\self match_list (\res res) (\hd \tl \res △ true $ self (pred $ △ hd tl) (match_list _ (\hd \tl tl) res))) ctr res
+count_symbols_virtual ["rab"] "aber" "aberaber"
+transpose = fix $ \self \ls
+  let (match_list false (\hd \tl is_not_empty hd) ls) $ \more
+  match_bool
+    (\ls △
+      (map (match_list _ $ \hd \tl hd) ls)
+      (self $ map (match_list _ $ \hd \tl tl) ls))
+    (\ls [])
+    more
+    ls
+q_2_3 = \str
+  let (parse str) $ match_pair $ \words \strs
+  let (concat words $ map reverse words) $ \words
+  let (map (\str count_symbols_virtual words str (concat str str)) strs) $ \horiz
+  let (map (\str count_symbols_virtual words str str) $ transpose strs) $ \vert
+  let (transpose vert) $ \vert
+  let (concat_list horiz) $ \horiz
+  let (concat_list vert) $ \vert
+  let (zip horiz vert) $ \res
+  foldl (\sum match_pair $ \h \v match_bool (succ sum) sum $ or h v) 0 res
+  
+q_2_3 "WORDS:THE,OWE,MES,ROD,RODEO
+  
+  HELWORLT
+  ENIGWDXL
+  TRODEOAL"
+

@@ -1,0 +1,441 @@
+# Basics
+id = \x x
+id2 = \a \b \c △ (△ a) (△ △ c) b
+compose = \f \g \x f (g x)
+let = \x \f f x
+fix = let (\x x x) $ \m
+      \f id2 m (\x f (id2 m x))
+# - Reflection
+triage = \a \b \c △ (△ a b) c
+match_bool = \ot \of triage of (\_ ot) △
+match_list = \oe \oc triage oe △ oc
+match_pair = \op triage △ △ op
+# - Booleans
+false = △
+true = △ △
+and = match_bool id (\_ false)
+or  = match_bool (\_ true) id
+not = match_bool false true
+# - Natural numbers
+succ = fix $ \self match_list 1 (match_bool (\tl △ false $ self tl) (△ true))
+pred = fix $ \self match_list 0 (match_bool (match_list △ (\hd \tl △ false $ △ hd tl)) (\tl △ true $ self tl))
+# - Lists
+foldr = \f \x fix $ \self match_list x (\hd \tl f hd (self tl))
+foldl = \f fix $ \self \x match_list x (\hd \tl self (f x hd) tl)
+map = \f foldr (\e \a △ (f e) a) []
+filter = \f foldr (\e \a triage id (\_ △ e) △ (f e) a) []
+length = foldr (\_ succ) 0
+concat = \a \b foldr △ b a
+concats = foldr concat ""
+# - Polymorphic helpers
+size = \x (fix $ \self \x compose succ $ triage id self (\x \y compose (self x) (self y)) x) x 0
+equal = fix $ \self triage
+    (triage true (\_ false) (\_ \_ false))
+    (\ax triage false (self ax) (\_ \_ false))
+    (\ax \ay triage false (\_ false) (\bx \by and (self ax bx) (self ay by)))
+
+
+# Arithmetic on natural numbers
+zip = fix $ \self \l1 \l2
+    (match_list
+        (\l2 map (\item2 △ △ item2))
+        (\h1 \t1 match_list (map (\item1 △ item1 △)) (\h2 \t2 △ (△ h1 h2)))
+        l1 l2)
+    (match_list
+        (\l2 l2)
+        (\h1 \t1 match_list (△ h1 t1) (\h2 \t2 self t1 t2))
+        l1 l2)
+add_3bits =
+  match_bool
+    (match_bool
+        (\c △ c true)
+        (\c △ (not c) c))
+    (match_bool
+        (\c △ (not c) c)
+        (\c △ c false))
+_add = fix $ \self
+      match_list
+        (match_bool (△ true △) false)
+        (\hd \tl \c match_pair (\s \c △ s (self tl c)) (match_pair (add_3bits c) hd))
+add = \a \b _add (zip a b) false
+
+_ = △
+
+# 'a encoding <=> meaning
+# - △ <=> △
+# - △ a b <=> a b
+# - △ 'a <=> 'a  (treated as opaque for evaluation)
+triage_ast = \ot \oa \f triage ot (\x oa ot (f x)) (\x \y oa (oa ot (f x)) (f y))
+quote = fix $ triage_ast △ △
+unsafe_unquote = fix $ \self triage △ (\_ignore_unsafe △) (\a \b (self a) (self b))
+reverse = foldl (\a \b △ b a) []
+qapp = \f \args foldl △ f args
+qstem = \a qapp △ [a]
+qfork = \a \b qapp △ [a, b]
+
+# 'a -> 'a encoding -> 'a encoding
+qabs = \var fix $ \self triage
+  (quote $ \_ △)
+  (\a match_bool (quote id) (quote $ \_ △ a) $ equal var a)
+  (\x \y qapp (quote (\a \b \c a c $ b c)) [self x, self y])
+
+# (=='a) -> 'a encoding -> 'a encoding -> 'a encoding
+instantiate = \eq_a \asub fix $ \self triage
+  △
+  (\b match_bool asub (△ b) $ eq_a b)
+  (\a \b △ (self a) (self b))
+instantiate2 = \a instantiate $ equal a
+
+# ('a * 'a encoding) list -> 'a encoding -> 'a encoding
+apply_record = \record \x foldr (match_pair instantiate2) x record
+
+tail = match_list _ (\hd \tl tl)
+head = match_list _ (\hd \tl hd)
+space = ' '
+pl = '('
+pr = ')'
+st = '△'
+app = \q \x \y \r q x false $ △ space $ q y true $ r
+appp = \q \x \y \r △ pl $ app q x y $ △ pr r
+q = \a_to_string fix $ \self \x \np triage (△ st) a_to_string (match_bool appp app np self) x
+to_string = \a_to_string \x q a_to_string x false △
+a_to_string = concat
+to_string2 = to_string a_to_string
+to_string2 △
+to_string2 $ △ △ △
+to_string2 $ △ (△ △ △) △
+to_string2 $ △ △ (△ △ △)
+to_string2 $ △ "asd"
+to_string2 $ quote $ △
+to_string2 $ quote $ id
+to_string2 $ quote $ 42
+
+to_string2 $ qapp △ [qapp △ [△ "🟢"], △ "🔴", △ "🔵"]
+to_string2 $ instantiate2 "🔵" △ $ qapp △ [qapp △ [△ "🟢"], △ "🔴", △ "🔵"]
+
+
+qtriage = \apply \ounk \ot \os \of fix $ \self \x
+  triage
+    ot
+    (\a ounk x a)
+    (\x1 \x2
+      triage
+        os
+        (\a \_ ounk x a)
+        (\x0 \x1 \x2
+          triage
+            of
+            (\a \_ \_ ounk x a)
+            (\x00 \x0 \x1 \x2 let (apply (△ (△ x00 x0) x1) x2) $ match_pair $ \x \blocker triage self (\blocker \x ounk x blocker) _ blocker x)
+            x0
+            x1
+            x2
+        )
+        x1
+        x2
+    )
+    x
+
+# x           ? => x blocks
+# △ x ?       ? => x blocks
+# △ (△ ? ?) ? x => x blocks
+# 'a bencoding := 'a encoding (max. lazy evaluated) * 'a option (blocking 'a, if exists)
+# 'a encoding (max. evaluated) -> 'a encoding (max. evaluated) -> 'a bencoding
+ignore_blocker = match_pair $ \res \block res
+apply = fix $ \self \a \b
+  qtriage self
+    (\a \blocker \b △ (△ a b) $ △ blocker)
+    (\b △ (△ △ b) △) # △ b => no eval
+    (\a1 \b △ (△ (△ △ a1) b) △) # △ a1 b => no eval
+    (\a1 \a2 \b # △ a1 a2 b
+      qtriage self
+        (\a1 \blocker \a2 \b △ (△ (qfork a1 a2) b) $ △ blocker)
+        (\a2 \b △ a2 △) # △ △ a2 b
+        (\a1 \a2 \b self (ignore_blocker $ self a1 b) (ignore_blocker $ self a2 b)) # △ (△ a1) a2 b
+        # (\a1 \a2 \b self (ignore_blocker $ self a1 b) (△ a2 b)) # △ (△ a1) a2 b  # lazier, but means more duplication
+        (\a0 \a1 \a2 \b # △ (△ a0 a1) a2 b
+          qtriage self
+            (\b \blocker △ (△ (qfork (qfork a0 a1) a2) b) $ △ blocker)
+            (△ a0 △) # b = △
+            (\y self a1 y) # b = △ y
+            (\x \y self (ignore_blocker $ self a2 x) y) # b = △ x y
+            b
+        )
+        a1
+        a2
+        b
+    )
+    a
+    b
+
+# 🔴 🔵 🟢 🟡 🟣 🟠 🟤 ⚫ ⚪
+# 'a encoding -> 'a bencoding
+eval = \x qtriage apply (\x \blocker △ x $ △ blocker) (△ △ △) (\a △ (qstem a) △) (\a \b △ (qfork a b) △) x
+to_string2 = match_pair $ \res \block concats [triage "no block" (\x a_to_string x " block") _ block, " -- ", to_string2 res]
+expect_string = \expected \actual
+  let (equal expected actual) $ match_bool
+    "match"
+    (concat "mismatch: " actual)
+expect_string "🟢 block -- 🟢" $ to_string2 $ eval $ qapp (qabs "🔴" $ △ "🔴") [△ "🟢"]
+expect_string "🟢 block -- 🟢" $ to_string2 $ eval $ △ "🟢"
+expect_string "no block -- △" $ to_string2 $ eval $ qapp △ []
+expect_string "no block -- △ 🟢" $ to_string2 $ eval $ qapp △ [△ "🟢"]
+expect_string "no block -- △ 🟢 🔴" $ to_string2 $ eval $ qapp △ [△ "🟢", △ "🔴"]
+expect_string "🟢 block -- △ 🟢 🔴 🔵" $ to_string2 $ apply (qapp △ [△ "🟢", △ "🔴"]) (△ "🔵")
+expect_string "🟢 block -- △ 🟢 🔴 🔵" $ to_string2 $ eval $ qapp △ [△ "🟢", △ "🔴", △ "🔵"]
+expect_string "🔴 block -- 🔴" $ to_string2 $ eval $ qapp △ [qapp △ [], △ "🔴", △ "🔵"]
+expect_string "🟢 block -- 🟢 🔵 (🔴 🔵)" $ to_string2 $ eval $ qapp △ [qapp △ [△ "🟢"], △ "🔴", △ "🔵"]
+expect_string "🔵 block -- △ (△ 🟢 🟢) 🔴 🔵" $ to_string2 $ eval $ qapp △ [qapp △ [△ "🟢",△ "🟢"], △ "🔴", △ "🔵"]
+expect_string "🟢 block -- 🟢" $ to_string2 $ eval $ qapp △ [qapp △ [△ "🟢",△ "🟢"], △ "🔴", △]
+expect_string "no block -- △ △" $ to_string2 $ eval $ △ △ △
+expect_string "no block -- △ 🔴" $ to_string2 $ eval $ △ △ (△ "🔴")
+expect_string "🔴 block -- 🔴 △" $ to_string2 $ eval $ △ (△ "🔴") △
+expect_string "🔴 block -- 🔴 🟢" $ to_string2 $ eval $ △ (△ "🔴") (△ "🟢")
+expect_string "🔴 block -- 🔴" $ to_string2 $ eval $ qapp (quote id) [qapp (quote id) [△ "🔴"]]
+expect_string "🟢 block -- 🟢" $ to_string2 $ eval $ qapp (quote $ \a \b a) [△ "🟢", △ "🔴"]
+expect_string "🔴 block -- 🔴" $ to_string2 $ eval $ qapp (quote $ \a \b b) [△ "🟢", △ "🔴"]
+expect_string "no block -- 🔴" $ to_string2 $ apply (quote (\x x)) (△ "🔴")
+# to_string2 $ eval $ qapp (quote concat) [△ "🟢", △ "🔴"] 
+
+pair_swap = match_pair (\a \b △ b a)
+expect_string "no block -- △ 🟢 🔴" $ to_string2 $ eval $ qfork (△ "🟢") (△ "🔴")
+expect_string "no block -- △ 🔴 🟢" $ to_string2 $ eval $ qapp (quote pair_swap) [qfork (△ "🟢") (△ "🔴")]
+
+# makes no sense to call eval twie!
+to_string2 $ eval $ qapp (quote succ) [quote 1]
+to_string2 $ eval $ qapp (quote succ) [△ "🔴"]
+to_string2 $ eval $ qapp (quote add) [quote 1, △ "🔴"]
+
+
+# (=='a) -> 'a encoding -> 'a bencoding -> 'a bencoding
+instantiate = \eq_a \asub match_pair (\x \_blocker eval $ instantiate eq_a asub x)
+instantiate2 = \a instantiate $ equal a
+expect_string "🟢 block -- 🟢 🔵 (🔴 🔵)" $ to_string2 $ eval $ qapp △ [qapp △ [△ "🟢"], △ "🔴", △ "🔵"]
+expect_string "🟢 block -- 🟢 △ (🔴 △)" $ to_string2 $ instantiate2 "🔵" △ $ eval $ qapp △ [qapp △ [△ "🟢"], △ "🔴", △ "🔵"]
+expect_string "no block -- △ 🔵 (🔴 🔵)" $ to_string2 $ instantiate2 "🟢" △ $ eval $ qapp △ [qapp △ [△ "🟢"], △ "🔴", △ "🔵"]
+
+stage = \f \x \_ (\_ f) _ x
+
+# Equational reasoning
+# 'a = a = str_cont * (_ -> a encoding list)
+eq_a = \a \b
+  let a $ match_pair $ \a \_
+  let b $ match_pair $ \b \_
+  equal (a "") (b "")
+a_to_string = match_pair $ \str_cont \gen str_cont
+a_emit = match_pair $ \str_cont \gen gen _
+to_string2 = to_string a_to_string
+
+t_t = \id △ id $ \_ [ △ ]
+t_bool = \id △ id $ \_
+  [ △
+  , qstem
+      (let (\r id $ △ 68 $ r) $ \id △ $ stage t_t id _)
+  ]
+
+t_list = \t_elem fix $ \make \id △ id $ \_ 
+  [ △
+  , qfork
+      (let (\r id $ △ 76 $ r) $ \id △ $ stage t_elem id _)
+      (let (\r id $ △ 82 $ r) $ \id △ $ stage make id _)
+  ]
+t_num = t_list t_bool
+t_str = t_list t_num
+
+t_any = fix $ \make \id △ id $ \_ 
+  [ △
+  , qstem
+      (let (\r id $ △ 68 $ r) $ \id △ $ stage make id _)
+  , qfork
+      (let (\r id $ △ 76 $ r) $ \id △ $ stage make id _)
+      (let (\r id $ △ 82 $ r) $ \id △ $ stage make id _)
+  ]
+
+test1 = t_any $ concat "123"
+test2 = t_bool $ concat "123"
+test3 = t_num $ concat "123"
+test3 = t_str $ concat "123"
+test = test3
+to_string2 $ △ test
+concats $ map (\x concat " ; " $ to_string2 x) $ a_emit test
+
+# 'a option -> 'a option -> 'a option
+last_some = \a \b triage a △ _ b
+to_string2 = match_pair $ \res \block concats [to_string2 res, triage "" (\x concats [" [blocked by ", a_to_string x △, "]"]) _ block]
+# to_string2 $ eval (△ test)
+
+# Eqn = a bencoding * a bencoding
+# Eqns = Eqn list
+# Record = (a * a encoding) list = substitutions taken in reverse order
+# State = Eqns * Record
+
+dump_record = \record concats $ map (match_pair $ \a \b concats [a_to_string a △, " := ", to_string2 (△ b △), [10]]) record
+
+
+# (a encoding * a encoding) list -> State
+init = \eqns △ (map (match_pair $ \a \b △ (eval a) (eval b)) eqns) []
+# State -> string
+dump = match_pair $ \eqns \record concat
+  (concats $ map (match_pair $ \a \b concats [to_string2 a, " == ", to_string2 b, [10]]) eqns)
+  (dump_record record)
+# a -> (==a) -> a encoding -> State -> State
+instantiate = \a \eq_a \asub match_pair $ \eqns \record 
+  let (instantiate eq_a asub) $ \inst
+  △ (map (match_pair (\x \y △ (inst x) (inst y))) eqns) (△ (△ a asub) record)
+# State -> State list | △ Record
+step = \state
+  let state $ match_pair $ \eqns \record
+  let eqns $ match_list (△ record) $ \eqn \eqns
+  let eqn $ match_pair \a \b
+  let a $ match_pair \a \a_blocker
+  let b $ match_pair \b \b_blocker
+  let (last_some a_blocker b_blocker) $ \blocker
+  triage
+    (# no blocker => split [a == b] (both max. reduced) into components -- or fail if incompatible shape
+      let
+        (triage
+          (\b triage [[]] _ (\_ \_ []) b)
+          _
+          (\a1 \a2 \b triage [] _ (\b1 \b2 [[△ (eval a1) (eval b1),△ (eval a2) (eval b2)]]) b)
+          a b) $ \new_eqns
+      map
+      (\new_eqns △ (concat new_eqns eqns) record)
+      new_eqns
+    )
+    (\blocker # blocker => instantiate it
+      let (eq_a blocker) $ \eq_blocker
+      let (a_emit blocker) $ \subs
+      map (\sub instantiate blocker eq_blocker sub state) subs
+    )
+    _
+    blocker
+
+# Space := State list * Record list
+# Space -> Space | △
+step = \state
+  let state $ match_pair $ \states \records
+  let states $ match_list △ $ \state \states
+  let (step state) $ triage
+    (△ states records) # state turned out false
+    (\record △ states (△ record records)) # state turned out true
+    (\s \ss △ (concat (△ s ss) states) records) # state forked
+# (a encoding * a encoding) list -> Space
+init = \eqns △ [init eqns] []
+# Space -> string
+dump = match_pair $ \states \records concat
+  (concats $ map (\state concats ["State", [10], dump state, [10]]) states)
+  (concats $ map (\state concats ["Solution", [10], dump_record state, [10]]) records)
+
+# Space -> Record * Space | △
+pop_next_solution = fix $ \self \space
+  let space $ match_pair $ \states \records
+  match_list
+    (\states let (step (△ states [])) $ triage
+      △
+      _
+      (\states \records self $ △ states records)
+    )
+    (\record \records \states △ record $ △ states records)
+    records
+    states
+# Space -> Record list
+all_solutions = fix $ \self \space
+  let space $ match_pair $ \states \records
+  match_list
+    records
+    (\state \states self $ step $ △ (△ state states) records)
+    states
+
+# test = init [ △ △ (△ △ △) ] # false
+# test = init [ △ △ △ ] # true
+# test = init [ △ (△  concat "🔴") △ ] # true if 🔴 = △
+# test = init [ △ △ (△  concat "🔴") ] # true if 🔴 = △
+# test = init [ △ (△  concat "🔴") (△  concat "🔴") ] # true
+# test = init [ △ (△  concat "🔴") (△ △ △) ] # true if 🔴 = △ △
+
+isFork = triage false (\_ false) (\_ \_ true)
+test = init [ △ (qapp (quote isFork) [△ $ t_any $ concat "α"]) (quote true) ]
+dump test
+concats $ map dump_record $ all_solutions test
+
+# (a encoding * a encoding) list -> string | △
+helper = \solve_for \eqns
+  let (init eqns) $ \state
+  let (pop_next_solution state) $ triage
+    △
+    _
+    (\solution \_space unsafe_unquote $ apply_record solution solve_for)
+    # (\solution \_space to_string2 $ △ (apply_record solution solve_for) △)
+    # CAUTION: unsafe_unquote will instantiate free metavars with [△], which may make no sense given their type
+    # TODO: instantiate by expanding type
+invert = \f \x_type \y
+  let (△ $ x_type $ concat "") $ \var
+  helper var [ △ (qapp (quote f) [var]) (quote y) ]
+
+var1 = △ $ t_str $ concat ""
+helper var1 [ △ var1 (quote $ "hi") ] # 8M
+
+example_program = \first_name \last_name concats ["Hello ", first_name, " ", last_name, "!"]
+invert (example_program "Jane") t_str "Hello Jane Street!" # 452M
+
+invert (add 123) t_num 200 # 16.5M
+invert (zip "a") t_str [△ 97 65, △ △ 66] # 10.0M
+invert (zip "ab") t_str [△ 97 65, △ 98 △] # 6.1M
+invert (add_3bits false false) t_bool (△ false true) # 20k
+
+steps = fix $ \self \n \state match_list state (\hd \tl step $ self (pred $ △ hd tl) state) n
+
+test = init [ △ (qapp (quote add) [quote 1, △ $ t_num $ concat "🔴"]) (quote 2) ]
+example_program = \what concats ["Hello ", what, "!"]
+test = init [ △ (qapp (quote example_program) [△ $ t_str $ concat "🔴"]) (quote "Hello World!") ]
+
+dump $ steps 0 $ test # 1.5M
+dump $ steps 230 $ test # 1.6M
+dump $ steps 231 $ test # 1.9M
+dump $ steps 249 $ test # 1.9M
+
+
+is_zero = match_list true (\_ \_ false)
+double = \a match_list 0 (\_ \_ △ false a) a
+mul = \a \b foldr (\h \s add (double s) (match_bool b 0 h)) 0 a
+factorial = fix $ \self \limit match_list 1 (\hd \tl mul limit $ self $ pred $ △ hd tl) limit
+
+test = init [ △ (qapp (quote factorial) [△ $ t_num $ concat "🔴"]) (quote 24) ]
+
+# dump  test
+# dump  test
+# dump  test
+# dump  test
+
+factorial 30
+invert factorial t_num 24 # 989M
+# invert factorial t_num 3 # stuck
+
+invert = \f \y invert f t_any y
+
+
+example_program = \what concats ["Hello ", what, "!"]
+example_program "World"
+example_program_inverted = invert example_program
+example_program_inverted "Hello World!" # 77M
+example_program_inverted "nonsense"
+
+invert (\id id "foo") "a"
+
+test = init [ △ (qapp (quote (\id id "foo")) [△ $ t_any $ concat "🔴"]) (quote "a") ]
+
+dump $ steps 0 $ test
+dump $ steps 6000 $ test
+# dump  test
+# dump  test
+
+# 🔴 🔵 🟢 🟡
+test = init [
+  △ (qapp (quote add) [△ $ t_num $ concat "🔴", △ $ t_num $ concat "🔵"]) (△ $ t_num $ concat "🟢"),
+  △ (qapp (△ $ t_any $ concat "🟡") [△ $ t_num $ concat "🟢", △ $ t_num $ concat "🔵"]) (△ $ t_num $ concat "🔴")
+  ]
+
+dump $ steps 0 $ test
+dump $ steps 100 $ test
+# dump  test
+# dump  test

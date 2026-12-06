@@ -1,0 +1,198 @@
+# Basics
+_ = △
+id = \x x
+let = \x \f f x
+fix = let (\x x x) $ \m
+      let (\a \b \c △ (△ a) (△ △ c) b) $ \wait
+      \f wait m (\x f (wait m x))
+triage = \a \b \c △ (△ a b) c
+# - Pairs
+pair = △
+match_pair = \op triage _ _ op
+# - Booleans
+false = △
+true = △ △
+match_bool = \ot \of triage of (\_ ot) _
+and = match_bool id (\_ false)
+or  = match_bool (\_ true) id
+not = match_bool false true
+# - Lists
+cons = △
+match_list = \oe \oc triage oe _ oc
+foldr = \f \x fix $ \self match_list x (\hd \tl f hd (self tl))
+foldl = \f fix $ \self \x match_list x (\hd \tl self (f x hd) tl)
+map = \f foldr (\e \a cons (f e) a) []
+concat = \a \b foldr cons b a
+concat_list = foldr concat []
+zip = fix $ \self \l1 \l2
+    (match_list
+        (\l2 map (\item2 pair △ item2))
+        (\h1 \t1 match_list (map (\item1 pair item1 △)) (\h2 \t2 cons (pair h1 h2)))
+        l1 l2)
+    (match_list
+        (\l2 l2)
+        (\h1 \t1 match_list (cons h1 t1) (\h2 \t2 self t1 t2))
+        l1 l2)
+skip_until = \pred fix $ \self match_list [] (\x \xs match_bool (\xs cons x xs) (\xs self xs) (pred x) xs)
+take_while = \pred fix $ \self match_list [] (\x \xs match_bool (\xs cons x $ self xs) (\xs []) (pred x) xs)
+# - Natural numbers and arithmetic
+is_zero = match_list true (\_ \_ false)
+is_lte = \a \b foldl (\acc match_pair (match_bool (match_bool acc false) (match_bool true acc))) true (zip a b)
+succ = fix $ \self match_list 1 (match_bool (\tl cons false $ self tl) (\tl cons true tl))
+add_3bits =
+  match_bool
+    (match_bool
+        (\c pair c true)
+        (\c pair (not c) c))
+    (match_bool
+        (\c pair (not c) c)
+        (\c pair c false))
+_add = fix $ \self
+      match_list
+        (match_bool 1 0)
+        (\hd \tl \c match_pair (\s \c cons s (self tl c)) (match_pair (add_3bits c) hd))
+add = \a \b _add (zip a b) false
+_sub = fix $ \self
+      match_list
+        (\c false)
+        (\hd \tl \c match_pair (\s \c cons s (self tl c)) (match_pair (\a \b add_3bits c a (not b)) hd))
+sub = \a \b let (foldr (\h \acc match_bool (cons h acc) 0 (or (match_list false (\_ \_ true) acc) h)) 0) $ \canonicalize
+            canonicalize $ _sub (zip a b) true
+diff = \a \b match_bool (sub b a) (sub a b) (is_lte a b)
+sum = foldl add 0
+double = \a match_list 0 (\_ \_ cons false a) a
+mul = \a \b foldr (\h \s add (double s) (match_bool b 0 h)) 0 a
+divmod = \a \b foldr
+    (\h \acc match_pair
+        (\div \mod 
+            \b match_bool
+                (\div \mod \b pair (succ div) (sub mod b))
+                (\div \mod \b pair div mod)
+                (is_lte b mod)
+                (double div)
+                mod
+                b
+        )
+        acc
+        h
+    )
+    (pair 0 a)
+    ((fix $ \self match_list (\small 0) (\_ \big \small pair small (self big (double small)))) a b)
+
+# Part 1
+example = pair
+  [3,4,2,1,3,3]
+  [4,3,5,3,9,3]
+
+partition_alternating = foldr (\e match_pair $ \a \b pair (cons e b) a) (pair [] [])
+merge = fix $ \self match_list id (\ahd \atl match_list (cons ahd atl) (\bhd \btl match_bool
+  (\ahd \atl \bhd \btl cons ahd $ self atl (cons bhd btl))
+  (\ahd \atl \bhd \btl cons bhd $ self (cons ahd atl) btl)
+  (is_lte ahd bhd) ahd atl bhd btl))
+sort = fix $ \self match_list [] $ \hd1 match_list [hd1] $ \hd2 \tl match_pair (\tl1 \tl2 merge (self $ cons hd1 tl1) (self $ cons hd2 tl2)) $ partition_alternating tl
+
+solvePart1 = \instance
+  let instance $ match_pair $ \left \right
+  let (zip (sort left) (sort right)) $ \pairs
+  let (map (match_pair diff) pairs) $ \distances
+  sum distances
+solvePart1 example
+
+# Part 2
+length = foldr (\_ succ) 0
+solvePart2 = \instance
+  let instance $ match_pair $ \left \right
+  let (sort left) $ \left
+  let (sort right) $ \right
+  let 
+    (foldl (match_pair $ \score \right \l
+      let (skip_until (\r is_lte l r) right) $ \right # skip [right] values that are too small
+      let (take_while (\r is_lte r l) right) $ \matching # take [right] values that have the same value
+      pair (add score $ mul l $ length matching) right
+    ) (pair 0 right) left) $ match_pair $ \score \_
+  score
+solvePart2 example
+
+
+# Generating a Node.JS app to deal with the large input file
+
+# - Parse input file
+mul10 = \n
+  let (double n) $ \n2
+  let (double n2) $ \n4
+  let (double n4) $ \n8
+  add n2 n8
+parse_pairs = fix $ \self
+  match_list [] $ \a5 let (sub a5 '0') $ \a
+  match_list [] $ \a4 let (add (sub a4 '0') (mul10 a)) $ \a
+  match_list [] $ \a3 let (add (sub a3 '0') (mul10 a)) $ \a
+  match_list [] $ \a2 let (add (sub a2 '0') (mul10 a)) $ \a
+  match_list [] $ \a1 let (add (sub a1 '0') (mul10 a)) $ \a
+  match_list [] $ \_
+  match_list [] $ \_
+  match_list [] $ \_
+  match_list [] $ \b5 let (sub b5 '0') $ \b
+  match_list [] $ \b4 let (add (sub b4 '0') (mul10 b)) $ \b
+  match_list [] $ \b3 let (add (sub b3 '0') (mul10 b)) $ \b
+  match_list [] $ \b2 let (add (sub b2 '0') (mul10 b)) $ \b
+  match_list [] $ \b1 let (add (sub b1 '0') (mul10 b)) $ \b
+  match_list [] $ \_
+  \input cons (pair a b) (self input)
+parse = \input
+  let (parse_pairs input) $ \pairs
+  pair (map (match_pair $ \a \b a) pairs) (map (match_pair $ \a \b b) pairs)
+
+# - Stringigying a number
+nat_to_str = fix $ \self match_list 
+    id
+    (\hd \tl \acc match_pair (\div \mod self div (cons (add '0' mod) acc)) (divmod (cons hd tl) 10))
+nat_to_str = \n match_bool "0" (nat_to_str n "") (is_zero n)
+
+# - Program that parses the input file and produces an output string
+program = \input
+    let (parse input) $ \problemInstance
+    concat_list ["Solution part 1: ",nat_to_str $ solvePart1 problemInstance,[10]
+                ,"Solution part 2: ",nat_to_str $ solvePart2 problemInstance,[10]]
+program "11111   11111 11111   99999 " # quick test
+
+# - Generate JavaScript
+program_to_js_array = \x (fix $ \self \x \rest cons '[' $ triage (\rest rest) self (\x \y \rest self y $ cons ',' $ self x rest) x $ cons ']' rest) x ""
+javascript = concat_list ["
+  const program = ", program_to_js_array program,
+  ";
+  // Read input string and turn it into a tree
+  const ofB = b => b ? [[]] : [];
+  const ofL = l => { let f = []; for (let i = l.length; i; i--) f = [f, l[i - 1]]; return f };
+  const ofN = n => { let l = []; for (; n; n >>= 1) l.push(ofB(n % 2)); return ofL(l) };
+  const ofS = s => ofL(s.split('').map(c => ofN(c.charCodeAt(0))));
+  const input = ofS(require('fs').readFileSync(0, 'utf-8'));
+  // Apply program to input and execute
+  const result = [input, ...program];
+  const todo = [result];
+  while (todo.length) {
+    const f = todo.pop();
+    if (f.length < 3) continue;
+    todo.push(f);
+    const a = f.pop(), b = f.pop(), c = f.pop();
+    if (a.length === 0) f.push(...b);
+    else if (a.length === 1) {
+      const newPotRedex = [c, ...b];
+      f.push(newPotRedex, c, ...a[0]);
+      todo.push(newPotRedex);
+    }
+    else if (a.length === 2)
+      if (c.length === 0) f.push(...a[1]);
+      else if (c.length === 1) f.push(c[0], ...a[0]);
+      else if (c.length === 2) f.push(c[0], c[1], ...b);
+  }
+  // Turn result into string and print
+  const toB = f => !!f?.length;
+  const toL = f => { let l = []; while (f?.length) { l.push(f[1]); f = f[0]; } return l };
+  const toN = f => toL(f).reduceRight((acc, b) => 2 * acc + (toB(b) ? 1 : 0), 0);
+  const toS = f => toL(f).map(toN).map(x => String.fromCharCode(x)).join('');
+  console.log(toS(result));"]
+△ (△ "solve.js" "text/javascript") javascript
+
+# $ cat input.txt | node solve.js
+# Solution part 1: 2815556
+# Solution part 2: 23927637

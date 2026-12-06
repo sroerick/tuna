@@ -1,0 +1,110 @@
+# === Optimization: Various identities ===
+# - "△ (△ (△ △)) x" is an identity function (two reduction steps) for all "x".
+#   Replace it with a faster identity (one reduction step).
+# - Composing any function "f" with an identity function (from either side) is pointless, so dissolve such compositions.
+
+# Various helpers
+_ = △
+triage = \a \b \c △ (△ a b) c
+false = △
+true = △ △
+match_bool = \ot \of triage of (\_ ot) _
+none = △
+some = \x △ x
+# Note that [none] and [some] are both "△" (modulo eta-expansion), but -- lacking a type system -- rely
+# on appropriate use (that is, "some" expects an argument) in order to be useful for code readability.
+match_option = \on \os triage on os _
+is_some = match_option false (\_ true)
+both = \a \b match_option none (\b match_option none (\a △ (△ a b)) a) b
+first_some = \a \b match_option b some a
+is_leaf = triage (some △) (\_ none) (\_ \_ none)
+is_stem = \pred triage none pred (\_ \_ none)
+is_fork = \pred1 \pred2 triage none (\_ none) (\a \b both (pred1 a) (pred2 b))
+m = \x x x
+wait = \a \b \c △ (△ a) (△ △ c) b # identity that waits for [c] before applying [a] to [b]
+y = \f m (\x f (wait m x))
+
+# Helper: detects "△ (△ (△ △)) x" and "△ (△ △ △) △" as identity functions
+is_identity = \x is_some $ first_some
+  (is_fork (is_stem $ is_stem is_leaf) (\_ true) x)
+  (is_fork (is_fork is_leaf is_leaf) is_leaf x)
+
+# Helper: detects compositions of shape "△ (△ (△ △ f)) g"
+# Returns a fork "△ f g" on success and a leaf "△" otherwise.
+is_composition = \x triage △ (triage _ _ (\a \b △ (triage _ _ (\a \b b) a) b)) _ 
+                  $ is_fork (is_stem $ is_fork is_leaf some) some x
+
+# Helper: detects compositions between any "f" and an identity
+# Returns "△ f" if so, otherwise "△".
+is_identity_composition = \x triage none _ 
+                                (\a \b match_bool (some b) 
+                                      (match_bool (some a) none $ is_identity b)
+                                       $ is_identity a) 
+                          $ is_composition x
+
+# Helper: repeatedly applies "f" (that returns an option) until it returns none
+repeatedly = \f y $ \self \x match_option x self $ f x
+
+# Helper: rewrites an expression bottom-up
+rewrite = \f y $ \self \x f $ triage △ (\a △ (self a)) (\a \b △ (self a) (self b)) x
+
+# Optimizer
+id = △ (△ △ △) △
+optimize = \x (\x match_bool id x $ is_identity x) $ repeatedly is_identity_composition x
+
+
+
+# Helper for tests: Measure expression size and counting evaluator
+compose = \f \g \x f $ g x
+succ = y $ \self triage 1 _ (match_bool (\tl △ false $ self tl) (△ true))
+size = \x (y $ \self \x compose succ $ triage id self (\x \y compose (self x) (self y)) x) x 0
+let_pair = \p \op triage _ _ op p
+count_eval_steps = \a \b triage _ _ (\_ \cost cost 0) $ (y $ \self
+    triage
+      (\z △ (△ z) id)
+      (\y \z △ (△ y z) id)
+      (triage
+        (\y \z △ y succ)
+        (\x \y \z
+          let_pair (self x z) $ \r1 \cost1
+          let_pair (self y z) $ \r2 \cost2
+          let_pair (self r1 r2) $ \r \cost
+          △ r (compose (compose cost1 cost2)(compose cost succ))
+        )
+        (\w \x \y \z
+          triage
+            (△ w succ)
+            (\a
+                let_pair (self x a) $ \r \cost
+                △ r (compose cost succ))
+            (\a \b
+                let_pair (self y a) $ \r \cost1
+                let_pair (self r b) $ \r \cost2
+                △ r (compose (compose cost1 cost2) succ))
+            z))) a b
+
+# Test: suboptimal identity function
+id_heavy = \x △ △ x 12345678
+id_heavy_opt = optimize id_heavy
+# - are we actually dealing with identity functions?
+id_heavy 42
+id_heavy_opt 42
+# - how fast are they?
+count_eval_steps id_heavy 42
+count_eval_steps id_heavy_opt 42
+# - how large are they?
+size id_heavy
+size id_heavy_opt
+
+# Test: suboptimal successor function
+succ_heavy = compose id_heavy (compose (compose succ id) (\x x))
+succ_heavy_opt = optimize succ_heavy
+# - are we actually dealing with successor functions?
+succ_heavy 42
+succ_heavy_opt 42
+# - how fast are they?
+count_eval_steps succ_heavy 42
+count_eval_steps succ_heavy_opt 42
+# - how large are they?
+size succ_heavy
+size succ_heavy_opt

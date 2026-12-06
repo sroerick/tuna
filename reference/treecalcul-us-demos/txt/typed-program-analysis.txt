@@ -1,0 +1,206 @@
+# This is an implementation of Barry Jay's paper "Typed Program Analysis without Encodings".
+# See here for PDF and Coq proofs https://github.com/barry-jay-personal/typed_tree_calculus
+
+
+# Overview
+# * Meta-circular evaluator
+# * This playground already implements the lambda abstraction of Chapter 4
+
+
+# Chapter 2: Combinatory Logic
+# TODO: meta-circular evaluator? Word about not explicitly encoding CL but doing implicitly, which shows something about TC?
+# factorable form vs program
+# fun fact: this playground eliminates lambda abstractions, though slightly more compact combinations than K and S where possible
+
+s = \m \n \p m p (n p)
+k = \m \n m
+i = s k k
+wait = \m \n s (s (k m) (k n)) i
+wait2 = \m \n \p s (s (s (k m) (k n)) (k p)) i
+omega2 = s (k (s (s k k))) (s (s (k s)
+         (s (k (s (k s)))
+         (s (s (k s) (s (k k) (s (k s)
+         (s (s (k s) k) k)))) (k k))))
+         (k (k (s k k))))
+# omega2
+# omega2 = \omega \f f (wait2 omega omega f)
+# omega2
+z = \f wait2 omega2 omega2 f
+
+tt = k
+ff = k i
+zero = k i
+succ = s (s (k s) k)
+
+
+SimpleType = Bool | Nat | Omega2 | Fun u t
+fix = \ty Fun (Fun ty ty) ty
+
+Subtype = Subtype u v # u < v
+# Axioms:
+subtypeBool = \u Subtype Bool (Fun u (Fun u u))
+subtypeNat = \u Subtype Nat (Fun (Fun u u) (Fun u u))
+subtypeFix = \u \v Subtype Omega2 (Fun Omega2 (fix (Fun u v)))
+# subtypeRefl = \u Subtype u u
+# subtypeTrans = ...
+subtypeFun = \stA \stB
+  stA $ \u2 \u1
+  stB $ \v1 \v2
+  Subtype (Fun u1 v1) (Fun u2 v2)
+
+Typed = Typed m t # M : T
+# Axioms:
+typedS = \u \v \w Typed s $ Fun (Fun u (Fun v w)) (Fun (Fun u v) (Fun u w))
+typedK = \u \v Typed k $ Fun u (Fun v u)
+typedTT = Typed tt Bool
+typedFF = Typed ff Bool
+typedZero = Typed zero Nat
+typedSucc = Typed succ $ Fun Nat Nat
+typedOmega2 = Typed omega2 Omega2
+
+
+# typedGeneralize = \typed \subtype 
+# typedApplication
+
+_ = t
+triage = \a \b \c t (t a b) c
+equal = z $ \self triage
+    (triage tt (\_ ff) (\_ \_ ff))
+    (\ax triage ff (self ax) (\_ \_ ff))
+    (\ax \ay triage ff (\_ ff) (\bx \by (self ax bx) (self ay by) ff))
+
+# Chapter 3: Tree Calculus
+# Note: Not explicit program constructions, but we rely on this playground to
+# reduce things.
+k = t t
+s1 = \p t (t p)
+s = s1 (k t) t
+i = s1 k k
+triage = \w \x \y t (t w x) y
+swap = \f s1 (k (s1 f)) k
+wait = \m \n s1 (s1 (k m) (k n)) i
+wait2 = \m \n \p s1 (s1 (s1 (k m) (k n)) (k p)) i
+
+
+num = \program (z $ \num triage (t '0') (\x \r t '1' $ num x r) (\w \x \r t '2' $ num w $ num x r)) program ""
+num t
+num k
+num (s1 k)
+num (s k)
+num s
+num i
+
+
+
+
+Type = L | S u | F u v | Fun u v
+equal_type = z $ \eq \a \b
+  a
+    (b tt (\_ ff) (\_ \_ ff) (\_ \_ ff))
+    (\au b ff (\bu eq au bu) (\_ \_ ff) (\_ \_ ff))
+    (\au \av b ff (\_ ff) (\bu \bv eq au bu (eq av bv) ff) (\_ \_ ff))
+    (\au \av b ff (\_ ff) (\_ \_ ff) (\bu \bv eq au bu (eq av bv) ff))
+_string_of_Type = z $ \self \ty ty
+    (\r t 'L' r)
+    (\u \r t '(' $ t'S'$t' '$ self u $ t ')' r)
+    (\u \v \r t '(' $ t'F'$t' '$ self u $ t ' ' $ self v $ t ')' r)
+    (\u \v \r t '(' $ self u $ t' '$t'-'$t'>'$t' '$ self v $ t ')' r)
+string_of_Type = \ty _string_of_Type ty ""
+# fix = \ty Fun (Fun ty ty) ty
+isL = \ty \onFalse \onTrue ty onTrue (\_ onFalse) (\_ \_ onFalse) (\_ \_ onFalse)
+isFun = \ty \onFalse \onTrueUV ty onFalse (\_ onFalse) (\_ \_ onFalse) onTrueUV
+
+Subtype = Subtype u v # u < v
+string_of_Subtype = \st st $ \u \v _string_of_Type u $ t' '$t'<'$t' ' $ _string_of_Type v $ ""
+# Axioms:
+subtypeLeaf = \u Subtype L $ Fun u (S u)
+subtypeStem = \u \v Subtype (S u) $ Fun v (F u v)
+subtypeForkK = \u \v Subtype (F L u) $ Fun v u
+subtypeForkS = \u \v \ty Subtype (F (S (Fun u (Fun v ty))) (Fun u v)) $ Fun u ty
+subtypeForkTriageL = \ty \v \w Subtype (F (F ty v) w) $ Fun L ty
+subtypeForkTriageS = \ty \u \v \w Subtype (F (F u (Fun v ty)) w) $ Fun (S v) ty
+subtypeForkTriageF = \ty \u \v \w1 \w2 Subtype (F (F u v) (Fun w1 (Fun w2 ty))) $ Fun (F w1 w2) ty
+# closing under type formation rules, reflexivity and transitivity
+subtypeTypeS = \st
+  st $ \u \v
+  Subtype (S u) (S v)
+subtypeTypeF = \st1 \st2
+  st1 $ \u1 \v1
+  st2 $ \u2 \v2
+  Subtype (F u1 u2) (F v1 v2)
+subtypeTypeFun = \stA \stB
+  stA $ \u2 \u1
+  stB $ \v1 \v2
+  Subtype (Fun u1 v1) (Fun u2 v2)
+subtypeRefl = \u Subtype u u
+subtypeTrans = \stA \stB
+  stA $ \u \v1
+  stB $ \v2 \w
+  equal_type v1 v2
+    (Subtype u w)
+    _
+
+Typed = Typed m t # M : T
+string_of_Typed = \typed typed $ \program \type t'.'$t'.'$t'.'$t' '$t':'$t' '$ string_of_Type type
+# Axioms:
+typedLeaf = \subtypeLeaf
+  subtypeLeaf $ \leaf \ty
+  isL leaf _ $
+  Typed t ty
+typedApp = \typedFun \typedArg
+  typedFun $ \m \funTy
+  typedArg $ \n \u
+  isFun funTy _ $ \u2 \v
+  equal u u2
+    (Typed (m n) v)
+    _
+
+
+# Principal type
+progty = z $ \progty triage L (\q S (progty q)) (\q \r F (progty q) (progty r))
+# Generalized type check
+typed = \program \progty_subtype
+  progty_subtype $ \progtype \type
+  equal (progty program) progtype
+    (Typed program type)
+    _
+# Examples
+string_of_Type $ progty k
+string_of_Type $ progty s
+string_of_Type $ progty i
+string_of_Subtype $ subtypeStem L L
+kFunctionSubtype = \u \v subtypeTrans
+    (subtypeStem L u)
+    (subtypeTypeFun (subtypeRefl u) (subtypeForkK u v))
+kTypedAsFunction = \u \v typed k (kFunctionSubtype u v)
+iFunctionSubtype = \u subtypeTrans
+    (subtypeTypeF (subtypeTypeS $ kFunctionSubtype u (Fun u u)) (kFunctionSubtype u u))
+    (subtypeForkS u (Fun u u) u)
+iTypedAsFunction = \u typed i (iFunctionSubtype u)
+
+string_of_Typed $ iTypedAsFunction L
+
+bool = \x Fun x (Fun x x)
+nat = \x Fun (Fun x x) (Fun x x)
+
+true = k
+false = k i
+trueBoolSubtype = \x kFunctionSubtype x x
+trueTypedAsFunction = \x typed true (trueBoolSubtype x)
+falseTypedAsFunction = \x typedApp (kTypedAsFunction (Fun x x) x) (iTypedAsFunction x)
+string_of_Typed $ trueTypedAsFunction L
+string_of_Typed $ falseTypedAsFunction L
+
+zero = k i
+succ = s1 (s1 (k t) (s (k t) k))
+zeroTypedAsFunction = \x typedApp (kTypedAsFunction (Fun x x) (Fun x x)) (iTypedAsFunction x)
+string_of_Typed $ zeroTypedAsFunction L
+
+
+string_of_Type $ progty $ succ
+
+
+S :: (U → V → T) → (U → V) → (U → T)
+
+---------------------------------------
+s1 (s1 (k t) (s (k t) k)) :: nat -> nat

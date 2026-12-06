@@ -1,0 +1,140 @@
+# Basics
+_ = △
+id = \x x
+id2 = \a \b \c △ (△ a) (△ △ c) b
+compose = \f \g \x f (g x)
+let = \x \f f x
+fix = let (\x x x) $ \m
+      \f id2 m (\x f (id2 m x))
+# - Reflection
+triage = \a \b \c △ (△ a b) c
+match_option = \on \os triage on os _
+match_bool = \ot \of triage of (\_ ot) △
+match_list = \oe \oc triage oe △ oc
+match_pair = \op triage △ △ op
+pair = △
+cons = △
+# - Options
+none = △
+some = △
+# - Booleans
+false = △
+true = △ △
+and = match_bool id (\_ false)
+or  = match_bool (\_ true) id
+not = match_bool false true
+# - Natural numbers
+succ = fix $ \self match_list 1 (\hd \tl match_bool (\self \tl △ false $ self tl) (\_ △ true) hd self tl)
+pred = fix $ \self match_list 0 (\hd \tl match_bool (\_ match_list △ (\hd \tl △ false $ △ hd tl)) (\self \tl △ true $ self tl) hd self tl)
+# - Lists
+foldr = \f \x fix $ \self match_list x (\hd \tl f hd (self tl))
+foldl = \f fix $ \self \x match_list x (\hd \tl self (f x hd) tl)
+reverse = foldl (\a \b △ b a) []
+map = \f foldr (\e \a △ (f e) a) []
+filter = \f foldr (\e \a triage id (\_ △ e) △ (f e) a) []
+filter_map = \f foldr (\e \a triage id (\e △ e) △ (f e) a) []
+length = foldr (\_ succ) 0
+concat = \a \b foldr △ b a
+concat_list = foldr concat ""
+concat_map = \f \l concat_list $ map f l
+# - Polymorphic helpers
+size = \x (fix $ \self \x compose succ $ triage id self (\x \y compose (self x) (self y)) x) x 0
+equal = fix $ \self triage
+    (triage true (\_ false) (\_ \_ false))
+    (\ax triage false (self ax) (\_ \_ false))
+    (\ax \ay triage false (\_ false) (\bx \by and (self ax bx) (self ay by)))
+
+
+# proto map (can't distinguish mapping that doesn't exist and one that maps to [△])
+bitstr_encode = \x (fix $ \self triage (△ true) (\x \rest △ false $ △ true $ self x rest) (\x \y \rest △ false $ △ false $ △ true $ self x $ self y rest)) x △
+bitstr_decode = \str triage △ △ (\x \_ x) $ foldr (triage (triage △ △ (\a triage △ △ (\b △ (a b)))) (\_ △ △) △) [] str
+pmap_empty = △
+pmap_set = \k \v \m (fix $ \self \k \m
+  match_list v (\khd \ktl
+    let (self ktl) $ \child_proc
+    let (triage (△ △ △) △ △ m) $ match_pair $
+    match_bool (\l \r △ l (child_proc r)) (\l \r △ (child_proc l) r) khd
+  ) k) (bitstr_encode k) m
+pmap_get = \k \m foldl (\m \k let m $ triage △ △ (\a \b match_bool b a k) m) m (bitstr_encode k)
+fork_unless_leafy = \u \v
+  let (△ u v) $ \fork
+  triage (triage △ (\_ fork) (\_ \_ fork) v) (\_ fork) (\_ \_ fork) u
+pmap_remove = \k \m (fix $ \self \k \m
+  match_list △ (\khd \ktl
+    let (self ktl) $ \child_proc
+    let (triage (△ △ △) △ △ m) $ match_pair $
+    match_bool (\l \r fork_unless_leafy l (child_proc r)) (\l \r fork_unless_leafy (child_proc l) r) khd
+  ) k) (bitstr_encode k) m
+pmap_entries_or_more = fix $ \self triage [] _ (\l \r
+    cons (pair △ r) $
+    concat_map 
+      (match_pair $ \k1 \v map
+      (match_pair $ \k2 \v
+        pair (k1 k2) v
+      ) $ self v) $
+    self l
+  )
+
+# map
+map_empty = pmap_empty
+map_set = \k \v pmap_set k (some v)
+map_get = pmap_get
+map_remove = pmap_remove
+map_entries = \m
+  let (pmap_entries_or_more m) $
+  filter_map $ match_pair $ \k
+  match_option none (\v some (pair k v))
+
+# set
+set_empty = map_empty
+set_add = \k map_set k _
+set_remove = map_remove
+set_entries = \s map (match_pair $ \k \_ k) $ map_entries s
+set_union = \s1 \s2 foldr set_add s1 (set_entries s2)
+set_except = \s1 \s2 foldr set_remove s1 (set_entries s2)
+
+let map_empty $ \m
+  let (map_set 1 10 m) $ \m
+  let (map_set 2 20 m) $ \m
+  let (map_set "a" "aaa" m) $ \m
+  let (map_remove "foo" m) $ \m
+  let (map_remove "a" m) $ \m
+  # let (map_remove 2 m) $ \m
+  map_entries m
+
+let set_empty $ \s
+  let (set_add 1 s) $ \s
+  let (set_add 2 s) $ \s
+  let (set_add "a" s) $ \s
+  let (set_remove "foo" s) $ \s
+  let (set_remove "a" s) $ \s
+  let (set_except s s) $ \s
+  # let (set_remove 2 s) $ \s
+  set_entries s
+
+
+
+
+Expr = Var x | App e1 e2 | Lam x e | Let x e1 e2
+MonoType = MTVar a | MTConst c mts
+PolyType = PTMono mt | PTQuant a pt
+# Context = (x * PolyType) list
+# Typing = Context * (Expr * PolyType)
+_free_MonoType = fix $ \self \mt mt
+    (\a set_add a)
+    (\c \mts \s foldl (\s \mt self mt s) s mts)
+free_MonoType = \mt _free_MonoType mt set_empty
+_free_PolyType = fix $ \self \pt pt
+  (\mt _free_MonoType mt)
+  (\a \pt \s set_remove a $ self pt s)
+free_PolyType = \pt _free_PolyType pt set_empty
+_free_Context = \c \s foldl (\s \xpt match_pair (\x \pt _free_PolyType pt s) xpt) s c
+free_Context = \c _free_Context c set_empty
+free_Typing = match_pair $ \c
+              match_pair $ \e \pt
+              set_except (free_PolyType pt) (free_Context c)
+
+set_entries $ free_MonoType (MTConst "Pair" [MTVar "a", MTVar "b"])
+set_entries $ free_PolyType (PTQuant "a" $ PTMono $ MTConst "Pair" [MTVar "a", MTVar "b"])
+set_entries $ free_Context [△ "x" $ PTQuant "a" $ PTMono $ MTConst "Pair" [MTVar "a", MTVar "b"]]
+set_entries $ free_Typing (△ [△ "x" $ PTQuant "a" $ PTMono $ MTConst "Pair" [MTVar "a", MTVar "b"]] $ △ (Var "x") (PTMono $ MTConst "Pair" [MTVar "a", MTVar "b"]))

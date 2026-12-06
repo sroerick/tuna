@@ -1,0 +1,578 @@
+# Basics
+_ = △
+id = \x x
+id2 = \a \b \c △ (△ a) (△ △ c) b
+compose = \f \g \x f (g x)
+let = \x \f f x
+fix = let (\x x x) $ \m
+      \f id2 m (\x f (id2 m x))
+# - Reflection
+triage = \a \b \c △ (△ a b) c
+match_bool = \ot \of triage of (\_ ot) △
+match_list = \oe \oc triage oe △ oc
+match_pair = \op triage △ △ op
+# - Booleans
+false = △
+true = △ △
+and = match_bool id (\_ false)
+or  = match_bool (\_ true) id
+not = match_bool false true
+# - Natural numbers
+succ = fix $ \self match_list 1 (\hd \tl match_bool (\self \tl △ false $ self tl) (\_ △ true) hd self tl)
+pred = fix $ \self match_list 0 (\hd \tl match_bool (\_ match_list △ (\hd \tl △ false $ △ hd tl)) (\self \tl △ true $ self tl) hd self tl)
+# - Lists
+foldr = \f \x fix $ \self match_list x (\hd \tl f hd (self tl))
+foldl = \f fix $ \self \x match_list x (\hd \tl self (f x hd) tl)
+reverse = foldl (\a \b △ b a) []
+map = \f foldr (\e \a △ (f e) a) []
+mapi = \f \l (fix $ \self match_list (\_ []) (\hd \tl \i △ (f hd i) $ self tl (succ i))) l 0
+filter = \f foldr (\e \a triage id (\_ △ e) △ (f e) a) []
+partition_ft = \p foldr (\x match_pair $ match_bool (\a \b △ a (△ x b)) (\a \b △ (△ x a) b) $ p x) (△ [] [])
+length = foldr (\_ succ) 0
+concat = \a \b foldr △ b a
+concat_list = foldr concat ""
+# - Polymorphic helpers
+size = \x (fix $ \self \x compose succ $ triage id self (\x \y compose (self x) (self y)) x) x 0
+equal = fix $ \self triage
+    (triage true (\_ false) (\_ \_ false))
+    (\ax triage false (self ax) (\_ \_ false))
+    (\ax \ay triage false (\_ false) (\bx \by and (self ax bx) (self ay by)))
+
+# Arithmetic on natural numbers
+is_zero = match_list true (\_ \_ false)
+zip = fix $ \self \l1 \l2
+    (match_list
+        (\l2 map (\item2 △ △ item2))
+        (\h1 \t1 match_list (map (\item1 △ item1 △)) (\h2 \t2 △ (△ h1 h2)))
+        l1 l2)
+    (match_list
+        (\l2 l2)
+        (\h1 \t1 match_list (△ h1 t1) (\h2 \t2 self t1 t2))
+        l1 l2)
+add_3bits =
+  match_bool
+    (match_bool
+        (\c △ c true)
+        (\c △ (not c) c))
+    (match_bool
+        (\c △ (not c) c)
+        (\c △ c false))
+_add = fix $ \self
+      match_list
+        (match_bool (△ true △) false)
+        (\hd \tl \c match_pair (\s \c △ s (self tl c)) (match_pair (add_3bits c) hd))
+add = \a \b _add (zip a b) false
+_sub = fix $ \self
+      match_list
+        (\c false)
+        (\hd \tl \c match_pair (\s \c △ s (self tl c)) (match_pair (\a \b add_3bits c a (not b)) hd))
+sub = \a \b let (foldr (\h \acc match_bool (△ h acc) 0 (or (match_list false (\_ \_ true) acc) h)) 0) $ \canonicalize
+            canonicalize $ _sub (zip a b) true
+double = \a match_list 0 (\_ \_ △ false a) a
+mul = \a \b foldr (\h \s add (double s) (match_bool b 0 h)) 0 a
+is_lte = \a \b foldl
+    (\acc match_pair (match_bool (match_bool acc false) (match_bool true acc)))
+    true
+    (zip a b)
+_divmod = fix $ \self id2 $ match_list (\small 0) (\_ \big \small △ small (self big (double small)))
+divmod = \a \b foldr
+    (\h \acc match_pair
+        (\div \mod 
+            \b match_bool
+                (\div \mod \b △ (succ div) (sub mod b))
+                (\div \mod \b △ div mod)
+                (is_lte b mod)
+                (double div)
+                mod
+                b
+        )
+        acc
+        h
+    )
+    (△ 0 a)
+    (_divmod a b)
+div = \a \b match_pair (\div \mod div) $ divmod a b
+mod = \a \b match_pair (\div \mod mod) $ divmod a b
+
+drop = fix $ \self triage (\l l) △ (\nhd \ntl match_list [] (\hd \tl self (pred $ △ nhd ntl) tl))
+take = fix $ \self triage (\_ []) △ (\nhd \ntl match_list [] (\hd \tl △ hd $ self (pred $ △ nhd ntl) tl))
+split_after = \n \l match_list △ (\_ \_ △ (take n l) (drop n l)) l
+chunk = \n fix $ \self \xs triage [] _ (\hd \tl △ hd (self tl)) $ split_after n xs
+_split_after_and_pad = \c fix $ \self \n \chunk_cstr \l match_list
+  (△ (chunk_cstr []) l)
+  (\nhd \ntl
+    let (pred $ △ nhd ntl) $
+    match_list
+      (\n self n (compose chunk_cstr (△ c)) [])
+      (\hd \tl \n self n (compose chunk_cstr (△ hd)) tl)
+      l
+  )
+  n
+split_after_and_pad = \c \n \l match_list △ (\_ \_ _split_after_and_pad c n id l) l
+chunk_and_pad = \c \n fix $ \self \xs triage [] _ (\hd \tl △ hd (self tl)) $ split_after_and_pad c n xs
+
+_twice = \ll \tail ll (ll tail)
+_repeat = fix $ \self \n \e match_list id (\hd \tl compose (match_bool (△ e) id hd) (_twice (self tl e))) n
+repeat = \n \e _repeat n e []
+
+binstr_to_nat = foldl (\acc \b add (mul acc 2) (sub b '0')) 0
+
+nibble_hex_char = \nibble match_bool (add '0' nibble) (add 'A' $ sub nibble 10) (is_lte nibble 9)
+byte_hex = \byte match_pair (\n1 \n2 [ nibble_hex_char n1, nibble_hex_char n2]) $ divmod byte 16
+buffer_hex = \buffer
+  let (chunk 16 buffer) $ \chunks
+  let (map (\chunk concat (concat_list $ map (\byte concat (byte_hex byte) " ") chunk) [10]) chunks) $ \rows
+  concat_list rows
+hex_char_to_nat = \c match_bool (sub c '0') (add 10 (sub c 'A')) (is_lte c '9')
+hex_to_nat = foldl (\acc \c add (mul acc 16) (hex_char_to_nat c)) 0
+uint32_little_endian = \n
+  let (divmod n 256) $ match_pair $ \n \b1
+  let (divmod n 256) $ match_pair $ \n \b2
+  let (divmod n 256) $ match_pair $ \n \b3
+  let (divmod n 256) $ match_pair $ \n \b4
+  [ b1, b2, b3, b4 ]
+
+buffer_hex "hello world dies ist ein großer test"
+
+firmware_base_address = hex_to_nat "10000000"
+sram_base_address = hex_to_nat "20000000" # = 2^29
+sram_size = hex_to_nat "80000" # for Pico 2, not excluding additional 4K banks (40000 for Pico)
+uf2_block = \blocks_total \block_index \target_address \payload_256 concat_list
+  [ uint32_little_endian $ hex_to_nat "0A324655" # First magic number
+  , uint32_little_endian $ hex_to_nat "9E5D5157" # Second magic number
+  , uint32_little_endian $ hex_to_nat "00002000" # Flags (here: family ID present)
+  , uint32_little_endian target_address
+  , uint32_little_endian 256 # Payload size
+  , uint32_little_endian block_index
+  , uint32_little_endian blocks_total
+  , uint32_little_endian $ hex_to_nat "E48BFF59" # family ID (here: rp2350_arm_ns)
+  , payload_256
+  , repeat 220 0 # Padding (ignored)
+  , uint32_little_endian $ hex_to_nat "0AB16F30" # Final magic number
+  ]
+uf2 = \firmware
+  let (chunk_and_pad 0 256 firmware) $ \payload_chunks
+  let (length payload_chunks) $ \blocks_total
+  let (mapi (\payload_chunk \block_index uf2_block blocks_total block_index (add firmware_base_address (mul 256 block_index)) payload_chunk) payload_chunks) $ \blocks
+  concat_list blocks
+
+# ARMv8-M (Thumb) for Raspberry Pi Pico 2 (RP2350)
+
+Reg = R0 | R1 | R2 | R3 | R4 | R5 | R6 | R7 | R8 | R9 | R10 | R11 | R12 | SP | LR | PC
+reg_idx = \r r 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15
+div2 = match_list 0 (\hd \tl tl)
+div4 = compose div2 div2
+
+# NOP
+arm_nop =
+  [ hex_to_nat "00"
+  , hex_to_nat "BF"
+  ]
+
+# LDR Rt, [PC, #imm] - PC-relative load
+arm_ldr_pcrel = \target_reg \pc_rel
+  [ div4 pc_rel
+  , add (hex_to_nat "48") $ reg_idx target_reg]
+
+# LDR Rt, [Rn, #imm] - Load with register base + offset  
+arm_ldr_offset = \target_reg \base_reg \offset
+  let (div4 offset) $ \imm5
+  [ add (add (reg_idx target_reg) (mul 8 (reg_idx base_reg))) (mul 64 (mod imm5 4))
+  , add (hex_to_nat "68") (div4 imm5)
+  ]
+
+# MOV Rd, Rm - Move register to register (high register capable)
+arm_mov = \target_reg \source_reg
+  let (reg_idx target_reg) $ \rd
+  let (reg_idx source_reg) $ \rm
+  [ add (add (mod rd 8) (mul 8 rm)) (mul 128 (div rd 8))
+  , hex_to_nat "46"
+  ]
+
+# MOVS Rd, #imm8 - Move immediate to register (sets flags)
+arm_movs = \target_reg \imm8
+  [ imm8
+  , add (hex_to_nat "20") $ reg_idx target_reg
+  ]
+
+# STR Rt, [Rn] - Store register to memory
+arm_str = \source_reg \base_reg
+  [ add (mul 8 $ reg_idx base_reg) (reg_idx source_reg)
+  , hex_to_nat "60"
+  ]
+
+# STR Rt, [Rn, #imm] - Store register to memory with offset
+arm_str_offset = \source_reg \base_reg \offset
+  let (div4 offset) $ \imm5
+  [ add (add (reg_idx source_reg) (mul 8 (reg_idx base_reg))) (mul 64 (mod imm5 4))
+  , add (hex_to_nat "60") (div4 imm5)
+  ]
+
+# LDR Rt, [Rn] - Load register from memory
+arm_ldr_indirect = \target_reg \base_reg
+  [ add (mul 8 $ reg_idx base_reg) (reg_idx target_reg)
+  , hex_to_nat "68"
+  ]
+
+# LSLS Rd, Rm, #imm5 - Logical shift left (sets flags)
+arm_lsls = \target_reg \source_reg \shift_amount
+  [ add (add (reg_idx target_reg) (mul 8 (reg_idx source_reg))) (mul 64 (mod shift_amount 4))
+  , div4 shift_amount
+  ]
+
+# LSRS Rd, Rm, #imm5 - Logical shift right (sets flags)
+arm_lsrs = \target_reg \source_reg \shift_amount
+  [ add (add (reg_idx target_reg) (mul 8 (reg_idx source_reg))) (mul 64 (mod shift_amount 4))
+  , add 8 (div4 shift_amount)
+  ]
+
+# ORRS Rd, Rm - Bitwise OR (sets flags)  
+arm_orrs = \target_reg \source_reg
+  [ add (mul 8 $ reg_idx source_reg) (reg_idx target_reg)
+  , hex_to_nat "43"
+  ]
+
+# ANDS Rd, Rm - Bitwise AND (sets flags)
+arm_ands = \target_reg \source_reg
+  [ add (mul 8 $ reg_idx source_reg) (reg_idx target_reg)
+  , hex_to_nat "40"
+  ]
+
+# EORS Rd, Rm - Bitwise XOR (sets flags)
+arm_eors = \target_reg \source_reg
+  [ add 64 (add (mul 8 $ reg_idx source_reg) (reg_idx target_reg))
+  , hex_to_nat "40"
+  ]
+
+# BICS Rd, Rm - Bit clear (AND NOT), sets flags
+arm_bics = \target_reg \source_reg
+  [ add 128 (add (mul 8 $ reg_idx source_reg) (reg_idx target_reg))
+  , hex_to_nat "43"
+  ]
+
+# SUBS Rd, #imm8 - Subtract immediate, sets flags
+arm_subs = \target_reg \imm8
+  [ imm8
+  , add (hex_to_nat "38") (reg_idx target_reg)
+  ]
+
+# SUBS Rd, Rn, Rm - Subtract register (Rd = Rn - Rm), sets flags  # NOTE: ONLY WORKS IF [source_reg2] < 4
+arm_subs_reg = \target_reg \source_reg1 \source_reg2
+  let (reg_idx source_reg2) $ \r2
+  let (mod r2 4) $ \r2_mod
+  let (div r2 4) $ \r2_div
+  [ add (add (reg_idx target_reg) (mul 8 (reg_idx source_reg1))) (mul 64 r2_mod)
+  , add r2_div $ hex_to_nat "1A"
+  ]
+
+# ADDS Rd, #imm8 - Add immediate, sets flags
+arm_adds = \target_reg \imm8
+  [ imm8
+  , add (hex_to_nat "30") (reg_idx target_reg)
+  ]
+
+# ADDS Rd, Rn, Rm - Add register (Rd = Rn + Rm), sets flags
+arm_adds_reg = \target_reg \source_reg1 \source_reg2
+  let (reg_idx source_reg2) $ \r2
+  let (mod r2 4) $ \r2_mod
+  let (div r2 4) $ \r2_div
+  [ add (add (reg_idx target_reg) (mul 8 (reg_idx source_reg1))) (mul 64 r2_mod)
+  , add r2_div $ hex_to_nat "18"
+  ]
+
+# ADDS Rd, Rm - Add register, sets flags
+arm_adds_reg_short = \target_reg \source_reg
+  [ add (mul 8 $ reg_idx source_reg) (reg_idx target_reg)
+  , hex_to_nat "44"
+  ]
+
+# MULS Rd, Rm - Multiply (Rd = Rd * Rm), sets flags
+arm_muls = \target_reg \source_reg
+  [ add 64 (add (mul 8 $ reg_idx source_reg) (reg_idx target_reg))
+  , hex_to_nat "43"
+  ]
+
+# BNE label - Branch if not equal (conditional branch)
+arm_bne = \offset [ offset, hex_to_nat "D1" ]
+arm_bne_up = \offset arm_bne (div2 (sub (sub (hex_to_nat "200") 4) offset))
+
+# BCS label - Branch if carry set (conditional branch)
+arm_bcs = \offset [ offset, hex_to_nat "D2" ]
+arm_bcs_up = \offset arm_bcs (div2 (sub (sub (hex_to_nat "200") 4) offset))
+arm_bcs_down = \offset arm_bcs (div2 (sub offset 2))
+
+# BCC label - Branch if carry clear (conditional branch)
+arm_bcc = \offset [ offset, hex_to_nat "D3" ]
+arm_bcc_up = \offset arm_bcc (div2 (sub (sub (hex_to_nat "200") 4) offset))
+arm_bcc_down = \offset arm_bcc (div2 (sub offset 2))
+
+# B label - Unconditional branch  
+arm_b = \offset
+  let (div2 offset) $ \imm11
+  let (mod imm11 256) $ \low8
+  let (div imm11 256) $ \high3
+  [ low8, add (hex_to_nat "E0") (mod high3 8) ]
+arm_b_up = \offset arm_b (sub (sub (hex_to_nat "1000") 4) offset)
+arm_b_down = \offset arm_b (sub offset 2)
+
+firmware_vector_table = concat_list
+  [ # vector table
+    uint32_little_endian $ hex_to_nat "20082000" # initial SP
+  , uint32_little_endian $ succ $ hex_to_nat "10000034" # initial PC and thumb bit
+  , uint32_little_endian $ hex_to_nat "10000035" # handlers
+  , uint32_little_endian $ hex_to_nat "10000035" # handlers
+  , uint32_little_endian $ hex_to_nat "10000035" # handlers
+  , uint32_little_endian $ hex_to_nat "10000035" # handlers
+  , uint32_little_endian $ hex_to_nat "10000035" # handlers
+  , uint32_little_endian $ hex_to_nat "10000035" # handlers
+  , uint32_little_endian $ hex_to_nat "FFFFDED3" # RP2350 boot ROM sentinel
+  , uint32_little_endian $ hex_to_nat "10210142" # Boot flags / image attributes
+  , uint32_little_endian $ hex_to_nat "000001FF" # flash clock divider / timing parameter?
+  , uint32_little_endian $ hex_to_nat "00000000" # Offset to something
+  , uint32_little_endian $ hex_to_nat "AB123579" # Build ID/magic constant
+  ]
+
+set_single_bit = \rdest \bit concat_list
+  [ arm_movs rdest 1
+  , arm_lsls rdest rdest bit
+  ]
+# must itself be 4b aligned!
+# load_const = \rdest \value concat_list
+#   [ arm_mov rdest PC
+#   , arm_b_down 4
+#   , uint32_little_endian value
+#   ]
+
+set_create = \initial initial
+set_take = \item \set
+  let (partition_ft (equal item) set) $ match_pair $ \set \result
+  match_list △ (\result \_ △ result set) result
+set_take_any = \set set
+
+reg_allocator = set_create [R7, R6, R5, R4, R3, R2, R1, R0]
+reg_alloc = \reg_allocator \f
+  let (set_take_any reg_allocator) $
+  triage (△ △) _ f
+reg_alloc = fix $ \self \reg_allocator \f
+  reg_alloc
+    reg_allocator
+    (\reg \reg_allocator f reg $ self reg_allocator)
+reg_alloc = reg_alloc reg_allocator
+
+arm_loop = \init \body \step \branch_instr concat_list
+  [ init
+  , body
+  , step
+  , branch_instr $ add (length body) (length step)
+  ]
+arm_for_pow2_decr = \reg_alloc \init_exp \body
+  reg_alloc $ \reg_ctr \reg_alloc
+  arm_loop
+    (set_single_bit reg_ctr init_exp)
+    (body reg_ctr reg_alloc)
+    (arm_subs reg_ctr 1)
+    arm_bne_up
+arm_sleep_pow2 = \reg_alloc \sleep_exp arm_for_pow2_decr reg_alloc sleep_exp (\reg_ctr \reg_alloc [])
+arm_for_decr = \reg_alloc \init \body
+  reg_alloc $ \reg_ctr \reg_alloc
+  arm_loop
+    (arm_movs reg_ctr init)
+    (body reg_ctr reg_alloc)
+    (arm_subs reg_ctr 1)
+    arm_bne_up
+arm_sleep = \reg_alloc \sleep_steps arm_for_decr reg_alloc sleep_steps (\reg_ctr \reg_alloc [])
+arm_forever = \body arm_loop [] body [] arm_b_up
+
+arm_if_carry_set = \body
+  concat_list
+    [ arm_bcc_down $ length body
+    , body
+    ]
+
+arm_if_then_carry_set = \body_then \body_else
+  concat_list
+    [ arm_bcc_down $ add 2 $ length body_then
+    , body_then
+    , arm_b_down $ length body_else
+    , body_else
+    ]
+
+firmware_program = concat_list
+  [ reg_alloc $ \r_const_pool \reg_alloc
+    let (\rdest \index arm_ldr_offset rdest r_const_pool (mul 4 index)) $ \arm_load_const
+    concat_list
+    [ arm_mov r_const_pool PC # PC is this instruction +4 at time of execution, so this points at the constants below
+    , arm_b_down $ mul 4 7 # skip constants
+    , uint32_little_endian $ hex_to_nat "40028094" # GPIO18 control register address (0x40028000 + 18*8 + 4)
+    , uint32_little_endian $ hex_to_nat "4003804C" # GPIO18 pad register address (0x40038000 + 18*4 + 4)
+    , uint32_little_endian $ hex_to_nat "4002809C" # GPIO19 control register address (0x40028000 + 19*8 + 4)
+    , uint32_little_endian $ hex_to_nat "40038050" # GPIO19 pad register address (0x40038000 + 19*4 + 4)
+    , uint32_little_endian $ hex_to_nat "400280CC" # GPIO25 control register address (0x40028000 + 25*8 + 4)
+    , uint32_little_endian $ hex_to_nat "40038068" # GPIO25 pad register address (0x40038000 + 25*4 + 4)
+    , uint32_little_endian $ binstr_to_nat "10000011000000000000000000" # bitmask with 18, 19, 25 set (for GPIO_FUNC_SIO)
+    , # Write 5 (GPIO_FUNC_SIO) to GPIO18,19,25 control register
+      reg_alloc $ \r_temp1 \reg_alloc
+      reg_alloc $ \r_temp2 \reg_alloc
+      concat_list
+      [ arm_movs r_temp1 5
+      , arm_load_const r_temp2 0
+      , arm_str r_temp1 r_temp2
+      , arm_load_const r_temp2 2
+      , arm_str r_temp1 r_temp2
+      , arm_load_const r_temp2 4
+      , arm_str r_temp1 r_temp2
+      ]
+    , # Configure as outputs: clear OD and ISO bits (bits 8:7) -- set IE (bit 6) via [arm_orrs] for inputs!
+      reg_alloc $ \r_mask \reg_alloc
+      reg_alloc $ \r_addr \reg_alloc
+      reg_alloc $ \r_temp \reg_alloc
+      concat_list
+      [ arm_movs r_mask (binstr_to_nat "11000000")
+      , arm_lsls r_mask r_mask 1
+      # - Load GPIO18 pad register address, load register, modify bits, write back
+      , arm_load_const r_addr 1
+      , arm_ldr_indirect r_temp r_addr
+      , arm_bics r_temp r_mask
+      , arm_str r_temp r_addr
+      # - Load GPIO19 pad register address, load register, modify bits, write back
+      , arm_load_const r_addr 3
+      , arm_ldr_indirect r_temp r_addr
+      , arm_bics r_temp r_mask
+      , arm_str r_temp r_addr
+      # - Load GPIO25 pad register address, load register, modify bits, write back
+      , arm_load_const r_addr 5
+      , arm_ldr_indirect r_temp r_addr
+      , arm_bics r_temp r_mask
+      , arm_str r_temp r_addr
+      ]
+    , # SIO: configure GPIO18,19,25 as output (load SIO base address, load bitmask, write to GPIO_OE_SET)
+      reg_alloc $ \r_siobase \reg_alloc
+      reg_alloc $ \r_bitmask \reg_alloc
+      concat_list
+      [ arm_movs r_siobase $ hex_to_nat "D0"
+      , arm_lsls r_siobase r_siobase 24 # SIO base address = D0 00 00 00
+      , arm_load_const r_bitmask 6
+      , arm_str_offset r_bitmask r_siobase 56
+      ]
+    ]
+  , # configure RAM
+    reg_alloc $ \r_ramaddr \reg_alloc
+    concat_list
+    [ set_single_bit r_ramaddr 29 # RAM base addr
+    , arm_for_decr reg_alloc 25 $ \r_y \reg_alloc
+      arm_for_decr reg_alloc 25 $ \r_x \reg_alloc
+      reg_alloc $ \r_rgb \reg_alloc
+      reg_alloc $ \r_temp \reg_alloc
+      concat_list
+      [ arm_mov r_rgb r_y # R = y/4
+      , arm_lsrs r_rgb r_rgb 2
+      , arm_lsls r_rgb r_rgb 8
+      , arm_mov r_temp r_x # G = x/4
+      , arm_lsrs r_temp r_temp 2
+      , arm_orrs r_rgb r_temp
+      , arm_lsls r_rgb r_rgb 8
+      , arm_movs r_temp $ hex_to_nat "01" # B
+      , arm_orrs r_rgb r_temp
+      , arm_str r_rgb r_ramaddr
+      , arm_adds r_ramaddr 4 # next word
+      ]
+    , arm_for_decr reg_alloc 25 $ \r_y \reg_alloc
+      arm_for_decr reg_alloc 25 $ \r_x \reg_alloc
+      reg_alloc $ \r_rgb \reg_alloc
+      reg_alloc $ \r_temp \reg_alloc
+      concat_list
+      [ arm_mov r_rgb r_x # R = x/4
+      , arm_lsrs r_rgb r_rgb 2
+      , arm_lsls r_rgb r_rgb 8
+      , arm_mov r_temp r_y # G = y/4
+      , arm_lsrs r_temp r_temp 2
+      , arm_orrs r_rgb r_temp
+      , arm_lsls r_rgb r_rgb 8
+      , arm_movs r_temp $ hex_to_nat "04" # B
+      , arm_orrs r_rgb r_temp
+      , arm_str r_rgb r_ramaddr
+      , arm_adds r_ramaddr 4 # next word
+      ]
+    ]
+  , let (\func \reg_alloc \pin
+      reg_alloc $ \r_siobase \reg_alloc
+      reg_alloc $ \r_bitmask \reg_alloc
+      concat_list
+      [ arm_movs r_siobase $ hex_to_nat "D0"
+      , arm_lsls r_siobase r_siobase 24 # SIO base address = D0 00 00 00
+      , set_single_bit r_bitmask pin
+      , arm_str_offset r_bitmask r_siobase func
+      ]
+    ) $ \arm_gpio_out_func
+    let (arm_gpio_out_func 24) $ \arm_gpio_out_set
+    let (arm_gpio_out_func 32) $ \arm_gpio_out_clr
+    let (arm_gpio_out_func 40) $ \arm_gpio_out_xor
+    # WS2801 LED strip wisdom:
+    # - Pause clock for >0.5ms to render sent data
+    # - Drive at ~1MHz (strip may support higher speeds, but unsure)
+    reg_alloc $ \r_counter \reg_alloc
+    concat_list
+    [ arm_movs r_counter 0
+    , arm_gpio_out_set reg_alloc 25 # turn on onboard LED (=> indicates setup above completed)
+    , # give caps time to charge, LED strips should be reliably powered before we send data!
+      arm_sleep_pow2 reg_alloc 23
+    , arm_forever $ concat_list
+      [ arm_gpio_out_xor reg_alloc 25 # toggle onboard LED
+      , arm_for_decr reg_alloc 25 $ \r_y \reg_alloc
+        arm_for_decr reg_alloc 25 $ \r_x \reg_alloc
+        # set one LED with value at RAM address = RAM base + 4*(25*(y + counter) + x)
+        reg_alloc $ \r_rgb_ramaddr \reg_alloc
+        concat_list
+        [ set_single_bit r_rgb_ramaddr 29 # RAM base addr
+        , reg_alloc $ \r_25 \reg_alloc
+          reg_alloc $ \r_temp \reg_alloc
+          concat_list
+          [ arm_movs r_25 25
+          , arm_subs_reg r_temp r_25 r_y
+          , arm_adds_reg_short r_temp r_counter
+          , arm_muls r_temp r_25
+          , arm_lsls r_temp r_temp 2
+          , arm_adds_reg_short r_rgb_ramaddr r_temp # +4*(25*(y + counter))
+          , arm_lsrs r_temp r_y 1
+          , arm_if_then_carry_set # account for LED strip zig-zag wiring
+              (arm_subs_reg r_temp r_25 r_x)
+              (concat (arm_mov r_temp r_x) (arm_subs r_temp 1))
+          , arm_lsls r_temp r_temp 2
+          , arm_adds_reg_short r_rgb_ramaddr r_temp # +4*x
+          ]
+        , let r_rgb_ramaddr $ \r_rgb # NOTE: reusing r_rgb_ramaddr as r_rgb!
+          concat_list
+          [ arm_ldr_offset r_rgb r_rgb_ramaddr 0 # <= reusing same register
+          , arm_lsls r_rgb r_rgb 8
+          , arm_for_decr reg_alloc 24 $ \r_bitctr \reg_alloc
+            concat_list
+            [ arm_gpio_out_clr reg_alloc 19 # data low
+            , arm_lsls r_rgb r_rgb 1
+            , arm_if_carry_set $
+              arm_gpio_out_set reg_alloc 19 # data high (if carry set)
+            , # one clock cycle: __|^^|
+              concat_list
+              [ arm_sleep reg_alloc 10
+              , arm_gpio_out_set reg_alloc 18 # clock pin
+              , arm_sleep reg_alloc 10
+              , arm_gpio_out_clr reg_alloc 18 # clock pin
+              ]
+            ]
+          ]
+        ]
+      , arm_sleep_pow2 reg_alloc 20 # let strip latch data
+      , arm_adds r_counter 1 # r_counter = (r_counter + 1) % 16
+      , reg_alloc $ \r_mask \reg_alloc
+        concat_list
+        [ arm_movs r_mask 15
+        , arm_ands r_counter r_mask
+        ]
+      ]
+    ]
+  ]
+firmware = concat firmware_vector_table firmware_program
+
+uf2_file = uf2 firmware
+buffer_hex firmware_program
+buffer_hex uf2_file
+△ (△ "demo.uf2" "application/octet-stream") uf2_file

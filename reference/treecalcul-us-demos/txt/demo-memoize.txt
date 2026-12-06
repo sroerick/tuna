@@ -1,0 +1,144 @@
+# Basics
+_ = △
+id = \x x
+id2 = \a \b \c △ (△ a) (△ △ c) b
+compose = \f \g \x f (g x)
+let = \x \f f x
+fix = let (\x x x) $ \m
+      \f id2 m (\x f (id2 m x))
+# - Reflection
+triage = \a \b \c △ (△ a b) c
+match_bool = \ot \of triage of (\_ ot) △
+match_list = \oe \oc triage oe △ oc
+match_pair = \op triage △ △ op
+match_option = \on \os triage on os _
+# - Booleans
+false = △
+true = △ △
+and = match_bool id (\_ false)
+or  = match_bool (\_ true) id
+not = match_bool false true
+# - Natural numbers
+succ = fix $ \self match_list 1 (\hd \tl match_bool (\self \tl △ false $ self tl) (\_ △ true) hd self tl)
+pred = fix $ \self match_list 0 (\hd \tl match_bool (\_ match_list △ (\hd \tl △ false $ △ hd tl)) (\self \tl △ true $ self tl) hd self tl)
+# - Lists
+foldr = \f \x fix $ \self match_list x (\hd \tl f hd (self tl))
+foldl = \f fix $ \self \x match_list x (\hd \tl self (f x hd) tl)
+reverse = foldl (\a \b △ b a) []
+map = \f foldr (\e \a △ (f e) a) []
+filter = \f foldr (\e \a triage id (\_ △ e) △ (f e) a) []
+length = foldr (\_ succ) 0
+concat = \a \b foldr △ b a
+concat_list = foldr concat ""
+# - Polymorphic helpers
+size = \x (fix $ \self \x compose succ $ triage id self (\x \y compose (self x) (self y)) x) x 0
+equal = fix $ \self triage
+    (triage true (\_ false) (\_ \_ false))
+    (\ax triage false (self ax) (\_ \_ false))
+    (\ax \ay triage false (\_ false) (\bx \by and (self ax bx) (self ay by)))
+
+none = △
+some = △
+
+let_pair = \p \f match_pair f p
+count_eval_steps = fix $ \self
+    \a \b \cost
+    triage
+      (\z \cost △ (△ z) cost)
+      (\y \z \cost △ (△ y z) cost)
+      (triage
+        (\y \z \cost △ y cost)
+        (\x \y \z \cost
+          match_pair (\r1 \cost
+          match_pair (\r2 \cost
+            (self r1 r2 cost)
+          ) (self y z cost)
+          ) (self x z cost)
+        )
+        (\w \x \y \z
+          triage
+            (\cost △ w cost)
+            (\a \cost self x a cost)
+            (\a \b \cost let_pair (self y a cost) $ \r \cost self r b cost)
+            z))
+      a b (succ cost)
+count_eval_steps = \a \b match_pair (\_ \cost cost) $ count_eval_steps a b 0
+
+
+# tree generator
+Generator = Generator
+  leaf # △ option
+  stem # Generator option
+  fork # (Generator, Generator) option
+
+
+gen_leaf = Generator (some △) none none
+gen_bool = Generator (some △) (some gen_leaf) none
+gen_any1 = \g Generator (some △) (some g) (some $ △ g g)
+gen_list = \gelem fix $ \self \max_len match_list
+  (Generator (some △) none none)
+  (\hd \tl Generator (some △) none (some $ △ gelem $ self $ pred $ △ hd tl))
+  max_len
+gen_byte = gen_list gen_bool 8
+
+# TODO: the above type is not a great abstraction
+# - Assumes fork sides are independent. But what if they're not?
+# - Can't distinguish between "unreachable" (=> function behavior allowed to be undefined) and "wildcard" (=> function should return some specific alt value)
+
+precompute_alt = fix $ \self \g \alt \f g $ \leaf \stem \fork
+    triage
+      (match_option alt f leaf)
+      (match_option (\_ alt) (\u self u alt (\u f $ △ u)) stem)
+      (match_option (\_ \_ alt) (match_pair $ \u \v self u (\_ alt) (\u self v alt (\v f $ △ u v))) fork)
+precompute_alt_multi = \alt foldr (\g \acc \f precompute_alt g alt $ \x acc $ f x) (\f f)
+
+
+
+precompute = fix $ \self \g \f g $ \leaf \stem \fork
+    triage
+      (match_option _ f leaf)
+      (match_option _ (\u self u (\u f $ △ u)) stem)
+      (match_option _ (match_pair $ \u \v self u (\u self v (\v f $ △ u v))) fork)
+precompute_multi = foldr (\g \acc \f precompute g $ \x acc $ f x) (\f f)
+
+precompute_alt gen_byte 1337 succ $ 3
+
+inner = \f triage (f △) (\_ 1337) (\_ \_ 1337)
+precompute_alt =
+     inner (\u inner (\v size $ △ u v))
+     (△ $ △ △) △
+
+and2 = precompute gen_bool $ \a precompute gen_bool $ \b and a b
+and2 = precompute_multi [gen_bool, gen_bool] and
+and2 false false
+and2 false true
+and2 true false
+and2 true true
+precompute gen_bool not
+not
+precompute gen_leaf △
+
+id2 = precompute gen_bool id
+id2
+count_eval_steps id2 false
+count_eval_steps id2 true
+
+count_eval_steps (and) false
+count_eval_steps (and) true
+count_eval_steps (and false) false
+count_eval_steps (and false) true
+count_eval_steps (and true) false
+count_eval_steps (and true) true
+
+count_eval_steps (and2) false
+count_eval_steps (and2) true
+count_eval_steps (and2 false) false
+count_eval_steps (and2 false) true
+count_eval_steps (and2 true) false
+count_eval_steps (and2 true) true
+
+and_alt = triage _ _ and
+and_alt $ △ false false
+and_alt2 = precompute (Generator none none (some $ △ gen_bool gen_bool)) and_alt
+and_alt2 $ △ false false
+

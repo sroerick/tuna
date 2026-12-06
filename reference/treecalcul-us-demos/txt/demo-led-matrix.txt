@@ -1,0 +1,137 @@
+# Basics
+_ = △
+id = \x x
+id2 = \a \b \c △ (△ a) (△ △ c) b
+compose = \f \g \x f (g x)
+let = \x \f f x
+fix = let (\x x x) $ \m
+      \f id2 m (\x f (id2 m x))
+# - Reflection
+triage = \a \b \c △ (△ a b) c
+match_bool = \ot \of triage of (\_ ot) _
+match_list = \oe \oc triage oe _ oc
+match_pair = \op triage _ _ op
+# - Booleans
+false = △
+true = △ △
+and = match_bool id (\_ false)
+or  = match_bool (\_ true) id
+not = match_bool false true
+# - Natural numbers
+succ = fix $ \self match_list 1 (\hd \tl match_bool (\self \tl △ false $ self tl) (\_ △ true) hd self tl)
+pred = fix $ \self match_list 0 (\hd \tl match_bool (\_ match_list △ (\hd \tl △ false $ △ hd tl)) (\self \tl △ true $ self tl) hd self tl)
+# - Lists
+foldr = \f \x fix $ \self match_list x (\hd \tl f hd (self tl))
+foldl = \f fix $ \self \x match_list x (\hd \tl self (f x hd) tl)
+reverse = foldl (\a \b △ b a) []
+map = \f foldr (\e \a △ (f e) a) []
+filter = \f foldr (\e \a triage id (\_ △ e) △ (f e) a) []
+length = foldr (\_ succ) 0
+concat = \a \b foldr △ b a
+concat_list = foldr concat ""
+join = \sep match_list [] (\hd \tl match_list _ (\_ \tl tl) $ foldr (\e \a △ sep $ concat e a) "" $ △ hd tl)
+# - Polymorphic helpers
+size = \x (fix $ \self \x compose succ $ triage id self (\x \y compose (self x) (self y)) x) x 0
+equal = fix $ \self triage
+    (triage true (\_ false) (\_ \_ false))
+    (\ax triage false (self ax) (\_ \_ false))
+    (\ax \ay triage false (\_ false) (\bx \by and (self ax bx) (self ay by)))
+
+# Arithmetic on natural numbers
+is_zero = match_list true (\_ \_ false)
+zip = fix $ \self \l1 \l2
+    (match_list
+        (\l2 map (\item2 △ △ item2))
+        (\h1 \t1 match_list (map (\item1 △ item1 △)) (\h2 \t2 △ (△ h1 h2)))
+        l1 l2)
+    (match_list
+        (\l2 l2)
+        (\h1 \t1 match_list (△ h1 t1) (\h2 \t2 self t1 t2))
+        l1 l2)
+with_tail = \f match_list (△ △ $ f △) (\hd \tl △ hd $ f tl) # applies f to the tail of a list, expanding it to (△ △ △) on the fly
+
+add = foldr (\bit \adder match_bool (compose succ) id bit $ with_tail adder) id
+subr = \b \a let (foldr (\h \acc match_bool (△ h acc) 0 (or (match_list false (\_ \_ true) acc) h)) 0) $ \canonicalize
+             canonicalize $ foldr (\bit \sub match_bool (compose pred) id bit $ with_tail sub) id b a
+sub = \a \b subr b a
+
+double = \a match_list 0 (\_ \_ △ false a) a
+mul = \a \b foldr (\h \s add (double s) (match_bool b 0 h)) 0 a
+is_lte = \a \b foldl
+    (\acc match_pair (match_bool (match_bool acc false) (match_bool true acc)))
+    true
+    (zip a b)
+
+max = \a \b match_bool b a $ is_lte a b
+_divmod = fix $ \self match_list (\small 0) (\_ \big \small △ small (self big (double small)))
+divmodr = \b \a foldr
+    (\h \acc match_pair
+        (\div \mod 
+            \b match_bool
+                (\div \mod \b △ (succ div) (subr b mod))
+                (\div \mod \b △ div mod)
+                (is_lte b mod)
+                (double div)
+                mod
+                b
+        )
+        acc
+        h
+    )
+    (△ 0 a)
+    (_divmod a b)
+range = (fix $ \self \acc \count match_list acc (\nhd \ntl let (pred $ △ nhd ntl) $ \count self (△ count acc) count) count) []
+
+# Converting natural numbers to strings
+_nat_to_str = fix $ \self match_list 
+    id
+    (\hd \tl \acc match_pair (\div \mod self div (△ (add 48 mod) acc)) (divmodr 10 (△ hd tl)))
+nat_to_str = \n match_bool "0" (_nat_to_str n "") (is_zero n)
+
+xml = \tag \attrs \contents concat_list
+  [ "<",tag,concat_list $ map (match_pair $ \k \v concat_list [" ",k,"=",['"'],v,['"']]) attrs,">"
+  , concat_list contents
+  , "</",tag,">"
+  ]
+map_set = \k \v \map △ (△ k v) map
+
+to_svg = \width \height \func
+  xml
+    "svg"
+    { "xmlns": "http://www.w3.org/2000/svg"
+    , "xmlns:xlink": "http://www.w3.org/1999/xlink"
+    , "viewBox": join ' ' [ "0", "0", nat_to_str width, nat_to_str height ]
+    }
+    [ xml "style" {} ["ellipse { stroke-width: 0; rx: 0.5; ry: 0.5; }"]
+    , concat_list $ let (range width) $ map $ \x
+      concat_list $ let (range height) $ map $ \y
+      let (func x y) $ match_list _ $ \r match_list _ $ \g match_list _ $ \b \_
+      xml
+        "ellipse"
+        { "cx": concat (nat_to_str x) ".5"
+        , "cy": concat (nat_to_str y) ".5"
+        , "fill": concat_list [ "rgb(", nat_to_str r, ",", nat_to_str g, ",", nat_to_str b, ")"]
+        }
+        []
+    ]
+to_svg = to_svg 25 25
+
+sub_abs = \a \b match_bool (sub b a) (sub a b) $ is_lte a b
+
+# color = [R, G, B]
+gradient1 = \x \y [mul 5 x, mul 5 y, 50]
+circle = \x \y
+  let (sub_abs 12 x) $ \x
+  let (sub_abs 12 y) $ \y
+  let (mul x x) $ \x
+  let (mul y y) $ \y
+  let (mul 12 13) $ \r
+  match_bool [255, 255, 255] [0, 0, 0] $ is_lte (add x y) r
+
+
+△ (△ "foo.svg" "image/svg+xml") $ to_svg $ gradient1
+△ (△ "foo.svg" "image/svg+xml") $ to_svg $ circle
+
+
+
+

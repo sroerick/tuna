@@ -1,0 +1,160 @@
+m = \x x x
+wait = \a \b \c △ (△ a) (△ △ c) b # identity that waits for [c] before applying [a] to [b]
+y = \f m (\x f (wait m x))
+
+triage = \a \b \c △ (△ a b) c
+
+ff = △
+tt = △ △
+_ = △
+match_pair = triage _ _
+match_bool = \ot \of triage of (\_ ot) (\_ \_ ot)
+match_list = \oe \oc triage oe _ oc
+let = \x \f f x
+let_pair = \p \f match_pair f p
+
+foldr = \f \x y $ \self triage x _ (\hd \tl f hd (self tl))
+concat = y $ \self triage (\k k) _ (\hd \tl \k △ hd $ self tl k)
+concats = foldr concat ""
+
+js = "((bin, name) => {
+  const apply = (a, b) => {
+    const expression = [b, ...a]
+    const todo = [expression];
+    while (todo.length) {
+      const f = todo.pop();
+      if (f.length < 3) continue;
+      todo.push(f);
+      const a = f.pop(), b = f.pop(), c = f.pop();
+      if (a.length === 0) f.push(...b);
+      else if (a.length === 1) {
+        const newPotRedex = [c, ...b];
+        f.push(newPotRedex, c, ...a[0]);
+        todo.push(newPotRedex);
+      }
+      else if (a.length === 2)
+        if (c.length === 0) f.push(...a[1]);
+        else if (c.length === 1) f.push(c[0], ...a[0]);
+        else if (c.length === 2) f.push(c[0], c[1], ...b);
+    }
+    return expression;
+  };
+  const △ = [];
+  const env = { △ };
+  for (const line of bin.split(/\r?\n/)) {
+    const [a, b, c] = line.split(' ');
+    env[a] = apply(env[b], env[c]);
+  }
+  // marshalling
+  const toB_tc = f => !!f?.length;
+  const ofB_tc = b => b ? [△] : [];
+  const toL_tc = f => { let l = []; while (f?.length) { l.push(f[1]); f = f[0]; } return l };
+  const ofL_tc = l => { let f = △; for (let i = l.length; i; i--) f = [f, l[i - 1]]; return f };
+  const toN_tc = f => toL_tc(f).reduceRight((acc, b) => 2 * acc + (toB_tc(b) ? 1 : 0), 0);
+  const ofN_tc = n => { let l = []; for (; n; n >>= 1) l.push(ofB_tc(n % 2)); return ofL_tc(l) };
+  const toS_tc = f => toL_tc(f).map(toN_tc).map(x => String.fromCharCode(x)).join('');
+  const ofS_tc = s => ofL_tc(s.split('').map(c => ofN_tc(c.charCodeAt(0))));
+  return s => toS_tc(apply(env[name], ofS_tc(s)));
+ })"
+
+space = △ 32
+newline = △ 10
+
+succ = y $ \self match_list 1 (match_bool (\tl △ ff $ self tl) (△ tt))
+str2FromNcont = \n \cont foldr (\h \a △ (triage 48 (\_ 49) _ h) a) cont n
+_nativeExprToExe = y $ \self \n \i triage
+    (\triple triple (\tl tl) (concat "△") i)
+    _
+    (\o1 \o2 
+         self o1 i $ \res1 \l1 \i
+         self o2 i $ \res2 \l2 \i
+         \triple
+            (\fresh
+              triple
+                (\tl res1 $ res2 $ fresh $ space $ l1 $ space $ l2 $ newline $ tl)
+                fresh
+                (succ i)) (str2FromNcont i)
+    )
+    n
+
+nativeDefToExe = \o _nativeExprToExe o 1 $ \res \l \_ △ (res "") (l "")
+
+triage_ast = \ot \oa \f triage ot (\x oa ot (f x)) (\x \y oa (oa ot (f x)) (f y))
+quote = y $ triage_ast △ △
+to_js = \stringProgram
+  let_pair (nativeDefToExe $ quote stringProgram) $ \bin \name
+  concats [js, "(`", bin, "`.trim(),'", name, "'", ")"]
+to_html = \stringProgram △ (△ "test.html" "text/html") $ concats ["
+  <style>*{font-size:100pt;text-align:center;border-radius:10pt;margin:10pt;}</style>
+  <input type='text' placeholder='Input'><br>
+  <input type='text' placeholder='Output'>
+  <script>
+    const program=",to_js stringProgram,";
+    const [input,output]=document.querySelectorAll('input');
+    input.oninput=()=>output.value=program(input.value);
+    input.oninput();
+  </script>"]
+
+# Example program
+
+map = \f y $ \self match_list []
+           $ \hd \tl △ (f hd)
+           $ self tl
+if = \c \a \b match_bool a b c
+and = triage (\x ff) (\_ \x x) (\_ \_ \x x)
+equal = y $ \self triage
+    (triage tt (\_ ff) (\_ \_ ff))
+    (\ax triage ff (self ax) (\_ \_ ff))
+    (\ax \ay triage ff (\_ ff) (\bx \by and (self ax bx) (self ay by)))
+
+program = \s if (equal s "secret") "granted" "denied"
+
+program "asd"
+to_html program
+# TODO: to x64 ELF
+
+elf64 = concats [
+    # ELF header
+    [127],"ELF",[2,1,1,0],[0,0,0,0,0,0,0,0], # magic
+    #   Class:                             ELF64
+    #   Data:                              2's complement, little endian
+    #   Version:                           1 (current)
+    #   OS/ABI:                            UNIX - System V
+    #   ABI Version:                       0
+    #   Type:                              EXEC (Executable file)
+    #   Machine:                           Advanced Micro Devices X86-64
+    #   Version:                           0x1
+    #   Entry point address:               0x10078
+    #   Start of program headers:          64 (bytes into file)
+    #   Start of section headers:          0 (bytes into file)
+    #   Flags:                             0x0
+    #   Size of this header:               64 (bytes)
+    #   Size of program headers:           56 (bytes)
+    #   Number of program headers:         1
+    #   Size of section headers:           0 (bytes)
+    #   Number of section headers:         0
+    #   Section header string table index: 0
+    [2,0,62,0,1,0,0,0],[120,0,1,0,0,0,0,0],
+    [64,0,0,0,0,0,0,0],[0,0,0,0,0,0,0,0],
+    [0,0,0,0,64,0,56,0],[1,0,0,0,0,0,0,0],
+    # Program header
+    [1,0,0,0,5,0,0,0],
+    [0,0,0,0,0,0,0,0], # Offset
+    [0,0,1,0,0,0,0,0], # VirtAddr
+    [0,0,1,0,0,0,0,0], # PhysAddr
+    [49,0,0,0,0,0,0,0], # FileSiz
+    [49,0,0,0,0,0,0,0], # MemSiz
+    [2,0,0,0,0,0,0,0], # Flags, Align
+    # program
+    [184,1,0,0,0],   # mov $0x1,%rax     ; sys_write
+    [191,1,0,0,0],   # mov $0x1,%rdi     ; STDOUT
+    [190,154,0,1,0], # mov $0x1009a,%rsi ; address of string
+    [186,15,0,0,0],  # mov $0xf,%rdx     ; size of string
+    [15,5], # syscall
+    [184,60,0,0,0], # mov $0x3c,%rax    ; sys_exit
+    [191,0,0,0,0],  # mov $0x0,%rdi     ; exit status
+    [15,5], # syscall
+    "Hello, World!", [10,0]
+  ]
+elf64 = △ (△ "test" "application/x-elf") $ elf64
+elf64

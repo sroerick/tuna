@@ -1,0 +1,49 @@
+# Basics
+id = \x x
+wait = \a \b \c △ (△ a) (△ △ c) b
+compose = \f \g \x f (g x)
+omega = \x x x
+fix = \f wait omega (\x f (wait omega x))
+triage = \a \b \c △ (△ a b) c
+
+# smaller fix
+wait1 = \m △ (△ $ \b \c m c b)
+self_apply_k = \x x (\_ x)
+fix = \f wait self_apply_k (\x f (wait1 self_apply_k x))
+
+# Small natural numbers
+zero = △
+succ = △
+
+# For compactness of the resulting tree, representing "n" as the function "+n". Why?
+# 1. Addition becomes just function composition
+# 2. A real number can be trivially created by applying the function to 0
+# So let's define type number' := number -> number
+
+# _triage :: tree -> (tree -> number') -> number'
+_triage = triage (\self id) (\u \self self u) (\v \u \self compose (self u) (self v))
+# _functional :: (tree -> number') -> (tree -> number')
+_functional = \self \x compose succ $ _triage x self
+# _size :: tree -> number'
+_size = fix _functional
+# size :: tree -> number
+size = \x _size x zero
+
+size # "size" as a tree; click "+" in the preview to vertically expand what is being rendered
+
+size size # this makes the environment render a chain of size 161 (i.e. number 160), but that's hard to see... so:
+
+# The environment here follows the standard of interpreting lists of booleans as binary numbers and renders them in decimal.
+# So here is a helper function converting "small natural numbers" in chain format into the ones this environment knows about:
+match_bool = \ot \of triage of (\_ ot) △
+match_list = \oe \oc triage oe △ oc
+false = △
+true = △ △
+succ = fix $ \self match_list 1 (\hd \tl match_bool (\self \tl △ false $ self tl) (\_ △ true) hd self tl)
+small_number_to_number = fix $ \self triage 0 (compose succ self) △
+
+# Now we can play with things more conveniently:
+small_number_to_number $ size size
+small_number_to_number $ size △
+small_number_to_number $ size $ △ △
+small_number_to_number $ size $ △ △ △

@@ -1,0 +1,270 @@
+# Basic combinators
+k = △ △
+i = △ (△ k) △
+s = △ (△ (k △)) △
+m = s i i
+b = s (k s) k
+c = s (s (k s) (s (k k) s)) (k k)
+i3 = \a \b \c s a (k c) b # identities with higher arity
+i4 = b (b i3) i3
+i5 = b (b i4) i3
+yi = \i b m (c b (i m))
+y = yi i3
+y3 = yi i4
+y4 = yi i5
+
+i "foo"
+k "this" "that"
+
+# Booleans, lists
+_ = △
+mkpair = △
+tt = △ △
+ff = △
+triage = \a \b \c △ (△ a b) c
+match_bool = \ot \of triage of (\_ ot) (\_ \_ ot)
+if = \b \ot \of match_bool ot of b
+not = match_bool ff tt
+lAnd = triage (\x ff) (\_ \x x) (\_ \_ \x x)
+lOr = triage (\x x) (\_ \x tt) (\_ \_ \x tt)
+add3bit =
+  match_bool
+    (match_bool
+       (\c mkpair c tt)
+       (\c mkpair (not c) c))
+    (match_bool
+       (\c mkpair (not c) c)
+       (\c mkpair c ff))
+match_list = \oe \oc triage oe _ oc
+match_pair = \op triage _ _ op
+listIsEmpty = match_list tt (\_ \_ ff)
+listIsNotEmpty = match_list ff (\_ \_ tt)
+head = match_list _ (\hd \tl hd)
+tail = match_list _ (\hd \tl tl)
+listConcat = y $ \self match_list (\k k) (\h \tl \k mkpair h $ self tl k)
+listConcat "foo" "bar"
+
+# Reflexion
+triage = \a \b \c △ (△ a b) c
+test = triage "leaf" (\_ "stem") (\_ \_ "fork")
+test △
+test (△ △)
+test (△ △ △)
+
+equal = y $ \self triage
+    (triage tt (\_ ff) (\_ \_ ff))
+    (\ax triage ff (self ax) (\_ \_ ff))
+    (\ax \ay triage ff (\_ ff) (\bx \by lAnd (self ax bx) (self ay by)))
+equal "42" "42"
+equal 42 "42"
+  
+space = ' '
+pl = '('
+pr = ')'
+st = '△'
+qa = △ st
+qb = \q (\x \r △ pl (△ st (△ space (q x (△ pr r)))))
+qc = \q (\x \y \r △ pl (△ st (△ space (q x (△ space (q y (△ pr r)))))))
+q = y $ \self \x triage qa (qb self) (qc self) x
+quote = \x q x △
+quote 3
+(△ (△ △) (△ (△ △) △))
+quote (\a a a)
+
+# Further helpers and arithmetic
+_map = y $ \self match_list (\f [])
+         $ \hd \tl \f mkpair (f hd)
+         $ self tl f
+map = \f \l _map l f
+_filter = y $ \self match_list (\f [])
+            $ \hd \tl \f match_bool (△ hd) i (f hd)
+            $ self tl f
+filter = \f \l _filter l f
+
+any = \f \l listIsNotEmpty $ filter f l
+all = \f \l not $ any (b not f) l
+isZero = \n not $ any i n
+
+zipLongerFillT = y $ \self \l1 \l2
+    (match_list
+        (\l2 map (\item2 mkpair △ item2))
+        (\h1 \t1
+            match_list
+                (map (\item1 mkpair item1 △))
+                (\h2 \t2 mkpair (mkpair h1 h2))
+        )
+        l1
+        l2)
+    (match_list
+        (\l2 l2)
+        (\h1 \t1
+            match_list
+                (△ h1 t1)
+                (\h2 \t2 self t1 t2)
+        )
+        l1
+        l2)
+
+_foldl = \f y $ \self match_list
+          (\x x)
+          (\hd \tl \x self tl (f x hd))
+foldl = \f \x \l _foldl f l x
+_foldr = \x \f y $ \self match_list
+           x
+           (\hd \tl f (self tl) hd)
+foldr = \f \x \l _foldr x f l
+canonical = foldr (\acc \h match_bool (△ h acc) 0 (lOr acc h)) 0
+
+addHelper = y $ \self
+     match_list
+        (match_bool (mkpair tt △) ff)
+        (\hd \tl
+         \c match_pair
+                 (\s \c mkpair s (self tl c))
+                 (match_pair (add3bit c) hd)
+        )
+add = \a \b addHelper (zipLongerFillT a b) ff
+add 12 13
+
+subHelper = y $ \self
+     match_list
+        (\c ff)
+        (\hd \tl
+         \c match_pair
+                 (\s \c mkpair s (self tl c))
+                 (match_pair (\a \b add3bit c a (not b)) hd)
+        )
+sub = \a \b canonical $ subHelper (zipLongerFillT a b) tt
+sub 12345 2345
+
+succ = add 1
+double = \a match_list 0 (\_ \_ mkpair ff a) a
+mul = \a \b foldr (\s \h add (double s) (match_bool b 0 h)) 0 a
+mul 12 12
+
+lEq = \a match_bool a (not a)
+
+isEQ = y $ \self
+    match_list
+        isZero
+        (\h1 \t1 \l2
+            (match_list
+                (\t1 isZero (△ h1 t1))
+                (\h2 \t2 match_bool (\t1 self t1 t2) (\t1 ff) (lEq h1 h2))
+                l2
+                t1)
+        )
+
+isLTE = \a \b foldl
+    (\acc match_pair
+            (match_bool
+                (match_bool acc ff)
+                (match_bool tt acc))
+    )
+    tt
+    (zipLongerFillT a b)
+isGTE = \a \b isLTE b a
+isLT = \a \b not $ isGTE a b
+isGT = \a \b not $ isLTE a b
+
+_divmod = y3 $ \self \big
+    match_list
+        (\small 0)
+        (\_ \big \small mkpair small (self big (double small)))
+        big
+divmod = \a \b foldr
+    (\acc match_pair
+        (\div \mod 
+            \b match_bool
+                (\div \mod \b mkpair (succ div) (sub mod b))
+                (\div \mod \b mkpair div mod)
+                (isLTE b mod)
+                (double div)
+                mod
+                b
+        )
+        acc
+    )
+    (mkpair 0 a)
+    (_divmod a b)
+mod = \a \b match_pair (\div \mod mod) $ divmod a b
+div = \a \b match_pair (\div \mod div) $ divmod a b
+mod 123 50
+div 123 50
+
+_strFromNat = y $ \self \n \acc
+    match_bool 
+        (\acc acc)
+        (\acc match_pair
+            (\div \mod self div (mkpair (add 48 mod) acc))
+            (divmod n 10)
+        )
+        (isZero n)
+        acc
+strFromN = \n match_bool "0" (_strFromNat n "") (isZero n)
+strToN = foldl (\i \c add (mul i 10) (sub c 48)) 0
+strToN "123"
+
+listConcats = foldr (c listConcat) ""
+
+_listRev = y $ \self \a match_list a (\hd \tl self (mkpair hd a) tl)
+listRev = _listRev ""
+_listJoin = \sepa match_list [] (foldl (\cur \new listConcat new (listConcat sepa cur)))
+listJoin = \sepa \l _listJoin sepa (listRev l)
+length = foldl (b k succ) 0
+length "foo"
+
+# eval and count reductions
+# eval :: X -> X -> X * int
+# eval = \a \b triage △ △ (triage k s triage) a b
+match = \p \op match_pair op p
+eval1 = y $ \self
+    triage
+      (\z mkpair (△ z) 0)
+      (\y \z mkpair (△ y z) 0)
+      (triage
+        (\y \z mkpair y 1)
+        (\x \y \z
+          match (self x z) $ \r1 \cost1
+          match (self y z) $ \r2 \cost2
+          match (self r1 r2) $ \r \cost
+          mkpair r (add (add cost1 cost2)(add cost 1))
+        )
+        (\w \x \y \z
+          triage
+            (mkpair w 1)
+            (\a
+                match (self x a) $ \r \cost
+                mkpair r (add cost 1))
+            (\a \b
+                match (self y a) $ \r \cost1
+                match (self r b) $ \r \cost2
+                mkpair r (add (add cost1 cost2) 1))
+            z))
+eval2 = \a \b \c
+     match (eval1 a b) $ \r \cost1
+     match (eval1 r c) $ \r \cost2
+     mkpair r (add cost1 cost2)
+eval3 = \a \b \c \d
+     match (eval1 a b) $ \r \cost1
+     match (eval1 r c) $ \r \cost2
+     match (eval1 r d) $ \r \cost3
+     mkpair r (add cost1 (add cost2 cost3))
+quote_eval = match_pair $ \x \cost listConcats [strFromN cost, " steps => ", quote x]
+quote_eval $ eval2 add 2 3 # counts reductions and quotes the result
+
+twice = \ll \tail ll (ll tail)
+_repeat = y $ \self \n \e match_list i (\hd \tl b (match_bool (mkpair e) i hd) (twice (self tl e))) n
+repeat = \n \e _repeat n e []
+_mapi = y4 $ \self \f \i match_list [] $ \hd \tl mkpair (f hd i) $ self f (succ i) tl
+mapi = \f \l _mapi f 0 l
+takeNats0 = \n mapi (\_ \i i) $ repeat n _ 
+takeNats0 128
+
+△ (△ "test.html" "text/html") "<b>H</b>ello <b>W</b>orld"
+
+# png = [137,80,78,71,13,10,26,10,0,0,0,13,73,72,68,82,0,0,0,128,0,0,0,68,8,2,0,0,0,198,37,170,62,0,0,0,194,73,68,65,84,120,94,237,212,129,6,195,48,20,64,209,183,52,221,255,255,111,179,116,86,234,137,18,108,40,115,226,170,52,73,3,135,214,254,216,123,137,187,82,141,59,135,254,1,0,128,0,0,16,0,0,2,0,64,0,0,8,0,0,1,0,32,0,0,4,0,128,0,0,16,0,0,2,0,64,0,0,8,0,0,1,0,32,0,0,0,212,94,106,100,75,148,245,152,124,209,244,146,92,92,62,207,156,63,115,113,88,95,175,139,121,91,238,150,182,71,235,241,234,209,206,182,227,117,59,230,185,149,141,199,206,3,57,201,175,198,51,147,123,102,55,207,171,191,249,201,47,8,128,0,0,16,0,0,2,0,64,0,0,8,0,0,1,0,32,0,0,4,0,128,0,0,16,0,0,2,0,64,0,0,8,0,0,1,0,32,0,0,140,55,219,104,3,32,251,237,150,101,0,0,0,0,73,69,78,68,174,66,96,130]
+# △ (△ "gradient.png" "image/png") png
+
+# IEEE 754 binary32
+

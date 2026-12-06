@@ -1,0 +1,128 @@
+# Basics
+id = \x x
+id2 = \a \b \c △ (△ a) (△ △ c) b
+compose = \f \g \x f (g x)
+let = \x \f f x
+fix = let (\x x x) $ \m
+      \f id2 m (\x f (id2 m x))
+_ = △
+# - Reflection
+triage = \a \b \c △ (△ a b) c
+match_bool = \ot \of triage of (\_ ot) △
+match_list = \oe \oc triage oe △ oc
+match_pair = \op triage △ △ op
+# - Booleans
+false = △
+true = △ △
+and = match_bool id (\_ false)
+or  = match_bool (\_ true) id
+not = match_bool false true
+# - Natural numbers
+succ = fix $ \self match_list 1 (match_bool (\tl △ false $ self tl) (△ true))
+pred = fix $ \self match_list 0 (match_bool (match_list △ (\hd \tl △ false $ △ hd tl)) (\tl △ true $ self tl))
+# - Lists
+foldr = \f \x fix $ \self match_list x (\hd \tl f hd (self tl))
+foldl = \f fix $ \self \x match_list x (\hd \tl self (f x hd) tl)
+reverse = foldl (\a \b △ b a) []
+map = \f foldr (\e \a △ (f e) a) []
+filter = \f foldr (\e \a triage id (\_ △ e) △ (f e) a) []
+length = foldr (\_ succ) 0
+concat = \a \b foldr △ b a
+concats = foldr concat ""
+# - Polymorphic helpers
+size = \x (fix $ \self \x compose succ $ triage id self (\x \y compose (self x) (self y)) x) x 0
+equal = fix $ \self triage
+    (triage true (\_ false) (\_ \_ false))
+    (\ax triage false (self ax) (\_ \_ false))
+    (\ax \ay triage false (\_ false) (\bx \by and (self ax bx) (self ay by)))
+
+
+let_pair = \p \op triage _ _ op p
+count_eval_steps = \a \b triage _ _ (\_ \cost cost 0) $ (fix $ \self
+    triage
+      (\z △ (△ z) id)
+      (\y \z △ (△ y z) id)
+      (triage
+        (\y \z △ y succ)
+        (\x \y \z
+          let_pair (self x z) $ \r1 \cost1
+          let_pair (self y z) $ \r2 \cost2
+          let_pair (self r1 r2) $ \r \cost
+          △ r (compose (compose cost1 cost2)(compose cost succ))
+        )
+        (\w \x \y \z
+          triage
+            (△ w succ)
+            (\a
+                let_pair (self x a) $ \r \cost
+                △ r (compose cost succ))
+            (\a \b
+                let_pair (self y a) $ \r \cost1
+                let_pair (self r b) $ \r \cost2
+                △ r (compose (compose cost1 cost2) succ))
+            z))) a b
+
+
+
+take = fix $ \self triage (\_ []) △ (\nhd \ntl match_list [] (\hd \tl △ hd $ self (pred $ △ nhd ntl) tl))
+mapi = \f \l (fix $ \self match_list (\_ []) (\hd \tl \i △ (f hd i) $ self tl (succ i))) l 0
+
+to_bitstr = \x (fix $ \self triage (△ true) (\x \rest △ false $ △ true $ self x rest) (\x \y \rest △ false $ △ false $ △ true $ self x $ self y rest)) x △
+of_bitstr = \str triage △ △ (\x \_ x) $ foldr (triage (triage △ △ (\a triage △ △ (\b △ (a b)))) (\_ △ △) △) [] str
+
+map_empty = △
+map_set = \k \v \m (fix $ \self \k \m
+  match_list v (\khd \ktl
+    let (self ktl) $ \child_proc
+    let (triage (△ △ △) _ △ m) $ match_pair $
+    match_bool (\l \r △ l (child_proc r)) (\l \r △ (child_proc l) r) khd
+  ) k) (to_bitstr k) m
+map_get = \k \m foldl (\m \k triage △ _ (\a \b match_bool b a k) m) m (to_bitstr k)
+
+base64alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+base64alphabet_tree = 
+  let (\f match_pair $ \a \b △ (f a) (f b)) $ \map_pair
+  let (foldr (\e match_pair $ \a \b △ (△ e b) a) (△ [] [])) $ \splitter
+  let (\x compose (map_pair x) splitter) $ \split
+  (split $ split $ split $ split $ split splitter) base64alphabet
+bitstr_of_base64 =
+  let (mapi (\x \i △ x (concat $ take 6 $ concat i [false,false,false,false,false,false])) base64alphabet) $ \entries
+  let (foldl (\m match_pair $ \k \v map_set k v m) map_empty entries) $ \map
+  foldr (\b64 \res (map_get b64 map) res) []
+
+
+x = let (mapi (\x \i △ x (concat $ take 6 $ concat i [false,false,false,false,false,false])) base64alphabet) $ \entries
+  let (foldl (\m match_pair $ \k \v map_set k v m) map_empty entries) $ \map
+  map
+
+# count_eval_steps to_bitstr △ # 50
+# count_eval_steps to_bitstr id # 294
+# count_eval_steps to_bitstr 97 # 1142
+# count_eval_steps map_get 97 # 1146
+# count_eval_steps (map_get 97) x # 3596
+# count_eval_steps (map_get 97 x) △ # 228
+
+pair_at = \b match_pair (match_bool (\a \b b) (\a \b a) b)
+head = match_list _ (\hd \tl hd)
+base64alphabet_tree_get = \x0 \x1 \x2 \x3 \x4 \x5 head $ pair_at x5 $ pair_at x4 $ pair_at x3 $ pair_at x2 $ pair_at x1 $ pair_at x0 base64alphabet_tree
+bitstr_to_base64 = fix $ \self match_list [] $ \x0
+                             match_list [base64alphabet_tree_get x0 false false false false false] $ \x1
+                             match_list [base64alphabet_tree_get x0 x1 false false false false] $ \x2
+                             match_list [base64alphabet_tree_get x0 x1 x2 false false false] $ \x3
+                             match_list [base64alphabet_tree_get x0 x1 x2 x3 false false] $ \x4
+                             match_list [base64alphabet_tree_get x0 x1 x2 x3 x4 false] $ \x5 \xs
+                             △ (base64alphabet_tree_get x0 x1 x2 x3 x4 x5) (self xs)
+
+of_base64 = compose of_bitstr bitstr_of_base64
+to_base64 = compose bitstr_to_base64 to_bitstr
+of_base64 $ to_base64 123123
+
+# size to_base64
+# size of_base64
+
+count_eval_steps to_base64 123123 # 25k
+x = to_base64 123123
+count_eval_steps of_base64 x # 79k
+
+of_base64 $ to_base64 123123
+(of_base64 $ to_base64 $ succ) 123

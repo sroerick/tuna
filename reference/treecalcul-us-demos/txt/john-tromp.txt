@@ -1,0 +1,74 @@
+wait = \a \b \c △ (△ a) (△ △ c) b
+let = \x \f f x
+fix = let (\x x x) $ \m
+      \f wait m (\x f (wait m x))
+
+# TC embedded into λC by John Tromp:
+# (λ11)(λ(λλ1(λ31(λ1(λλλλ83(λλ2(λλ513)(λλ2(λλ287)(λλ257)))2)(λλ5))(λ3))1)(11))
+
+# Expanded into slightly more verbose form, and using "wait" to prevent infinite expansion under eager evaluation:
+TC = App a b | Node # desugars into Scott-encoded constructors
+reduce = fix $ \self \e e
+  (\y self y
+    (\x x
+      (\_w \x \y \z self x
+        (\w \x w
+          (\_v \w App (App z w) x)  # jbader: rewritten to this from "z w x", which seems wrong
+          (App (App y z) (App x z)))
+        y)
+      (\_y \_z e))
+    (\_z e)
+  )
+  e
+
+# Disclainer: This implements Barry Jay's original rules, not Johannes Bader's "triage calculus" rules
+# used in Barry's latest paper (PEPM 2025), presented on this website and used by this playground.
+
+
+triage = \a \b \c △ (△ a b) c
+to_source =
+  let (△ '△') $ \qa
+  let (\q (\x \r △ '(' (△ '△' (△ ' ' (q x (△ ')' r)))))) $ \qb
+  let (\q (\x \y \r △ '(' (△ '△' (△ ' ' (q x (△ ' ' (q y (△ ')' r)))))))) $ \qc
+  let (fix $ \self \x triage qa (qb self) (qc self) x) $ \q
+  \x q x ""
+decode = fix $ \self \x x (\a \b (self a) (self b)) △
+encode = fix $ \self triage Node (\u App Node (self u)) (\u \v App (App Node (self u)) (self v))
+to_source $ decode $ reduce $ App (encode $ △) (encode $ △)
+to_source $ decode $ reduce $ App (encode $ △ △) (encode $ △)
+to_source $ decode $ reduce $ App (encode $ △) (encode $ △ △)
+to_source $ decode $ reduce $ App (encode $ △ △ △) (encode $ △)
+to_source $ decode $ reduce $ App (encode $ △ (△ △) △) (encode $ △)
+to_source $ decode $ reduce $ App (encode $ △ (△ △ △) △) (encode $ △)
+
+
+# Fixpoint operator
+# - Canonical
+fix = let (\x x x) $ \m
+      \f wait m (\x f (wait m x))
+# - Smallest I'm aware of
+fix = let (\x x (\_ x)) $ \mk
+    let (\a \b \c △ (△ a) (△ △ c) b) $ \wait
+    let (\a \b \c △ (△ a) (△ △ c) (b c)) $ \wait1
+    \f wait mk (\x f (wait1 mk x))
+
+# Helpers to measure size and dump as term
+triage = \a \b \c △ (△ a b) c
+false = △
+true = △ △
+match_bool = \ot \of triage of (\_ ot) △
+match_list = \oe \oc triage oe △ oc
+succ = fix $ \self match_list 1 (match_bool (\tl △ false $ self tl) (△ true))
+pred = fix $ \self match_list 0 (match_bool (match_list △ (\hd \tl △ false $ △ hd tl)) (\tl △ true $ self tl))
+size = \x (fix $ \self \x \n succ $ triage (\n n) self (\x \y \n self x $ self y $ n) x n) x 0
+to_source =
+  let (△ '△') $ \qa
+  let (\q (\x \r △ '(' (△ '△' (△ ' ' (q x (△ ')' r)))))) $ \qb
+  let (\q (\x \y \r △ '(' (△ '△' (△ ' ' (q x (△ ' ' (q y (△ ')' r)))))))) $ \qc
+  let (fix $ \self \x triage qa (qb self) (qc self) x) $ \q
+  \x q x ""
+
+size $ fix
+to_source $ fix
+pred $ size $ fix △
+to_source $ fix △

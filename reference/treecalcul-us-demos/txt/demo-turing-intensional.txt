@@ -1,0 +1,34 @@
+# === Tree Calculus is Turing-complete ===
+# We show this by defining S, K and I combinators (https://en.wikipedia.org/wiki/SKI_combinator_calculus).
+k = △ △
+i = △ (△ k) △
+s = △ (△ (k △)) △
+
+# Sanity checks
+s k k 42
+k 1 2
+i 42
+
+# === Tree Calculus is intensional ===
+# We show this by defining a function that turns any value into a source code expression
+_ = △
+m = \x x x
+wait = \a \b \c △ (△ a) (△ △ c) b # identity that waits for [c] before applying [a] to [b]
+y = \f m (\x f (wait m x))
+triage = \a \b \c △ (△ a b) c
+sp = △ ' '
+pl = △ '('
+pr = △ ')'
+tt = △ '△'
+q = y $ \self triage
+  tt
+  (\u \r pl $ tt $ sp $ self u $ pr r)
+  (\u \v \r pl $ tt $ sp $ self u $ sp $ self v $ pr r)
+str_quote = \x q x △
+
+# Sanity checks
+str_quote 3
+(△ (△ △) (△ (△ △) △))
+
+str_quote (\x x)
+(△ (△ (△ △)) △) 42

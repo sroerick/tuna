@@ -1,0 +1,153 @@
+# Basics
+_ = △
+id = \x x
+id2 = \a \b \c △ (△ a) (△ △ c) b
+compose = \f \g \x f (g x)
+compose3 = \f \g \h compose f (compose g h)
+compose4 = \f \g \h \i compose (compose f g) (compose h i)
+let = \x \f f x
+fix = let (\x x x) $ \m
+      \f id2 m (\x f (id2 m x))
+# - Reflection
+triage = \a \b \c △ (△ a b) c
+match_bool = \ot \of triage of (\_ ot) _
+match_list = \oe \oc triage oe _ oc
+match_pair = \op triage _ _ op
+# - Booleans
+false = △
+true = △ △
+and = match_bool id (\_ false)
+or  = match_bool (\_ true) id
+not = match_bool false true
+# - Natural numbers
+succ = fix $ \self match_list 1 (\hd \tl match_bool (\self \tl △ false $ self tl) (\_ △ true) hd self tl)
+pred = fix $ \self match_list 0 (\hd \tl match_bool (\_ match_list △ (\hd \tl △ false $ △ hd tl)) (\self \tl △ true $ self tl) hd self tl)
+# - Lists
+foldr = \f \x fix $ \self match_list x (\hd \tl f hd (self tl))
+foldl = \f fix $ \self \x match_list x (\hd \tl self (f x hd) tl)
+reverse = foldl (\a \b △ b a) []
+map = \f foldr (\e \a △ (f e) a) []
+filter = \f foldr (\e \a triage id (\_ △ e) △ (f e) a) []
+length = foldr (\_ succ) 0
+concat = \a \b foldr △ b a
+concat_list = foldr concat ""
+# - Polymorphic helpers
+size = \x (fix $ \self \x compose succ $ triage id self (\x \y compose (self x) (self y)) x) x 0
+equal = fix $ \self triage
+    (triage true (\_ false) (\_ \_ false))
+    (\ax triage false (self ax) (\_ \_ false))
+    (\ax \ay triage false (\_ false) (\bx \by and (self ax bx) (self ay by)))
+
+# Arithmetic on natural numbers
+is_zero = match_list true (\_ \_ false)
+zip = fix $ \self \l1 \l2
+    (match_list
+        (\l2 map (\item2 △ △ item2))
+        (\h1 \t1 match_list (map (\item1 △ item1 △)) (\h2 \t2 △ (△ h1 h2)))
+        l1 l2)
+    (match_list
+        (\l2 l2)
+        (\h1 \t1 match_list (△ h1 t1) (\h2 \t2 self t1 t2))
+        l1 l2)
+add_3bits =
+  match_bool
+    (match_bool
+        (\c △ c true)
+        (\c △ (not c) c))
+    (match_bool
+        (\c △ (not c) c)
+        (\c △ c false))
+_add = fix $ \self
+      match_list
+        (match_bool (△ true △) false)
+        (\hd \tl \c match_pair (\s \c △ s (self tl c)) (match_pair (add_3bits c) hd))
+add = \a \b _add (zip a b) false
+_sub = fix $ \self
+      match_list
+        (\c false)
+        (\hd \tl \c match_pair (\s \c △ s (self tl c)) (match_pair (\a \b add_3bits c a (not b)) hd))
+sub = \a \b let (foldr (\h \acc match_bool (△ h acc) 0 (or (match_list false (\_ \_ true) acc) h)) 0) $ \canonicalize
+            canonicalize $ _sub (zip a b) true
+double = \a match_list 0 (\_ \_ △ false a) a
+mul = \a \b foldr (\h \s add (double s) (match_bool b 0 h)) 0 a
+is_lte = \a \b foldl
+    (\acc match_pair (match_bool (match_bool acc false) (match_bool true acc)))
+    true
+    (zip a b)
+_divmod = fix $ \self id2 $ match_list (\small 0) (\_ \big \small △ small (self big (double small)))
+divmod = \a \b foldr
+    (\h \acc match_pair
+        (\div \mod 
+            \b match_bool
+                (\div \mod \b △ (succ div) (sub mod b))
+                (\div \mod \b △ div mod)
+                (is_lte b mod)
+                (double div)
+                mod
+                b
+        )
+        acc
+        h
+    )
+    (△ 0 a)
+    (_divmod a b)
+div = \a \b match_pair (\div \mod div) $ divmod a b
+mod = \a \b match_pair (\div \mod mod) $ divmod a b
+max = \a \b match_bool b a $ is_lte a b
+
+let_pair = \p \op triage _ _ op p
+
+# :: finalize:(T -> A -> R)
+# -> rule0a:A
+# -> rule0b:A
+# -> rule1:A
+# -> rule2:(A -> A -> A -> A)
+# -> rule3a:A
+# -> rule3b:(A -> A)
+# -> rule3c:(A -> A -> A)
+# -> (T -> T -> R)
+evaluator = \finalize \rule0a \rule0b \rule1 \rule2 \rule3a \rule3b \rule3c
+  \a \b triage _ _ finalize $ (fix $ \self
+    triage
+      (\z △ (△ z) rule0a)
+      (\y \z △ (△ y z) rule0b)
+      (triage
+        (\y \z △ y rule1)
+        (\x \y \z
+          let_pair (self x z) $ \r1 \a1
+          let_pair (self y z) $ \r2 \a2
+          let_pair (self r1 r2) $ \r \a
+          △ r (rule2 a1 a2 a)
+        )
+        (\w \x \y \z
+          triage
+            (△ w rule3a)
+            (\a
+                let_pair (self x a) $ \r \a
+                △ r (rule3b a))
+            (\a \b
+                let_pair (self y a) $ \r \a1
+                let_pair (self r b) $ \r \a2
+                △ r (rule3c a1 a2))
+            z))) a b
+
+count_eval_steps = evaluator (\_ \cost cost 0) id id succ (compose4 succ) succ (compose succ) (compose3 succ)
+count_allocs = evaluator (\_ \cost cost 0) succ succ id compose3 id id compose
+count_eval_steps_if_parallel = evaluator (\_ \cost cost) 0 0 1 (\cost1 \cost2 \cost add (max cost1 cost2) (succ cost)) 1 succ (\cost1 \cost2 succ (add cost1 cost2))
+max_parallel_steps = evaluator (\_ \cost cost) 1 1 1 (\cost1 \cost2 \cost max cost (add cost1 cost2)) 1 id max
+
+# Good for serial eager vs good for parallel eager implementation of [map]
+# Core problem: [\hd] and [\tl] "come in" one after another, so [f hd] is evaluated before [self tl] is even "formed"
+map = \f fix $ \self match_list [] (\hd \tl △ (f hd) (self tl))
+map = \f fix $ \self match_list [] (\hd \tl (\p △ (match_pair (\hd \tl f hd) p) (match_pair (\hd \tl self tl) p)) $ △ hd tl)
+# If evaluation was lazy, the difference should not matter
+
+f = succ
+x = 127
+# f = map (add 13)
+# x = "hello world"
+f x # 128
+count_eval_steps f x # 202
+count_eval_steps_if_parallel f x # 140
+max_parallel_steps f x # 12
+count_allocs f x # 102

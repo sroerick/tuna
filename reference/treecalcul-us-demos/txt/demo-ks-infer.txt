@@ -1,0 +1,794 @@
+
+# Basics
+_ = △
+id = \x x
+id2 = \a \b \c △ (△ a) (△ △ c) b
+compose = \f \g \x f (g x)
+let = \x \f f x
+fix = let (\x x x) $ \m
+      \f id2 m (\x f (id2 m x))
+# - Reflection
+triage = \a \b \c △ (△ a b) c
+match_bool = \ot \of triage of (\_ ot) △
+match_list = \oe \oc triage oe △ oc
+match_pair = \op triage △ △ op
+# - Booleans
+false = △
+true = △ △
+and = match_bool id (\_ false)
+or  = match_bool (\_ true) id
+not = match_bool false true
+# - Options
+some = △
+none = △
+match_option = \on \os triage on os _
+bind_option = \f \o match_option none f o
+# - Natural numbers
+succ = fix $ \self match_list 1 (\hd \tl match_bool (\self \tl △ false $ self tl) (\_ △ true) hd self tl)
+pred = fix $ \self match_list 0 (\hd \tl match_bool (\_ match_list △ (\hd \tl △ false $ △ hd tl)) (\self \tl △ true $ self tl) hd self tl)
+# - Lists
+foldr = \f \x fix $ \self match_list x (\hd \tl f hd (self tl))
+foldl = \f fix $ \self \x match_list x (\hd \tl self (f x hd) tl)
+reverse = foldl (\a \b △ b a) []
+map = \f foldr (\e \a △ (f e) a) []
+filter = \f foldr (\e \a triage id (\_ △ e) △ (f e) a) []
+length = foldr (\_ succ) 0
+concat = \a \b foldr △ b a
+concats = foldr concat ""
+# - Polymorphic helpers
+size = \x (fix $ \self \x compose succ $ triage id self (\x \y compose (self x) (self y)) x) x 0
+equal = fix $ \self triage
+    (triage true (\_ false) (\_ \_ false))
+    (\ax triage false (self ax) (\_ \_ false))
+    (\ax \ay triage false (\_ false) (\bx \by and (self ax bx) (self ay by)))
+
+sn_to_n = fix $ \self triage 0 (\pred succ (self pred)) _
+n_to_sn = fix $ \self triage △ _ (\hd \tl △ $ self $ pred $ △ hd tl)
+sn_to_str = fix $ \self triage "1" (\pred t'1' (self pred)) _
+sn_to_str $ n_to_sn 4
+
+# Arithmetic on natural numbers
+# Arithmetic on natural numbers
+is_zero = match_list true (\_ \_ false)
+zip = fix $ \self \l1 \l2
+    (match_list
+        (\l2 map (\item2 △ △ item2))
+        (\h1 \t1 match_list (map (\item1 △ item1 △)) (\h2 \t2 △ (△ h1 h2)))
+        l1 l2)
+    (match_list
+        (\l2 l2)
+        (\h1 \t1 match_list (△ h1 t1) (\h2 \t2 self t1 t2))
+        l1 l2)
+add_3bits =
+  match_bool
+    (match_bool
+        (\c △ c true)
+        (\c △ (not c) c))
+    (match_bool
+        (\c △ (not c) c)
+        (\c △ c false))
+_add = fix $ \self
+      match_list
+        (match_bool (△ true △) false)
+        (\hd \tl \c match_pair (\s \c △ s (self tl c)) (match_pair (add_3bits c) hd))
+add = \a \b _add (zip a b) false
+_sub = fix $ \self
+      match_list
+        (\c false)
+        (\hd \tl \c match_pair (\s \c △ s (self tl c)) (match_pair (\a \b add_3bits c a (not b)) hd))
+sub = \a \b let (foldr (\h \acc match_bool (△ h acc) 0 (or (match_list false (\_ \_ true) acc) h)) 0) $ \canonicalize
+            canonicalize $ _sub (zip a b) true
+double = \a match_list 0 (\_ \_ △ false a) a
+mul = \a \b foldr (\h \s add (double s) (match_bool b 0 h)) 0 a
+is_lte = \a \b foldl
+    (\acc match_pair (match_bool (match_bool acc false) (match_bool true acc)))
+    true
+    (zip a b)
+_divmod = fix $ \self id2 $ match_list (\small 0) (\_ \big \small △ small (self big (double small)))
+divmod = \a \b foldr
+    (\h \acc match_pair
+        (\div \mod 
+            \b match_bool
+                (\div \mod \b △ (succ div) (sub mod b))
+                (\div \mod \b △ div mod)
+                (is_lte b mod)
+                (double div)
+                mod
+                b
+        )
+        acc
+        h
+    )
+    (△ 0 a)
+    (_divmod a b)
+div = \a \b match_pair (\div \mod div) $ divmod a b
+mod = \a \b match_pair (\div \mod mod) $ divmod a b
+max = \a \b match_bool b a $ is_lte a b
+
+# Converting natural numbers to and from strings
+_nat_to_str = fix $ \self match_list 
+    id
+    (\hd \tl \acc match_pair (\div \mod self div (△ (add '0' mod) acc)) (divmod (△ hd tl) 10))
+nat_to_str = \n match_bool "0" (_nat_to_str n "") (is_zero n)
+str_to_nat = foldl (\i \c add (mul i 10) (sub c '0')) 0
+
+
+
+# SK
+SK = Ref str | Sop | Kop | App e1 e2
+sk_size = fix $ \self \sk sk
+  1
+  1
+  1
+  (\a \b add (self a) (self b))
+_app1 = \x \y App x y
+_app2 = \x \y \z App (App x y) z
+_app3 = \w \x \y \z App (App (App w x) y) z
+_sk_red =
+  fix $ \self \z z
+  Ref
+  Sop
+  Kop
+  (\y (self y)
+    (\str _app1 $ Ref str)
+    (_app1 $ Sop)
+    (_app1 $ Kop)
+    (\x x
+      (\str _app2 $ Ref str)
+      (_app2 $ Sop)
+      (\y \z self y)
+      (\w w
+        (\str _app3 $ Ref str)
+        (\x \y \z self $ App (App x z) (App y z))
+        (_app3 $ Kop)
+        (\v \w _app3 $ App v w)
+      )
+    )
+  )
+sk_red = fix $ \self \x _sk_red x
+  Ref
+  Sop
+  Kop
+  (\a \b App (self a) (self b))
+
+to_string = fix $ \self \sk sk
+  (\str concats ["(Ref ",str,")"])
+  "Sop"
+  "Kop"
+  (\e1 \e2 concats ["(App ",self e1," ",self e2,")"])
+
+
+_of_tc = fix $ \self \x 
+  match_bool
+    (\_ some Sop)
+    (triage
+      none
+      (triage
+        (some Kop)
+        (\x let (self x) $ bind_option $ \x some (App Sop x))
+        (\_ \_ none)
+      )
+      (triage
+        (\x let (self x) $ bind_option $ \x some (App Kop x))
+        (\x \y let (self x) $ bind_option $ \x
+               x # short cut to make "S K _" emit "S K K", since it doesn't matter
+                 (\_
+                   let (self y) $ bind_option $ \y
+                   some (App (App Sop x) y))
+                 (
+                   let (self y) $ bind_option $ \y
+                   some (App (App Sop x) y))
+                 (some (App (App Sop Kop) Kop))
+                 (\_ \_
+                   let (self y) $ bind_option $ \y
+                   some (App (App Sop x) y)))
+        (\_ \_ \_ none)
+      ))
+     (equal x (\a \b \c a c (b c))) x
+of_tc = \x match_option (Ref "TC WAS NOT KS") id $ _of_tc x
+s = \a \b \c a c (b c)
+k = \a \b a
+to_tc = fix $ \self \x x
+  (\_str △)
+  s
+  k
+  (\e1 \e2 (self e1) (self e2))
+iop = of_tc $ s k k
+_wait = \m \n s (s (k m) (k n)) id
+wop = of_tc $ _wait
+_wait2 = \m \n \x s (s (s (k m) (k n)) (k x)) id
+# sii = of_tc $ s id (s k (k k))
+# sr = App sii sii
+_tag = s (s (k k) (k k))
+tag = of_tc _tag
+_tagged = \f \t s (s (k k) f) (_tag $ k t)
+tagged = of_tc _tagged
+ki = App Kop iop
+_pair_tag = s s
+pair_tag = of_tc _pair_tag
+_pairL = \x \y _tagged (\f f x y) _pair_tag
+pairL = of_tc _pairL
+fstL = App (App Sop iop) (App Kop Kop)
+sndL = App (App Sop iop) (App Kop ki)
+
+# _z = \z \f _wait2 _omega2 _omega2 f
+_omega_g = \w \tag k (_wait2 w w tag)
+omega_g = of_tc _omega_g
+
+to_string sndL
+to_string (of_tc $ id)
+
+to_string $ sk_red $ App fstL (App (App pairL Kop) Sop)
+to_string $ sk_red $ App sndL (App (App pairL Kop) Sop)
+
+# Kn n g xs = g if length xs = n
+_kn = fix $ \self triage
+  id
+  (\n \x \_ self n x)
+  _
+kn = \n of_tc (_kn n)
+
+# compose1 g f xs = g xs (f xs)  if length xs = n
+_compose1 = fix $ \self triage
+  id
+  (\n \g \f \x self n (g x) (f x))
+  _
+# compose0 m n g fs xs = g xs (map fs xs) if length fs = m and length xs = n
+_compose0 = fix $ \self triage
+  (\_n id)
+  (\m \n \g \f self m n (_compose1 n g f))
+  _
+
+compose = \m \n App (App Sop (App Kop (of_tc $ _compose0 m n))) (of_tc $ _kn n)
+
+# (*** Booleans *)
+
+bool_tag = App Kop Kop
+tt = sk_red $ App (App tagged fstL) bool_tag
+ff = sk_red $ App (App tagged sndL) bool_tag
+
+_cond = \b \x \y b (_pairL x y)
+cond = of_tc _cond
+
+_not = \b _cond b (to_tc tt) (to_tc ff)
+not = of_tc _not
+
+to_string $ sk_red $ App (App (App cond tt) Kop) Sop
+to_string $ sk_red $ App (App (App cond ff) Kop) Sop
+to_tc_bool = \b to_tc (sk_red $ App (App (App cond b) Kop) ki) true false
+to_tc_bool tt
+to_tc_bool ff
+
+nat_tag = of_tc $ s k s
+zero = sk_red $ App (App tagged fstL) nat_tag
+
+_sndL = s id (k (k id))
+successor = of_tc $ \n _tagged (s _sndL (k n)) (to_tc nat_tag)
+
+to_string $ sk_red $ App zero (App (App pairL Sop) Kop)
+to_string $ sk_red $ App (App successor Kop) (App (App pairL Sop) Kop)
+
+num = fix $ \self triage zero (\pred successor $ self $ pred) _
+# zero = num $ n_to_sn 1
+# to_string $ sk_red $ App zero (App (App pairL Sop) Kop)
+
+isZero = of_tc $ \n n $ to_tc $ App (App pairL tt) (App Kop ff)
+to_tc_bool (App isZero zero)
+to_tc_bool (App isZero $ App successor zero)
+
+predN = of_tc $ \n n $ to_tc $ App (App pairL zero) iop
+
+to_tc_num = \n (fix $ \self \n n (\p p 0 (\m succ $ self m))) (to_tc n)
+to_tc_num $ zero
+to_tc_num $ App successor zero
+to_tc_num $ App successor $ App successor zero
+
+_wait21 = \m \n s
+   (s (k s)
+    (s (k (s (s (k m) (k n))))
+       (s (k k) (s k k)))) (k (s k k))
+
+_omega21 =
+     (s (k s)
+       (s (k (s (k s)))
+        (s (k (s (k k)))
+         (s
+          (s (k s)
+           (s (k k)
+            (s (k s)
+             (s
+              (s (k s)
+               (s (k k)
+                (s (k s)
+                 (s
+                  (s (k s)
+                   (s (k (s (k s)))
+                    (s
+                     (s (k s)
+                      (s (k k)
+                       (s (k s)
+                        (s (s (k s) (s (k k) id))
+                         (s (k k) id)))))
+                     (k (s (k k) (s k k))))))
+                  (k (k (s k k))))))) 
+              (k k))))) (k (s (k k) id))))))
+
+_omega22 = (k
+      (s
+       (s (k s)
+        (s (k (s (k _cond)))
+         (s (s (k s) (s (k k) id)) (k id))))))
+
+_omega2 = \f
+  s
+   (s (k s)
+    (s (k (s (k s)))
+     (s _omega22
+      (s _omega21
+       (k (k (s (k f) id))))))) 
+   (k (k id))
+
+_omega_w = \t \f
+     s
+  (s (k s)
+   (s
+    (k
+     (s (s (k _cond) (s (k t) (s k k)))))
+    (s
+     (s (k s)
+      (s (k k)
+       (s
+        (s (k s)
+         (s (k (s (k k)))
+          (s
+           (s (k s)
+            (s (s (k s) (s (k k) (s k k)))
+                            (s (k k) (s k k))))
+           (k (s k k)))))
+        (k (s (s (k k) (k k)) (k s))))))
+     (k (s (k f) (s k k))))))
+  (k (s k k))
+
+while_tag = Sop
+_while = \t \f _tagged (_wait (_omega_w t f) (_omega_w t f)) while_tag
+while = of_tc _while
+# while t f x --> cond (t x) (while t f (f x)) x
+
+# to_string $ while
+to_tc_num $ App (App (App while isZero) successor) zero
+to_tc_num $ App (App (App while (App Kop ff)) successor) zero
+
+# end of terms
+cost_op = add
+
+SKT = Kty
+    | K1ty x
+    | Sty
+    | S1ty x
+    | S2ty x y
+    | ADT tag ty_args
+    | Funty u v
+    | Var idxsn
+    | Quant t
+tto_string = fix $ \self \skt skt
+  "K"
+  (\x concats ["(K1 ",self x,")"])
+  "S"
+  (\x concats ["(S1 ",self x,")"])
+  (\x \y concats ["(S2 ",self x," ",self y,")"])
+  (\tag \ty_args concats [tag,match_list "" (\hd \tl concats ["{",self hd,concats $ map (\ty_arg concat "," $ self ty_arg) tl,"}"]) ty_args])
+  (\u \v concats ["(",self u," -> ",self v,")"])
+  (\idxsn concats [sn_to_str idxsn])
+  (\t concats ["∀_.", self t])
+# tto_string $ ty_while Kty Kty
+# tto_string $ ty_while ty_nat ty_bool
+
+get = \name fix $ \self triage none _ $ match_pair $ \key match_bool (\val \tl some val) (\val \tl self tl) $ equal name key
+# get "c" [t "a" "b", t "c" "d"]
+
+# SK = Ref str | Sop | Kop | App e1 e2
+pc_type = \gamma fix $ \self \p p
+  (\name match_option Kty id $ get name gamma)
+  Sty
+  Kty
+  (\a \b a
+      (\_ Kty)
+      (S1ty $ self b)
+      (K1ty $ self b)
+      (\a1 \a2 a1
+        (\_ Kty)
+        (S2ty (self a2) (self b))
+        Kty
+        (\_ \_ Kty)
+      )
+  )
+p_type = pc_type []
+
+ity = S2ty Kty Kty
+tto_string ity
+tto_string $ pc_type [] $ Ref "t"
+tto_string $ pc_type [t "t" Sty] $ Ref "t"
+
+# Definition wait21_ty ty1 ty2 := Eval cbv in pc_type (("x", ty1) :: ("y", ty2) :: nil) (wait21 (Ref "x") (Ref "y")).
+wait21_ty = \ty1 \ty2 pc_type [t "x" ty1, t "y" ty2] $ sk_red $ App (App (of_tc _wait21) (Ref "x")) (Ref "y")
+# tto_string $ wait21_ty Kty Kty
+# tto_string $ wait21_ty Sty Sty
+
+# Definition omega2_ty fty := Eval cbv in pc_type (("f", fty) :: nil) (omega2 (Ref "f")). 
+omega2_ty = \fty pc_type [t "f" fty] $ sk_red $ App (of_tc _omega2) (Ref "f")
+# tto_string $ omega2_ty Kty
+# tto_string $ omega2_ty Sty
+
+# - Given ref1, ref2 and x of identical shape except for some minimal subtree, returns the corresponding subtree of x.
+find_mismatch = fix $ \self \ref1 \ref2 \x
+  triage
+  (triage (triage (t t t) (\_ t) (\_ \_ t) x) (\_ t x) (\_ \_ t x) ref2)
+  (\r1 triage x (\r2 triage t (\x self r1 r2 x) (\_ \_ t) x) (\_ \_ t x) ref2)
+  (\r1a \r1b triage x (\_ t x) (\r2a \r2b triage t (\_ t) (\xa \xb triage t t (\_ \_ self r1b r2b xb) (self r1a r2a xa)) x) ref2)
+  ref1
+# - Computes the inverse of [f] on [res].
+#   Silly, because it only works if [f x] contains [x] entirely untouched, i.e. does not (partially) reduce it.
+#   But that's the case for [map], [filter], etc
+silly_inverse = \f \res find_mismatch (f t) (f $ t t) res
+
+# silly_inverse ((\a \b △ (△ a) (△ b)) △) (△ (△ $ △ △) (△ $ △ △ △))
+
+get_omega2_ty_arg = \ty silly_inverse omega2_ty ty
+tto_string $ match_option △ id $ get_omega2_ty_arg $ omega2_ty Sty
+
+# Definition while_tyl fty := S2ty (K1ty (S1ty (wait21_ty (omega2_ty fty) (omega2_ty fty)))) Kty. 
+while_tyl = \fty S2ty (K1ty (S1ty (wait21_ty (omega2_ty fty) (omega2_ty fty)))) Kty
+# tto_string $ while_tyl Kty
+# tto_string $ while_tyl Sty
+
+# Definition while_ty fty tty := S2ty (while_tyl fty) (K1ty tty). 
+while_ty = \fty \tty S2ty (while_tyl fty) (K1ty tty)
+# tto_string $ while_ty Kty Sty
+
+product0 = \uty \vty pc_type [t "x" uty, t "y" vty] $ sk_red $ App (App tagged (App (App Sop (App (App Sop iop) (App Kop (Ref "x")))) (App Kop (Ref "y")))) pair_tag
+# tto_string $ product0 Kty Kty
+# tto_string $ product0 Sty Sty
+
+# Definition Product1 uty vty :=  S2ty (K1ty Kty) (S2ty (S2ty (S2ty Kty Kty) (K1ty uty)) (K1ty vty)).
+product1 = \uty \vty S2ty (K1ty Kty) (S2ty (S2ty (S2ty Kty Kty) (K1ty uty)) (K1ty vty))
+# tto_string $ product1 Kty Kty
+# tto_string $ product1 Sty Sty
+
+equal_ty = \ty1 \ty2 equal (tto_string ty1) (tto_string ty2)
+
+# SKT = Kty
+#     | K1ty x
+#     | Sty
+#     | S1ty x
+#     | S2ty x y
+#     | ADT tag ty_args
+#     | Funty u v
+#     | Var idxsn
+#     | Quant t
+
+
+ty_product = \aty \bty ADT "Product" [aty, bty]
+ty_product_app =
+  \ty_args \app \uty
+    let ty_args $ match_list _ $ \ty1 \ty_args
+    let ty_args $ match_list _ $ \ty2 \ty_args
+    let (app uty ty1) $ bind_option $ match_pair $ \vty2 \cons1
+    let (app vty2 ty2) $ bind_option $ match_pair $ \ty \cons2
+    some $ △ ty $ succ $ cost_op cons1 cons2
+
+ty_bool = ADT "Bool" []
+ty_bool_app = \_ty_args \app \uty ADT_Dispatch
+  (\tag \ty_args
+    match_bool
+    (
+      let ty_args $ match_list _ $ \uty1 \ty_args
+      let ty_args $ match_list _ $ \vty1 \ty_args
+      match_bool (some $ △ uty1 0) none $ equal_ty uty1 vty1
+    )
+    none
+    $ equal "Product" tag
+  )
+  none
+  uty
+
+ty_nat = ADT "Nat" []
+ty_nat_app = \_ty_args \app \uty ADT_Dispatch
+  (\tag \ty_args
+    match_bool
+    (
+      let ty_args $ match_list _ $ \uty1 \ty_args
+      let ty_args $ match_list _ $ \vty1 \ty_args
+      let (app vty1 ty_nat) $ bind_option $ match_pair $ \uty2 \cons1
+      match_bool (some $ △ uty1 $ succ cons1) none $ equal_ty uty1 uty2
+    )
+    none
+    $ equal "Product" tag
+  )
+  none
+  uty
+
+ty_while = \tty \fty ADT "While" [tty, fty]
+ty_while_app =
+  \ty_args \app \uty
+    let ty_args $ match_list _ $ \tty \ty_args
+    let ty_args $ match_list _ $ \fty \ty_args
+    let (app fty uty) $ bind_option $ match_pair $ \vty \cons1
+    let (app tty uty) $ bind_option $ match_pair $ \should_be_bool \cons2
+    match_bool (match_bool (some $ △ uty $ succ $ cost_op cons1 cons2) none $ equal_ty should_be_bool ty_bool) none $ equal_ty vty uty
+
+ty_apps =
+  [ △ "Bool" ty_bool_app
+  , △ "Nat" ty_nat_app
+  , △ "Product" ty_product_app
+  , △ "While" ty_while_app
+  ]
+
+nat0 = pc_type [t "n" ty_nat] $ sk_red $ App (App tagged (App (App Sop sndL) (App Kop $ Ref "n"))) nat_tag
+
+
+match_s2ty = \on S2ty_Dispatch on none
+match_s1ty = \on S1ty_Dispatch on none
+match_sty = \on Sty_Dispatch on none
+match_k1ty = \on K1ty_Dispatch on none
+match_kty = \on Kty_Dispatch on none
+
+case1_ = \woo \tty
+  let woo $ match_s2ty $ \a \b
+  let b $ match_k1ty $ \b # K1ty (S2ty Kty Kty)
+  let b $ match_s2ty $ \b1 \b2
+  let b1 $ match_kty $
+  let b2 $ match_kty $
+  let a $ match_s2ty $ \a1 \a2 # S2ty (K1ty Sty) (S2ty (K1ty (S1ty (S2ty (K1ty oty1) (K1ty oty2)))) (S2ty (K1ty Kty) (S2ty Kty Kty)))
+  let a1 $ match_k1ty $ \a1
+  let a1 $ match_sty $
+  let a2 $ match_s2ty $ \a1 \a2 # S2ty (K1ty (S1ty (S2ty (K1ty oty1) (K1ty oty2)))) (S2ty (K1ty Kty) (S2ty Kty Kty))
+  let a2 $ match_s2ty $ \a21 \a22 # S2ty (K1ty Kty) (S2ty Kty Kty)
+  let a21 $ match_k1ty $ \a21
+  let a21 $ match_kty $
+  let a22 $ match_s2ty $ \a21 \a22
+  let a21 $ match_kty $
+  let a22 $ match_kty $
+  let a1 $ match_k1ty $ \a1 # K1ty (S1ty (S2ty (K1ty oty1) (K1ty oty2)))
+  let a1 $ match_s1ty $ \a1 # S1ty (S2ty (K1ty oty1) (K1ty oty2))
+  let a1 $ match_s2ty $ \a1 \a2
+  let a1 $ match_k1ty $ \oty1
+  let a2 $ match_k1ty $ \oty2
+  let (equal_ty oty1 oty2) $ \match
+  match_bool
+    (let (get_omega2_ty_arg oty1) $ match_option none $ \fty
+     some (ty_while fty tty))
+    none
+  match
+case1 = \rty
+  let rty $ match_s2ty $ \a \b # S2ty (S2ty (K1ty (S1ty woo)) Kty) (K1ty tty)
+  let a $ match_s2ty $ \a1 \a2 # S2ty (K1ty (S1ty woo)) Kty
+  let a1 $ match_k1ty $ \a1
+  let a1 $ match_s1ty $ \woo
+  let a2 $ match_kty $
+  let b $ match_k1ty $ \tty # K1ty tty
+  case1_ woo tty
+
+case2_ = \ty3 \vty3 \uty3
+  match_bool
+    (some $ ty_product uty3 vty3)
+    none
+  $ equal_ty ty3 (p_type $ App tag (App Kop pair_tag))
+case2 = \rty
+  let rty $ match_s2ty $ \a \ty3 # S2ty (S2ty (K1ty Kty) (S2ty (S2ty (S2ty Kty Kty) (K1ty uty3)) (K1ty vty3))) ty3
+  let a $ match_s2ty $ \a \b # S2ty (K1ty Kty) (S2ty (S2ty (S2ty Kty Kty) (K1ty uty3)) (K1ty vty3))
+  let a $ match_k1ty $ \a
+  let a $ match_kty $
+  let b $ match_s2ty $ \a \b # S2ty (S2ty (S2ty Kty Kty) (K1ty uty3)) (K1ty vty3)
+  let b $ match_k1ty $ \vty3
+  let a $ match_s2ty $ \a \b # S2ty (S2ty Kty Kty) (K1ty uty3)
+  let b $ match_k1ty $ \uty3
+  let a $ match_s2ty $ \a \b # S2ty Kty Kty
+  let a $ match_kty $
+  let b $ match_kty $
+  case2_ ty3 vty3 uty3
+case3 = \rty
+  let (equal_ty rty (p_type tt)) $ match_bool (some ty_bool) $
+  let (equal_ty rty (p_type ff)) $ match_bool (some ty_bool) $
+  let (equal_ty rty (p_type zero)) $ match_bool (some ty_nat) $
+  let (equal_ty rty nat0) $ match_bool (some ty_nat) $
+  none
+
+
+          # | (S2ty (S2ty (K1ty Kty) fty) (S2ty (S2ty (K1ty Kty) (K1ty Kty)) (K1ty tty))) => (* a constructor *) 
+          #     if equal_ty rty (p_type tt) then Some Bool else (* true *) 
+          #       if equal_ty rty (p_type ff) then Some Bool else (* false *) 
+          #         if equal_ty rty (p_type Zero) then Some Nat else (* zero *) 
+          #           if equal_ty rty (S2ty (S2ty (K1ty Kty) (S2ty (p_type sndL) (K1ty Nat))) (tag_ty nat_tag))
+          #           then Some Nat else (* successor *) 
+          #             match fty,tty with
+          #             | S2ty (S2ty (S2ty Kty Kty) (K1ty uty3)) (K1ty vty3), S1ty Sty => Some (Product uty3 vty3) (* a pair *)
+          #             | S2ty (S2ty (K1ty oty1) (K1ty oty2)) (S2ty Kty Kty), Sty => 
+          #                 if equal_ty oty1 oty2
+          #                 then match get_omega2_ty_arg oty1 with
+          #                      | Some (tty1, fty) => Some (While tty1 fty) (* while-loop *) 
+          #                      | _ => None 
+          #                      end
+          #                 else None 
+          #             | _,_ => None 
+          #             end
+
+infer_app_s1ty = \uty \uty1
+  let (S2ty uty1 uty) $ \rty
+  let (case1 rty) $ \case1
+  let (case2 rty) $ \case2
+  let (case3 rty) $ \case3
+  match_option
+    (match_option
+      (match_option
+        (some rty)
+        some
+        case3
+      )
+      some
+      case2
+    )
+    some
+    case1
+
+infer_app = fix $ \self \ty \uty ty
+  (some $ △ (K1ty uty) 0)
+  (\uty1 some $ △ uty1 0)
+  (some $ △ (S1ty uty) 0)
+  (\uty1
+    let (infer_app_s1ty uty uty1) $ bind_option $ \ty
+    some $ △ ty 0
+  )
+  (\uty1 \vty1
+    let (self vty1 uty) $ bind_option $ match_pair $ \vty2 \cons1
+    let (self uty1 uty) $ bind_option $ match_pair $ \ty2 \cons2
+    let (self ty2 vty2) $ bind_option $ match_pair $ \wty \cons3
+    some $ △ wty $ succ $ cost_op (cost_op cons1 cons2) cons3
+  )
+  (\tag \ty_args
+    let (get tag ty_apps) $ bind_option $ \app
+    app ty_args self uty
+  )
+  (\uty0 \vty none) # (\uty0 \vty match_bool (some vty) none $ equal_ty uty0 uty)
+  (\idxsn none)
+  (\t none)
+
+
+infer = \gamma fix $ \self \m m
+  (\name let (get name gamma) $ bind_option $ \ty some $ △ ty 0)
+  (some $ △ Sty 0)
+  (some $ △ Kty 0)
+  (\m1 \m2
+    let (self m1) $ bind_option $ match_pair $ \ty \ty_const
+    let (self m2) $ bind_option $ match_pair $ \uty \uty_const
+    let (infer_app ty uty) $ bind_option $ match_pair $ \vty \vty_const
+    some $ △ vty $ succ $ cost_op (cost_op ty_const uty_const) vty_const
+  )
+
+# to_string $ sk_red $ App not (Ref "Bool")
+# to_string $ sk_red $ App isZero (Ref "Nat")
+
+dump = \sk
+  let (infer [] sk) $ match_option "failed to infer type" $ match_pair $ \ty \ty_const
+  concats ["size=",nat_to_str $ sk_size sk,",cost=",nat_to_str ty_const, ": ", tto_string ty]
+dump_app = \sk \ty2
+  let (infer [] sk) $ match_option "failed to infer type" $ match_pair $ \ty \ty_const1
+  let (infer_app ty ty2) $ match_option "failed to infer type" $ match_pair $ \ty \ty_const2
+  concats ["size=",nat_to_str $ sk_size sk,",cost=",nat_to_str $ cost_op ty_const1 ty_const2, ": ", tto_string ty]
+  # concats [to_string sk, [10], " : ", tto_string ty]
+
+dump $ App (App (App Sop Sop) Sop) Sop
+dump $ of_tc $ \a \b a a b b
+dump $ ff
+dump $ tt
+dump $ App Kop tt
+dump_app (App Kop tt) ty_nat
+dump $ App (App pairL Kop) Sop
+dump $ zero
+dump $ App successor zero
+dump $ isZero
+dump_app isZero ty_nat
+dump_app successor (Var △)
+dump_app isZero (Var △)
+dump_app successor ty_nat
+dump $ App (App while successor) isZero
+dump $ App (App (App while successor) isZero) zero
+dump $ App successor zero
+dump $ App isZero zero
+
+dump $ cond
+dump $ not
+dump $ successor
+dump $ App not tt
+dump $ App not successor
+
+
+# SKT = Kty
+#     | K1ty x
+#     | Sty
+#     | S1ty x
+#     | S2ty x y
+#     | Funty u v
+#     | While f cond
+#     | Product a b
+#     | Bool
+#     | Nat
+#     | Var idxsn
+#     | Quant t
+sn_sub = fix $ \self \a \b triage (△ a) (\pb triage △ (\pa self pa pb) _ a) _ b
+sn_lt = \a \b match_option true (\_ false) $ sn_sub a b
+sn_succ = △
+lift = fix $ \self \ty \lb ty
+  Kty
+  (\x K1ty (self x lb))
+  Sty
+  (\x S1ty (self x lb))
+  (\x \y S2ty (self x lb) (self y lb))
+  (\tag \ty_arg ADT tag (map (\ty self ty lb) ty_arg))
+  (\u \v Funty (self u lb) (self v lb))
+  (\sx Var $ match_bool sx (sn_succ sx) $ sn_lt sx lb)
+  (\ty Quant $ self ty $ sn_succ lb)
+lift = \ty lift ty △
+var0 = Var △
+
+k1ty_f = \ty Quant $ Funty var0 (lift ty)
+s1ty_f = \ty Quant $ Funty var0 (lift ty)
+to_system_f = fix $ \self \ty ty
+  (some $ Quant $ Funty var0 (k1ty_f var0))
+  (\x
+    let (self x) $ match_option none $ \xty
+    some $ k1ty_f xty
+  )
+  (none) # TODO
+  (\x none) # TODO
+  (\x \y none) # TODO
+  (\tag \ty_args none) # TODO
+  (\u \v none) # TODO
+  (\idx some $ Var idx)
+  (\ty 
+    let (self ty) $ match_option none $ \ty
+    some $ Quant ty)
+
+dump = \skty
+  let (to_system_f skty) $ match_option "failed to infer System F type" $ \ty
+  concats [tto_string ty]
+dump $ ity
+dump $ Kty
+dump $ K1ty Kty
+dump $ K1ty ty_bool
+
+# nat_zero = \f \x x
+# nat_one = \f \x f x
+# nat_two = \f \x f $ f x
+# nat_succ = \n \f \x f $ n f x
+
+# dump $ nat_zero
+# dump $ nat_one
+# dump $ nat_succ nat_zero
+# dump $ nat_succ
+
+# nat_to_nat = \n n succ 0
+# nat_to_nat $ nat_succ $ nat_succ nat_two
+
+# nat_add = \m \n \f \x m f $ n f x
+# nat_to_nat $ nat_add nat_two nat_two
+
+# list_nil = \on_nil \on_cons on_nil
+# list_cons = \hd \tl \on_nil \on_cons on_cons hd tl
+
+# list_to_list = fix $ \self \l l △ (\hd \tl △ hd $ self tl)
+# list_to_list $ list_cons 'A' $ list_cons 'B' list_nil
+
+# dump fix
+# length = fix $ \self \l l nat_zero (\hd \tl nat_succ $ self tl)
+# dump length
+
+# nat_to_nat $ length $ list_cons 'A' $ list_cons 'B' list_nil
+
+# to_string = fix $ \self \sk sk
+#   "term_k"
+#   "term_s"
+#   (\e1 \e2 concats ["term_app(",self e1,", ",self e2,")"])
+# dump = \tc
+#   let (of_tc tc) $ match_option "failed to convert TC to SK (intensional?)" $ \sk
+#   to_string sk
+# dump length

@@ -1,0 +1,1250 @@
+# Basic combinators
+k = △ △
+i = △ (△ k) △
+s = △ (△ (k △)) △
+m = s i i
+b = s (k s) k
+c = s (s (k s) (s (k k) s)) (k k)
+i3 = \a \b \c s a (k c) b # identities with higher arity
+i4 = b (b i3) i3
+i5 = b (b i4) i3
+yi = \i b m (c b (i m))
+y = yi i3
+y3 = yi i4
+y4 = yi i5
+
+# Booleans, lists
+_ = △
+mkpair = △
+tt = △ △
+ff = △
+triage = \a \b \c △ (△ a b) c
+match_bool = \ot \of triage of (\_ ot) (\_ \_ ot)
+if = \b \ot \of match_bool ot of b
+not = match_bool ff tt
+lAnd = triage (\x ff) (\_ \x x) (\_ \_ \x x)
+lOr = triage (\x x) (\_ \x tt) (\_ \_ \x tt)
+add3bit =
+  match_bool
+    (match_bool
+       (\c mkpair c tt)
+       (\c mkpair (not c) c))
+    (match_bool
+       (\c mkpair (not c) c)
+       (\c mkpair c ff))
+match_list = \oe \oc triage oe _ oc
+match_pair = \op triage _ _ op
+listIsEmpty = match_list tt (\_ \_ ff)
+listIsNotEmpty = match_list ff (\_ \_ tt)
+head = match_list _ (\hd \tl hd)
+tail = match_list _ (\hd \tl tl)
+listConcat = y $ \self match_list (\k k) (\h \tl \k mkpair h $ self tl k)
+
+let = \x \f f x
+let_pair = \p \f match_pair f p
+
+# Reflexion
+triage = \a \b \c △ (△ a b) c
+equal = y $ \self triage
+    (triage tt (\_ ff) (\_ \_ ff))
+    (\ax triage ff (self ax) (\_ \_ ff))
+    (\ax \ay triage ff (\_ ff) (\bx \by lAnd (self ax bx) (self ay by)))
+
+space = head " "
+
+# Further helpers and arithmetic
+_map = y $ \self match_list (\f [])
+         $ \hd \tl \f mkpair (f hd)
+         $ self tl f
+map = \f \l _map l f
+_filter = y $ \self match_list (\f [])
+            $ \hd \tl \f match_bool (△ hd) i (f hd)
+            $ self tl f
+filter = \f \l _filter l f
+
+any = \f \l listIsNotEmpty $ filter f l
+all = \f \l not $ any (b not f) l
+isZero = \n not $ any i n
+
+zipLongerFillT = y $ \self \l1 \l2
+    (match_list
+        (\l2 map (\item2 mkpair △ item2))
+        (\h1 \t1
+            match_list
+                (map (\item1 mkpair item1 △))
+                (\h2 \t2 mkpair (mkpair h1 h2))
+        )
+        l1
+        l2)
+    (match_list
+        (\l2 l2)
+        (\h1 \t1
+            match_list
+                (△ h1 t1)
+                (\h2 \t2 self t1 t2)
+        )
+        l1
+        l2)
+
+_foldl = \f y $ \self match_list
+          (\x x)
+          (\hd \tl \x self tl (f x hd))
+foldl = \f \x \l _foldl f l x
+_foldr = \x \f y $ \self match_list
+           x
+           (\hd \tl f (self tl) hd)
+foldr = \f \x \l _foldr x f l
+canonical = foldr (\acc \h match_bool (△ h acc) 0 (lOr acc h)) 0
+
+addHelper = y $ \self
+     match_list
+        (match_bool (mkpair tt △) ff)
+        (\hd \tl
+         \c match_pair
+                 (\s \c mkpair s (self tl c))
+                 (match_pair (add3bit c) hd)
+        )
+add = \a \b addHelper (zipLongerFillT a b) ff
+
+subHelper = y $ \self
+     match_list
+        (\c ff)
+        (\hd \tl
+         \c match_pair
+                 (\s \c mkpair s (self tl c))
+                 (match_pair (\a \b add3bit c a (not b)) hd)
+        )
+sub = \a \b canonical $ subHelper (zipLongerFillT a b) tt
+
+succ = add 1
+double = \a match_list 0 (\_ \_ mkpair ff a) a
+mul = \a \b foldr (\s \h add (double s) (match_bool b 0 h)) 0 a
+
+lEq = \a match_bool a (not a)
+
+isEQ = y $ \self
+    match_list
+        isZero
+        (\h1 \t1 \l2
+            (match_list
+                (\t1 isZero (△ h1 t1))
+                (\h2 \t2 match_bool (\t1 self t1 t2) (\t1 ff) (lEq h1 h2))
+                l2
+                t1)
+        )
+
+isLTE = \a \b foldl
+    (\acc match_pair
+            (match_bool
+                (match_bool acc ff)
+                (match_bool tt acc))
+    )
+    tt
+    (zipLongerFillT a b)
+isGTE = \a \b isLTE b a
+isLT = \a \b not $ isGTE a b
+isGT = \a \b not $ isLTE a b
+
+_divmod = y3 $ \self \big
+    match_list
+        (\small 0)
+        (\_ \big \small mkpair small (self big (double small)))
+        big
+divmod = \a \b foldr
+    (\acc match_pair
+        (\div \mod 
+            \b match_bool
+                (\div \mod \b mkpair (succ div) (sub mod b))
+                (\div \mod \b mkpair div mod)
+                (isLTE b mod)
+                (double div)
+                mod
+                b
+        )
+        acc
+    )
+    (mkpair 0 a)
+    (_divmod a b)
+mod = \a \b match_pair (\div \mod mod) $ divmod a b
+div = \a \b match_pair (\div \mod div) $ divmod a b
+
+_strFromNat = y $ \self \n \acc
+    match_bool 
+        (\acc acc)
+        (\acc match_pair
+            (\div \mod self div (mkpair (add 48 mod) acc))
+            (divmod n 10)
+        )
+        (isZero n)
+        acc
+strFromN = \n match_bool "0" (_strFromNat n "") (isZero n)
+strToN = foldl (\i \c add (mul i 10) (sub c 48)) 0
+
+listConcats = foldr (c listConcat) ""
+
+_listRev = y $ \self \a match_list a (\hd \tl self (mkpair hd a) tl)
+listRev = _listRev ""
+_listJoin = \sepa match_list [] (foldl (\cur \new listConcat new (listConcat sepa cur)))
+listJoin = \sepa \l _listJoin sepa (listRev l)
+length = foldl (b k succ) 0
+# length "foo"
+
+# eval and count reductions
+# eval :: X -> X -> X * int
+# eval = \a \b triage △ △ (triage k s triage) a b
+match = \p \op match_pair op p
+eval1 = y $ \self
+    triage
+      (\z mkpair (△ z) 0)
+      (\y \z mkpair (△ y z) 0)
+      (triage
+        (\y \z mkpair y 1)
+        (\x \y \z
+          match (self x z) $ \r1 \cost1
+          match (self y z) $ \r2 \cost2
+          match (self r1 r2) $ \r \cost
+          mkpair r (add (add cost1 cost2)(add cost 1))
+        )
+        (\w \x \y \z
+          triage
+            (mkpair w 1)
+            (\a
+                match (self x a) $ \r \cost
+                mkpair r (add cost 1))
+            (\a \b
+                match (self y a) $ \r \cost1
+                match (self r b) $ \r \cost2
+                mkpair r (add (add cost1 cost2) 1))
+            z))
+eval2 = \a \b \c
+     match (eval1 a b) $ \r \cost1
+     match (eval1 r c) $ \r \cost2
+     mkpair r (add cost1 cost2)
+eval3 = \a \b \c \d
+     match (eval1 a b) $ \r \cost1
+     match (eval1 r c) $ \r \cost2
+     match (eval1 r d) $ \r \cost3
+     mkpair r (add cost1 (add cost2 cost3))
+
+_eval = \self
+    triage
+      (\z △ z)
+      (\y \z △ y z)
+      (triage
+        (\y \z y)
+        (\x \y \z self (self x z) (self y z))
+        (\w \x \y \z
+          triage
+            w
+            (\a self x a)
+            (\a \b self (self y a) b)
+            z))
+eval = y _eval
+space = ' '
+pl = '('
+pr = ')'
+st = '△'
+qa = △ st
+qb = \q (\x \r △ pl (△ st (△ space (q x (△ pr r)))))
+qc = \q (\x \y \r △ pl (△ st (△ space (q x (△ space (q y (△ pr r)))))))
+q = y $ \self \x triage qa (qb self) (qc self) x
+str_quote = \x q x △
+str_quote eval
+eval
+
+# Comparing number of native reductions compared to self-evaluator (result: ~2 orders of magnitude overhead)
+i 3
+eval i 3
+strToN "123"
+eval strToN "123"
+  
+twice = \ll \tail ll (ll tail)
+_repeat = y $ \self \n \e match_list i (\hd \tl b (match_bool (mkpair e) i hd) (twice (self tl e))) n
+repeat = \n \e _repeat n e []
+_mapi = y4 $ \self \f \i match_list [] $ \hd \tl mkpair (f hd i) $ self f (succ i) tl
+mapi = \f \l _mapi f 0 l
+takeNats0 = \n mapi (\_ \i i) $ repeat n _
+
+
+
+
+
+mapEmpty = []
+mapFind = \x y $ \self \map match_list △ (\hd \tl match_pair (\k \v match_bool (△ v) (self tl) $ equal x k) hd) map
+mapSet = \k \v \map △ (△ k v) map
+mapAdd = \k \v \map triage (△ (mapSet k v map)) (\vv match_bool (△ map) △ $ equal v vv) _ $ mapFind k map
+# quote (mapAdd 2 △ (mapSet 1 △ mapEmpty))
+
+
+_size = \self \x succ $ triage 0 self (\x \y add (self x) (self y)) x
+size = y _size
+size equal
+
+# bounded symbolic evaluation?
+# dependent types and refinement types
+
+match_option = \on \oj \o triage on oj _ o
+option_bind = \f \o match_option △ f o
+option_map = \f \o option_bind (\x △ (f x)) o
+
+# small number:
+# 0 = △
+# n+1 = △ n
+sn2n = y $ \self triage 0 (\pred succ (self pred)) _
+snsucc = △
+snadd = \a y $ \self triage a (\pred △ $ self pred) _
+snsub = y $ \self \a \b triage (△ a) (\pb triage △ (\pa self pa pb) _ a) _ b
+snlt = \a \b match_option tt (\_ ff) $ snsub a b
+sn0 = △
+sn1 = △ sn0
+sn2 = △ sn1
+sn3 = △ sn2
+sn4 = △ sn3
+
+Type = T | App t1 t2 | Or t1 t2 | Fun sn t1 t2 | Var sn
+fun = Fun sn0
+tbool = Or T (App T T)  
+tlist = \e y $ \self Or T (App (App T e) self)
+tint = tlist tbool
+tstring = tlist tint
+tpair = \ty App (App T ty) ty
+
+# offsetVars incrementBy △ (lowerBound = 0)
+offsetVars = \sn y $ \self \ty \sm ty
+  T
+  (\t1 \t2 App (self t1 sm) (self t2 sm))
+  (\t1 \t2 Or (self t1 sm) (self t2 sm))
+  (\sn \t1 \t2 (\sm Fun sn (self t1 sm) (self t2 sm)) $ snadd sn sm)
+  (\sx Var $ match_bool sx (snadd sx sn) $ snlt sx sm)
+offsetVars = \sn \ty offsetVars sn ty △
+
+# △:ty -> var:sn -> subst:ty
+subst = y $ \self \ty \var \subst ty
+  T
+  (\x \y App (self x var subst) (self y var subst))
+  (\x \y Or (self x var subst) (self y var subst))
+  (\sn \x \y
+    let (snadd sn var) $ \var 
+    let (offsetVars sn subst) $ \subst 
+    Fun sn (self x var subst) (self y var subst))
+  (\sn match_bool subst (Var sn) $ equal sn var)
+# var:sn -> subst:ty -> △:ty
+subst = \var \subs \ty subst ty var subs
+
+# tany = Mu (Or T (Or (App T Var) (App (App T Var) Var)))
+# tlist = \e Mu (Or T (App (App T e) Var))
+
+strOfType = y $ \self \ty ty
+              "△"
+              (\x \y listConcats ["(", self x, " ", self y, ")"])
+              (\x \y listConcats ["(", self x, " || ", self y, ")"])
+              # (\x \y "(Or ...)")
+              (\sn \x \y listConcats ["(", self x, " ", strFromN (sn2n sn), "-> ", self y, ")"])
+              (\sn listConcat "v" $ strFromN (sn2n sn))
+gettype = y $ \self
+              triage
+                T
+                (\x App T (self x))
+                (\x \y App (App T (self x)) (self y))
+
+
+# strOfType $ offsetVars (tt) (Fun (△ △) (Var △) (Var tt))
+# strOfType $ (Fun (△ △) (Var △) (Var △))
+# strOfType $ triage T i _ $ unbindCodomain △ (Var △)
+# strOfType $ triage T i _ $ unbindCodomain tt (Fun (△ $ △ △) (Var △) (Var $ △ $ △ $ tt))
+
+Deriv = DTodo s | DRefl | DNo | DStep s d | DOr d1 d2 | DAnd d1 d2
+dEval = y $ \self \d d
+  (\_ ff)
+  tt
+  ff
+  (\_ \d self d)
+  (\d1 \d2 lOr (self d1) (self d2))
+  (\d1 \d2 lAnd (self d1) (self d2))
+dPrint = y $ \self \d d
+  (\s listConcats ["(Todo ", s, ")"])
+  "Refl"
+  "No"
+  (\s \d listConcats ["(Step ", s, " ", self d, ")"])
+  (\d1 \d2 listConcats ["(Or ", self d1, " ", self d2, ")"])
+  (\d1 \d2 listConcats ["(And ", self d1, " ", self d2, ")"])
+
+#  a < b{1,2}
+# ------------           
+# a < Or b1 b2
+_issubtypeOfOr = \self \a \b1 \b2 DOr (self a b1) (self a b2)
+# ax < Fun ay b
+# -------------
+#   ax ay < b
+_issubtypeAppHelper = \self \ax \ay \b self ax (fun ay b)
+tfunWildcardArg = \ty Fun (△ △) (Var △) ty
+_issubtypeTriageWildcard = \self \a \b \c \y # △ < Fun (△ a b) (Fun c (Fun ??? y))
+  DAnd (DAnd
+    (self a y)
+    (self b (tfunWildcardArg y)))
+    (self c (tfunWildcardArg (tfunWildcardArg y)))
+_issubtypeTriageWildcardVar = \self \a \b \c \y \var # △ < Fun (△ a b) (Fun c (Fun var y))
+  DAnd (DAnd
+    (self a (subst var T y))
+    (self b (tfunWildcardArg (subst var (App T (Var △)) y))))
+    (self c (tfunWildcardArg (tfunWildcardArg (subst var (App (App T (Var $ △ △)) (Var △)) y))))
+
+_isT = \ty ty tt ff ff ff ff
+
+# sn0 = 0
+# sn1 = 0
+# sn2 = 1
+# a = △
+# b = △
+# c = (△ ((△ (△ △)) ((△ (△ ((△ △) △))) △))) ((△ (△ ((△ △) (△ (△ ((△ △) △)))))) △)
+# x = v0
+# y = △ 0-> (v0 △)
+
+
+_issubtypeTriageHelper2 = \a \b \c \this \y \by  \bw \bx \self \sn1 \sn2 bw # △ < Fun_sn0 (△ a b) (Fun_sn1 c (Fun_sn2 (bw bx by) y))
+                               (\self DStep "RED3c" $ self (App (App (offsetVars sn2 c) bx) by) y) # △ < Fun_sn0 (△ a b) (Fun_sn1 c (Fun_sn2 (△ bx by) y)) # RED3c
+                               (\b1 \b2 \self
+                                 if (lAnd (_isT b1) (_isT b2)) # △ △ bx by => bx
+                                 (this bx y)
+                                 (DTodo $ listConcats ["1 ", strOfType b1, " ", strOfType b2]))
+                               (\b1 \b2 \self DTodo "2") # also handle via lAnd like below? (\b1 \b2 \self lAnd (this (App (App b1 bx) by) y) (this (App (App b2 bx) by) y))
+                               (\sn \b1 \b2 \self DTodo $ listConcats ["3 ", strOfType b1, " ", strOfType b2])
+                               (\sn DTodo "4")
+                             self
+_issubtypeTriageHelper1 = \a \b \c \this \y  \bx \by \self \sn1 \sn2 bx # △ < Fun_sn0 (△ a b) (Fun_sn1 c (Fun_sn2 (bx by) y))
+                             (\self \sn1 \sn2 DStep "RED3b" $ self (App (offsetVars (snadd sn1 sn2) b) by) y) # △ < Fun_sn0 (△ a b) (Fun_sn1 c (Fun_sn2 (△ by) y)) # RED3b
+                             (_issubtypeTriageHelper2 a b c this y by)
+                             (\b1 \b2 \self \sn1 \sn2 DTodo "6") # also handle via lAnd like below? (\b1 \b2 \self lAnd (this (App b1 by) y) (this (App b2 by) y))
+                             (\sn \b1 \b2 \self \sn1 \sn2 DTodo "7")
+                             (\sn \self \sn1 \sn2 DTodo "8")
+                           self sn1 sn2
+_issubtypeTriageHelper = \self \sn1 \sn2 \a \b \c y $ \this \x \y DOr (_issubtypeTriageWildcard self a b c y) $ x # △ < Fun (△ a b) (Fun c (Fun x y))
+                           (\self \sn1 \sn2 DStep "RED3a" $ self (offsetVars (snadd sn1 sn2) a) y) # △ < Fun_sn0 (△ a b) (Fun_sn1 c (Fun_sn2 △ y)) # RED3a
+                           (_issubtypeTriageHelper1 a b c this y)
+                           (\b1 \b2 \self \sn1 \sn2 DAnd (this b1 y) (this b2 y))
+                           (\_sn \_b1 \_b2 \self \sn1 \sn2 DTodo "10")
+                           (\sn \self \sn1 \sn2 DStep (listConcats ["RED3var",[10],"{", strOfType a, " : ", strOfType b, " : ", strOfType c, " : ", strOfType x, " : ", strOfType y, "}",[10]]) $
+                             _issubtypeTriageWildcardVar self a b c y sn)
+                        self sn1 sn2
+_issubtypeTHelper = \sn1 \sn2 \b3 \b4 \self \b1 \b2 b1 # △ < Fun_sn0 b1 (Fun_sn1 b2 (Fun_sn2 b3 b4))
+                      (\self \sn2 DStep "RED1" $ self (offsetVars sn2 b2) b4) # △ < Fun_sn0 △ (Fun_sn1 b2 (Fun_sn2 b3 b4)) # RED1
+                      (\bx \by \self \sn2 bx # △ < Fun_sn0 (bx by) (Fun_sn1 b2 (Fun_sn2 b3 b4))
+                        (\self \sn2 DStep "RED2" $ self (App (App (offsetVars (snadd sn2 sn1) by) b3) (App (offsetVars sn2 b2) b3)) b4) # △ < Fun_sn0 (△ by) (Fun_sn1 b2 (Fun_sn2 b3 b4)) # RED2
+                        (\bw \bx \self \sn2 bw # △ < Fun_sn0 (bw bx by) (Fun_sn1 b2 (Fun_sn2 b3 b4))
+                          (\self _issubtypeTriageHelper self sn1 sn2 bx by b2 b3 b4) # △ < Fun_sn0 (△ bx by) (Fun_sn1 b2 (Fun_sn2 b3 b4)) # RED3
+                          (\bx \by \self DTodo "a5")
+                          (\b1 \b2 \self DTodo "a6")
+                          (\sn5 \b1 \b2 \self DTodo "a")
+                          (\sn \self DTodo "a8")
+                        self)
+                        (\b1 \b2 \self \sn2 DTodo "a9")
+                        (\sn4 \b1 \b2 \self \sn2 DTodo "a10")
+                        (\sn \self \sn2 DTodo "a11")
+                      self
+                      sn2)
+                      (\b1 \b2 \self \sn2 DTodo "a12")
+                      (\sn3 \b1 \b2 \self \sn2 DTodo "a13")
+                      (\sn \self \sn2 DTodo "a14")
+                    self
+                    sn2
+_issubtypeTHelper = \self \sn0 \b1 \b2 b2 # △ < Fun_sn0 b1 b2
+                      (\self DNo) # △ < Fun_sn0 b1 △
+                      (\bx \by \self DAnd (self T bx) (self b1 by)) # △ < Fun_sn0 b1 (bx by)    <==>    △ b1 < bx by
+                      (\bx \by \self _issubtypeOfOr self T (Fun sn0 b1 bx) (Fun sn0 b1 by))
+                      (\sn1 \b2 \b3 \self b3 # △ < Fun_sn0 b1 (Fun_sn1 b2 b3)
+                        (\self \sn1 DNo) # △ < Fun b1 (Fun b2 △)   impossible because △ b1 b2 != △
+                        (\bx \by \self \sn1 DAnd (self T (fun (offsetVars sn1 b1) bx)) (self b2 by)) # △ < Fun_sn0 b1 (Fun_sn1 b2 (bx by))    <==>    △ b1 b2 < bx by
+                        (\b1 \b2 \self \sn1 DTodo "a4")
+                        (\sn2 \b3 \b4 \self \sn1 _issubtypeTHelper sn1 sn2 b3 b4 self b1 b2)
+                        (\sn \self \sn1 DTodo "a15")
+                      self
+                      sn1)
+                      (\sn \self DTodo "a16")
+                    self
+_issubtypeT = \self \b b
+                  DRefl
+                  (\bx \by DTodo $ listConcats ["b1 ", strOfType bx, " ", strOfType by])
+                  (_issubtypeOfOr self T)
+                  (_issubtypeTHelper self)
+                  (\sn DTodo "b2")
+_issubtypeApp = \ax \ay \self \b DOr (_issubtypeAppHelper self ax ay b) $ b  # App ax ay < b
+                  (DTodo "c1")
+                  (\bx \by DAnd (self ax bx) (self ay by))
+                  (_issubtypeOfOr self (App ax ay))
+                  (\sn \b1 \b2 DTodo "c2")
+                  (\sn DTodo "c3")
+_issubtypeOr = \a1 \a2 \self \b DAnd (self a1 b) (self a2 b)
+_maybeInstantiate = \sn \x \y \other
+                let (mkpair x y) $ \noinst
+                x
+                  noinst
+                  (\x \y noinst)
+                  (\x \y noinst)
+                  (\sn \x \y noinst)
+                  (\v match_bool (mkpair other (subst v other y)) noinst $ snlt v sn)
+_issubtypeFun = \sna \a1 \a2 \self \b b
+                  (\self \a1 \a2 DNo)
+                  (\bx \by \self \a1 \a2 DTodo "d2")
+                  (\b1 \b2 \self \a1 \a2 _issubtypeOfOr self (Fun sna a1 a2) b1 b2)
+                  (\snb \b1 \b2 \self \a1 \a2 # Fun_sna a1 a2 <= Fun_snb b1 b2
+                    DStep "FUN" $
+                    # special to instantiate a1 := b1 if a1 is a var
+                    let_pair (_maybeInstantiate sna a1 a2 b1) $ \a1 \a2
+                    DAnd (self b1 a1) (self a2 b2)) # TODO: audit sn intro, the [b1 <= a1] check may yield instantiations for [a2 <= b2]
+                                                    # Non-example: Fun 1 v0 v0 <= Fun 1 (App v0 v0) v0
+                                                    # Example: Fun 2 v1 v1 <= Fun 1 v0 v0
+                                                    # Example: Fun 1 v0 v0 <= Fun 0 △ △
+                                                    # Example: Fun 1 v0 x <= Fun 0 v5 x
+                  (\sn \self \a1 \a2 DTodo "d3")
+                self
+                a1 a2
+_issubtypeVarHelper = \snb \b1 \b2 \self \sna b2 # Var sna < Fun_snb b1 b2
+                  (\self DNo)
+                  (\bx \by \self DAnd (self (Var (snadd sna snb)) bx) (self b1 by)) # Var sna < Fun_snb b1 (bx by)    <==>    (Var (sna+snb)) b1 < bx by
+                  (\bx \by \self DTodo "20")
+                  (\sn \bx \by \self DTodo "21")
+                  (\sn \self DTodo "22")
+                  self
+issubtype = y3 $ \self \a \b # DStep (listConcats [[10],"{", strOfType a, " <= ", strOfType b, "}",[10]]) $
+                a
+                  _issubtypeT
+                  _issubtypeApp
+                  _issubtypeOr
+                  _issubtypeFun
+                  (\sna \self \b b # Var sna < b
+                    (\self \sna DNo) # DTodo $ listConcats ["e1 ", strFromN (sn2n sna), " ", strOfType b])
+                    (\bx \by \self \sna DNo) # DTodo $ listConcats ["e2 ", strFromN (sn2n sna), " ", strOfType b])
+                    (\b1 \b2 \self \sna DNo) # DTodo $ listConcats ["e3 ", strFromN (sn2n sna), " ", strOfType b])
+                    _issubtypeVarHelper
+                    (\snb \self \sna match_bool DRefl DNo $ equal sna snb)
+                  self
+                  sna)
+                self
+                b
+_type = \ctx \x \ty issubtype (gettype x) ty
+dtype = _type mapEmpty
+type = \x \ty dEval $ dtype x ty
+typeDebug = \x \ty dPrint $ dtype x ty
+# typeDebug i $ fun tbool T
+
+
+typeApp = \a \b △ (App a b)
+
+# type △ (tfunWildcardArg (fun T (App (App T (Var △)) T)))
+# typeDebug (△ △) (tfunWildcardArg (fun T (App (App (App T T) (Var △)) T)))
+# typeDebug △ (App (App (App T T) T) T)
+
+# lt = App (gettype ((△ (△ ((△ (△ ((△ △) ((△ (△ ((△ △) △))) (△ (△ △)))))) ((△ (△ ((△ (△ ((△ △) ((△ (△ ((△ (△ ((△ △) ((△ (△ ((△ △) △))) △)))) ((△ (△ ((△ △) (△ △)))) ((△ (△ ((△ △) △))) △))))) ((△ △) (△ △)))))) ((△ (△ ((△ △) (△ (△ ((△ △) ((△ (△ ((△ △) ((△ (△ ((△ △) △))) △)))) (△ △)))))))) ((△ (△ ((△ △) (△ (△ ((△ △) ((△ (△ ((△ △) △))) △))))))) ((△ (△ ((△ (△ ((△ △) ((△ (△ ((△ △) ((△ (△ ((△ △) △))) △)))) (△ △))))) ((△ (△ ((△ △) ((△ (△ ((△ △) △))) △)))) (△ △))))) ((△ (△ (△ △))) △))))))) ((△ (△ (△ △))) △))))) ((△ (△ ((△ (△ ((△ △) ((△ (△ ((△ (△ ((△ △) ((△ (△ ((△ △) △))) △)))) ((△ (△ ((△ △) (△ △)))) ((△ (△ ((△ △) △))) △))))) ((△ △) (△ △)))))) ((△ (△ ((△ △) (△ (△ ((△ △) ((△ (△ ((△ (△ ((△ △) ((△ (△ ((△ △) △))) △)))) ((△ (△ ((△ △) (△ △)))) ((△ (△ ((△ △) △))) △))))) ((△ △) (△ △))))))))) ((△ (△ ((△ △) (△ (△ ((△ △) (△ (△ ((△ △) ((△ (△ ((△ △) ((△ (△ ((△ △) △))) △)))) (△ △))))))))))) ((△ (△ ((△ △) (△ (△ ((△ (△ ((△ △) ((△ (△ ((△ △) ((△ (△ ((△ △) △))) △)))) (△ △))))) ((△ (△ ((△ △) (△ (△ ((△ △) △)))))) △))))))) (△ △))))))) ((△ (△ ((△ (△ ((△ △) ((△ (△ ((△ △) ((△ (△ ((△ △) △))) △)))) (△ △))))) ((△ (△ ((△ △) ((△ (△ ((△ △) △))) △)))) (△ △))))) ((△ (△ (△ △))) △))))) (tfunWildcardArg (tfunWildcardArg (App (Var 1) (Var 0))))
+
+# dPrint $ issubtype lt (tfunWildcardArg (tfunWildcardArg (fun T (App (App (App T (Var 1)) (Var 0)) T))))
+# dEval $ issubtype lt (tfunWildcardArg (tfunWildcardArg (fun T (App (App (App T (Var 1)) (Var 0)) T))))
+# dEval $ issubtype T (tfunWildcardArg (tfunWildcardArg (fun T (App (App (App T (Var 1)) (Var 0)) T))))
+# dEval $ issubtype lt (tfunWildcardArg (fun T (App (App T (Var 0)) T)))
+# dEval $ issubtype T (tfunWildcardArg (fun T (App (App T (Var 0)) T)))
+
+every = foldr lAnd tt
+printType = b strOfType gettype
+
+# printType $ if ff △
+
+_y = \f m (\x f (i3 m x))
+y = i3 _y
+
+_hast = \self triage tt (\x self x) (\x \y lOr (self x) (self y))
+hast = y _hast
+# typeDebug _hast (fun (tfunWildcardArg tbool) (tfunWildcardArg tbool))
+# type _hast (fun (tfunWildcardArg tbool) (tfunWildcardArg tbool))
+
+_equal = \self triage
+    (triage tt (\_ ff) (\_ \_ ff))
+    (\ax triage ff (self ax) (\_ \_ ff))
+    (\ax \ay triage ff (\_ ff) (\bx \by lAnd (self ax bx) (self ay by)))
+# _equal = \self triage
+#     (\_ tt)
+#     (\ax \_ tt)
+#     (\ax \ay triage ff (\_ ff) (\bx \by self ay by))
+equal = y _equal
+# typeDebug _equal (fun (tfunWildcardArg (tfunWildcardArg tbool)) (tfunWildcardArg (tfunWildcardArg tbool)))
+# type _equal (fun (tfunWildcardArg (tfunWildcardArg tbool)) (tfunWildcardArg (tfunWildcardArg tbool)))
+
+# _ty = gettype _y
+# _tf = gettype f
+# gettype (y f) = (App (App T (App T (App (App T (App T (App (App T T) (App T (App T _ty))))) (App T T)))) (App (App T T) _tf))
+
+_eval = \self
+    triage
+      (\z △ z)
+      (\y \z △ y z)
+      (triage
+        (\y \z y)
+        (\x \y \z self (self x z) (self y z))
+        (\w \x \y \z
+          triage
+            w
+            (\a self x a)
+            (\a \b self (self y a) b)
+            z))
+
+teval1 = Fun (△ $ △ △) (fun (Var △) (Var $ △ △)) (fun (Var △) (Var $ △ △))  # (a -> b) -> (a -> b)
+teval1_a = fun (fun T T) (fun T T) # (△ -> △) -> (△ -> △)
+
+teval0 = Fun (△ △) (Var △) (Var △)
+teval0_a = Fun △ T T
+teval0_b = Fun (△ △) (App T (Var △)) (App T (Var △))
+teval0_c0 = Fun (△ △) (App (App T T) (Var △)) (App (App T T) (Var △))
+teval0_c1 = Fun (△ △) (App (App T (Var △)) T) (App (App T (Var △)) T)
+teval0_c = Fun (△ $ △ △) (App (App T (Var △)) (Var k)) (App (App T (Var △)) (Var k))
+type _eval (fun teval1 teval1_a)
+typeDebug _eval (fun teval1 teval1_a)
+
+_eval = \self
+      triage
+        (\y \z y)
+        (\x \y \z self (self x z) (self y z))
+        (\w \x \y \z
+          triage
+            w
+            (\a self x a)
+            (\a \b self (self y a) b)
+            z)
+teval0 = Fun (△ △) (Var △) (Var △)
+teval0_c = tfunWildcardArg $ tfunWildcardArg (App (App T (Var k)) (Var △))
+teval0_c1 = tfunWildcardArg $ fun T (App (App T (Var △)) T)
+teval0_c1a = fun T $ fun T (App (App T T) T)
+teval0_c1b = Fun (△ △) (App T $ Var △) $ fun T (App (App T (App T $ Var △)) T)
+teval0_c1b = fun (App T T) $ fun T (App (App T (App T T)) T)
+teval0_c1c = Fun (△ k) (App (App T $ Var k) $ Var △) $ fun T (App (App T (App (App T $ Var k) $ Var △)) T)
+teval0_c1c = fun (App (App T T) T) $ fun T (App (App T (App (App T T) T)) T)
+type _eval (fun teval0 teval0_c1c)
+
+# TODO
+_eval = \self (\z self (self △ z) (self △ z))
+# _eval = \self (\z (self △ z) (self △ z))
+teval0 = Fun (△ △) (Var △) (Var △)
+teval0_c1b = tfunWildcardArg $ App (App (App T (App T T)) T) (Var △)
+type _eval (fun teval0 teval0_c1b)
+
+# TODO
+_eval = \self triage △ △ (\a \b self (self △ a) b)
+_eval = \self triage △ △ (\a \b (self △ a) b)
+teval0 = Fun (△ △) (Var △) (Var △)
+teval0_c1c = Fun (△ k) (App (App T $ Var k) $ Var △) $ fun T (App (App T (App (App T $ Var k) $ Var △)) T)
+teval0_c1c = (App (App T (App (App T T) T)) T)
+type _eval (fun teval0 teval0_c1c)
+
+# TODO
+_eval = \self triage △ △ (\a \b self (self △ a) b)
+_eval = \self triage △ △ (\a \b (self △ a) b)
+teval0 = Fun (△ △) (Var △) (Var △)
+teval0_c1c = Fun (△ k) (App (App T $ Var k) $ Var △) $ fun T (App (App T (App (App T $ Var k) $ Var △)) T)
+teval0_c1c = (App (App T (App (App T T) T)) T)
+type _eval (fun teval0 teval0_c1c)
+
+# TODO -- done
+_eval = \self \a self (△ a)
+# _eval = \self \a △ a
+teval0 = Fun (△ △) (Var △) (Var △)
+teval0_c1c = tfunWildcardArg $ App T (Var △)
+type _eval (fun teval0 teval0_c1c)
+
+# TODO? wait
+_eval = \self \a a
+_eval = \self \a self a
+teval0 = Fun (△ △) (Var △) (Var △)
+ti = gettype i
+type _eval (fun teval0 ti)
+typeDebug _eval (fun teval0 ti)
+
+# non-recursive variant for now:
+_eval =
+    triage
+      (\z △ z)
+      (\y \z △ y z)
+      (triage
+        (\y \z y)
+        (\x \y \z (x z) (y z))
+        (\w \x \y \z
+          triage
+            w
+            (\a x a)
+            (\a \b (y a) b)
+            z))
+# _eval = triage (\z △ z) _ _
+# type _eval (Fun (△ $ △ △) T T)
+
+# Should this sort of statement hold? Why have reducible applications in the RHS?
+# strOfType (fun T (fun T (fun T (App (App (App T T) T) T))))
+# type △ (fun T (fun T (fun T (App (App (App T T) T) T))))
+
+# triage
+#       (△ △)
+#       (\y △ y △)
+#       (triage
+#         (\y y)
+#         (\x \y (x △) (y △))
+#         (\w \x \y w))
+#     f
+
+# a -> b -> a b
+# <=?
+# (b -> c) -> b -> c
+#
+#
+# (b -> a b) -> b -> a b
+
+
+# a
+# <=
+# b -> a b
+#
+# (b -> a b) -> b -> a b
+# <= loosen domain
+# a -> b -> a b
+# <= specialize variable
+# (b -> c) -> b -> (b -> c) b
+# <= meta subst below
+# (b -> c) -> b -> c
+# 
+# (a -> a) meta
+# <=
+# meta
+# 
+# (a -> b) a
+# <=
+# b
+
+# dEval $ issubtype (App (fun T (App T T)) T) (App T T)
+# dPrint $ issubtype (App (tfunWildcardArg (Var △)) T) T
+# strOfType (App (tfunWildcardArg (Var △)) T)
+
+# a -> a
+# <=
+# △ -> △
+# dPrint $ issubtype (Fun k (Var △) (Var △)) (fun T T)
+
+
+
+__eval =
+      (triage
+        (\y \z y)
+        (\x \y \z (x z) (y z))
+        (\w \x \y \z
+          triage
+            w
+            (\a x a)
+            (\a \b (y a) b)
+            z))
+teval0_c = tfunWildcardArg $ tfunWildcardArg (App (App T (Var k)) (Var △))
+teval0_c1 = tfunWildcardArg $ fun T (App (App T (Var △)) T)
+type __eval teval0_c1
+typeDebug __eval teval0_c
+
+# assume (a -> b) = △
+# => (\z △ z)   <=   a -> b
+
+teval0 = Fun (△ △) (Var △) (Var △)
+teval0_a = Fun △ T T
+teval0_b = Fun (△ △) (App T (Var △)) (App T (Var △))
+teval0_c0 = Fun (△ △) (App (App T T) (Var △)) (App (App T T) (Var △))
+teval0_c1 = Fun (△ △) (App (App T (Var △)) T) (App (App T (Var △)) T)
+teval0_c = Fun (△ $ △ △) (App (App T (Var △)) (Var k)) (App (App T (Var △)) (Var k))
+teval1 = Fun (△ $ △ △) (fun (Var △) (Var $ △ △)) (fun (Var △) (Var $ △ △))  # (a -> b) -> (a -> b)
+teval1_a = fun (fun T T) (fun T T) # (△ -> △) -> (△ -> △)
+teval2 = Fun (△ △) (Var △) (Fun (△ △) (Var △) (App (Var $ △ △) (Var △)))  # a -> b -> a b
+teval2_a = fun T (fun T (App T T)) # △ -> △ -> △ △
+teval2_b = fun T (Fun (△ △) (Var △) (App T (Var △))) # △ -> b -> △ b
+teval2_c = Fun (△ △) (Var △) (fun T (App (Var △) T)) # a -> △ -> a △
+type _eval teval1
+typeDebug _eval teval0_c
+
+dPrint $ issubtype T tbool
+dEval $ issubtype T tbool
+dPrint $ issubtype tbool T
+dEval $ issubtype tbool T
+dPrint $ issubtype T (fun T (App T T))
+
+# typeDebug _eval (fun teval teval)
+# type _size (fun (tfunWildcardArg tint) (tfunWildcardArg tint))
+# strOfType (fun (tfunWildcardArg (tfunWildcardArg tbool)) (tfunWildcardArg (tfunWildcardArg tbool)))
+
+# printType _equal
+# printType y
+# printType equal
+type equal (fun (App T T) (fun (App T T) tbool))
+# type equal (tfunWildcardArg (tfunWildcardArg tbool))
+
+# type size (fun tbool tint)
+
+
+# △ < Fun (△ bx by) (Fun b2 (Fun b3 b4)) # RED3
+# bx = △
+# by = △ △ △
+# b2 = (App (App T T) (App (App T T) T))
+# b3 = Fun T T
+# b4 = T
+
+# △ < Fun △ (Fun a (Fun _ a))
+# △ < Fun (△ a) (Fun b (Fun c (a c (b c))))   
+# △ < Fun (△ a b) (Fun c (Fun T a))
+# △ < Fun (△ a b) (Fun c (Fun (T u) (b u)))
+# △ < Fun (△ a b) (Fun c (Fun (T u v) (c u v)))
+
+# issubtype (Fun T T)  (Fun T (Or T T))
+
+# ax < Fun ay b
+# -------------
+#   ax ay < b
+
+#! △ < Fun △ (Fun a (Fun _ a))
+#! △ △ < Fun a (Fun _ a)
+# ---------------
+# △ △ a < Fun _ a
+
+#! △ < Fun (△ a) (Fun b (Fun c (a c (b c))))   
+#! △ (△ a) < Fun b (Fun c (a c (b c)))
+# -----------------------------
+# △ (△ a) b < Fun c (a c (b c))
+
+#! △ < Fun (△ a b) (Fun c (Fun T a))
+#! △ (△ a b) < Fun c (Fun T a)
+# ---------------------
+# △ (△ a b) c < Fun T a
+
+#! △ < Fun (△ a b) (Fun c (Fun (T u) (b u)))
+#! △ (△ a b) < Fun c (Fun (T u) (b u))         
+# -----------------------------
+# △ (△ a b) c < Fun (T u) (b u)
+
+#! △ < Fun (△ a b) (Fun c (Fun (T u v) (c u v)))
+#! △ (△ a b) < Fun c (Fun (T u v) (c u v))    
+# ---------------------------------
+# △ (△ a b) c < Fun (T u v) (c u v)
+
+# tx = T
+# issubtype T (Fun (App T (App T T)) (Fun T (Fun tx tx)))
+# issubtype (App T (App T (App T T))) (Fun T (Fun tx tx))
+# issubtype (App (App T (App T (App T T))) T) (Fun tx tx)
+# type i (Fun T T)
+              
+# issubtype (App (Fun T T) T) T
+# issubtype (App (App (App T T) T) T) T
+# issubtype (App (App (Fun T (Fun T T)) T) T) T
+              
+# type △ T
+# type (△ △) (App T T)
+# type (△ △ △) (App (App T T) T)
+# type tt tbool
+# type ff tbool
+# issubtype tbool tbool
+# type 42 tint
+# type "42" tstring
+  
+# type (mkpair ff tt) (tpair tbool)
+# type tt (Var △)  # TODO
+# type (mkpair ff tt) (Var △)  # TODO
+# type (mkpair ff tt) (tpair (Var △))  # TODO
+
+# △ △       a b       -> a
+# △ (△ a)   b c       -> a c (b c)
+# △ (△ a b) c △       -> a
+# △ (△ a b) c (△ u)   -> b u
+# △ (△ a b) c (△ u v) -> c u v
+
+#     a :: A
+# ---------------
+# △ △ a :: B -> A
+
+# T T A  <  B -> A
+              
+#     a :: A       b :: B
+# ---------------------------
+# △ (△ a) b :: C -> A C (B C)
+
+# T (T A) B  <  C -> A C (B C)
+
+# T (T A B) C  <  T -> A
+# T (T A B) C  <  T U -> B U
+# T (T A B) C  <  T U V -> C U V
+
+# (A -> B) A  <  B
+
+#  A B  <  C
+# ------------
+# A  <  B -> C
+
+# △ △ a       :: _ => ta     where a :: ta
+# △ (△ a) b   :: tc => ta    where a :: tc => tb => ta  and b :: tc => tb
+# △ (△ a b) c :: Leaf => ta        where a :: ta
+# △ (△ a b) c :: Stem tu => tb     where b :: tu => tb
+# △ (△ a b) c :: Fork tu tv => tc  where c :: tu => tv => tc
+# △ (△ a b) c :: _ => △            where a :: △
+#                                  where b :: _ => △
+#                                  where c :: _ => _ => △
+
+# basic
+every [
+  type △ T,
+  type △ (Fun (△ △) (Var △) (App T (Var △))),
+  type (△ △) (Fun (△ △) (Var △) (App (App T T) (Var △))),
+  type (△ △ △) (Fun (△ △) (Var △) T),
+  type ff tbool,
+  type tt tbool,
+  type i $ fun tbool tbool,
+  type i $ fun T tbool,
+  not $ type i $ Fun (△ △) (Var △) tbool,
+  not $ type i $ Fun (△ $ △ △) (Var △) (Var $ △ △),
+  type i $ Fun (△ △) (Var △) (Var △),
+  type k $ Fun (△ △) (Var △) (Fun (△ △) (Var △) (Var $ △ △)),
+  type b $ Fun (△ $ △ △) (fun (Var △) (Var $ △ △)) (Fun (△ △) (fun (Var △) (Var $ △ △)) (fun (Var △) (Var $ △ $ △ △))), # (b -> a) -> ((c -> b) -> (c -> a))
+  not $ type i $ fun tbool T,
+  not $ type i tbool,
+  type △ $ fun T (App T T),
+  type k $ fun T (App (App T T) T),
+  type (k △) $ tfunWildcardArg T,
+  not $ type △ $ fun tbool tbool,
+  type not (fun tbool tbool),
+  type lAnd (fun tbool (fun tbool tbool)),
+  type lOr (fun tbool (fun tbool tbool))
+  ]
+
+
+# triage
+every [
+  type (triage ff (\_ tt) (\_ \_ ff)) (fun (App T T) (App T T)),
+  type (triage ff (\_ ff) (\_ \_ tt)) (fun (App (App T T) T) (App T T)),
+  type (triage 1 (\_ 2) _) (fun T tint),
+  type (triage 1 (\_ 2) _) (fun (App T T) tint),
+  type (triage 0 (\_ 1) _) (fun T T),
+  type (triage 0 (\_ 1) _) (fun tbool tint),
+  type (triage 0 (\_ 1) (\_ \_ 2)) (fun (fun T T) tint),
+  type (triage △ (\_ △) (\_ \_ △)) (fun (fun T T) T),
+  type (triage △ △ △) (fun tbool tbool),
+  type (triage 1 (\_ 2) (\_ \_ 3)) (Fun (△ △) (Var △) tint)
+  ]
+
+
+# 
+# 
+# 
+# 
+
+tx = T
+ty = App T T     
+# type (k tt) (Fun tx tbool)
+# type k (App T T)
+# type k (Fun tx (Fun ty tx))
+# type k (Fun T (Fun ty tbool))
+# type k (Fun tbool (Fun ty tbool))
+# not $ type i (Fun tbool T)
+# type i (Fun tbool tbool)
+# type i (Fun T tbool)
+
+
+# higher
+every [
+  type mkpair (fun tbool (fun T (App (App T tbool) T))),
+  type add3bit (fun tbool (fun tbool (fun tbool (tpair tbool)))),
+  type match_bool (fun T (fun T (fun tbool T))),
+  type match_bool (Fun (△ △) (Var △) (fun (Var △) (fun tbool (Var △)))),
+  type if (fun tbool (fun T (fun T T))),
+  type if (fun tbool (Fun (△ △) (Var △) (fun (Var △) (Var △)))),
+  type (\b triage b (\_ ff) (\_ \_ tt)) (fun tbool (fun tbool tbool)),
+  type (\a i $ \b i $ \c i c) (fun tbool (fun tbool (fun tbool tbool))),
+  type (\a i $ \b i $ \c i b) (fun tbool (fun tbool (fun tbool tbool))),
+  type (\a i $ \b i $ \c i a) (fun tbool (fun tbool (fun tbool tbool))),
+  type (\a \b \c a) (Fun (△ △) (Var △) (Fun (△ △) (Var △) (Fun (△ △) (Var △) (Var $ △ $ △ △)))),
+  type (\a \b \c b) (Fun (△ △) (Var △) (Fun (△ △) (Var △) (Fun (△ △) (Var △) (Var $ △ △)))),
+  type (\a \b \c c) (Fun (△ △) (Var △) (Fun (△ △) (Var △) (Fun (△ △) (Var △) (Var △)))),
+  type listIsEmpty (fun (gettype "") (gettype tt)),
+  type listIsEmpty (fun (gettype "asd") (gettype ff)),
+  type (\f \x lOr (f x) (f x)) (fun (tfunWildcardArg tbool) (tfunWildcardArg tbool))
+  ]
+
+  
+#   ideally  v  fraction of  v
+# _size :: (Any -> int) -> (Any -> int)
+  
+
+## I think this cannot be proved! The (A -> B) ... instantiations below, e.g. in the "S"
+## branch erase *structural* information that is crucial to prove correct reduction, no?\
+## e.g. if "T" is weakened to "A -> B", we erase the fact that it is precisely "T".
+## Or can that be preserving enough? E.g. "A -> T A" could be general enough instantiation? 
+# triage
+#   (\z △ z)
+#   (\y \z △ y z)
+#   (triage
+#     (\y \z y)
+#     (\x \y \z ((A -> B) -> (A -> B)) (((A -> B) -> (A -> B)) x z) (((A -> B) -> (A -> B)) y z))
+#     (\w \x \y \z
+#       triage
+#         w
+#         (\a ((A -> B) -> (A -> B)) x a)
+#         (\a \b ((A -> B) -> (A -> B)) (((A -> B) -> (A -> B)) y a) b)
+#         z))
+#   <=
+#   (C -> D) -> (C -> D)
+
+let_bind_option = \o \f triage △ f _
+let_map_option = \o \f let_bind_option o (\x △ $ f x)
+
+
+
+
+
+
+# Basics
+id = \x x
+id2 = \a \b \c △ (△ a) (△ △ c) b
+compose = \f \g \x f (g x)
+let = \x \f f x
+fix = let (\x x x) $ \m
+      \f id2 m (\x f (id2 m x))
+# - Reflection
+triage = \a \b \c △ (△ a b) c
+match_bool = \ot \of triage of (\_ ot) △
+match_list = \oe \oc triage oe △ oc
+match_pair = \op triage △ △ op
+# - Booleans
+false = △
+true = △ △
+and = match_bool id (\_ false)
+or  = match_bool (\_ true) id
+not = match_bool false true
+# - Natural numbers
+succ = fix $ \self match_list 1 (match_bool (\tl △ false $ self tl) (△ true))
+pred = fix $ \self match_list 0 (match_bool (match_list △ (\hd \tl △ false $ △ hd tl)) (\tl △ true $ self tl))
+# - Lists
+foldr = \f \x fix $ \self match_list x (\hd \tl f hd (self tl))
+foldl = \f fix $ \self \x match_list x (\hd \tl self (f x hd) tl)
+reverse = foldl (\a \b △ b a) []
+map = \f foldr (\e \a △ (f e) a) []
+filter = \f foldr (\e \a triage id (\_ △ e) △ (f e) a) []
+length = foldr (\_ succ) 0
+concat = \a \b foldr △ b a
+concats = foldr concat ""
+# - Polymorphic helpers
+size = \x (fix $ \self \x compose succ $ triage id self (\x \y compose (self x) (self y)) x) x 0
+equal = fix $ \self triage
+    (triage true (\_ false) (\_ \_ false))
+    (\ax triage false (self ax) (\_ \_ false))
+    (\ax \ay triage false (\_ false) (\bx \by and (self ax bx) (self ay by)))
+
+
+
+
+
+
+
+Type = Leaf | Stem t1 | Fork t1 t2 | Or t1 t2 | Fun t1 t2 | Forall t1 | Mu t1 | Var sn | AsFun t1 | Named n ts
+
+# offsetVars incrementBy △ (lowerBound = 0)
+offsetVars = \sn fix $ \self \ty \sm ty
+  Leaf
+  (\t1 Stem (self t1 sm))
+  (\t1 \t2 Fork (self t1 sm) (self t2 sm))
+  (\t1 \t2 Or (self t1 sm) (self t2 sm))
+  (\t1 \t2 Fun (self t1 sm) (self t2 sm))
+  (\t1 Forall $ self t1 $ snsucc sm)
+  (\t1 Mu $ self t1 $ snsucc sm)
+  (\sx Var $ match_bool sx (snadd sx sn) $ snlt sx sm)
+  (\t1 AsFun (self t1 sm))
+  (\n \ts Named n $ map (\ty self ty sm) ts)
+offsetVars = \sn \ty offsetVars sn ty sn0
+
+# △:ty -> var:sn -> subst:ty
+subst = fix $ \self \ty \var \subst ty
+  Leaf
+  (\t1 Stem (self t1 var subst))
+  (\t1 \t2 Fork (self t1 var subst) (self t2 var subst))
+  (\t1 \t2 Or (self t1 var subst) (self t2 var subst))
+  (\t1 \t2 Fun (self t1 var subst) (self t2 var subst))
+  (\t1 Forall $ self t1 (snsucc var) (offsetVars sn1 subst))
+  (\t1 Mu $ self t1 (snsucc var) (offsetVars sn1 subst))
+  (\sn match_bool subst (Var sn) $ equal sn var)
+  (\t1 AsFun (self t1 var subst))
+  (\n \ts Named n $ map (\ty self ty var subst) ts)
+# var:sn -> subst:ty -> △:ty
+subst = \var \subs \ty subst ty var subs
+
+tinst = \t1 \t2 t1
+  _
+  _
+  _
+  _
+  _
+  (subst sn0 t2)
+  _
+  _
+  _
+  _
+
+fun = Fun
+var0 = Var sn0
+var1 = Var sn1
+var2 = Var sn2
+var3 = Var sn3
+tbool = Or Leaf (Stem Leaf)
+tbool2 = Named "bool" []
+toption = Forall $ Or Leaf $ Stem var0
+_tlist = Mu $ Or Leaf $ Fork var1 var0
+_tlist2 = Named "list" [var0]
+tlist = Forall _tlist
+tlist2 = Forall _tlist2
+tint = tinst tlist tbool
+tint2 = tinst tlist2 tbool
+tstring = tinst tlist tint
+tstring2 = Named "string" []
+tany = Mu $ Or Leaf $ Or (Stem var0) (Fork var0 var0)
+tid = Forall $ Fun var0 var0
+
+
+strOfType = fix $ \self \ty ty
+              "L"
+              (\t1 concats ["(S ",self t1,")"])
+              (\t1 \t2 concats ["(F ",self t1," ",self t2,")"])
+              (\t1 \t2 concats ["(",self t1," | ",self t2,")"])
+              (\t1 \t2 concats ["(",self t1," -> ",self t2,")"])
+              (\t1 concats ["∀.",self t1])
+              (\t1 concats ["μ.",self t1])
+              (\sn strFromN (sn2n sn))
+              (\t1 concats ["(A ",self t1,")"])
+              (\n \ts concats $ △ n $ map (\ty concat " " $ self ty) ts)
+gettype = y $ \self
+              triage
+                T
+                (\x App T (self x))
+                (\x \y App (App T (self x)) (self y))
+
+strOfType toption
+strOfType tlist
+strOfType tlist2
+strOfType tint
+strOfType tint2
+strOfType tstring
+strOfType tany
+strOfType tid
+
+# Type = Leaf | Stem t1 | Fork t1 t2 | Or t1 t2 | Fun t1 t2 | Forall t1 | Mu t1 | Var sn | AsFun t1 | Named n ts
+
+_typeAppFork = \self \sn \t1 \t2 \targ △ targ
+_typeAppFun = \self \sn \t1 \t2 \targ △ targ
+
+# sound: if t3 = typeApp t1 t2 then t1 < t2 -> t3
+# optimality: t3 is the smallest such type
+typeApp = fix $ \self \tp \sn tp
+  (\targ △ $ Stem targ)
+  (\t1 \targ △ $ Fork t1 targ)
+  (_typeAppFork self sn)
+  (\t1 \t2 \targ
+    let (self t1 sn targ) $ \t1
+    let (self t2 sn targ) $ \t2
+    triage (triage △ △ _) (\t1 \t2 △ $ triage t1 (Or t1) _ t2) _ t1 t2)
+  (_typeAppFun self sn)
+  (\t1 \targ self t1 (snsucc sn) targ)
+  (\t1 \targ △) # not necessarily, but termination guarantee is tricky
+  (\sn \targ △)
+  (\t1 \targ self t1 sn targ)
+  (\n \ts \targ △)
+
+typeApp = \tp \targ typeApp tp sn0 targ
+
+
+
+
+# typed = value * (type option)
+typedAxiom = \x \ty △ x (△ ty)
+typedPrincipal = \x △ x (△ $ gettype x)
+typedApp = \a \b
+  let a $ match_pair $ \ax \at
+  let b $ match_pair $ \bx \bt
+  △ (ax bx) (
+    let at $ option_bind $ \at
+    let bt $ option_bind $ \bt
+    typeApp at bt)
+# typedWeaken = \ty \xt
+#   let xt $ match_pair $ \xx \tt
+#   △ xx (
+#     let tt $ option_bind $ \tt
+#     let (dEval $ issubtype tt ty) $ \is
+#     match_bool (△ ty) △ is)
+# typedAssert = \ty \xt
+#   let xt $ match_pair $ \xx \_tt
+#   △ xx (
+#     let (type xx ty) $ \is
+#     match_bool (△ ty) △ is)
+
+typedDump = \xt
+  let xt $ match_pair $ \xx \tt
+  listConcats [str_quote xx, " : ", triage "???" strOfType _ $ tt]
+typedDump2 = \xt
+  let xt $ match_pair $ \xx \tt
+  listConcats ["... : ", triage "???" strOfType _ $ tt]
+
+## TYPED
+# Basics
+id = \x x
+typed_id = typedAxiom id tid
+# typed_id = typedWeaken tid $ typedPrincipal id
+
+typed_true = typedAxiom tt tbool
+typed_false = typedAxiom ff tbool
+
+typedDump typed_id
+typedDump typed_true
+typedDump typed_false
+
+typedDump $ typedApp typed_id typed_true
+
+# id2 = \a \b \c △ (△ a) (△ △ c) b
+# typed_id2 = typedWeaken (Fun sn3 (fun (Var sn0) (fun (Var sn1) (Var sn2))) (fun (Var sn0) (fun (Var sn1) (Var sn2)))) $ typedPrincipal id2
+# typedDump2 typed_id2
+# compose = \f \g \x f (g x) # (b -> c) -> (a -> b) -> (a -> c)
+# typed_compose = typedWeaken (Fun sn2 (fun (Var sn0) (Var sn1)) (Fun sn1 (fun (Var sn0) (Var sn1)) (fun (Var sn0) (Var sn2)))) $ typedPrincipal compose
+# typedDump2 typed_compose
+# let = \x \f f x
+# typed_let = typedWeaken (Fun sn1 (Var sn0) (Fun sn1 (fun (Var sn1) (Var sn0)) (Var sn0))) $ typedPrincipal let
+# typedDump2 typed_let
+# fix = let (\x x x) $ \m
+#       \f id2 m (\x f (id2 m x))
+# typed_fix = typedAxiom fix (Fun sn2 (fun (fun (Var sn1) (Var sn0)) (fun (Var sn1) (Var sn0))) (fun (Var sn1) (Var sn0)))
+# typedDump2 typed_fix
+# # - Reflection
+# triage = \a \b \c △ (△ a b) c
+# match_bool = \ot \of triage of (\_ ot) △
+# match_list = \oe \oc triage oe △ oc
+# match_pair = \op triage △ △ op
+# # - Booleans
+# false = △
+# true = △ △
+# and = match_bool id (\_ false)
+# or  = match_bool (\_ true) id
+# not = match_bool false true
+# # - Natural numbers
+# succ = fix $ \self match_list 1 (match_bool (\tl △ false $ self tl) (△ true))
+# pred = fix $ \self match_list 0 (match_bool (match_list △ (\hd \tl △ false $ △ hd tl)) (\tl △ true $ self tl))
+# # - Lists
+# foldr = \f \x fix $ \self match_list x (\hd \tl f hd (self tl))
+# foldl = \f fix $ \self \x match_list x (\hd \tl self (f x hd) tl)
+# reverse = foldl (\a \b △ b a) []
+# map = \f foldr (\e \a △ (f e) a) []
+# filter = \f foldr (\e \a triage id (\_ △ e) △ (f e) a) []
+# length = foldr (\_ succ) 0
+# concat = \a \b foldr △ b a
+# concats = foldr concat ""
+# # - Polymorphic helpers
+# size = \x (fix $ \self \x compose succ $ triage id self (\x \y compose (self x) (self y)) x) x 0
+# equal = fix $ \self triage
+#     (triage true (\_ false) (\_ \_ false))
+#     (\ax triage false (self ax) (\_ \_ false))
+#     (\ax \ay triage false (\_ false) (\bx \by and (self ax bx) (self ay by)))
+
+
+
+
+# typed_true = typedWeaken tbool $ typedPrincipal tt
+# typed_false = typedWeaken tbool $ typedPrincipal ff
+# typedDump $ typedWeaken tbool $ typedApp typed_id typed_true
+# typedDump $ typedWeaken (App T T) $ typedApp typed_id typed_true
+# typedDump $ typedWeaken T $ typedApp typed_id typed_true
+# typedDump $ typedAssert (App T T) $ typedApp typed_id typed_true
+# typedDump $ typedAssert T $ typedApp typed_id typed_true

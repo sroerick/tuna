@@ -1,0 +1,243 @@
+# Basics
+_ = △
+id = \x x
+id2 = \a \b \c △ (△ a) (△ △ c) b
+compose = \f \g \x f (g x)
+let = \x \f f x
+fix = let (\x x x) $ \m
+      \f id2 m (\x f (id2 m x))
+stage = \f \x \_ (\_ f) _ x
+# - Reflection
+triage = \a \b \c △ (△ a b) c
+match_bool = \ot \of triage of (\_ ot) △
+match_list = \oe \oc triage oe △ oc
+match_pair = \op triage △ △ op
+# - Booleans
+false = △
+true = △ △
+and = match_bool id (\_ false)
+or  = match_bool (\_ true) id
+not = match_bool false true
+# - Natural numbers
+succ = fix $ \self match_list 1 (\hd \tl match_bool (\self \tl △ false $ self tl) (\_ △ true) hd self tl)
+pred = fix $ \self match_list 0 (\hd \tl match_bool (\_ match_list △ (\hd \tl △ false $ △ hd tl)) (\self \tl △ true $ self tl) hd self tl)
+# - Lists
+foldr = \f \x fix $ \self match_list x (\hd \tl f hd (self tl))
+foldl = \f fix $ \self \x match_list x (\hd \tl self (f x hd) tl)
+reverse = foldl (\a \b △ b a) []
+map = \f foldr (\e \a △ (f e) a) []
+filter = \f foldr (\e \a triage id (\_ △ e) △ (f e) a) []
+length = foldr (\_ succ) 0
+concat = \a \b foldr △ b a
+concat_list = foldr concat []
+# - Polymorphic helpers
+size = \x (fix $ \self \x compose succ $ triage id self (\x \y compose (self x) (self y)) x) x 0
+equal = fix $ \self triage
+    (triage true (\_ false) (\_ \_ false))
+    (\ax triage false (self ax) (\_ \_ false))
+    (\ax \ay triage false (\_ false) (\bx \by and (self ax bx) (self ay by)))
+
+pal0 = "#ff4964ff"
+pal1 = "#ff5c00ff"
+pal2 = "#ff7b00ff"
+pal3 = "#f29b00ff"
+pal4 = "#bbb700ff"
+pal5 = "#65cc00ff"
+pal6 = "#00da5cff"
+pal7 = "#00ddadff"
+pal8 = "#00d8efff"
+pal9 = "#00c9ffff"
+palA = "#00b3ffff"
+palB = "#689bffff"
+palC = "#b383ffff"
+palD = "#e56dffff"
+palE = "#ff59edff"
+palF = "#ff4aaeff"
+
+# Types and helpers to represent and render trees using graphviz
+# See https://graphviz.org/doc/info/lang.html for spec for graphviz and the DOT format
+Node_style = Style dot_node dot_parent_edge
+Styled_tree = Node node_style child_list
+
+_invbinary_cont = \i \tl foldr (\h \a △ (triage '0' (\_ '1') △ h) a) tl i
+_styled_tree_to_dot_statements = fix $ \self \styled_tree \i
+  let (_invbinary_cont i) $ \node_id
+  let (succ i) $ \i
+  styled_tree $ \style \child_list
+  style $ \dot_node \dot_parent_edge
+  let (\tl node_id $ △'['$concat dot_node$△']'$△';'$△ 10 tl) $ \dot
+  foldl (\acc \child
+    acc $ \i \dot
+    self child i $ \child_node_id \i \child_dot \dot_edge
+    let (\tl node_id $ △'-'$△'>' $ child_node_id $ △'['$concat dot_edge$△']'$△';'$△ 10 tl) $ \edge_dot
+    let (\tl dot $ edge_dot $ child_dot $ tl) $ \dot
+    \i_dot i_dot i dot
+  ) (\i_dot i_dot i dot) child_list $ \i \dot
+  \tuple4 tuple4 node_id i dot dot_parent_edge
+
+subgraph = concat "subgraph x" # renders more widely
+# subgraph = concat "subgraph cluster" # renders neihbors without bounding box overlap
+_styled_trees_to_dot_statements = \styled_trees
+  foldl (\acc \styled_tree acc $ \i \statements
+        _styled_tree_to_dot_statements styled_tree i $ \_ \i \new_statements \_
+        \tuple2 tuple2 i (\tl statements $ subgraph $_invbinary_cont i$concat "{color=transparent;" $ new_statements $ △'}' tl)
+  ) (\tuple2 tuple2 1 id) styled_trees $ \_ \dot_statements dot_statements ""
+
+render_styled_trees = \styled_trees
+  △ (△ "dot" "text/vnd.graphviz") $ concat_list ["digraph {
+    pad=0.2;
+    nodesep=0.5;
+    bgcolor=transparent;
+    outputorder=edgesfirst;
+    node [fillcolor=black, penwidth=2, style=filled, fontname=monospace, width=0.8, shape=circle, label=",['"','"'],", fixedsize=true];
+    edge [headclip=false, tailclip=false, color=black, penwidth=10, arrowhead=none];",_styled_trees_to_dot_statements styled_trees, "}"
+  ]
+
+render_styled_tree = \styled_tree render_styled_trees [styled_tree]
+
+
+# Types to represent TC expressions and functions to turn them into styled trees
+Expression = Leaf | Stem u | Fork u v | App u v | Opaque
+expression_of_value = fix $ \self triage Leaf (\u Stem (self u)) (\u \v Fork (self u) (self v))
+expression_to_string = \e (fix $ \self \e e
+  (concat "Leaf")
+  (\u \tl concat "(Stem " $ self u $ △')'tl)
+  (\u \v \tl concat "(Fork " $ self u $△' '$ self v $ △')'tl)
+  (\u \v \tl concat "(App " $ self u $△' '$ self v $ △')'tl)
+  (concat "Opaque")
+  ) e ""
+
+# 't styled = Style * 't
+
+style_pair_to_dot = match_pair $ \k \v concat_list [k,"=",['"'],v,['"']]
+style_pairs_to_dot = match_list "" $ \hd \tl
+  concat_list (△ (style_pair_to_dot hd) (map (\p concat "," $ style_pair_to_dot p) tl))
+app = \a \b △ (Style "fillcolor=white" "penwidth=2") (App a b)
+# Expression -> Expression styled
+style = \color
+  let (style_pairs_to_dot [ △ "color" color ]) $ \style_edge
+  let (Style (style_pairs_to_dot [ △ "color" color, △ "fillcolor" color, △ "width" "1.2" ]) style_edge) $ \style_placeholder
+  let (Style (style_pairs_to_dot [ △ "color" color, △ "fillcolor" color ]) style_edge) $ \style_node
+  fix $ \self \expr
+  expr
+    (△ style_node $ Leaf)
+    (\u △ style_node $ Stem (self u))
+    (\u \v △ style_node $ Fork (self u) (self v))
+    (\u \v app (self u) (self v))
+    (△ style_placeholder $ Opaque)
+shallow_get_expr = match_pair $ \_style \e e
+styled_expression_reduce_one_step = # auto-reduces (App Leaf ...) and (App Stem ...)
+  \e (fix $ \self \e \args \reason
+    let (\node self node [] reason) $ \call_self_default
+    let (stage (map call_self_default) args) $ \processed_args
+    let e $ match_pair $ \e_style \e e
+      (\_ let (processed_args _) $ match_list (△ e_style e) $ \arg1 match_list (△ e_style $ Stem arg1) $ \arg2 \args foldl app (△ e_style $ Fork arg1 arg2) args)
+      (\u \_ let (call_self_default u) $ \u let (processed_args _) $ match_list (△ e_style $ Stem u) $ \arg \args foldl app (△ e_style $ Fork u arg) args)
+      (\u \v
+        let args $ match_list (\_ △ e_style $ Fork (stage call_self_default u _) (stage call_self_default v _)) $ \arg \args \_
+        let (\node self node args false) $ \call_self_new_head
+        let (\_ foldl app (△ e_style $ Fork (stage call_self_default u _) (stage call_self_default v _)) $ stage (map call_self_default) (△ arg args) _) $ \fallback
+        match_bool
+        (shallow_get_expr u
+          (stage call_self_new_head v) # rule 1
+          (\uu stage call_self_new_head (app (app uu arg) (app v arg))) # rule 2
+          (\uu \uv
+            shallow_get_expr arg
+              (stage call_self_new_head uu) # rule 3a
+              (\x stage call_self_new_head (app uv x)) # rule 3b
+              (\x \y stage call_self_new_head (app (app v x) y)) # rule 3c
+              (\_ \_ fallback) # blocked on arg = App
+              fallback # blocked on arg = Opaque
+          ) # rules 3a-c
+          (\uu \uv fallback) # blocked on u = App
+          fallback # blocked on u = Opaque
+        )
+        fallback
+        reason
+        _
+      )
+      (\u \v \_ self u (△ v args) reason)
+      (\_ let (processed_args _) $ foldl app (△ e_style e))
+    _) e [] true
+styled_expression_reduce_n_steps = fix $ \self \n let n $ match_list id $ \hd \tl \e self (pred $ △ hd tl) (styled_expression_reduce_one_step e)
+
+
+wait1 = \m △ (△ $ \b \c m c b)
+self_apply_k = \x x (\_ x)
+fix = \f id2 self_apply_k (\x f (wait1 self_apply_k x))
+
+styled_expr = \color \e style color $ expression_of_value e
+
+sample_expression_fix = styled_expr "orange" fix
+sample_expression_and = styled_expr pal0 and
+sample_expression_not = styled_expr "green" not
+sample_expression_size = styled_expr "yellow" size
+sample_expression_true = styled_expr "lime" true
+sample_expression_false = styled_expr "red" false
+
+sample_expression_and_true_true = app (app sample_expression_and sample_expression_true) sample_expression_true
+sample_expression_and_true_opaque = app (app sample_expression_and sample_expression_true) (style "orange" Opaque)
+sample_expression_not_true = app sample_expression_not sample_expression_true
+sample_expression_not_false = app sample_expression_not sample_expression_false
+sample_expression_size_true = app sample_expression_size sample_expression_true
+
+
+styled_expression_to_styled_tree_binary_with_hollow_app =
+  fix $ \self match_pair $ \style \e e
+    (Node style [])
+    (\u Node style [self u])
+    (\u \v Node style [self u,self v])
+    (\u \v Node style [self u,self v])
+    (Node style [])
+fix_t = styled_expression_reduce_n_steps 15 $ app sample_expression_fix (style "black" Opaque)
+render_styled_tree $ styled_expression_to_styled_tree_binary_with_hollow_app $ styled_expression_reduce_n_steps 15 $ app sample_expression_fix (style "black" Opaque)
+render_styled_tree $ styled_expression_to_styled_tree_binary_with_hollow_app $ styled_expression_reduce_n_steps 20 $ app fix_t (style "red" Opaque)
+
+styled_expression_to_styled_tree_non_binary =
+  \e (fix $ \self match_pair $ \style \e \args e
+    (Node style $ map (\n self n []) args)
+    (\u Node style (△ (self u []) $ map (\n self n []) args))
+    (\u \v Node style (△ (self u []) $ △ (self v []) $ map (\n self n []) args))
+    (\u \v self u (△ v args))
+    (Node style $ map (\n self n []) args)
+  ) e []
+render_styled_tree $ styled_expression_to_styled_tree_non_binary $ styled_expression_reduce_n_steps 15 $ app sample_expression_fix (style "black" Opaque)
+render_styled_tree $ styled_expression_to_styled_tree_non_binary $ styled_expression_reduce_n_steps 0 $ app fix_t (style "red" Opaque)
+
+styled_expr_default = styled_expr "black"
+_triage1 = styled_expr "#00d630" $ \self id
+_triage2 = styled_expr "#00b6ff" $ \u \self self u
+_triage3 = styled_expr "#c37cff" $ \u \v \self compose (self u) (self v)
+# _functional :: (tree -> number') -> (tree -> number')
+_functional = app (app (app (styled_expr_default $ \_triage1 \_triage2 \_triage3 \self \x compose △ $ triage _triage1 _triage2 _triage3 x self) _triage1) _triage2) _triage3
+# _size :: tree -> number'
+_size = app (styled_expr "#f39a00" fix) _functional
+# size :: tree -> number
+size = app (styled_expr_default $ \_size \x _size x △) _size
+
+render_styled_tree $ styled_expression_to_styled_tree_binary_with_hollow_app $ styled_expression_reduce_n_steps 100 $ size
+
+subtree = \color \label \children Node (Style (concat_list ["color=",['"'],color,['"'],", fillcolor=",['"'],color,['"'],", shape=triangle, fontcolor=black, width=1, height=1.1, margin=0, pad=0, fontsize=35, label=", label]) "headclip=false, tailclip=false") children
+# subtree = \hue \label \children Node (Style (concat "fontcolor=black, penwidth=15, color=white, fillcolor=white, fontsize=55, height=0.7, width=0.7, label=" label) "") children
+# subtree = \hue \label Node (Style (concat "fontcolor=black, width=0, height=0, penwidth=0, color=white, fillcolor=white, fontsize=55, label=" label) "") children
+node = Node (Style "" "")
+leaf = node []
+stem = \u node [u]
+fork = \u \v node [u,v]
+redex = \u \v \w node [u,v,w]
+app = \u \v Node (Style "fillcolor=white" "") [u,v]
+
+st_u = subtree "0.00" "u"
+st_v = subtree "0.00" "v"
+st_w = subtree "0.00" "w"
+st_x = subtree "0.00" "x"
+st_y = subtree "0.00" "y"
+st_z = subtree "0.00" "z"
+
+st_u = subtree pal9 "𝑢"
+st_v = subtree palC "𝑣"
+st_w = subtree pal0 "𝑤"
+st_x = subtree pal2 "𝑥"
+st_y = subtree pal4 "𝑦"
+st_z = subtree pal6 "𝑧"
+render_styled_trees [st_u [],st_v [],st_w [],st_x [],st_y [],st_z []]
