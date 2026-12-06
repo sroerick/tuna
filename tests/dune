@@ -573,6 +573,21 @@
  (action
   (run %{exe:self_host_tests.exe})))
 
+; Rung 4 (cost @ cost): total static complexity analyzer + exact v0 step-counting evaluator
+(executable
+ (name cost_tests)
+ (modules cost_tests)
+ (libraries tuna tuna_interp tuna_compiler))
+
+(rule
+ (alias runtest)
+ (deps cost_tests.exe ../scripts/dialect/para-run.sabra
+  ../scripts/dialect/eq-para.sabra ../scripts/dialect/check-total.sabra
+  ../scripts/dialect/compile-total.sabra ../scripts/dialect/cost-static.sabra
+  ../scripts/dialect/cost-eval.sabra ../stdlib/v1/trees)
+ (action
+  (run %{exe:cost_tests.exe})))
+
 ; the overnight sweep: 4x the generated cases
 (rule
  (alias mode-diff-full)

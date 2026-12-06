@@ -1,0 +1,91 @@
+;; cost-static.sabra — pure, total (`para-run`) static structural complexity
+;; analyzer for tree-calculus programs (Barry Jay's `cost @ cost` milestone).
+;;
+;; Given any closed tree `t`, returns `(nodes, (s-nodes, triage-nodes))` where
+;; each counter is a canonical LSB-first binary nat:
+;;   0        = Leaf               (%0)
+;;   2n (n>0) = Stem n             (%0 n)
+;;   2n + 1   = Fork (Leaf, n)     (pair %0 n)
+;;
+;; Counters:
+;;   - `nodes`        : total tree nodes (size query)
+;;   - `s-nodes`      : Fork (Stem _, _) nodes (S-combinators that copy args, §11.5)
+;;   - `triage-nodes` : Fork (Fork (_, _), _) nodes (3-way branch/dispatch nodes)
+;;
+;; Built strictly on `para-run` (zero raw `rec-fix`), so:
+;;   - `check-total @ cost-static ==> %10` (certified total)
+;;   - `cost-static @ cost-static` computes its own exact static complexity profile!
+
+(let (;; Wrap a `para-run` spec in `wait[para-run, spec]` for `check-total`.
+      (mk-para (lambda (spec)
+        (pair (%0 (pair (%0 (pair %0 (%0 (%0 para-run)))) %10))
+              (pair %0 spec))))
+
+      ;; Canonical binary constants.
+      (bin-zero %0)
+      (bin-one  (pair %0 %0))
+
+      ;; Binary increment (`n + 1`) on `para-run`.
+      (bin-inc
+        (mk-para
+          (pair
+            (pair
+              bin-one
+              (lambda (half inc-half) (pair %0 half)))
+            (lambda (tag half inc-tag inc-half)
+              (%0 (inc-half %0))))))
+
+      ;; Binary addition (`a + b`) on `para-run` (structural on `a`).
+      (bin-add
+        (mk-para
+          (pair
+            (pair
+              ;; 0 + other = other
+              (lambda (other) other)
+              ;; 2*a + other
+              (lambda (half-a add-half other)
+                ((match other
+                   ((leaf) (lambda (unit) (%0 half-a)))
+                   ((stem half-b) (lambda (unit) (%0 (add-half unit half-b))))
+                   ((fork tag-b half-b) (lambda (unit) (pair %0 (add-half unit half-b)))))
+                 %0)))
+            ;; (2*a + 1) + other
+            (lambda (tag-a half-a add-tag add-half other)
+              ((match other
+                 ((leaf) (lambda (unit) (pair %0 half-a)))
+                 ((stem half-b) (lambda (unit) (pair %0 (add-half unit half-b))))
+                 ((fork tag-b half-b) (lambda (unit) (%0 (bin-inc (add-half unit half-b))))))
+               %0)))))
+
+      ;; Combine two `(nodes, (s-nodes, triage-nodes))` profiles plus current Fork kind.
+      (combine-fork (lambda (left left-prof right-prof)
+        (let ((l-nodes  (first left-prof))
+              (l-rest   (second left-prof))
+              (l-s      (first l-rest))
+              (l-tri    (second l-rest))
+              (r-nodes  (first right-prof))
+              (r-rest   (second right-prof))
+              (r-s      (first r-rest))
+              (r-tri    (second r-rest))
+              (nodes    (bin-inc (bin-add l-nodes r-nodes)))
+              (s-sum    (bin-add l-s r-s))
+              (tri-sum  (bin-add l-tri r-tri)))
+          (match left
+            ;; K-node `Fork (Leaf, _)`: neither S nor triage
+            ((leaf)             (pair nodes (pair s-sum tri-sum)))
+            ;; S-node `Fork (Stem _, _)`: +1 S-duplication node
+            ((stem ign)         (pair nodes (pair (bin-inc s-sum) tri-sum)))
+            ;; Triage `Fork (Fork (_, _), _)`: +1 triage dispatch node
+            ((fork ign-l ign-r) (pair nodes (pair s-sum (bin-inc tri-sum))))))))
+
+      (on-leaf (pair bin-one (pair bin-zero bin-zero)))
+
+      (on-stem (lambda (child prof-child)
+        (let ((sub (prof-child %0)))
+          (pair (bin-inc (first sub)) (second sub)))))
+
+      (on-fork (lambda (left right prof-left prof-right)
+        (combine-fork left (prof-left %0) (prof-right %0))))
+
+      (spec (pair (pair on-leaf on-stem) on-fork)))
+  (mk-para spec))

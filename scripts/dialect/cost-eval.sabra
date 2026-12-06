@@ -1,0 +1,106 @@
+;; cost-eval.sabra — exact in-calculus `v0` step-counting evaluator.
+;;
+;; Given `pair fn arg`, evaluates `fn @ arg` under tuna's exact `v0` counting law
+;; (`interpreter/lib/flat.ml`) and returns `pair value steps`, where `steps` is
+;; a canonical LSB-first binary nat:
+;;   0        = Leaf               (%0)
+;;   2n (n>0) = Stem n             (%0 n)
+;;   2n + 1   = Fork (Leaf, n)     (pair %0 n)
+;;
+;; Exact `v0` step law:
+;;   Leaf @ x                -> (Stem x,        0)
+;;   Stem a @ x              -> (Fork (a, x),   0)
+;;   Fork (Leaf, a) @ x      -> (a,             1)
+;;   Fork (Stem a, b) @ x    -> let (l, k1) = eval(a, x)
+;;                              let (r, k2) = eval(b, x)
+;;                              let (v, k3) = eval(l, r)
+;;                              in (v, 1 + k1 + k2 + k3)
+;;   Fork (Fork (a, b), c) @ Leaf       -> (a, 1)
+;;   Fork (Fork (a, b), c) @ Stem u     -> let (v, k1) = eval(b, u) in (v, 1 + k1)
+;;   Fork (Fork (a, b), c) @ Fork (u,v) -> let (l, k1) = eval(c, u)
+;;                                         let (r, k2) = eval(l, v)
+;;                                         in (r, 1 + k1 + k2)
+;;
+;; Self-application: `cost-eval @ (pair cost-eval (pair fn arg))` computes the
+;; EXACT host `v0` step count of `cost-eval` itself down to the last single step!
+
+(let (;; Wrap a `para-run` spec in `wait[para-run, spec]`.
+      (mk-para (lambda (spec)
+        (pair (%0 (pair (%0 (pair %0 (%0 (%0 para-run)))) %10))
+              (pair %0 spec))))
+
+      ;; Prevent bracket abstraction from hoisting a call out of a lazy arm.
+      (lazy-call (lambda (fn unit) ((pair %0 fn) unit)))
+
+      (bin-zero %0)
+      (bin-one  (pair %0 %0))
+
+      ;; Binary increment (`n + 1`) on `para-run`.
+      (bin-inc
+        (mk-para
+          (pair
+            (pair
+              bin-one
+              (lambda (half inc-half) (pair %0 half)))
+            (lambda (tag half inc-tag inc-half)
+              (%0 (inc-half %0))))))
+
+      ;; Binary addition (`a + b`) on `para-run`.
+      (bin-add
+        (mk-para
+          (pair
+            (pair
+              (lambda (other) other)
+              (lambda (half-a add-half other)
+                ((match other
+                   ((leaf) (lambda (unit) (%0 half-a)))
+                   ((stem half-b) (lambda (unit) (%0 (add-half unit half-b))))
+                   ((fork tag-b half-b) (lambda (unit) (pair %0 (add-half unit half-b)))))
+                 %0)))
+            (lambda (tag-a half-a add-tag add-half other)
+              ((match other
+                 ((leaf) (lambda (unit) (pair %0 half-a)))
+                 ((stem half-b) (lambda (unit) (pair %0 (add-half unit half-b))))
+                 ((fork tag-b half-b) (lambda (unit) (%0 (bin-inc (add-half unit half-b))))))
+               %0)))))
+
+      ;; Helper: evaluate `Fork (Stem a, b) @ arg` = 1 + k1 + k2 + k3.
+      (eval-s (lambda (a b arg self)
+        (let ((res-l (self (pair a arg)))
+              (res-r (self (pair b arg)))
+              (res-v (self (pair (first res-l) (first res-r)))))
+          (pair (first res-v)
+                (bin-inc (bin-add (second res-l)
+                                  (bin-add (second res-r) (second res-v))))))))
+
+      ;; Helper: evaluate `Fork (Fork (a, b), c) @ arg`.
+      (eval-tri (lambda (a b c arg self)
+        ((match arg
+           ((leaf) (lambda (unit) (pair a bin-one)))
+           ((stem child) (lambda (unit)
+             (let ((res ((lazy-call self unit) (pair b child))))
+               (pair (first res) (bin-inc (second res))))))
+           ((fork u v) (lambda (unit)
+             (let ((res-l ((lazy-call self unit) (pair c u)))
+                   (res-r (self (pair (first res-l) v))))
+               (pair (first res-r)
+                     (bin-inc (bin-add (second res-l) (second res-r))))))))
+         %0)))
+
+      ;; Main evaluator step on `pair fn arg`.
+      (eval-fork (lambda (left right arg self)
+        ((match left
+           ((leaf)       (lambda (unit) (pair right bin-one)))
+           ((stem a)     (lambda (unit) ((lazy-call eval-s unit) a right arg self)))
+           ((fork a b)   (lambda (unit) ((lazy-call eval-tri unit) a b right arg self))))
+         %0))))
+
+  (rec-fix
+    (lambda (self pair-arg)
+      (let ((fn  (first pair-arg))
+            (arg (second pair-arg)))
+        ((match fn
+           ((leaf)            (lambda (unit) (pair (%0 arg) bin-zero)))
+           ((stem a)          (lambda (unit) (pair (pair a arg) bin-zero)))
+           ((fork left right) (lambda (unit) ((lazy-call eval-fork unit) left right arg self))))
+         %0)))))
