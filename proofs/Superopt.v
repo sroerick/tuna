@@ -528,3 +528,44 @@ Proof.
      [ | do 5 eexists; split; [ reflexivity | split; [ step_ec | split; [ step_ec | step_ec ] ] ] ];
      simpl; repeat constructor).
 Qed.
+
+(* ========================================================================
+ * 12. Auto-Thunking CBV Optimizer Soundness (`compiler/lib/lazy_opt.ml`)
+ *     Proves that `Lazy_opt.defer` suspends any call-by-value redex `f @ a`
+ *     into `S (K f) (K a)` (which fires ONLY when forced by `Leaf`), and
+ *     that thunked triage evaluates ONLY the taken branch — even when the
+ *     untaken `leaf` arm holds a suspended diverging `omega @ omega`!
+ * ======================================================================== *)
+
+Definition defer_app (f a : tree) : tree :=
+  Fork (Stem (Fork Leaf f)) (Fork Leaf a).
+
+(* Theorem 49: `defer_app f a @ Leaf` reduces to `v` iff `f @ a` reduces to `v`! *)
+Theorem superopt_defer_sound : forall f a v,
+  Eval f a v <-> Eval (defer_app f a) Leaf v.
+Proof.
+  intros f a v. unfold defer_app. split.
+  - intro H. eapply E_S; [ apply E_K | apply E_K | exact H ].
+  - intro H. inversion H; subst.
+    repeat match goal with
+    | Hk : Eval (Fork Leaf _) _ _ |- _ => inversion Hk; subst; clear Hk
+    end.
+    assumption.
+Qed.
+
+(* Theorem 50: Thunked triage evaluates ONLY the taken branch and returns its
+ * exact value when forced by `Leaf` — even when the untaken `leaf` branch
+ * contains a suspended diverging computation (like `defer_app omega omega`)! *)
+Theorem superopt_auto_thunk_sound : forall a_th f_th c_th,
+  (forall v, Eval a_th Leaf v ->
+     exists m, Eval (Fork (Fork a_th f_th) c_th) Leaf m /\ Eval m Leaf v) /\
+  (forall u m1 v, Eval f_th u m1 -> Eval m1 Leaf v ->
+     exists m, Eval (Fork (Fork a_th f_th) c_th) (Stem u) m /\ Eval m Leaf v) /\
+  (forall u w m1 m2 v, Eval c_th u m1 -> Eval m1 w m2 -> Eval m2 Leaf v ->
+     exists m, Eval (Fork (Fork a_th f_th) c_th) (Fork u w) m /\ Eval m Leaf v).
+Proof.
+  intros a_th f_th c_th. repeat split.
+  - intros v Hv. exists a_th. split; [ apply E_Tri_Leaf | exact Hv ].
+  - intros u m1 v H1 H2. exists m1. split; [ eapply E_Tri_Stem; exact H1 | exact H2 ].
+  - intros u w m1 m2 v H1 H2 H3. exists m2. split; [ eapply E_Tri_Fork; [ exact H1 | exact H2 ] | exact H3 ].
+Qed.

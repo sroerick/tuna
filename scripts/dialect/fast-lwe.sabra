@@ -1,0 +1,331 @@
+;; fast-lwe.sabra — Total (`para-run`, zero `rec-fix`, certified by `check-total`)
+;; Post-Quantum Learning With Errors (Regev LWE) Public-Key Encryption & Decryption
+;; in pure `v0` tree calculus, powered by Rocq-verified MCSP 3-bit alien silicon!
+;;
+;; Parameters (fixed prime modulus `q = 97`, arbitrary dimension `n` and samples `m`):
+;;   - Scalars are canonical LSB-first bit-lists in `[0 .. 96]` (`%0` = 0, `pair bit rest`).
+;;   - Vectors are lists of scalars (`%0` = nil, `pair elem rest`).
+;;   - `q = 97` = `1 + 32 + 64` = `[1, 0, 0, 0, 0, 1, 1]`
+;;   - `q/2 = 48` = `16 + 32`   = `[0, 0, 0, 0, 1, 1]`
+;;   - `q/4 = 24` = `8 + 16`    = `[0, 0, 0, 1, 1]`
+;;   - `3q/4 = 73` = `1 + 8 + 64` = `[1, 0, 0, 1, 0, 0, 1]`
+;;
+;; Interface: `fast-lwe (pair mode payload)` (single 1-input tree for compact claims!)
+;;   - `mode = %0`  (Encrypt): `payload = pair (pair A b) (pair r bit)`
+;;       Computes `u = (A^T · r) mod 97` and `v = (b^T · r + bit * 48) mod 97`,
+;;       returning `ciphertext = pair u v`.
+;;   - `mode = %10` (Decrypt): `payload = pair s (pair u v)`
+;;       Computes `diff = (v + (97 - (s^T · u mod 97))) mod 97`,
+;;       returning `%10` (1) iff `24 <= diff < 73`, else `%0` (0).
+;;   Because `v - s^T·u ≡ e^T·r + bit*48 (mod 97)`, any small noise `|e^T·r| < 24`
+;;   is absorbed cleanly and decryption recovers the exact plaintext bit!
+
+(let ((lazy-call (lambda (fn unit) ((pair %0 fn) unit)))
+
+      (mk-para (lambda (spec)
+        (pair (%0 (pair (%0 (pair %0 (%0 (%0 para-run)))) %10))
+              (pair %0 spec))))
+
+      ;; Rocq-verified MCSP 3-bit alien arithmetic silicon (`proofs/Superopt.v`)
+      (xor3     %22222200012102000122210200012000) ;; 32n, 3..4 steps
+      (maj      %2222200120001222000121000)        ;; 25n, 3 exact steps
+      (borrow3  %2222220001210001220012000)        ;; 25n, 3 exact steps
+      (cmp-bits %22221020001211000)                ;; 17n, 2..3 steps
+
+      ;; LWE prime modulus constants (LSB-first canonical bit-lists)
+      (q-97   (pair %10 (pair %0 (pair %0 (pair %0 (pair %0 (pair %10 (pair %10 %0))))))))
+      (q-half (pair %0  (pair %0 (pair %0 (pair %0 (pair %10 (pair %10 %0)))))))
+      (q-lo   (pair %0  (pair %0 (pair %0 (pair %10 (pair %10 %0))))))
+      (q-hi   (pair %10 (pair %0 (pair %0 (pair %10 (pair %0 (pair %0 (pair %10 %0))))))))
+
+      (cmp-lt %0)
+      (cmp-eq %10)
+      (cmp-gt %110)
+
+      ;; Smart bit cons: keeps magnitudes canonical.
+      (cons-bit (lambda (bit tail)
+        (match tail
+          ((leaf)
+           (match bit
+             ((leaf)             %0)
+             ((stem ign)         (pair %10 %0))
+             ((fork ign-l ign-r) %0)))
+          ((stem ign)         (pair bit tail))
+          ((fork ign-l ign-r) (pair bit tail)))))
+
+      ;; Increment canonical bit-list by 1 (`m + 1`).
+      (mag-inc
+        (mk-para
+          (pair
+            (pair (pair %10 %0) (lambda (ign rec-ign) (pair %10 %0)))
+            (lambda (bit rest rec-bit rec-rest)
+              ((match bit
+                 ((leaf)             (lambda (unit) (pair %10 rest)))
+                 ((stem ign)         (lambda (unit) (pair %0 (rec-rest unit))))
+                 ((fork ign-l ign-r) (lambda (unit) (pair %10 rest))))
+               %0)))))
+
+      ;; Add two canonical bit-lists with carry (`mag-add a b carry`).
+      (mag-add
+        (mk-para
+          (pair
+            (pair
+              (lambda (other carry)
+                ((match carry
+                   ((leaf)             (lambda (unit) other))
+                   ((stem ign)         (lambda (unit) ((lazy-call mag-inc unit) other)))
+                   ((fork ign-l ign-r) (lambda (unit) other)))
+                 %0))
+              (lambda (ign rec-ign other carry) other))
+            (lambda (abit arest rec-b rec-rest other carry)
+              ((match other
+                 ((leaf)
+                  (lambda (unit)
+                    ((match carry
+                       ((leaf)             (lambda (unit2) (pair abit arest)))
+                       ((stem ign)         (lambda (unit2) ((lazy-call mag-inc unit2) (pair abit arest))))
+                       ((fork ign-l ign-r) (lambda (unit2) (pair abit arest))))
+                     unit)))
+                 ((stem ign) (lambda (unit) (pair abit arest)))
+                 ((fork bbit brest)
+                  (lambda (unit)
+                    (pair (xor3 abit bbit carry)
+                          (rec-rest unit brest (maj abit bbit carry))))))
+               %0)))))
+
+      ;; Subtract two canonical bit-lists with `a >= b` (`mag-sub a b borrow`).
+      (mag-sub
+        (mk-para
+          (pair
+            (pair
+              (lambda (other borrow) %0)
+              (lambda (ign rec-ign other borrow) %0))
+            (lambda (abit arest rec-b rec-rest other borrow)
+              ((match other
+                 ((leaf)
+                  (lambda (unit)
+                    ((match borrow
+                       ((leaf) (lambda (unit2) (pair abit arest)))
+                       ((stem ign)
+                        (lambda (unit2)
+                          ((match abit
+                             ((leaf)             (lambda (unit3) (pair %10 (rec-rest unit3 %0 %10))))
+                             ((stem ign2)        (lambda (unit3) (cons-bit %0 arest)))
+                             ((fork ign-l ign-r) (lambda (unit3) (pair %10 (rec-rest unit3 %0 %10)))))
+                           unit2)))
+                       ((fork ign-l ign-r) (lambda (unit2) (pair abit arest))))
+                     unit)))
+                 ((stem ign) (lambda (unit) (pair abit arest)))
+                 ((fork bbit brest)
+                  (lambda (unit)
+                    (cons-bit (xor3 abit bbit borrow)
+                              (rec-rest unit brest (borrow3 abit bbit borrow))))))
+               %0)))))
+
+      ;; Compare two canonical bit-lists: `%0` (LT), `%10` (EQ), `%110` (GT).
+      (mag-cmp
+        (mk-para
+          (pair
+            (pair
+              (lambda (other)
+                (match other
+                  ((leaf)             cmp-eq)
+                  ((stem ign)         cmp-eq)
+                  ((fork ign-l ign-r) cmp-lt)))
+              (lambda (ign rec-ign other) cmp-eq))
+            (lambda (abit arest rec-b rec-rest other)
+              ((match other
+                 ((leaf)     (lambda (unit) cmp-gt))
+                 ((stem ign) (lambda (unit) cmp-gt))
+                 ((fork bbit brest)
+                  (lambda (unit)
+                    (match (rec-rest unit brest)
+                      ((leaf) cmp-lt)
+                      ((stem cmp-tail)
+                       (match cmp-tail
+                         ((leaf)             (cmp-bits abit bbit))
+                         ((stem ign)         cmp-gt)
+                         ((fork ign-l ign-r) cmp-gt)))
+                      ((fork ign-l ign-r) cmp-gt)))))
+               %0)))))
+
+      ;; Multiply two canonical bit-lists (`mag-mul a b`), passing `add-fn` at runtime.
+      (mag-mul
+        (mk-para
+          (pair
+            (pair
+              (lambda (add-fn other) %0)
+              (lambda (ign rec-ign add-fn other) %0))
+            (lambda (abit arest rec-b rec-rest add-fn other)
+              ((match other
+                 ((leaf)     (lambda (unit) %0))
+                 ((stem ign) (lambda (unit) %0))
+                 ((fork ohd otl)
+                  (lambda (unit)
+                    ((match arest
+                       ((leaf)     (lambda (unit2) other))
+                       ((stem ign2) (lambda (unit2) other))
+                       ((fork rhd rtl)
+                        (lambda (unit2)
+                          (let ((shifted (pair %0 (rec-rest unit2 add-fn other))))
+                            ((match abit
+                               ((leaf)             (lambda (unit3) shifted))
+                               ((stem ign3)        (lambda (unit3) (add-fn other shifted %0)))
+                               ((fork ign-l ign-r) (lambda (unit3) shifted)))
+                             unit2)))))
+                     unit))))
+               %0)))))
+
+      ;; Remainder modulo `q = 97` (`mod-q a cmp-fn sub-fn`), passing `cmp-fn` and `sub-fn` once.
+      (mod-q
+        (mk-para
+          (pair
+            (pair
+              (lambda (cmp-fn sub-fn) %0)
+              (lambda (ign rec-ign cmp-fn sub-fn) %0))
+            (lambda (abit arest rec-b rec-rest cmp-fn sub-fn)
+              (let ((r2 (cons-bit abit (rec-rest %0 cmp-fn sub-fn))))
+                ((match (cmp-fn r2 q-97)
+                   ((leaf) (lambda (unit) r2))
+                   ((stem cmp-tail)
+                    (lambda (unit)
+                      ((match cmp-tail
+                         ((leaf)             (lambda (unit2) %0))
+                         ((stem ign2)        (lambda (unit2) (sub-fn r2 q-97 %0)))
+                         ((fork ign-l ign-r) (lambda (unit2) r2)))
+                       unit)))
+                   ((fork ign-l ign-r) (lambda (unit) r2)))
+                 %0))))))
+
+      ;; Add two vectors componentwise mod `q = 97` (`vec-add-q va vb add-fn mod-fn`).
+      (vec-add-q
+        (mk-para
+          (pair
+            (pair
+              (lambda (vb add-fn mod-fn) vb)
+              (lambda (ign rec-ign vb add-fn mod-fn) vb))
+            (lambda (a-elem a-rest rec-e rec-rest vb add-fn mod-fn)
+              ((match vb
+                 ((leaf)     (lambda (unit) (pair a-elem a-rest)))
+                 ((stem ign) (lambda (unit) (pair a-elem a-rest)))
+                 ((fork b-elem b-rest)
+                  (lambda (unit)
+                    (pair (mod-fn (add-fn a-elem b-elem %0))
+                          (rec-rest unit b-rest add-fn mod-fn)))))
+               %0)))))
+
+      ;; Inner product mod `q = 97` (`dot-q va vb add-fn mul-fn mod-fn`).
+      (dot-q
+        (mk-para
+          (pair
+            (pair
+              (lambda (vb add-fn mul-fn mod-fn) %0)
+              (lambda (ign rec-ign vb add-fn mul-fn mod-fn) %0))
+            (lambda (a-elem a-rest rec-e rec-rest vb add-fn mul-fn mod-fn)
+              ((match vb
+                 ((leaf)     (lambda (unit) %0))
+                 ((stem ign) (lambda (unit) %0))
+                 ((fork b-elem b-rest)
+                  (lambda (unit)
+                    (mod-fn (add-fn (mul-fn a-elem add-fn b-elem)
+                                    (rec-rest unit b-rest add-fn mul-fn mod-fn)
+                                    %0)))))
+               %0)))))
+
+      ;; LWE subset accumulation (`lwe-accum r rows bs add-fn mod-fn vadd-fn -> pair u v`):
+      ;; sums selected rows of `A` and entries of `b` wherever `r_i = %10` (1), mod `q = 97`.
+      (lwe-accum
+        (mk-para
+          (pair
+            (pair
+              (lambda (rows bs add-fn mod-fn vadd-fn) (pair %0 %0))
+              (lambda (ign rec-ign rows bs add-fn mod-fn vadd-fn) (pair %0 %0)))
+            (lambda (rbit rrest rec-b rec-rest rows bs add-fn mod-fn vadd-fn)
+              ((match rows
+                 ((leaf)     (lambda (unit) (pair %0 %0)))
+                 ((stem ign) (lambda (unit) (pair %0 %0)))
+                 ((fork row rows-tl)
+                  (lambda (unit)
+                    ((match bs
+                       ((leaf)     (lambda (unit2) (pair %0 %0)))
+                       ((stem ign2) (lambda (unit2) (pair %0 %0)))
+                       ((fork bval bs-tl)
+                        (lambda (unit2)
+                          (let ((acc (rec-rest unit2 rows-tl bs-tl add-fn mod-fn vadd-fn)))
+                            ((match rbit
+                               ((leaf) (lambda (unit3) acc))
+                               ((stem ign3)
+                                (lambda (unit3)
+                                  (match acc
+                                    ((leaf)     (pair row bval))
+                                    ((stem ign4) (pair row bval))
+                                    ((fork u-acc v-acc)
+                                     (pair (vadd-fn row u-acc add-fn mod-fn)
+                                           (mod-fn (add-fn bval v-acc %0)))))))
+                               ((fork ign-l ign-r) (lambda (unit3) acc)))
+                             unit2)))))
+                     unit))))
+               %0))))))
+
+  ;; Single 1-input entry point: `fast-lwe (pair mode payload)`.
+  ;; Passes every primitive helper ONCE at runtime to keep the compiled tree compact!
+  (lambda (req)
+    ((lambda (add-fn sub-fn cmp-fn mul-fn modq-fn vadd-fn dot-fn accum-fn)
+       ((lambda (mod-fn)
+          (match req
+            ((leaf)     %0)
+            ((stem ign) %0)
+            ((fork mode payload)
+             ((match mode
+                ((leaf)
+                 ;; Mode 0: LWE Encrypt `payload = pair (pair A b) (pair r bit)` -> `pair u v`
+                 (lambda (unit)
+                   (match payload
+                     ((leaf)     (pair %0 %0))
+                     ((stem ign2) (pair %0 %0))
+                     ((fork pk rb)
+                      (match pk
+                        ((leaf)     (pair %0 %0))
+                        ((stem ign3) (pair %0 %0))
+                        ((fork mat-a vec-b)
+                         (match rb
+                           ((leaf)     (pair %0 %0))
+                           ((stem ign4) (pair %0 %0))
+                           ((fork rvec bit)
+                            (match (accum-fn rvec mat-a vec-b add-fn mod-fn vadd-fn)
+                              ((leaf)     (pair %0 %0))
+                              ((stem ign5) (pair %0 %0))
+                              ((fork u-vec v-sum)
+                               (let ((v-out
+                                       ((match bit
+                                          ((leaf)             (lambda (u2) v-sum))
+                                          ((stem ign6)        (lambda (u2) (mod-fn (add-fn v-sum q-half %0))))
+                                          ((fork ign-l ign-r) (lambda (u2) v-sum)))
+                                        unit)))
+                                 (pair u-vec v-out))))))))))))
+                ((stem ign-m)
+                 ;; Mode 1: LWE Decrypt `payload = pair s (pair u v)` -> `%0` or `%10`
+                 (lambda (unit)
+                   (match payload
+                     ((leaf)     %0)
+                     ((stem ign2) %0)
+                     ((fork sk ct)
+                      (match ct
+                        ((leaf)     %0)
+                        ((stem ign3) %0)
+                        ((fork u-vec v-val)
+                         (let ((su   (dot-fn sk u-vec add-fn mul-fn mod-fn))
+                               (diff (mod-fn (add-fn v-val (sub-fn q-97 su %0) %0))))
+                           ;; Decode `1` iff `24 <= diff < 73` (`q/4 <= diff < 3q/4`)
+                           (match (cmp-fn diff q-lo)
+                             ((leaf) %0)
+                             ((stem ign4)
+                              (match (cmp-fn diff q-hi)
+                                ((leaf)             %10)
+                                ((stem ign5)        %0)
+                                ((fork ign-l ign-r) %0)))
+                             ((fork ign-l ign-r) %0)))))))))
+                ((fork ign-l ign-r) (lambda (unit) %0)))
+              %0))))
+        (lambda (val) (modq-fn val cmp-fn sub-fn))))
+     mag-add mag-sub mag-cmp mag-mul mod-q vec-add-q dot-q lwe-accum)))

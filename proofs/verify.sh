@@ -58,6 +58,8 @@ Print Assumptions superopt_borrow3_3steps.
 Print Assumptions superopt_cmp_bits_exact.
 Print Assumptions superopt_full_adder_exact.
 Print Assumptions superopt_full_sub_exact.
+Print Assumptions superopt_defer_sound.
+Print Assumptions superopt_auto_thunk_sound.
 Print Assumptions time_hierarchy_diagonal.
 Print Assumptions no_s_size_bound.
 Print Assumptions no_s_step_bound.
@@ -67,8 +69,8 @@ EOF
 )
 echo "$OUT"
 COUNT=$(echo "$OUT" | grep -c "Closed under the global context" || true)
-if [ "$COUNT" -ne 48 ]; then
-  echo "FAIL: expected 48 axiom-free theorems, got $COUNT" >&2
+if [ "$COUNT" -ne 50 ]; then
+  echo "FAIL: expected 50 axiom-free theorems, got $COUNT" >&2
   exit 1
 fi
-echo "OK: all 48 Rocq theorems verified axiom-free (Closed under the global context)."
+echo "OK: all 50 Rocq theorems verified axiom-free (Closed under the global context)."
