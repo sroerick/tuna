@@ -1,0 +1,278 @@
+;; typed-bin.sabra — Jay-typed signed binary integer addition (`typed-add`)
+;; over TyBin (`reference/jay-typing-rules/export/TyBin.v` / `O_bin`).
+;;
+;; Takes two TyBin `Int` values (`x : Int`, `y : Int`), where:
+;;   Int = label[int_nm], value = tagged[swap (sign '* mag), int_nm]
+;;   Bin = label[bin_nm], value = bzero | beven m | bodd m
+;;   Bool = label[bool_nm], value = tt | ff
+;; and returns their exact signed sum `int_of (x + y) : Int`.
+;;
+;; Properties:
+;;   1. 100% total (`para-run`, zero `rec-fix`, certified by `check-total`).
+;;   2. 100% concrete (`is_concrete == K` under both `v0` and `fast3`):
+;;      runtime tags are built via deferred tagger `((lambda (z) %1110) x)`.
+;;   3. Types cleanly under Jay's `infer[O_bin]` on both `v0` and `fast3`,
+;;      and outputs canonical `TyBin.int_of` values that type as `Int`
+;;      (never singleton `42 : 42`)!
+
+(let ((lazy-call (lambda (fn unit) ((pair %0 fn) unit)))
+
+      (mk-para (lambda (spec)
+        (pair (%0 (pair (%0 (pair %0 (%0 (%0 para-run)))) %10))
+              (pair %0 spec))))
+
+      ;; Jay combinators (exact match with `codec/lib/jay_values.ml` & `TyBin.v`)
+      (j-i   %211010)
+      (j-fst %212110102010)
+      (j-snd %212110102020211010)
+      (j-sel-e (pair (%0 (pair %0 j-fst)) j-snd))
+      (j-sel-o (pair (%0 (pair %0 j-snd)) j-snd))
+
+      ;; Rocq-verified MCSP alien arithmetic silicon (concrete!)
+      (bit-xor  %222200012102000)
+      (xor3     %22222200012102000122210200012000)
+      (maj      %2222200120001222000121000)
+      (borrow3  %2222220001210001220012000)
+      (cmp-bits %22221020001211000)
+
+      ;; Build `tagged[carrier, nm]` from a deferred `lbl = label[nm]`.
+      (mk-tag (lambda (carrier lbl)
+        (pair (%0 (pair %0 carrier)) lbl)))
+
+      ;; Unwrap Jay `Bool` (`tt` / `ff`) to Sabra bool (`%10` / `%0`) using Bool's eliminator.
+      (decode-jbool (lambda (jb)
+        (jb (lambda (sel) ((sel %10) %0)))))
+
+      ;; Smart bit cons: drops trailing zero (`cons-bit %0 %0 = %0`).
+      (cons-bit (lambda (bit tail)
+        (match tail
+          ((leaf)
+           (match bit
+             ((leaf)             %0)
+             ((stem ign)         (pair %10 %0))
+             ((fork ign-l ign-r) %0)))
+          ((stem ign)         (pair bit tail))
+          ((fork ign-l ign-r) (pair bit tail)))))
+
+      ;; Decode a TyBin `Bin` tree to an internal LSB-first canonical bit-list via `para-run`.
+      ;; Recognizes `fst` (bzero -> %0), `S2[sel_e, K1 r]` (even -> 0), `S2[sel_o, K1 r]` (odd -> 1).
+      (decode-jbin
+        (mk-para
+          (pair
+            (pair %0 (lambda (c rec) (rec %0)))
+            (lambda (l r rec-l rec-r)
+              ((match l
+                 ((leaf) (lambda (u) (rec-r u)))
+                 ((stem a) (lambda (u)
+                   ((match a
+                      ((leaf) (lambda (u2) %0))
+                      ((stem ign) (lambda (u2) %0))
+                      ((fork al ar) (lambda (u2)
+                        ;; Case 1: outer tag `Stem (Fork (Leaf, carrier))` -> `al = Leaf` -> recurse `rec-l`
+                        ;; Case 2: `fst_` (`bzero`) -> `al = Stem i` -> `first inner = Stem _` -> `%0`
+                        ;; Case 3: `sel_e`/`sel_o` -> `al = Stem (Fork (Leaf, selector))` -> `first inner = Leaf`
+                        ((match al
+                           ((leaf) (lambda (u3) (rec-l u3)))
+                           ((stem inner) (lambda (u3)
+                             ((match inner
+                                ((leaf) (lambda (u4) %0))
+                                ((stem ign2) (lambda (u4) %0))
+                                ((fork il ir) (lambda (u4)
+                                  ((match il
+                                     ((leaf) (lambda (u5)
+                                       ((match ir
+                                          ((leaf) (lambda (u6) %0))
+                                          ((stem ign3) (lambda (u6) %0))
+                                          ((fork fl fr) (lambda (u6)
+                                            ((match (second fr)
+                                               ((leaf) (lambda (u7) %0))
+                                               ((stem ign4) (lambda (u7) (cons-bit %0 (rec-r u7))))
+                                               ((fork ign-l ign-r) (lambda (u7) (cons-bit %10 (rec-r u7)))))
+                                             u6))))
+                                        u5)))
+                                     ((stem ign3) (lambda (u5) %0))
+                                     ((fork ign-l ign-r) (lambda (u5) %0)))
+                                   u4))))
+                              u3)))
+                           ((fork ign-l ign-r) (lambda (u3) %0)))
+                         u2))))
+                    u)))
+                 ((fork ign-l ign-r) (lambda (u) (rec-l u))))
+               %0)))))
+
+      ;; Encode an internal canonical bit-list back into TyBin `Bin` using deferred `lbl-bin`.
+      (encode-jbin
+        (let ((runner
+                (mk-para
+                  (pair
+                    (pair
+                      (lambda (lbl-bin) (mk-tag j-fst lbl-bin))
+                      (lambda (c rec lbl-bin) (mk-tag j-fst lbl-bin)))
+                    (lambda (bit rest rec-bit rec-rest lbl-bin)
+                      (let ((sel (match bit
+                                   ((leaf)             j-sel-e)
+                                   ((stem ign)         j-sel-o)
+                                   ((fork ign-l ign-r) j-sel-e)))
+                            (tail-bin (rec-rest %0 lbl-bin)))
+                        (mk-tag (pair (%0 sel) (pair %0 tail-bin)) lbl-bin)))))))
+          (lambda (bits lbl-bin) (runner bits lbl-bin))))
+
+      ;; Encode `(sign, bits)` into TyBin `Int = tagged[swap (jbool '* jbin), int_nm]`.
+      (encode-jint (lambda (sign bits lbl-bool lbl-bin lbl-int)
+        (let ((jbool (mk-tag (match sign
+                               ((leaf)             j-snd)
+                               ((stem ign)         j-fst)
+                               ((fork ign-l ign-r) j-snd))
+                             lbl-bool))
+              (jbin  (encode-jbin bits lbl-bin))
+              (jpair (pair (%0 (pair (%0 j-i) (pair %0 jbool))) (pair %0 jbin)))
+              (jswap (pair (%0 j-i) (pair %0 jpair))))
+          (mk-tag jswap lbl-int))))
+
+      ;; Magnitude arithmetic on canonical bit-lists (same fast `para-run` core as `fast-int-add`)
+      (mag-inc
+        (mk-para
+          (pair
+            (pair (pair %10 %0) (lambda (ign rec-ign) (pair %10 %0)))
+            (lambda (bit rest rec-bit rec-rest)
+              ((match bit
+                 ((leaf)             (lambda (unit) (pair %10 rest)))
+                 ((stem ign)         (lambda (unit) (pair %0 (rec-rest unit))))
+                 ((fork ign-l ign-r) (lambda (unit) (pair %10 rest))))
+               %0)))))
+
+      (mag-add
+        (mk-para
+          (pair
+            (pair
+              (lambda (other carry)
+                ((match carry
+                   ((leaf)             (lambda (unit) other))
+                   ((stem ign)         (lambda (unit) ((lazy-call mag-inc unit) other)))
+                   ((fork ign-l ign-r) (lambda (unit) other)))
+                 %0))
+              (lambda (ign rec-ign other carry) other))
+            (lambda (abit arest rec-b rec-rest other carry)
+              ((match other
+                 ((leaf)
+                  (lambda (unit)
+                    ((match carry
+                       ((leaf)             (lambda (unit2) (pair abit arest)))
+                       ((stem ign)         (lambda (unit2) ((lazy-call mag-inc unit2) (pair abit arest))))
+                       ((fork ign-l ign-r) (lambda (unit2) (pair abit arest))))
+                     unit)))
+                 ((stem ign) (lambda (unit) (pair abit arest)))
+                 ((fork bbit brest)
+                  (lambda (unit)
+                    (pair (xor3 abit bbit carry)
+                          (rec-rest unit brest (maj abit bbit carry))))))
+               %0)))))
+
+      (mag-sub
+        (mk-para
+          (pair
+            (pair
+              (lambda (other borrow) %0)
+              (lambda (ign rec-ign other borrow) %0))
+            (lambda (abit arest rec-b rec-rest other borrow)
+              ((match other
+                 ((leaf)
+                  (lambda (unit)
+                    ((match borrow
+                       ((leaf) (lambda (unit2) (pair abit arest)))
+                       ((stem ign)
+                        (lambda (unit2)
+                          ((match abit
+                             ((leaf)             (lambda (unit3) (pair %10 (rec-rest unit3 %0 %10))))
+                             ((stem ign2)        (lambda (unit3) (cons-bit %0 arest)))
+                             ((fork ign-l ign-r) (lambda (unit3) (pair %10 (rec-rest unit3 %0 %10)))))
+                           unit2)))
+                       ((fork ign-l ign-r) (lambda (unit2) (pair abit arest))))
+                     unit)))
+                 ((stem ign) (lambda (unit) (pair abit arest)))
+                 ((fork bbit brest)
+                  (lambda (unit)
+                    (cons-bit (xor3 abit bbit borrow)
+                              (rec-rest unit brest (borrow3 abit bbit borrow))))))
+               %0)))))
+
+      (cmp-lt %0)
+      (cmp-eq %10)
+      (cmp-gt %110)
+
+      (mag-cmp
+        (mk-para
+          (pair
+            (pair
+              (lambda (other)
+                (match other
+                  ((leaf)             cmp-eq)
+                  ((stem ign)         cmp-eq)
+                  ((fork ign-l ign-r) cmp-lt)))
+              (lambda (ign rec-ign other) cmp-eq))
+            (lambda (abit arest rec-b rec-rest other)
+              ((match other
+                 ((leaf)     (lambda (unit) cmp-gt))
+                 ((stem ign) (lambda (unit) cmp-gt))
+                 ((fork bbit brest)
+                  (lambda (unit)
+                    ((match (rec-rest unit brest)
+                       ((leaf)             (lambda (unit2) cmp-lt))
+                       ((stem ord)
+                        (match ord
+                          ((leaf)             (lambda (unit2) (cmp-bits abit bbit)))
+                          ((stem ign)         (lambda (unit2) cmp-gt))
+                          ((fork ign-l ign-r) (lambda (unit2) cmp-gt))))
+                       ((fork ign-l ign-r) (lambda (unit2) cmp-gt)))
+                     unit))))
+               %0)))))
+
+      ;; Signed addition on `(sa, ma)` and `(sb, mb)` returning `(sign, mag)`.
+      (signed-add (lambda (sa ma sb mb)
+        ((match (bit-xor sa sb)
+           ((leaf) (lambda (u)
+             (let ((sum-mag ((lazy-call mag-add u) ma mb %0)))
+               (match sum-mag
+                 ((leaf)             (pair %0 %0))
+                 ((stem ign)         (pair sa sum-mag))
+                 ((fork ign-l ign-r) (pair sa sum-mag))))))
+           ((stem ign) (lambda (u)
+             (match ((lazy-call mag-cmp u) ma mb)
+               ((leaf)
+                (let ((diff ((lazy-call mag-sub u) mb ma %0)))
+                  (match diff
+                    ((leaf)             (pair %0 %0))
+                    ((stem ign2)        (pair sb diff))
+                    ((fork ign-l ign-r) (pair sb diff)))))
+               ((stem ord)
+                (match ord
+                  ((leaf) (pair %0 %0))
+                  ((stem ign2)
+                   (let ((diff ((lazy-call mag-sub u) ma mb %0)))
+                     (match diff
+                       ((leaf)             (pair %0 %0))
+                       ((stem ign3)        (pair sa diff))
+                       ((fork ign-l ign-r) (pair sa diff)))))
+                  ((fork ign-l ign-r) (pair %0 %0))))
+               ((fork ign-l ign-r) (pair %0 %0)))))
+           ((fork ign-l ign-r) (lambda (u) (pair %0 %0))))
+         %0))))
+
+  ;; Entry point: `typed-add x y -> z` where `x, y, z : TyBin.Int`.
+  ;; Eliminates `Int` via its Jay wrapper (`x @ handler`, `y @ handler`),
+  ;; constructs runtime labels via deferred `%1110` so `is_concrete == K`.
+  (lambda (x y)
+    (let ((lbl-fn   ((lambda (u) %1110) x))
+          (lbl-bool (lbl-fn (pair %0 %11110)))
+          (lbl-bin  (lbl-fn (pair %0 %200)))
+          (lbl-int  (lbl-fn (pair %0 %2010))))
+      (x (lambda (px)
+        (px (lambda (sx mx)
+          (y (lambda (py)
+            (py (lambda (sy my)
+              (let ((sa (decode-jbool sx))
+                    (sb (decode-jbool sy))
+                    (ma (decode-jbin mx))
+                    (mb (decode-jbin my))
+                    (res (signed-add sa ma sb mb)))
+                (encode-jint (first res) (second res) lbl-bool lbl-bin lbl-int)))))))))))))

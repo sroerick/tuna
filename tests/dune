@@ -784,6 +784,25 @@
  (action
   (run %{exe:arbor_tests.exe})))
 
+; Jay-typed stdlib/v2 + is_concrete + paper_ontology (borg/typing.borg TY1/TY2/TY5)
+(executable
+ (name typed_v2_tests)
+ (modules typed_v2_tests)
+ (libraries tuna tuna_interp tuna_compiler tuna_codec alcotest))
+
+(rule
+ (alias runtest)
+ (deps typed_v2_tests.exe ../stdlib/v1/trees ../scripts/dialect/para-run.sabra
+  ../scripts/dialect/eq-para.sabra ../scripts/dialect/check-total.sabra
+  ../scripts/dialect/step-arbor.sabra ../scripts/dialect/run-arbor.sabra
+  ../scripts/dialect/fast-int-add.sabra ../scripts/dialect/fast-int-mul.sabra
+  ../scripts/dialect/fast-int-divmod.sabra ../scripts/dialect/fast-modexp.sabra
+  ../scripts/dialect/fast-lwe.sabra ../scripts/dialect/typed-bin.sabra
+  ../reference/jay-typing-rules/trees ../reference/jay-typing-rules/vectors
+  ../reference/jay-typing-rules/paper-trees ../reference/jay-typing-rules/paper-vectors)
+ (action
+  (run %{exe:typed_v2_tests.exe})))
+
 (rule
  (alias runtest)
  (deps self_verify_superopt.exe ../proofs/TreeCalc.v ../proofs/ParaTotal.v
