@@ -999,3 +999,20 @@
        ../scripts/dialect/fast-lwe.sabra)
  (action
   (run %{exe:intensional_crypto_aot_tests.exe})))
+
+; Wave 3.2 + 3.3: Intensional Security & Linear Gas Certifier + Alien Silicon 2.0 Synthesizer
+(executable
+ (name wave3_tests)
+ (modules wave3_tests)
+ (libraries tuna tuna_compiler tuna_interp unix))
+
+(rule
+ (alias runtest)
+ (deps wave3_tests.exe ../stdlib/v1/trees
+       ../scripts/dialect/para-run.sabra
+       ../scripts/dialect/eq-para.sabra
+       ../scripts/dialect/check-total.sabra
+       ../scripts/dialect/intensional-analyze.sabra
+       ../scripts/dialect/certify-security.sabra)
+ (action
+  (run %{exe:wave3_tests.exe})))

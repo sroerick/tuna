@@ -20,10 +20,12 @@ coqc -Q . TunaProofs EGraphSound.v
 coqc -Q . TunaProofs BracketCompile.v
 coqc -Q . TunaProofs StepBounds.v
 coqc -Q . TunaProofs IntensionalAnalysis.v
+coqc -Q . TunaProofs SecurityAndGas.v
+coqc -Q . TunaProofs AlienSilicon2.v
 
 echo "=== Checking assumptions (must all be 'Closed under the global context') ==="
 OUT=$(coqtop -Q . TunaProofs -q <<'EOF'
-From TunaProofs Require Import TreeCalc ParaTotal BracketEquiv CostEquiv ProofCheck LevinOptimal Superopt Complexity ExtractEval Arbor TypedTotal Intensional DemandSharing EGraphSound BracketCompile StepBounds IntensionalAnalysis.
+From TunaProofs Require Import TreeCalc ParaTotal BracketEquiv CostEquiv ProofCheck LevinOptimal Superopt Complexity ExtractEval Arbor TypedTotal Intensional DemandSharing EGraphSound BracketCompile StepBounds IntensionalAnalysis SecurityAndGas AlienSilicon2.
 Print Assumptions Eval_det.
 Print Assumptions para_run_total.
 Print Assumptions eq_para_total_and_correct.
@@ -124,12 +126,26 @@ Print Assumptions exact_const_steps_implies_uniform_bound.
 Print Assumptions exact_const_steps_examples.
 Print Assumptions specialize_step_sound.
 Print Assumptions specialize_curried_equiv.
+Print Assumptions certify_ni_sound.
+Print Assumptions certify_ni_implies_timing_ni.
+Print Assumptions certify_timing_ni_sound.
+Print Assumptions ni_safe_fn_certified.
+Print Assumptions const_time_secret_separation.
+Print Assumptions timing_leak_refuted.
+Print Assumptions linear_para_gas_cert.
+Print Assumptions silicon2_bool_xnor_exact.
+Print Assumptions silicon2_bool_implies_exact.
+Print Assumptions silicon2_bool_lt_exact.
+Print Assumptions silicon2_bool_gt_exact.
+Print Assumptions silicon2_is_stem_leaf_universal.
+Print Assumptions silicon2_is_k_form_universal.
+Print Assumptions silicon2_all_pure_tk.
 EOF
 )
 echo "$OUT"
 COUNT=$(echo "$OUT" | grep -c "Closed under the global context" || true)
-if [ "$COUNT" -ne 100 ]; then
-  echo "FAIL: expected 100 axiom-free theorems, got $COUNT" >&2
+if [ "$COUNT" -ne 114 ]; then
+  echo "FAIL: expected 114 axiom-free theorems, got $COUNT" >&2
   exit 1
 fi
-echo "OK: all 100 Rocq theorems verified axiom-free (Closed under the global context)."
+echo "OK: all 114 Rocq theorems verified axiom-free (Closed under the global context)."

@@ -205,6 +205,26 @@ let () =
   check_ascii_file ~mode:NC.Aot ~fuel:500_000_000L
     "sexp-parse.sabra (STAGE1==STAGE2)" "../scripts/dialect/sexp-parse.sabra" sexp_parse;
 
+  (* 5. Parallel multi-core AOT batch compilation (justified by DemandSharing.v confluence!) *)
+  let t_par0 = Unix.gettimeofday () in
+  let batch_reqs =
+    List.map
+      (fun path -> [ T.Fork (encoded_boot_dict, encode_bytes (read_file path)) ])
+      [ "../scripts/dialect/eq-para.sabra";
+        "../scripts/dialect/check-total.sabra";
+        "../scripts/dialect/bracket-compile.sabra" ]
+  in
+  let batch_res = NC.run_batch_parallel ~mode:NC.Aot ~fuel:200_000_000L ~bin:bin_sc batch_reqs in
+  let dt_par = Unix.gettimeofday () -. t_par0 in
+  let par_ok =
+    match batch_res with
+    | [ (NC.Normal (r1, _), _); (NC.Normal (r2, _), _); (NC.Normal (r3, _), _) ] ->
+        r1 = eq_para && r2 = check_total && r3 = bracket_compile
+    | _ -> false
+  in
+  check "Parallel AOT batch: 3 .sabra files concurrently" par_ok
+    (Printf.sprintf "wall=%.3fs (all 3 bit-for-bit == OCaml)" dt_par);
+
   if !failures > 0 then begin
     Printf.eprintf "FAILED: %d native backend checks failed\n" !failures;
     exit 1

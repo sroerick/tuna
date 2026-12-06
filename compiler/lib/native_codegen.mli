@@ -41,3 +41,13 @@ val run_binary :
   bin:string ->
   Tuna.Tree.t list ->
   run_result * float
+
+(** [run_batch_parallel ?mode ?fuel ~bin arg_lists] executes multiple independent
+    invocations of [bin] concurrently across CPU cores (justified by confluence
+    and [DemandSharing.v]), returning each [(result, elapsed_seconds)] in input order. *)
+val run_batch_parallel :
+  ?mode:mode ->
+  ?fuel:int64 ->
+  bin:string ->
+  Tuna.Tree.t list list ->
+  (run_result * float) list

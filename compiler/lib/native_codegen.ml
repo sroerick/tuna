@@ -698,11 +698,11 @@ static uint32_t materialize(uint32_t id) {
   return hc_mk_fork(hc_mk_stem(hc_mk_fork(0, prog_map[NODE_L(nd)])), hc_mk_fork(0, ch_mat));
 }
 
-/* 2-way set-associative L3-resident memo cache for Supercompiled (--fast) mode:
-   262,144 sets * 2 ways * 16B = 8 MB -> stays hot in L3 cache, eliminates conflict misses! */
-#define FAST_SET_BITS 18u
-#define FAST_SET_COUNT (1u << FAST_SET_BITS)
-#define FAST_SET_MASK (FAST_SET_COUNT - 1u)
+/* Adaptive 2-way set-associative L3-resident memo cache for --fast and --aot:
+   Starts small (4,096 sets = 128 KB -> 0.05ms calloc for fast crypto runs!)
+   and upgrades once to 262,144 sets (8 MB) when steps cross 80,000! */
+#define FAST_SET_SMALL_BITS 12u
+#define FAST_SET_BIG_BITS   18u
 
 typedef struct {
   uint64_t key;
@@ -715,9 +715,39 @@ typedef struct {
 } FastCacheSet;
 
 static FastCacheSet *fast_cache = NULL;
+static uint32_t fast_cache_mask = 0;
+
+static void fc_init_small(void) {
+  uint32_t cnt = 1u << FAST_SET_SMALL_BITS;
+  fast_cache = (FastCacheSet *)calloc(cnt, sizeof(FastCacheSet));
+  if (!fast_cache) { fprintf(stderr, "OOM fast_cache\n"); exit(2); }
+  fast_cache_mask = cnt - 1u;
+}
+
+static void fc_maybe_upgrade(int64_t steps) {
+  if (__builtin_expect(steps == 80000 && fast_cache_mask == ((1u << FAST_SET_SMALL_BITS) - 1u), 0)) {
+    uint32_t old_cnt = fast_cache_mask + 1u;
+    uint32_t new_cnt = 1u << FAST_SET_BIG_BITS;
+    uint32_t new_mask = new_cnt - 1u;
+    FastCacheSet *nc = (FastCacheSet *)calloc(new_cnt, sizeof(FastCacheSet));
+    if (!nc) return;
+    for (uint32_t i = 0; i < old_cnt; i++) {
+      for (int k = 0; k < 2; k++) {
+        if (fast_cache[i].w[k].valid) {
+          uint32_t ns = (uint32_t)(mix64(fast_cache[i].w[k].key) & new_mask);
+          nc[ns].w[1] = nc[ns].w[0];
+          nc[ns].w[0] = fast_cache[i].w[k];
+        }
+      }
+    }
+    free(fast_cache);
+    fast_cache = nc;
+    fast_cache_mask = new_mask;
+  }
+}
 
 static inline uint32_t fc_set(uint64_t key) {
-  return (uint32_t)(mix64(key) & FAST_SET_MASK);
+  return (uint32_t)(mix64(key) & fast_cache_mask);
 }
 
 static inline int fc_lookup(uint64_t key, uint32_t *out_ans, uint32_t *out_set) {
@@ -726,7 +756,6 @@ static inline int fc_lookup(uint64_t key, uint32_t *out_ans, uint32_t *out_set) 
   FastCacheSet *set = &fast_cache[s];
   if (set->w[0].valid && set->w[0].key == key) { *out_ans = set->w[0].ans; return 1; }
   if (set->w[1].valid && set->w[1].key == key) {
-    /* MRU swap */
     FastCacheWay tmp = set->w[1];
     set->w[1] = set->w[0];
     set->w[0] = tmp;
@@ -737,6 +766,7 @@ static inline int fc_lookup(uint64_t key, uint32_t *out_ans, uint32_t *out_set) 
 }
 
 static inline void fc_store(uint32_t s, uint64_t key, uint32_t ans) {
+  s &= fast_cache_mask;
   FastCacheSet *set = &fast_cache[s];
   if (set->w[0].valid && set->w[0].key == key) { set->w[0].ans = ans; return; }
   set->w[1] = set->w[0];
@@ -746,8 +776,7 @@ static inline void fc_store(uint32_t s, uint64_t key, uint32_t ans) {
 /* Supercompiled (--fast) evaluator: L3-resident 2-way demand-sharing + intensional supercombinators */
 static int run_supercompiled(uint32_t prog, uint32_t *args, int nargs, int64_t fuel,
                              uint32_t *out_val, int64_t *out_steps) {
-  fast_cache = (FastCacheSet *)calloc(FAST_SET_COUNT, sizeof(FastCacheSet));
-  if (!fast_cache) { fprintf(stderr, "OOM fast_cache\n"); exit(2); }
+  fc_init_small();
 
   for (int i = nargs - 1; i >= 1; i--) push_frame(K_GO, args[i], 0);
   uint32_t cur_f = prog;
@@ -929,6 +958,7 @@ static int run_supercompiled(uint32_t prog, uint32_t *args, int nargs, int64_t f
       if (__builtin_expect(fuel == 0, 0)) { *out_steps = steps; return 2; }
       fuel--;
       steps++;
+      fc_maybe_upgrade(steps);
       push_finish(cur_f, cur_x, slot, 0);
 
       if (ltag == 1) {
@@ -1048,6 +1078,56 @@ static inline uint32_t aot_mk_para(uint32_t sp) {
 }
 
 static uint32_t apply_aot(uint32_t f, uint32_t x);
+static inline uint32_t apply_aot2(uint32_t f, uint32_t x, uint32_t y);
+
+/* Multi-arg uncurried AOT application: eliminates intermediate Leaf/Stem/K/S/Triage/SC_EQ
+   closure allocations when 2+ arguments are known at the call site! */
+static inline uint32_t apply_aot2(uint32_t f, uint32_t x, uint32_t y) {
+  Node nf = nodes[f];
+  uint32_t ft = NODE_TAG(nf);
+  if (ft == 0) return hc_mk_fork(x, y);
+  if (ft == 1) {
+    uint32_t a = NODE_L(nf);
+    Node na = nodes[a];
+    uint32_t at = NODE_TAG(na);
+    if (at == 0) { aot_steps++; return x; } /* Stem(Leaf) @ x @ y = K x @ y = x! */
+    if (at == 1) {
+      /* Stem(Stem(u)) @ x @ y = S u x @ y -> (u @ y) @ (x @ y) */
+      aot_steps++;
+      uint32_t u = NODE_L(na);
+      uint32_t uy = apply_aot(u, y);
+      uint32_t xy = apply_aot(x, y);
+      return apply_aot(uy, xy);
+    }
+    if (at == 2) {
+      /* Stem(Fork(u, v)) @ x @ y = Triage(u, v, x) @ y */
+      aot_steps++;
+      uint32_t yid = aot_mat_top(y);
+      Node ny = nodes[yid];
+      uint32_t yt = NODE_TAG(ny);
+      if (yt == 0) return NODE_L(na);
+      if (yt == 1) return apply_aot(na.r, NODE_L(ny));
+      return apply_aot2(x, NODE_L(ny), ny.r);
+    }
+  }
+  if (ft == 2) {
+    uint8_t sc = node_sc[f];
+    if (__builtin_expect(sc == SC_EQ, 0)) {
+      uint32_t a = x, b = y;
+      if (__builtin_expect(!(node_pure[a] & node_pure[b]), 0)) {
+        a = materialize(a); b = materialize(b);
+      }
+      aot_steps += 2;
+      return (a == b) ? ID_TRUE : 0;
+    }
+    if (NODE_TAG(nodes[NODE_L(nf)]) == 0) {
+      /* Fork(Leaf, r) @ x @ y -> r @ y */
+      aot_steps++;
+      return apply_aot(nf.r, y);
+    }
+  }
+  return apply_aot(apply_aot(f, x), y);
+}
 
 static uint32_t apply_aot(uint32_t f, uint32_t x) {
   for (;;) {
@@ -1097,13 +1177,12 @@ static uint32_t apply_aot(uint32_t f, uint32_t x) {
       } else if (xt == 1) {
         uint32_t u = NODE_L(nx);
         uint32_t th = hc_mk_sc_pthunk(pidx, u);
-        ans = apply_aot(apply_aot(pi.fs, u), th);
+        ans = apply_aot2(pi.fs, u, th);
       } else {
         uint32_t a = NODE_L(nx), b = nx.r;
         uint32_t th_a = hc_mk_sc_pthunk(pidx, a);
         uint32_t th_b = hc_mk_sc_pthunk(pidx, b);
-        ans = apply_aot(apply_aot(apply_aot(pi.ff, a), b), th_a);
-        ans = apply_aot(ans, th_b);
+        ans = apply_aot2(apply_aot2(pi.ff, a, b), th_a, th_b);
       }
       fc_store(slot, key, ans);
       return ans;
@@ -1137,6 +1216,7 @@ static uint32_t apply_aot(uint32_t f, uint32_t x) {
     if (fc_lookup(key, &ans, &slot)) return ans;
     if (__builtin_expect(--aot_fuel <= 0, 0)) longjmp(aot_jmp, 2);
     aot_steps++;
+    fc_maybe_upgrade(aot_steps);
 
     if (ltag == 1) {
       uint32_t a_id = NODE_L(nl);
@@ -1163,10 +1243,7 @@ static uint32_t apply_aot(uint32_t f, uint32_t x) {
       uint32_t xt = NODE_TAG(nx);
       if (xt == 0) ans = NODE_L(nl);
       else if (xt == 1) ans = apply_aot(nl.r, NODE_L(nx));
-      else {
-        uint32_t r1 = apply_aot(nf.r, NODE_L(nx));
-        ans = apply_aot(r1, nx.r);
-      }
+      else ans = apply_aot2(nf.r, NODE_L(nx), nx.r);
     }
     fc_store(slot, key, ans);
     return ans;
@@ -1186,8 +1263,7 @@ static int run_aot(uint32_t prog, uint32_t *args, int nargs, int64_t fuel,
       setrlimit(RLIMIT_STACK, &rl);
     }
   }
-  fast_cache = (FastCacheSet *)calloc(FAST_SET_COUNT, sizeof(FastCacheSet));
-  if (!fast_cache) { fprintf(stderr, "OOM fast_cache\n"); exit(2); }
+  fc_init_small();
   aot_init_table();
   aot_fuel = fuel;
   aot_steps = 0;
@@ -1461,7 +1537,7 @@ let emit_aot_code (nodes : (int * int * int * int) array) (root_id : int) : stri
                 \    uint32_t _a = NODE_L(_nx), _b = _nx.r;\n\
                 \    uint32_t _tha = bump_impure(6, %du, _a);\n\
                 \    uint32_t _thb = bump_impure(6, %du, _b);\n\
-                \    _ans = apply_aot(apply_aot(apply_aot(%s, _b), _tha), _thb);\n\
+                \    _ans = apply_aot2(apply_aot(%s, _b), _tha, _thb);\n\
                 \  }\n\
                 \  fc_store(_sl, _k, _ans);\n\
                 \  return _ans;\n"
@@ -1604,3 +1680,63 @@ let run_binary ?(mode = Canonical) ?(fuel = 500_000_000L) ~bin
   List.iter (fun p -> try Sys.remove p with _ -> ()) (out_file :: arg_files);
   (try Unix.rmdir tmp_dir with _ -> ());
   (result, dt)
+
+let run_batch_parallel ?(mode = Aot) ?(fuel = 500_000_000L) ~bin
+    (arg_lists : Tuna.Tree.t list list) : (run_result * float) list =
+  let mode_flag =
+    match mode with
+    | Canonical -> "--v0"
+    | Sharing -> "--v1"
+    | Supercompiled -> "--fast"
+    | Aot -> "--aot"
+  in
+  let jobs =
+    List.map
+      (fun args ->
+        let tmp_dir = Filename.temp_dir "tuna_par_" "" in
+        let arg_files =
+          List.mapi
+            (fun i t ->
+              let p = Filename.concat tmp_dir (Printf.sprintf "arg%d.tern" i) in
+              let oc = open_out_bin p in
+              output_string oc (Tuna.Canon.encode t);
+              close_out oc;
+              p)
+            args
+        in
+        let out_file = Filename.concat tmp_dir "out.tern" in
+        let cmd =
+          String.concat " "
+            ([ Filename.quote bin; mode_flag; "--fuel"; Int64.to_string fuel;
+               "--out"; Filename.quote out_file ]
+             @ List.map Filename.quote arg_files)
+        in
+        let t0 = Unix.gettimeofday () in
+        let ic = Unix.open_process_in cmd in
+        (tmp_dir, arg_files, out_file, t0, ic))
+      arg_lists
+  in
+  List.map
+    (fun (tmp_dir, arg_files, out_file, t0, ic) ->
+      let line = try String.trim (input_line ic) with End_of_file -> "" in
+      let status = Unix.close_process_in ic in
+      let dt = Unix.gettimeofday () -. t0 in
+      let result =
+        match status with
+        | Unix.WEXITED 0 -> (
+            match String.split_on_char ' ' line with
+            | [ "NORMAL"; st_s ] ->
+                let ic_out = open_in_bin out_file in
+                let len = in_channel_length ic_out in
+                let tern = really_input_string ic_out len in
+                close_in ic_out;
+                Normal (Tuna.Canon.parse tern, Int64.of_string st_s)
+            | [ "LOOP"; st_s ] -> Loop (Int64.of_string st_s)
+            | [ "FUEL"; st_s ] -> Fuel_exhausted (Int64.of_string st_s)
+            | _ -> failwith ("Native_codegen.run_batch_parallel: unexpected: " ^ line))
+        | _ -> failwith ("Native_codegen.run_batch_parallel: failed: " ^ line)
+      in
+      List.iter (fun p -> try Sys.remove p with _ -> ()) (out_file :: arg_files);
+      (try Unix.rmdir tmp_dir with _ -> ());
+      (result, dt))
+    jobs

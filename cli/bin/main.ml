@@ -509,6 +509,207 @@ let fed_cmd argv off =
          [--peer NAME] [--yes]";
       exit 2
 
+let native_cmd argv off =
+  let mode = ref Tuna_compiler.Native_codegen.Aot in
+  let fuel = ref 50_000_000L in
+  let rest = ref [] in
+  let value i =
+    if i + 1 < Array.length argv then argv.(i + 1)
+    else (prerr_endline ("native: " ^ argv.(i) ^ " needs a value"); exit 2)
+  in
+  let rec go i =
+    if i < Array.length argv then
+      match argv.(i) with
+      | "--mode" ->
+          (match value i with
+           | "v0" -> mode := Tuna_compiler.Native_codegen.Canonical
+           | "v1" -> mode := Tuna_compiler.Native_codegen.Sharing
+           | "fast" -> mode := Tuna_compiler.Native_codegen.Supercompiled
+           | "aot" -> mode := Tuna_compiler.Native_codegen.Aot
+           | m -> prerr_endline ("native: unknown mode " ^ m); exit 2);
+          go (i + 2)
+      | "--fuel" -> fuel := Int64.of_string (value i); go (i + 2)
+      | a -> rest := a :: !rest; go (i + 1)
+  in
+  go (off + 1);
+  let art, _lock = compile_std (read_file argv.(off)) in
+  let args =
+    List.rev_map
+      (fun s ->
+        match Tuna.Canon.parse_any s with
+        | Ok t -> t
+        | Error (pos, msg) ->
+            prerr_endline (Printf.sprintf "native: arg parse error at %d: %s" pos msg);
+            exit 2)
+      !rest
+  in
+  let tmp_bin = Filename.temp_file "tuna_native_" ".bin" in
+  let t0 = Unix.gettimeofday () in
+  Tuna_compiler.Native_codegen.compile_to_binary ~out_bin:tmp_bin art.tree;
+  let compile_ms = (Unix.gettimeofday () -. t0) *. 1000.0 in
+  let res, run_s =
+    try
+      let r = Tuna_compiler.Native_codegen.run_binary ~mode:!mode ~fuel:!fuel ~bin:tmp_bin args in
+      (try Sys.remove tmp_bin with _ -> ());
+      r
+    with exn ->
+      (try Sys.remove tmp_bin with _ -> ());
+      raise exn
+  in
+  let mode_str =
+    match !mode with
+    | Tuna_compiler.Native_codegen.Canonical -> "v0"
+    | Sharing -> "v1"
+    | Supercompiled -> "fast"
+    | Aot -> "aot"
+  in
+  Printf.printf "mode %s\ncompile_ms %.2f\nrun_ms %.3f\n" mode_str compile_ms (run_s *. 1000.0);
+  match res with
+  | Tuna_compiler.Native_codegen.Normal (t, st) ->
+      Printf.printf "normal %s %Ld\n" (Tuna.Canon.encode t) st
+  | Loop st ->
+      Printf.printf "loop - %Ld\n" st
+  | Fuel_exhausted st ->
+      Printf.printf "fuel_exhausted - %Ld\n" st
+
+let opt_cmd argv off =
+  let deep = ref false in
+  let cert = ref false in
+  let rec go i =
+    if i < Array.length argv then
+      match argv.(i) with
+      | "--deep" -> deep := true; go (i + 1)
+      | "--cert" -> cert := true; go (i + 1)
+      | a -> prerr_endline ("opt: unexpected argument " ^ a); exit 2
+  in
+  go (off + 1);
+  let art, _lock = compile_std (read_file argv.(off)) in
+  if !cert then (
+    let opt_t, cert_t, st = Tuna_compiler.Egraph_opt.optimize_with_proof art.tree in
+    let h = Tuna.Hash.hex_of_tree opt_t in
+    Printf.printf
+      "mode intensional-safe+cert\nsize_before %d\nsize_after %d\nsaved %d\nrewrites %d\neclasses %d\nenodes %d\nhash %s\nternary %s\ncert_size %d\ncert_ternary %s\n"
+      st.size_before st.size_after (st.size_before - st.size_after)
+      st.rewrites st.eclasses st.enodes h (Tuna.Canon.encode opt_t)
+      (Tuna.Tree.size cert_t) (Tuna.Canon.encode cert_t))
+  else (
+    let opt_t, st =
+      Tuna_compiler.Egraph_opt.optimize ~intensional_safe:(not !deep) art.tree
+    in
+    let h = Tuna.Hash.hex_of_tree opt_t in
+    Printf.printf
+      "mode %s\nsize_before %d\nsize_after %d\nsaved %d\nrewrites %d\neclasses %d\nenodes %d\nhash %s\nternary %s\n"
+      (if !deep then "deep" else "intensional-safe")
+      st.size_before st.size_after (st.size_before - st.size_after)
+      st.rewrites st.eclasses st.enodes h (Tuna.Canon.encode opt_t))
+
+(* Exact in-process static analyzers mirroring proofs/IntensionalAnalysis.v,
+   proofs/StepBounds.v, and proofs/SecurityAndGas.v *)
+let analyze_cmd path =
+  let open Tuna.Tree in
+  let rec is_prim_free = function
+    | Leaf -> true
+    | Stem (Stem (Stem (Stem Leaf))) -> false
+    | Stem a -> is_prim_free a
+    | Fork (l, r) -> is_prim_free l && is_prim_free r
+  in
+  let rec is_pure_tk = function
+    | Leaf | Stem _ | Fork (Leaf, _) -> true
+    | Fork (Stem _, _) -> false
+    | Fork (Fork (_, b), c) ->
+        is_pure_tk b
+        && (match c with
+            | Leaf | Stem Leaf -> true
+            | Fork (Leaf, c1) -> is_pure_tk c1
+            | _ -> false)
+  in
+  let rec static_bound = function
+    | Leaf | Stem _ -> Some 0
+    | Fork (Leaf, _) -> Some 1
+    | Fork (Stem (Stem (Stem Leaf)), Leaf) -> Some 2
+    | Fork (Stem (Fork (Leaf, f)), g) -> (
+        match (static_bound f, static_bound g) with
+        | Some bf, Some bg -> Some (2 + bf + bg)
+        | _ -> None)
+    | Fork (Fork (_, b), c) -> (
+        match static_bound b with
+        | None -> None
+        | Some bb -> (
+            match c with
+            | Leaf -> Some (1 + max bb 1)
+            | Stem Leaf -> Some (1 + max bb 1)
+            | Fork (Leaf, c1) -> (
+                match static_bound c1 with
+                | Some bc1 -> Some (1 + max bb (1 + bc1))
+                | None -> None)
+            | _ -> None))
+    | _ -> None
+  in
+  let rec exact_const_steps = function
+    | Leaf | Stem _ -> Some 0
+    | Fork (Leaf, _) -> Some 1
+    | Fork (Stem (Stem (Stem Leaf)), Leaf) -> Some 2
+    | Fork (Stem (Fork (Leaf, f)), g) -> (
+        match (exact_const_steps f, exact_const_steps g) with
+        | Some bf, Some bg -> Some (2 + bf + bg)
+        | _ -> None)
+    | Fork (Fork (_, b), Leaf) -> (
+        match exact_const_steps b with
+        | Some 0 -> Some 1
+        | _ -> None)
+    | _ -> None
+  in
+  let rec certify_ni = function
+    | Stem Leaf | Fork (Leaf, Fork (Leaf, _))
+    | Fork (Stem (Fork (Leaf, Stem Leaf)), _) -> true
+    | Fork (Fork (Fork (Leaf, _), b), Fork (Leaf, c1)) ->
+        certify_ni b && certify_ni c1
+    | _ -> false
+  in
+  let rec certify_timing_ni t =
+    if certify_ni t then true
+    else
+      match t with
+      | Fork (Leaf, r) -> Option.is_some (exact_const_steps r)
+      | Fork (Fork (a, b), Fork (Leaf, c1)) ->
+          Option.is_some (exact_const_steps a)
+          && certify_timing_ni b && certify_timing_ni c1
+      | _ -> false
+  in
+  let art, _lock = compile_std (read_file path) in
+  let t = art.tree in
+  let opt_int = function Some n -> string_of_int n | None -> "none" in
+  Printf.printf
+    "hash %s\nsize %d\nprim_free %b\npure_tk %b\nstep_bound %s\nexact_const_steps %s\nfunctional_ni %b\ntiming_ni %b\n"
+    art.hash_hex (size t) (is_prim_free t) (is_pure_tk t)
+    (opt_int (static_bound t)) (opt_int (exact_const_steps t))
+    (certify_ni t) (certify_timing_ni t)
+
+let synth_cmd argv off =
+  let max_size = ref 24 in
+  let rec go i =
+    if i < Array.length argv then
+      match argv.(i) with
+      | "--max-size" when i + 1 < Array.length argv ->
+          max_size := int_of_string argv.(i + 1);
+          go (i + 2)
+      | a -> prerr_endline ("synth: unexpected argument " ^ a); exit 2
+  in
+  go off;
+  let t0 = Unix.gettimeofday () in
+  let results = Tuna_compiler.Silicon_synth.synthesize_all ~max_size:!max_size () in
+  let elapsed_ms = (Unix.gettimeofday () -. t0) *. 1000.0 in
+  Printf.printf "synthesized %d/%d elapsed_ms %.2f\n"
+    (List.length results)
+    (List.length Tuna_compiler.Silicon_synth.builtin_specs)
+    elapsed_ms;
+  List.iter
+    (fun (r : Tuna_compiler.Silicon_synth.synthesis_result) ->
+      Printf.printf "%-14s size=%2d max_steps=%2d tot_steps=%2d s_free=%b ternary=%s\n"
+        r.spec_name r.size r.max_steps r.total_steps r.s_free
+        (Tuna.Canon.encode r.tree))
+    results
+
 let () =
   match Sys.argv.(1) with
   | "fed" -> fed_cmd Sys.argv 2
@@ -520,7 +721,11 @@ let () =
   | "eval-source" when Array.length Sys.argv > 2 -> eval_source_cmd Sys.argv 2
   | "repl" -> repl_cmd Sys.argv 2
   | "run" when Array.length Sys.argv > 2 -> run_cmd Sys.argv 2
+  | "native" when Array.length Sys.argv > 2 -> native_cmd Sys.argv 2
+  | "opt" when Array.length Sys.argv > 2 -> opt_cmd Sys.argv 2
+  | "analyze" when Array.length Sys.argv > 2 -> analyze_cmd Sys.argv.(2)
+  | "synth" -> synth_cmd Sys.argv 2
   | _ ->
       prerr_endline
-        "usage: tuna eval <corpus-file> | tuna compile <source-file> | tuna eval-compiled <ternary> [args...] | tuna eval-source <source-file> [arg-terms...] [--in TYPE JSON]... [--out TYPE] | tuna run <source-file> [--grant P]... | tuna repl [--dir D] [--grant P]... [--allow-host H]...";
+        "usage: tuna eval <corpus-file> | tuna compile <source-file> | tuna eval-compiled <ternary> [args...] | tuna eval-source <source-file> [arg-terms...] [--in TYPE JSON]... [--out TYPE] | tuna run <source-file> [--grant P]... | tuna repl [--dir D] [--grant P]... [--allow-host H]... | tuna native <source-file> [--mode v0|v1|fast|aot] [--fuel N] [args...] | tuna opt <source-file> [--deep] [--cert] | tuna analyze <source-file> | tuna synth [--max-size N]";
       exit 2

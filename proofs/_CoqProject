@@ -16,3 +16,5 @@ EGraphSound.v
 BracketCompile.v
 StepBounds.v
 IntensionalAnalysis.v
+SecurityAndGas.v
+AlienSilicon2.v

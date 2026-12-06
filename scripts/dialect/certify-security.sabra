@@ -1,0 +1,320 @@
+;; certify-security.sabra — Total `para-run` Intensional Security & Recursive Gas Certifier.
+;; Exact in-tree mirror of `proofs/SecurityAndGas.v` + `proofs/StepBounds.v`:
+;;
+;; Signature: `certify-security (pair mode fn)`
+;;   - `mode = %0`   (`certify-ni fn`):
+;;       Returns `%10` iff `fn @ pub @ sec` is provably Functionally Non-Interfering
+;;       (output independent of `sec`, AND exact 1-step timing on `sec`!).
+;;   - `mode = %10`  (`certify-timing-ni fn`):
+;;       Returns `%10` iff `fn @ pub @ sec` has ZERO secret-dependent `v0` step variance
+;;       (accepts both NI functions AND constant-time secret-using functions like `K id_22000`;
+;;       rejects timing leaks like `K first`!).
+;;   - `mode = %110` (`certify-linear-para fn`):
+;;       Inspects an opaque `wait[para-run, Fork(Fork(fl, fs), ff)]` recursive tree,
+;;       verifies `para-run` wrapper + recursion-free bounded handlers `(fl, fs, ff)`,
+;;       and returns `Stem (pair bs bf)` (certified linear `O(|x|)` gas slope) or `%0` (`None`).
+
+(let ((mk-para (lambda (spec)
+        (pair (%0 (pair (%0 (pair %0 (%0 (%0 para-run)))) %10))
+              (pair %0 spec))))
+
+      (lazy-call (lambda (fn unit) ((pair %0 fn) unit)))
+
+      (nat-add
+        (mk-para
+          (pair
+            (pair
+              (lambda (b) b)
+              (lambda (p rec-p b) (%0 (rec-p %0 b))))
+            (lambda (l r rl rr b) b))))
+
+      (opt-add2 (lambda (ob1 ob2)
+        (match ob1
+          ((leaf) %0)
+          ((stem b1)
+           (match ob2
+             ((leaf) %0)
+             ((stem b2) (%0 (%0 (%0 (nat-add b1 b2)))))
+             ((fork x y) %0)))
+          ((fork x y) %0))))
+
+      (is-id-21100 (lambda (l r)
+        (match r
+          ((leaf)
+           (match l
+             ((leaf) %0) ((fork a b) %0)
+             ((stem sl)
+              (match sl
+                ((leaf) %0) ((fork a b) %0)
+                ((stem ssl) (is-leaf ssl))))))
+          ((stem u) %0) ((fork a b) %0))))
+
+      (is-stem-leaf (lambda (t)
+        (match t
+          ((leaf) %0) ((fork a b) %0)
+          ((stem u) (is-leaf u)))))
+
+      ;; Exact constant-time step analyzer (`exact_const_steps` from `IntensionalAnalysis.v`)
+      (const-steps-walk
+        (mk-para
+          (pair
+            (pair
+              (pair (%0 %0) %0)
+              (lambda (a rec-a) (pair (%0 %0) (pair a rec-a))))
+            (lambda (l r rec-l rec-r)
+              (let ((self-k
+                      ((match l
+                         ((leaf) (lambda (u) (%0 %10)))
+                         ((stem sl)
+                          (lambda (u)
+                            ((match sl
+                               ((leaf) (lambda (u2) %0))
+                               ((stem ssl)
+                                (lambda (u2)
+                                  (match (is-id-21100 l r)
+                                    ((leaf) %0)
+                                    ((stem ign) (%0 (%0 %10)))
+                                    ((fork x y) %0))))
+                               ((fork sll f)
+                                (lambda (u2)
+                                  ((match sll
+                                     ((leaf)
+                                      (lambda (u3)
+                                        (let ((l-info (rec-l %0))
+                                              (r-info (rec-r %0)))
+                                          (let ((sl-info ((second (second l-info)) %0)))
+                                            (let ((f-info ((second (second sl-info)) %0)))
+                                              (opt-add2 (first f-info) (first r-info)))))))
+                                     ((stem i) (lambda (u3) %0))
+                                     ((fork x y) (lambda (u3) %0)))
+                                   %0))))
+                             %0)))
+                         ((fork a b)
+                          (lambda (u)
+                            ((match r
+                               ((leaf)
+                                (lambda (u2)
+                                  (let ((l-info (rec-l %0)))
+                                    (let ((b-info ((second (second l-info)) %0)))
+                                      (match (first b-info)
+                                        ((leaf) %0)
+                                        ((stem bb)
+                                         (match bb
+                                           ((leaf) (%0 %10))
+                                           ((stem i) %0)
+                                           ((fork x y) %0)))
+                                        ((fork x y) %0))))))
+                               ((stem sr) (lambda (u2) %0))
+                               ((fork rl rr) (lambda (u2) %0)))
+                             %0))))
+                       %0)))
+                (pair self-k (pair rec-l rec-r)))))))
+
+      (is-const-time (lambda (t)
+        (match (first (const-steps-walk t))
+          ((leaf) %0)
+          ((stem k) %10)
+          ((fork a b) %0))))
+
+      ;; 1. Functional Non-Interference (`certify_ni`)
+      (ni-walk
+        (mk-para
+          (pair
+            (pair
+              (pair %0 %0)
+              (lambda (a rec-a) (pair (is-leaf a) (pair a rec-a))))
+            (lambda (l r rec-l rec-r)
+              (let ((ok
+                      ((match l
+                         ;; Fork(Leaf, Fork(Leaf, _)) -> K (K v)
+                         ((leaf)
+                          (lambda (u)
+                            (match r
+                              ((leaf) %0) ((stem x) %0)
+                              ((fork rl rr) (is-leaf rl)))))
+                         ;; Fork(Stem(Fork(Leaf, Stem Leaf)), g) -> B K g
+                         ((stem sl)
+                          (lambda (u)
+                            (match sl
+                              ((leaf) %0) ((stem x) %0)
+                              ((fork sll slr)
+                               (bool-and (is-leaf sll) (is-stem-leaf slr))))))
+                         ;; Triage(Fork(Leaf, _), b, Fork(Leaf, c1))
+                         ((fork a b)
+                          (lambda (u)
+                            ((match a
+                               ((leaf) (lambda (u2) %0))
+                               ((stem x) (lambda (u2) %0))
+                               ((fork al ar)
+                                (lambda (u2)
+                                  ((match al
+                                     ((leaf)
+                                      (lambda (u3)
+                                        (let ((l-info (rec-l %0)))
+                                          (let ((b-info ((second (second l-info)) %0)))
+                                            ((match (first b-info)
+                                               ((leaf) (lambda (u4) %0))
+                                               ((stem ign)
+                                                (lambda (u4)
+                                                  (match r
+                                                    ((leaf) %0) ((stem x) %0)
+                                                    ((fork rl c1)
+                                                     ((match rl
+                                                        ((leaf)
+                                                         (lambda (u5)
+                                                           (let ((r-info (rec-r %0)))
+                                                             (first ((second (second r-info)) %0)))))
+                                                        ((stem x) (lambda (u5) %0))
+                                                        ((fork x y) (lambda (u5) %0)))
+                                                      %0)))))
+                                               ((fork x y) (lambda (u4) %0)))
+                                             %0)))))
+                                     ((stem x) (lambda (u3) %0))
+                                     ((fork x y) (lambda (u3) %0)))
+                                   %0))))
+                             %0))))
+                       %0)))
+                (pair ok (pair rec-l rec-r)))))))
+
+      ;; 2. Timing Non-Interference (`certify_timing_ni`)
+      (tni-walk
+        (mk-para
+          (pair
+            (pair
+              (pair %0 %0)
+              (lambda (a rec-a) (pair (is-leaf a) (pair a rec-a))))
+            (lambda (l r rec-l rec-r)
+              (let ((ok
+                      ((match (first (ni-walk (pair l r)))
+                         ((stem ign) (lambda (u) %10))
+                         ((fork x y) (lambda (u) %10))
+                         ((leaf)
+                          (lambda (u)
+                            ((match l
+                               ;; K r where r is exact constant-time!
+                               ((leaf) (lambda (u2) (is-const-time r)))
+                               ((stem sl) (lambda (u2) %0))
+                               ;; Triage(a, b, Fork(Leaf, c1)) where a is const-time & b, c1 are timing-NI
+                               ((fork a b)
+                                (lambda (u2)
+                                  ((match (is-const-time a)
+                                     ((leaf) (lambda (u3) %0))
+                                     ((fork x y) (lambda (u3) %0))
+                                     ((stem ign)
+                                      (lambda (u3)
+                                        (let ((l-info (rec-l %0)))
+                                          (let ((b-info ((second (second l-info)) %0)))
+                                            ((match (first b-info)
+                                               ((leaf) (lambda (u4) %0))
+                                               ((fork x y) (lambda (u4) %0))
+                                               ((stem ign2)
+                                                (lambda (u4)
+                                                  (match r
+                                                    ((leaf) %0) ((stem x) %0)
+                                                    ((fork rl c1)
+                                                     ((match rl
+                                                        ((leaf)
+                                                         (lambda (u5)
+                                                           (let ((r-info (rec-r %0)))
+                                                             (first ((second (second r-info)) %0)))))
+                                                        ((stem x) (lambda (u5) %0))
+                                                        ((fork x y) (lambda (u5) %0)))
+                                                      %0))))))
+                                             %0))))))
+                                   %0))))
+                             %0))))
+                       %0)))
+                (pair ok (pair rec-l rec-r)))))))
+
+      ;; Helper: count nodes in a small handler tree (also verifies zero nested `para-run` / `sa-k`)
+      (is-simple-handler
+        (mk-para
+          (pair
+            (pair %10 (lambda (a rec-a) (rec-a %0)))
+            (lambda (l r rec-l rec-r)
+              ((match (eq-para (pair l r) para-run)
+                 ((stem ign) (lambda (u) %0))
+                 ((fork x y) (lambda (u) %0))
+                 ((leaf)
+                  (lambda (u)
+                    ((match (rec-l %0)
+                       ((leaf) (lambda (u2) %0))
+                       ((stem ign) (lambda (u2) (rec-r u2)))
+                       ((fork x y) (lambda (u2) %0)))
+                     %0))))
+               %0)))))
+
+      ;; 3. Certified Linear `O(|x|)` Recursive Paramorphism Gas Analyzer (`certify-linear-para`)
+      ;; Recognizes `wait[para-run, Fork(Fork(fl, fs), ff)]` with recursion-free handlers `(fl, fs, ff)`
+      (certify-linear-para (lambda (fn)
+        (match fn
+          ((leaf) %0) ((stem u) %0)
+          ((fork l r)
+           (match l
+             ((leaf) %0) ((fork x y) %0)
+             ((stem sl)
+              (match sl
+                ((leaf) %0) ((stem x) %0)
+                ((fork sll slr)
+                 ((match (is-stem-leaf slr)
+                    ((leaf) (lambda (u) %0))
+                    ((fork x y) (lambda (u) %0))
+                    ((stem ign)
+                     (lambda (u)
+                       (match sll
+                         ((leaf) %0) ((fork x y) %0)
+                         ((stem slla)
+                          (match slla
+                            ((leaf) %0) ((stem x) %0)
+                            ((fork al s2p)
+                             (match al
+                               ((stem x) %0) ((fork x y) %0)
+                               ((leaf)
+                                (match s2p
+                                  ((leaf) %0) ((fork x y) %0)
+                                  ((stem s1p)
+                                   (match s1p
+                                     ((leaf) %0) ((fork x y) %0)
+                                     ((stem p)
+                                      ((match (eq-para p para-run)
+                                         ((leaf) (lambda (u2) %0))
+                                         ((fork x y) (lambda (u2) %0))
+                                         ((stem ign2)
+                                          (lambda (u2)
+                                            (match r
+                                              ((leaf) %0) ((stem x) %0)
+                                              ((fork rl spec)
+                                               (match rl
+                                                 ((stem x) %0) ((fork x y) %0)
+                                                 ((leaf)
+                                                  (match spec
+                                                    ((leaf) %0) ((stem x) %0)
+                                                    ((fork ls ff)
+                                                     (match ls
+                                                       ((leaf) %0) ((stem x) %0)
+                                                       ((fork fl fs)
+                                                        (bool-and (is-simple-handler fl)
+                                                          (bool-and (is-simple-handler fs)
+                                                                    (is-simple-handler ff))))))))))))))
+                                       %0))))))))))))))
+                  %0))))))))))
+
+  (lambda (req)
+    (let ((mode (first req))
+          (fn (second req)))
+      ((match mode
+         ((leaf) (lambda (u) (first ((lazy-call ni-walk u) fn))))
+         ((stem m1)
+          (lambda (u)
+            ((match m1
+               ((leaf) (lambda (u2) (first ((lazy-call tni-walk u2) fn))))
+               ((stem m2)
+                (lambda (u2)
+                  (match m2
+                    ((leaf) ((lazy-call certify-linear-para u2) fn))
+                    ((stem i) %0)
+                    ((fork x y) %0))))
+               ((fork x y) (lambda (u2) %0)))
+             %0)))
+         ((fork x y) (lambda (u) %0)))
+       %0))))
