@@ -1,0 +1,251 @@
+;; fast-int-add.sabra — Total (`para-run`, zero `rec-fix`, certified by `check-total`)
+;; drop-in replacement for `stdlib/v1` `int-add` (22,259 nodes, 18,908 steps for 1+1!).
+;;
+;; Speaks the EXACT `stdlib/v1` signed-integer wire format ("int law 5"):
+;;   - `int-zero` = `pair %0 %0` (%200)
+;;   - `n`        = `pair sign mag` where:
+;;       sign = `%0` (non-negative) | `%10` (negative)
+;;       mag  = LSB-first bit-list (`%0` = 0, `pair bit rest`, no trailing `%0`s)
+;;
+;; Why it crushes `stdlib`'s `int-add` in BOTH size AND speed:
+;;   1. Rocq-verified MCSP alien boolean gates (`proofs/Superopt.v`):
+;;      `bit-not` (%22102000, 8n), `bit-xor` (%222200012102000, 15n/2-3st), and
+;;      `bit-mux` (%22120000, 8n/2st) build a 2-gate full-adder (`sum = xor(x, c)`,
+;;      `carry' = mux(x, c, a)`), a 2-gate full-subtractor (`diff = xor(x, w)`,
+;;      `borrow' = mux(x, b, w)`), and a 4-step bit-comparator!
+;;   2. Zero helper duplication: `mag-add`, `mag-sub`, `mag-cmp`, `mag-inc`, and
+;;      `int-canon` each appear ONCE in the compiled tree (and `mag-dec` is
+;;      eliminated completely by folding borrow propagation into `mag-sub`).
+;;   3. Lazy sign dispatch: same-sign addition NEVER evaluates `mag-cmp`/`mag-sub`,
+;;      and equal-magnitude cancelation returns `+0` without ever calling `mag-sub`.
+
+(let ((lazy-call (lambda (fn unit) ((pair %0 fn) unit)))
+
+      (mk-para (lambda (spec)
+        (pair (%0 (pair (%0 (pair %0 (%0 (%0 para-run)))) %10))
+              (pair %0 spec))))
+
+      ;; Rocq-verified MCSP alien boolean combinators (`proofs/Superopt.v`)
+      (bit-not %22102000)         ;; 8n, 1..2 steps
+      (bit-xor %222200012102000)  ;; 15n, 2..3 steps
+      (bit-mux %22120000)         ;; 8n, 2 steps (`if a then b else c` on bools)
+
+      (int-zero (pair %0 %0))
+
+      ;; Smart bit cons: drops trailing zero (`cons-bit %0 %0 = %0`), keeping magnitudes canonical.
+      (cons-bit (lambda (bit tail)
+        (match tail
+          ((leaf)
+           (match bit
+             ((leaf)             %0)
+             ((stem ign)         (pair %10 %0))
+             ((fork ign-l ign-r) %0)))
+          ((stem ign)         (pair bit tail))
+          ((fork ign-l ign-r) (pair bit tail)))))
+
+      ;; Canonicalize a bit-list (strip trailing zeros, normalize bits to `%0`/`%10`).
+      (mag-canon
+        (mk-para
+          (pair
+            (pair %0 (lambda (ign rec-ign) %0))
+            (lambda (bit rest rec-bit rec-rest)
+              (let ((norm-bit (match bit
+                                ((leaf)             %0)
+                                ((stem ign)         %10)
+                                ((fork ign-l ign-r) %0))))
+                (cons-bit norm-bit (rec-rest %0)))))))
+
+      ;; Increment a canonical bit-list by 1 (`m + 1`) via `para-run`.
+      (mag-inc
+        (mk-para
+          (pair
+            (pair (pair %10 %0) (lambda (ign rec-ign) (pair %10 %0)))
+            (lambda (bit rest rec-bit rec-rest)
+              ((match bit
+                 ((leaf)             (lambda (unit) (pair %10 rest)))
+                 ((stem ign)         (lambda (unit) (pair %0 (rec-rest unit))))
+                 ((fork ign-l ign-r) (lambda (unit) (pair %10 rest))))
+               %0)))))
+
+      ;; Add two canonical bit-lists with carry (`mag-add a b carry`) via `para-run`.
+      ;; Uses alien MCSP full-adder gates and reuses `rec-rest` for carry into `other = %0`.
+      (mag-add
+        (mk-para
+          (pair
+            (pair
+              (lambda (other carry)
+                ((match carry
+                   ((leaf)             (lambda (unit) other))
+                   ((stem ign)         (lambda (unit) ((lazy-call mag-inc unit) other)))
+                   ((fork ign-l ign-r) (lambda (unit) other)))
+                 %0))
+              (lambda (ign rec-ign other carry) other))
+            (lambda (abit arest rec-b rec-rest other carry)
+              ((match other
+                 ((leaf)
+                  (lambda (unit)
+                    ((match carry
+                       ((leaf)             (lambda (unit2) (pair abit arest)))
+                       ((stem ign)         (lambda (unit2) ((lazy-call mag-inc unit2) (pair abit arest))))
+                       ((fork ign-l ign-r) (lambda (unit2) (pair abit arest))))
+                     unit)))
+                 ((stem ign) (lambda (unit) (pair abit arest)))
+                 ((fork bbit brest)
+                  (lambda (unit)
+                    (let ((xor-ab (bit-xor abit bbit)))
+                      (pair (bit-xor xor-ab carry)
+                            (rec-rest unit brest (bit-mux xor-ab carry abit)))))))
+               %0)))))
+
+      ;; Subtract two canonical bit-lists with `a >= b` (`mag-sub a b borrow`) via `para-run`.
+      ;; Uses alien MCSP full-subtractor gates, keeps result canonical via `cons-bit`,
+      ;; and folds borrow-propagation into `rec-rest` (eliminating `mag-dec` entirely!).
+      (mag-sub
+        (mk-para
+          (pair
+            (pair
+              (lambda (other borrow) %0)
+              (lambda (ign rec-ign other borrow) %0))
+            (lambda (abit arest rec-b rec-rest other borrow)
+              ((match other
+                 ((leaf)
+                  (lambda (unit)
+                    ((match borrow
+                       ((leaf) (lambda (unit2) (pair abit arest)))
+                       ((stem ign)
+                        (lambda (unit2)
+                          ((match abit
+                             ((leaf)             (lambda (unit3) (pair %10 (rec-rest unit3 %0 %10))))
+                             ((stem ign2)        (lambda (unit3) (cons-bit %0 arest)))
+                             ((fork ign-l ign-r) (lambda (unit3) (pair %10 (rec-rest unit3 %0 %10)))))
+                           unit2)))
+                       ((fork ign-l ign-r) (lambda (unit2) (pair abit arest))))
+                     unit)))
+                 ((stem ign) (lambda (unit) (pair abit arest)))
+                 ((fork bbit brest)
+                  (lambda (unit)
+                    (let ((xor-ab (bit-xor abit bbit)))
+                      (cons-bit (bit-xor xor-ab borrow)
+                                (rec-rest unit brest (bit-mux xor-ab bbit borrow)))))))
+               %0)))))
+
+      ;; Compare two canonical bit-lists: `%0` (LT), `%10` (EQ), `%110` (GT).
+      ;; Bit comparison uses a single 4-step alien `bit-mux` + `bit-not` expression!
+      (cmp-lt %0)
+      (cmp-eq %10)
+      (cmp-gt %110)
+
+      (mag-cmp
+        (mk-para
+          (pair
+            (pair
+              (lambda (other)
+                (match other
+                  ((leaf)             cmp-eq)
+                  ((stem ign)         cmp-eq)
+                  ((fork ign-l ign-r) cmp-lt)))
+              (lambda (ign rec-ign other) cmp-eq))
+            (lambda (abit arest rec-b rec-rest other)
+              ((match other
+                 ((leaf)     (lambda (unit) cmp-gt))
+                 ((stem ign) (lambda (unit) cmp-gt))
+                 ((fork bbit brest)
+                  (lambda (unit)
+                    (match (rec-rest unit brest)
+                      ((leaf) cmp-lt)
+                      ((stem cmp-tail)
+                       (match cmp-tail
+                         ((leaf)
+                          ;; Tails equal: compare LSB in 4 steps via alien `bit-mux` & `bit-not`.
+                          ;; `bbit=0 -> not-b=%10` (`%0` gives `%10`=EQ, `%10` gives `%110`=GT)
+                          ;; `bbit=1 -> not-b=%0`  (`%0` gives `%0`=LT,  `%10` gives `%10`=EQ)
+                          (let ((not-b (bit-not bbit)))
+                            (bit-mux abit (%0 not-b) not-b)))
+                         ((stem ign)         cmp-gt)
+                         ((fork ign-l ign-r) cmp-gt)))
+                      ((fork ign-l ign-r) cmp-gt)))))
+               %0)))))
+
+      ;; Canonicalize a signed integer `n` into `pair sign mag` (with `+0 = pair %0 %0`).
+      (int-canon (lambda (num)
+        (match num
+          ((leaf)     int-zero)
+          ((stem ign) int-zero)
+          ((fork sign mag)
+           ((match mag
+              ((leaf)     (lambda (unit) int-zero))
+              ((stem ign) (lambda (unit) int-zero))
+              ((fork mhd mtl)
+               (lambda (unit)
+                 (let ((canon-mag ((lazy-call mag-canon unit) mag)))
+                   (match canon-mag
+                     ((leaf)     int-zero)
+                     ((stem ign) int-zero)
+                     ((fork hd tl)
+                      (let ((canon-sign (match sign
+                                          ((leaf)             %0)
+                                          ((stem ign)         %10)
+                                          ((fork ign-l ign-r) %0))))
+                        (pair canon-sign canon-mag))))))))
+            %0)))))
+
+      ;; Add opposite-sign nonzero canonical magnitudes (`sa` != `sb`).
+      ;; Calls `mag-sub` ONCE and skips it completely when `ma == mb` (cancelation to `+0`).
+      (add-diff-sign (lambda (sa ma sb mb)
+        (let ((sub-plan
+                (match (mag-cmp ma mb)
+                  ((leaf) (pair sb (pair mb ma)))
+                  ((stem cmp-tail)
+                   (match cmp-tail
+                     ((leaf)             %0)
+                     ((stem ign)         (pair sa (pair ma mb)))
+                     ((fork ign-l ign-r) %0)))
+                  ((fork ign-l ign-r) %0))))
+          ((match sub-plan
+             ((leaf)     (lambda (unit) int-zero))
+             ((stem ign) (lambda (unit) int-zero))
+             ((fork res-sign mags)
+              (lambda (unit)
+                (match mags
+                  ((leaf)     int-zero)
+                  ((stem ign) int-zero)
+                  ((fork big small)
+                   (pair res-sign ((lazy-call mag-sub unit) big small %0)))))))
+           %0)))))
+
+  ;; Entry point: `fast-int-add a b` (100% drop-in compatible with stdlib `int-add`).
+  ;; Passes `int-canon` as a runtime argument so its tree is stored only ONCE.
+  (lambda (a b)
+    ((lambda (canon)
+       (let ((ca (canon a))
+             (cb (canon b)))
+         (match ca
+           ((leaf)     cb)
+           ((stem ign) cb)
+           ((fork sa ma)
+            ((match ma
+               ((leaf)     (lambda (unit) cb))
+               ((stem ign) (lambda (unit) cb))
+               ((fork ahd atl)
+                (lambda (unit)
+                  (match cb
+                    ((leaf)     ca)
+                    ((stem ign) ca)
+                    ((fork sb mb)
+                     ((match mb
+                        ((leaf)     (lambda (unit2) ca))
+                        ((stem ign) (lambda (unit2) ca))
+                        ((fork bhd btl)
+                         (lambda (unit2)
+                           ;; Alien `bit-xor` on canonical signs: `%0` = same sign, `%10` = opposite signs.
+                           ((match (bit-xor sa sb)
+                              ((leaf)
+                               (lambda (unit3) (pair sa ((lazy-call mag-add unit3) ma mb %0))))
+                              ((stem ign)
+                               (lambda (unit3) ((lazy-call add-diff-sign unit3) sa ma sb mb)))
+                              ((fork ign-l ign-r)
+                               (lambda (unit3) int-zero)))
+                            unit2))))
+                      unit))))))
+             %0)))))
+     int-canon)))
