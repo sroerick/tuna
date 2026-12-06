@@ -18,6 +18,7 @@
      fur_proj target_s_expr  mix @ (interp @ source_s) ==> target_s_shape
               target_s_tru    target_s @ tru ==> tru
               target_s_fls    target_s @ fls ==> fls
+       fur_mix  mix_fixed    mix @ mix ==> mix   (the self-compiling C)
 
    The THREE FUTAMURA PROJECTIONS are reproduced end to end:
 
@@ -91,6 +92,10 @@ let () =
   (* fut_mix.v examples *)
   vector "mix_redex" "mix" [ "ex_redex" ] "ex_redex_out" 1491;
   vector "mix_wait" "mix" [ "ex_wait" ] "ex_wait_out" 3829;
+  (* mix is its own fixed point.  With check-total @ mix == true
+     (tests/total_compile_tests.ml) this is the ultimate C: a total program
+     that compiles by self-application. *)
+  vector "mix @ mix = mix" "mix" [ "mix" ] "mix" 146003;
   (* fut_projections.v: the interpreter *)
   vector "interp_source_tru" "interp" [ "source"; "tru" ] "fls" 1722;
   vector "interp_source_fls" "interp" [ "source"; "fls" ] "fls" 1722;
