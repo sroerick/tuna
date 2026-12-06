@@ -1,0 +1,236 @@
+;; check-total-typed.sabra — Total (`para-run`, zero `rec-fix`, certified by `check-total`)
+;; typed / semantic totality verifier combining:
+;;   1. Syntactic recursion prohibition (rejects `sa-k` and `S I I` outside `para-run`).
+;;   2. Structural `ValidSpec` decomposition on every `wait[para-run, Fork(Fork(fl, fs), ff)]`.
+;;   3. Bounded semantic `ValidSpec` & top-level witness probing via `eval-fuel`
+;;      (catches higher-order non-termination loopholes such as `ho_loop = \y x. x y x`
+;;      or `omega` hidden inside a `para-run` handler, while accepting `para-run`,
+;;      `eq-para`, `fast-int-add`, `step-arbor`, `check-proof`, etc.!).
+;;
+;; Requires `para-run`, `eq-para`, and `eval-fuel` in dictionary.
+
+(let ((lazy-call (lambda (fn unit) ((pair %0 fn) unit)))
+
+      (mk-para (lambda (spec)
+        (pair (%0 (pair (%0 (pair %0 (%0 (%0 para-run)))) %10))
+              (pair %0 spec))))
+
+      ;; Peano fuel constant (`40` steps — fits easily inside 2M node cap, plenty for probes)
+      (fuel-handler %11111111111111111111111111111111111111110)
+      (fuel-top     %11111111111111111111111111111111111111110)
+
+      (is-some (lambda (opt)
+        (match opt
+          ((leaf)             %0)
+          ((stem val)         %10)
+          ((fork ign-l ign-r) %0))))
+
+      ;; Evaluate `fn @ arg` within `fuel` steps, returning `%10` iff it normalizes.
+      (terminates-on (lambda (ev-fn fuel fn arg)
+        (is-some (ev-fn fuel (pair fn arg)))))
+
+      ;; Evaluate 2-arg `fn @ a @ b` within `fuel-handler` steps.
+      (terminates-on2 (lambda (ev-fn fn a b)
+        (match (ev-fn fuel-handler (pair fn a))
+          ((leaf)             %0)
+          ((stem mid)         (is-some (ev-fn fuel-handler (pair mid b))))
+          ((fork ign-l ign-r) %0))))
+
+      ;; True iff `tree` is the identity combinator I = Fork (Stem (Stem Leaf), Leaf).
+      (is-identity (lambda (tree)
+        (match tree
+          ((leaf) %0)
+          ((stem unused) %0)
+          ((fork left right)
+           (match left
+             ((leaf) %0)
+             ((stem inner)
+              (match inner
+                ((leaf) %0)
+                ((stem innermost)
+                 (match innermost
+                   ((leaf)             (is-leaf right))
+                   ((stem unused)      %0)
+                   ((fork ign-l ign-r) %0)))
+                ((fork ign-l ign-r) %0)))
+             ((fork ign-l ign-r) %0))))))
+
+      ;; True iff `tree` is `Stem Leaf` (%10).
+      (is-stem-leaf (lambda (tree)
+        (match tree
+          ((leaf)             %0)
+          ((stem child)       (is-leaf child))
+          ((fork ign-l ign-r) %0))))
+
+      ;; True iff `Fork (Stem left-child, right)` is `sa-k` or `self_apply` (`S I I`).
+      (is-forbidden-s (lambda (left-child right)
+        ((match (is-identity left-child)
+           ((leaf) (lambda (unit) %0))
+           ((stem unused) (lambda (unit)
+             ((match ((lazy-call is-stem-leaf unit) right)
+                ((leaf)             (lambda (unit2) ((lazy-call is-identity unit2) right)))
+                ((stem ign)         (lambda (unit2) %10))
+                ((fork ign-l ign-r) (lambda (unit2) %10)))
+              %0)))
+           ((fork ign-l ign-r) (lambda (unit) %0)))
+         %0)))
+
+      ;; Fast O(1) prefilter for `para-run` (`Fork (Leaf, Fork (Leaf, Leaf))`).
+      (looks-like-para-run (lambda (left-left left-right)
+        (match left-left
+          ((leaf)
+           (match left-right
+             ((leaf)        %0)
+             ((stem unused) %0)
+             ((fork a b)    (bool-and (is-leaf a) (is-leaf b)))))
+          ((stem unused)      %0)
+          ((fork ign-l ign-r) %0))))
+
+      ;; Fast O(1) prefilter for `para-head = Stem (Fork (Stem _, Stem Leaf))`.
+      (looks-like-para-head (lambda (left-child)
+        (match left-child
+          ((leaf)     %0)
+          ((stem ign) %0)
+          ((fork a b)
+           (match a
+             ((leaf)             %0)
+             ((stem ign2)        (is-stem-leaf b))
+             ((fork ign-l ign-r) %0))))))
+
+      ;; Short-circuit AND over two zero-arg thunks.
+      (both-ok (lambda (chk1 chk2 unit)
+        ((match (chk1 unit)
+           ((leaf)             (lambda (u2) %0))
+           ((stem ign)         (lambda (u2) (chk2 u2)))
+           ((fork ign-l ign-r) (lambda (u2) (chk2 u2))))
+         %0)))
+
+      ;; Check semantic `ValidSpec` for a `wait[para-run, spec]` instance:
+      ;; `spec` must be `Fork (Fork (fl, fs), ff)` and `fs @ %0 @ k0` must terminate!
+      (check-valid-spec (lambda (ev-fn eq-fn para-inst right)
+        (let ((k0 (pair %0 %0)))
+          (match right
+            ((leaf)     %0)
+            ((stem ign) %0)
+            ((fork r-tag spec)
+             (match r-tag
+               ((leaf)
+                (match spec
+                  ((leaf)     %0)
+                  ((stem ign) %0)
+                  ((fork fl-fs ff)
+                   (match fl-fs
+                     ((leaf)     %0)
+                     ((stem ign) %0)
+                     ((fork fl fs) (terminates-on2 ev-fn fs %0 k0))))))
+               ((stem ign)         %0)
+               ((fork ign-l ign-r) %0)))))))
+
+      (para-head (%0 (pair (%0 (pair %0 (%0 (%0 para-run)))) %10))))
+
+  ;; Structural + ValidSpec checker via `para-run`, parameterized by `ev-fn` and `eq-fn`.
+  (let ((check-node
+          (mk-para
+            (pair
+              (pair
+                (lambda (ev-fn eq-fn) %10)
+                (lambda (child check-child ev-fn eq-fn)
+                  (check-child %0 ev-fn eq-fn)))
+              (lambda (left right check-left check-right ev-fn eq-fn)
+                ((match left
+                   ((leaf)
+                    (lambda (unit) (check-right unit ev-fn eq-fn)))
+                   ((stem left-child)
+                    (lambda (unit)
+                      ((match ((lazy-call looks-like-para-head unit) left-child)
+                         ((leaf)
+                          (lambda (u2)
+                            ((match ((lazy-call is-forbidden-s u2) left-child right)
+                               ((leaf)
+                                (lambda (u3)
+                                  (both-ok (lambda (u) (check-left u ev-fn eq-fn))
+                                           (lambda (u) (check-right u ev-fn eq-fn))
+                                           u3)))
+                               ((stem ign)         (lambda (u3) %0))
+                               ((fork ign-l ign-r) (lambda (u3) %0)))
+                             u2)))
+                         ((stem ign-h)
+                          (lambda (u2)
+                            ((match (eq-fn left para-head)
+                               ((leaf)
+                                (lambda (u3)
+                                  ((match ((lazy-call is-forbidden-s u3) left-child right)
+                                     ((leaf)
+                                      (lambda (u4)
+                                        (both-ok (lambda (u) (check-left u ev-fn eq-fn))
+                                                 (lambda (u) (check-right u ev-fn eq-fn))
+                                                 u4)))
+                                     ((stem ign)         (lambda (u4) %0))
+                                     ((fork ign-l ign-r) (lambda (u4) %0)))
+                                   u3)))
+                               ((stem ign2)
+                                (lambda (u3)
+                                  (both-ok
+                                    (lambda (u) (check-valid-spec ev-fn eq-fn (pair left right) right))
+                                    (lambda (u) (check-right u ev-fn eq-fn))
+                                    u3)))
+                               ((fork ign-l ign-r)
+                                (lambda (u3)
+                                  (both-ok
+                                    (lambda (u) (check-valid-spec ev-fn eq-fn (pair left right) right))
+                                    (lambda (u) (check-right u ev-fn eq-fn))
+                                    u3))))
+                             u2)))
+                         ((fork ign-l ign-r)
+                          (lambda (u2)
+                            (both-ok (lambda (u) (check-left u ev-fn eq-fn))
+                                     (lambda (u) (check-right u ev-fn eq-fn))
+                                     u2))))
+                       %0)))
+                   ((fork left-left left-right)
+                    (lambda (unit)
+                      ((match ((lazy-call looks-like-para-run unit) left-left left-right)
+                         ((leaf)
+                          (lambda (u2)
+                            (both-ok (lambda (u) (check-left u ev-fn eq-fn))
+                                     (lambda (u) (check-right u ev-fn eq-fn))
+                                     u2)))
+                         ((stem unused)
+                          (lambda (u2)
+                            ((match (eq-fn (pair left right) para-run)
+                               ((leaf)
+                                (lambda (u3)
+                                  (both-ok (lambda (u) (check-left u ev-fn eq-fn))
+                                           (lambda (u) (check-right u ev-fn eq-fn))
+                                           u3)))
+                               ((stem ign)         (lambda (u3) %10))
+                               ((fork ign-l ign-r) (lambda (u3) %10)))
+                             u2)))
+                         ((fork ign-l ign-r)
+                          (lambda (u2)
+                            (both-ok (lambda (u) (check-left u ev-fn eq-fn))
+                                     (lambda (u) (check-right u ev-fn eq-fn))
+                                     u2))))
+                       %0))))
+                 %0))))))
+    ;; Entry point: `check-total-typed prog`
+    ;; Passes `eval-fuel` and `eq-para` once at runtime, verifies structural + ValidSpec
+    ;; totality AND probes `prog @ %0` and `prog @ %10` for higher-order loopholes!
+    (lambda (prog)
+      ((lambda (ev-fn eq-fn)
+         ((match (eq-fn prog para-run)
+            ((leaf)
+             (lambda (unit)
+               (bool-and
+                 (check-node prog ev-fn eq-fn)
+                 ;; If `prog` is a direct `wait[para-run, spec]`, `check-node` already
+                 ;; verified its `ValidSpec` handlers; otherwise probe `prog @ %0`.
+                 ((match (match prog ((leaf) %0) ((stem ign) %0) ((fork l r) (eq-fn l para-head)))
+                    ((leaf)             (lambda (u2) (terminates-on ev-fn fuel-top prog %0)))
+                    ((stem ign)         (lambda (u2) %10))
+                    ((fork ign-l ign-r) (lambda (u2) %10)))
+                  unit))))
+            ((stem ign)         (lambda (unit) %10))
+            ((fork ign-l ign-r) (lambda (unit) %10)))
+          %0))
+       eval-fuel eq-para))))

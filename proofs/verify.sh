@@ -13,10 +13,11 @@ coqc -Q . TunaProofs Superopt.v
 coqc -Q . TunaProofs Complexity.v
 coqc -Q . TunaProofs ExtractEval.v
 coqc -Q . TunaProofs Arbor.v
+coqc -Q . TunaProofs TypedTotal.v
 
 echo "=== Checking assumptions (must all be 'Closed under the global context') ==="
 OUT=$(coqtop -Q . TunaProofs -q <<'EOF'
-From TunaProofs Require Import TreeCalc ParaTotal BracketEquiv CostEquiv ProofCheck LevinOptimal Superopt Complexity ExtractEval Arbor.
+From TunaProofs Require Import TreeCalc ParaTotal BracketEquiv CostEquiv ProofCheck LevinOptimal Superopt Complexity ExtractEval Arbor TypedTotal.
 Print Assumptions Eval_det.
 Print Assumptions para_run_total.
 Print Assumptions eq_para_total_and_correct.
@@ -75,12 +76,15 @@ Print Assumptions arbor_steps_iff_EvalCost.
 Print Assumptions arbor_steps_det.
 Print Assumptions arbor_run_iff_EvalCost.
 Print Assumptions arbor_omega_never_halts.
+Print Assumptions ho_loop_no_syntax_forbidden.
+Print Assumptions ho_loop_diverges.
+Print Assumptions typed_valid_spec_sound.
 EOF
 )
 echo "$OUT"
 COUNT=$(echo "$OUT" | grep -c "Closed under the global context" || true)
-if [ "$COUNT" -ne 58 ]; then
-  echo "FAIL: expected 58 axiom-free theorems, got $COUNT" >&2
+if [ "$COUNT" -ne 61 ]; then
+  echo "FAIL: expected 61 axiom-free theorems, got $COUNT" >&2
   exit 1
 fi
-echo "OK: all 58 Rocq theorems verified axiom-free (Closed under the global context)."
+echo "OK: all 61 Rocq theorems verified axiom-free (Closed under the global context)."

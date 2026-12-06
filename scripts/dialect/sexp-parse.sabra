@@ -1,0 +1,554 @@
+;; sexp-parse.sabra — Self-hosting Sabra tokenizer, S-expression parser, and
+;; desugarer built strictly on `para-run` (zero `rec-fix`, certified by `check-total`).
+;;
+;; Signature: `sexp-parse (pair dict source-bytes) -> ast`
+;;   - `source-bytes`: list of ASCII bytes (8-bit LSB-first `%0`/`%10` bit-lists)
+;;   - `dict`: association list `pair (pair name-bytes tree) rest`
+;;   - Output: the exact 4-constructor De Bruijn AST consumed by `bracket-compile.sabra`:
+;;       Lit tree        = Fork (Leaf, tree)
+;;       Var level       = Fork (Stem Leaf, level)
+;;       Lam (lvl, body) = Fork (Stem (Stem lvl), body)
+;;       App (fn, arg)   = Fork (fn, arg)
+;;
+;; Disjoint S-expression encoding (enables 100% `para-run` structural desugaring):
+;;   - Nil              = Leaf (`%0`)
+;;   - SEAtom bytes     = Fork (Leaf, bytes)         [left child is Leaf]
+;;   - SEList items     = Stem items                 [Stem]
+;;   - Cons (hd, tl)    = Fork (hd, tl)              [left child is SEAtom/SEList, never Leaf!]
+
+(let ((lazy-call (lambda (fn unit) ((pair %0 fn) unit)))
+
+      (mk-para (lambda (spec)
+        (pair (%0 (pair (%0 (pair %0 (%0 (%0 para-run)))) %10))
+              (pair %0 spec))))
+
+      ;; ASCII byte constants (8-bit LSB-first lists of `%0`/`%10` bits)
+      (ch-tab    (pair %10 (pair %0  (pair %0  (pair %10 (pair %0  (pair %0  (pair %0  (pair %0 %0))))))))) ;; 9
+      (ch-nl     (pair %0  (pair %10 (pair %0  (pair %10 (pair %0  (pair %0  (pair %0  (pair %0 %0))))))))) ;; 10
+      (ch-cr     (pair %10 (pair %0  (pair %10 (pair %10 (pair %0  (pair %0  (pair %0  (pair %0 %0))))))))) ;; 13
+      (ch-space  (pair %0  (pair %0  (pair %0  (pair %0  (pair %0  (pair %10 (pair %0  (pair %0 %0))))))))) ;; 32
+      (ch-pct    (pair %10 (pair %0  (pair %10 (pair %0  (pair %0  (pair %10 (pair %0  (pair %0 %0))))))))) ;; 37 '%'
+      (ch-lparen (pair %0  (pair %0  (pair %0  (pair %10 (pair %0  (pair %10 (pair %0  (pair %0 %0))))))))) ;; 40 '('
+      (ch-rparen (pair %10 (pair %0  (pair %0  (pair %10 (pair %0  (pair %10 (pair %0  (pair %0 %0))))))))) ;; 41 ')'
+      (ch-0      (pair %0  (pair %0  (pair %0  (pair %0  (pair %10 (pair %10 (pair %0  (pair %0 %0))))))))) ;; 48 '0'
+      (ch-1      (pair %10 (pair %0  (pair %0  (pair %0  (pair %10 (pair %10 (pair %0  (pair %0 %0))))))))) ;; 49 '1'
+      (ch-semi   (pair %10 (pair %10 (pair %0  (pair %10 (pair %10 (pair %10 (pair %0  (pair %0 %0))))))))) ;; 59 ';'
+
+      ;; Keyword atoms as ASCII byte lists
+      (kw-lambda (pair (pair %0  (pair %0  (pair %10 (pair %10 (pair %0  (pair %10 (pair %10 (pair %0 %0)))))))) ;; 'l'
+                 (pair (pair %10 (pair %0  (pair %0  (pair %0  (pair %0  (pair %10 (pair %10 (pair %0 %0)))))))) ;; 'a'
+                 (pair (pair %10 (pair %0  (pair %10 (pair %10 (pair %0  (pair %10 (pair %10 (pair %0 %0)))))))) ;; 'm'
+                 (pair (pair %0  (pair %10 (pair %0  (pair %0  (pair %0  (pair %10 (pair %10 (pair %0 %0)))))))) ;; 'b'
+                 (pair (pair %0  (pair %0  (pair %10 (pair %0  (pair %0  (pair %10 (pair %10 (pair %0 %0)))))))) ;; 'd'
+                 (pair (pair %10 (pair %0  (pair %0  (pair %0  (pair %0  (pair %10 (pair %10 (pair %0 %0)))))))) ;; 'a'
+                       %0)))))))
+      (kw-let    (pair (pair %0  (pair %0  (pair %10 (pair %10 (pair %0  (pair %10 (pair %10 (pair %0 %0)))))))) ;; 'l'
+                 (pair (pair %10 (pair %0  (pair %10 (pair %0  (pair %0  (pair %10 (pair %10 (pair %0 %0)))))))) ;; 'e'
+                 (pair (pair %0  (pair %0  (pair %10 (pair %0  (pair %10 (pair %10 (pair %10 (pair %0 %0)))))))) ;; 't'
+                       %0))))
+      (kw-match  (pair (pair %10 (pair %0  (pair %10 (pair %10 (pair %0  (pair %10 (pair %10 (pair %0 %0)))))))) ;; 'm'
+                 (pair (pair %10 (pair %0  (pair %0  (pair %0  (pair %0  (pair %10 (pair %10 (pair %0 %0)))))))) ;; 'a'
+                 (pair (pair %0  (pair %0  (pair %10 (pair %0  (pair %10 (pair %10 (pair %10 (pair %0 %0)))))))) ;; 't'
+                 (pair (pair %10 (pair %10 (pair %0  (pair %0  (pair %0  (pair %10 (pair %10 (pair %0 %0)))))))) ;; 'c'
+                 (pair (pair %0  (pair %0  (pair %0  (pair %10 (pair %0  (pair %10 (pair %10 (pair %0 %0)))))))) ;; 'h'
+                       %0))))))
+
+      ;; Reverse a list via `para-run` (difference-list fold).
+      (rev-list
+        (let ((rev-runner
+                (mk-para
+                  (pair
+                    (pair
+                      (lambda (acc) acc)
+                      (lambda (c rec acc) acc))
+                    (lambda (hd tl rec-hd rec-tl acc)
+                      ((rec-tl %0) (pair hd acc)))))))
+          (lambda (xs) (rev-runner xs %0))))
+
+      ;; AST constructors matching `bracket-compile.sabra`
+      (ast-lit (lambda (tree) (pair %0 tree)))
+      (ast-var (lambda (lvl)  (pair %10 lvl)))
+      (ast-lam (lambda (lvl body) (pair (%0 (%0 lvl)) body)))
+      (ast-app (lambda (fn arg) (pair fn arg)))
+
+      ;; Token tags: LParen = %0, RParen = %10, Atom bs = Fork (%10, bs)
+      (tok-lparen %0)
+      (tok-rparen %10)
+      (tok-atom   (lambda (bs) (pair %10 bs)))
+
+      ;; Disjoint S-expression constructors
+      (se-atom (lambda (bs) (pair %0 bs)))
+      (se-list (lambda (xs) (%0 xs)))
+
+      (is-ws (lambda (eq-fn ch)
+        (bool-or (eq-fn ch ch-space)
+                 (bool-or (eq-fn ch ch-nl)
+                          (bool-or (eq-fn ch ch-tab) (eq-fn ch ch-cr))))))
+
+      (flush-atom (lambda (rev-fn cur toks)
+        (match cur
+          ((leaf)     toks)
+          ((stem ign) toks)
+          ((fork h t) (pair (tok-atom (rev-fn (pair h t))) toks)))))
+
+      ;; Tokenizer via `para-run` difference-list fold over `source-bytes`.
+      (tokenize
+        (let ((tok-fold
+                (mk-para
+                  (pair
+                    (pair
+                      (lambda (eq-fn rev-fn state) state)
+                      (lambda (c rec eq-fn rev-fn state) state))
+                    (lambda (ch rest rec-c rec-rest eq-fn rev-fn state)
+                      (match state
+                        ((leaf) state)
+                        ((stem ign) state)
+                        ((fork in-cmt cur-toks)
+                         (match cur-toks
+                           ((leaf) state)
+                           ((stem ign-ct) state)
+                           ((fork cur toks)
+                            (let ((next-state
+                                    ((match in-cmt
+                                       ((leaf)
+                                        (lambda (u)
+                                          ((match ((lazy-call eq-fn u) ch ch-semi)
+                                             ((leaf)
+                                              (lambda (u2)
+                                                ((match ((lazy-call eq-fn u2) ch ch-lparen)
+                                                   ((leaf)
+                                                    (lambda (u3)
+                                                      ((match ((lazy-call eq-fn u3) ch ch-rparen)
+                                                         ((leaf)
+                                                          (lambda (u4)
+                                                            ((match ((lazy-call is-ws u4) eq-fn ch)
+                                                               ((leaf)
+                                                                (lambda (u5) ((lazy-call pair u5) %0 (pair (pair ch cur) toks))))
+                                                               ((stem ign)
+                                                                (lambda (u5) (pair %0 (pair %0 ((lazy-call flush-atom u5) rev-fn cur toks)))))
+                                                               ((fork ign-l ign-r)
+                                                                (lambda (u5) (pair %0 (pair %0 ((lazy-call flush-atom u5) rev-fn cur toks))))))
+                                                             u4)))
+                                                         ((stem ign)
+                                                          (lambda (u4)
+                                                            (pair %0 (pair %0 (pair tok-rparen ((lazy-call flush-atom u4) rev-fn cur toks))))))
+                                                         ((fork ign-l ign-r)
+                                                          (lambda (u4)
+                                                            (pair %0 (pair %0 (pair tok-rparen ((lazy-call flush-atom u4) rev-fn cur toks)))))))
+                                                       u3)))
+                                                   ((stem ign)
+                                                    (lambda (u3)
+                                                      (pair %0 (pair %0 (pair tok-lparen ((lazy-call flush-atom u3) rev-fn cur toks))))))
+                                                   ((fork ign-l ign-r)
+                                                    (lambda (u3)
+                                                      (pair %0 (pair %0 (pair tok-lparen ((lazy-call flush-atom u3) rev-fn cur toks)))))))
+                                                 u2)))
+                                             ((stem ign)
+                                              (lambda (u2) (pair %10 (pair %0 ((lazy-call flush-atom u2) rev-fn cur toks)))))
+                                             ((fork ign-l ign-r)
+                                              (lambda (u2) (pair %10 (pair %0 ((lazy-call flush-atom u2) rev-fn cur toks))))))
+                                           u)))
+                                       ((stem ign)
+                                        (lambda (u)
+                                          ((match ((lazy-call eq-fn u) ch ch-nl)
+                                             ((leaf)             (lambda (u2) ((lazy-call pair u2) %10 (pair %0 toks))))
+                                             ((stem ign2)        (lambda (u2) ((lazy-call pair u2) %0 (pair %0 toks))))
+                                             ((fork ign-l ign-r) (lambda (u2) ((lazy-call pair u2) %0 (pair %0 toks)))))
+                                           u)))
+                                       ((fork ign-l ign-r) (lambda (u) ((lazy-call pair u) %0 (pair cur toks)))))
+                                     %0)))
+                              (rec-rest %0 eq-fn rev-fn next-state)))))))))))
+          (lambda (eq-fn rev-fn src-bytes)
+            (match (tok-fold src-bytes eq-fn rev-fn (pair %0 (pair %0 %0)))
+              ((leaf) %0)
+              ((stem ign) %0)
+              ((fork in-cmt cur-toks)
+               (match cur-toks
+                 ((leaf) %0)
+                 ((stem ign2) %0)
+                 ((fork cur toks)
+                  (rev-fn (flush-atom rev-fn cur toks)))))))))
+
+      ;; Parse ternary literal digits `0`/`1`/`2` bottom-up via `para-run` stack.
+      (parse-tern-tree
+        (let ((tern-stack-fold
+                (mk-para
+                  (pair
+                    (pair
+                      (lambda (eq-fn stk) stk)
+                      (lambda (c rec eq-fn stk) stk))
+                    (lambda (ch rest rec-c rec-rest eq-fn stk)
+                      (let ((stk1
+                              ((match (eq-fn ch ch-0)
+                                 ((leaf)
+                                  (lambda (u)
+                                    ((match (eq-fn ch ch-1)
+                                       ((leaf)
+                                        (lambda (u2)
+                                          (match stk
+                                            ((leaf) stk)
+                                            ((stem ign) stk)
+                                            ((fork a stk-tail)
+                                             (match stk-tail
+                                               ((leaf) stk)
+                                               ((stem ign2) stk)
+                                               ((fork b stk-rest) (pair (pair a b) stk-rest)))))))
+                                       ((stem ign)
+                                        (lambda (u2)
+                                          (match stk
+                                            ((leaf) stk)
+                                            ((stem ign2) stk)
+                                            ((fork a stk-rest) (pair (%0 a) stk-rest)))))
+                                       ((fork ign-l ign-r) (lambda (u2) stk)))
+                                     u)))
+                                 ((stem ign)         (lambda (u) (pair %0 stk)))
+                                 ((fork ign-l ign-r) (lambda (u) stk)))
+                               %0)))
+                        (rec-rest %0 eq-fn stk1)))))))
+          (lambda (eq-fn rev-fn digits)
+            (first (tern-stack-fold (rev-fn digits) eq-fn %0)))))
+
+      ;; S-expression parser over token list via `para-run`.
+      (parse-tokens
+        (let ((tok-parser
+                (mk-para
+                  (pair
+                    (pair
+                      (lambda (rev-fn stk) stk)
+                      (lambda (c rec rev-fn stk) stk))
+                    (lambda (tok rest rec-t rec-rest rev-fn stk)
+                      (let ((stk1
+                              ((match tok
+                                 ((leaf)
+                                  (lambda (u) (pair %0 stk)))
+                                 ((stem ign)
+                                  (lambda (u)
+                                    (match stk
+                                      ((leaf) stk)
+                                      ((stem ign2) stk)
+                                      ((fork top-frame stk-rest)
+                                       (let ((closed (se-list (rev-fn top-frame))))
+                                         (match stk-rest
+                                           ((leaf) (pair (pair closed %0) %0))
+                                           ((stem ign3) stk)
+                                           ((fork parent grand) (pair (pair closed parent) grand))))))))
+                                 ((fork tag bs)
+                                  (lambda (u)
+                                    (match stk
+                                      ((leaf) (pair (pair (se-atom bs) %0) %0))
+                                      ((stem ign2) stk)
+                                      ((fork top-frame grand) (pair (pair (se-atom bs) top-frame) grand))))))
+                               %0)))
+                        (rec-rest %0 rev-fn stk1)))))))
+          (lambda (rev-fn toks)
+            (let ((res-stk (tok-parser toks rev-fn (pair %0 %0))))
+              (first (rev-fn (first res-stk)))))))
+
+      ;; Assoc-list lookup via `para-run`: returns `(%0 val)` or `%0` (none).
+      (assoc-lookup
+        (let ((lk
+                (mk-para
+                  (pair
+                    (pair
+                      (lambda (eq-fn key) %0)
+                      (lambda (c rec eq-fn key) %0))
+                    (lambda (kv rest rec-kv rec-rest eq-fn key)
+                      (match kv
+                        ((leaf)     (rec-rest %0 eq-fn key))
+                        ((stem ign) (rec-rest %0 eq-fn key))
+                        ((fork k v)
+                         ((match (eq-fn k key)
+                            ((leaf)             (lambda (u) (rec-rest u eq-fn key)))
+                            ((stem ign2)        (lambda (u) (%0 v)))
+                            ((fork ign-l ign-r) (lambda (u) (%0 v))))
+                          %0))))))))
+          (lambda (eq-fn tbl key) (lk tbl eq-fn key))))
+
+      ;; List helpers via `para-run`
+      (push-params
+        (let ((pp
+                (mk-para
+                  (pair
+                    (pair
+                      (lambda (env-lvl) env-lvl)
+                      (lambda (c rec env-lvl) env-lvl))
+                    (lambda (param rest rec-p rec-rest env-lvl)
+                      (match env-lvl
+                        ((leaf) env-lvl)
+                        ((stem ign) env-lvl)
+                        ((fork env lvl)
+                         (let ((pname (match param ((leaf) %0) ((stem i) %0) ((fork tag bs) bs))))
+                           (rec-rest %0 (pair (pair (pair pname lvl) env) (%0 lvl)))))))))))
+          (lambda (params env lvl) (pp params (pair env lvl)))))
+
+      (wrap-lams
+        (let ((wl
+                (mk-para
+                  (pair
+                    (pair
+                      (lambda (lvl body) body)
+                      (lambda (c rec lvl body) body))
+                    (lambda (param rest rec-p rec-rest lvl body)
+                      (ast-lam lvl (rec-rest %0 (%0 lvl) body)))))))
+          (lambda (params lvl body) (wl params lvl body))))
+
+      (fold-apps
+        (let ((fa
+                (mk-para
+                  (pair
+                    (pair
+                      (lambda (fn-ast) fn-ast)
+                      (lambda (c rec fn-ast) fn-ast))
+                    (lambda (arg-ast rest rec-a rec-rest fn-ast)
+                      (rec-rest %0 (ast-app fn-ast arg-ast)))))))
+          (lambda (fn-ast arg-asts) (fa arg-asts fn-ast))))
+
+      ;; Extract 1st/2nd element of a list.
+      (nth-1 (lambda (xs) (match xs ((leaf) %0) ((stem i) %0) ((fork a b) a))))
+      (nth-2 (lambda (xs) (match xs ((leaf) %0) ((stem i) %0) ((fork a b) (nth-1 b)))))
+
+      ;; Evaluate a compiled S-expr entry `ent = (pair raw-se (pair payload fn))` linearly (zero `c-items` duplication).
+      (eval-ent
+        (lambda (ent ctx el)
+          (match ent
+            ((leaf) (ast-lit %0))
+            ((stem ign) (ast-lit %0))
+            ((fork raw-se pf)
+             (match pf
+               ((leaf) (ast-lit %0))
+               ((stem ign2) (ast-lit %0))
+               ((fork payload fn) (fn payload ctx el)))))))
+
+      ;; Top-level helpers using packed `ctx = (pair eq-fn (pair tern-fn dict))` and `el = (pair env lvl)`
+      ;; with `match` destructuring (no double evaluation in call-by-name `v0`).
+      (compile-let
+        (let ((let-fold
+                (mk-para
+                  (pair
+                    (pair
+                      (lambda (ctx body-ent cur-el) (eval-ent body-ent ctx cur-el))
+                      (lambda (c rec ctx body-ent cur-el) (ast-lit %0)))
+                    (lambda (b-ent b-rest rec-b rec-brest ctx body-ent cur-el)
+                      (match cur-el
+                        ((leaf) (ast-lit %0))
+                        ((stem ign-el) (ast-lit %0))
+                        ((fork cur-env cur-lvl)
+                         (let ((b-elems (first (second b-ent))))
+                           (match b-elems
+                             ((leaf)     (ast-lit %0))
+                             ((stem ign) (ast-lit %0))
+                             ((fork v-ent b-tail)
+                              (let ((v-se    (first v-ent))
+                                    (rhs-ent (nth-1 b-tail)))
+                                (let ((vname (match v-se ((leaf) %0) ((stem i) %0) ((fork t bs) bs)))
+                                      (rhs-ast (eval-ent rhs-ent ctx (pair cur-env cur-lvl)))
+                                      (body-ast (rec-brest %0 ctx body-ent (pair (pair (pair vname cur-lvl) cur-env) (%0 cur-lvl)))))
+                                  (ast-app (ast-lam cur-lvl body-ast) rhs-ast)))))))))))))
+          (lambda (ctx body-ent c-binds el)
+            (let-fold c-binds ctx body-ent el))))
+
+      (eval-arg-list
+        (let ((ea
+                (mk-para
+                  (pair
+                    (pair
+                      (lambda (ctx el) %0)
+                      (lambda (c rec ctx el) %0))
+                    (lambda (a-ent a-rest ra rr ctx el)
+                      (pair (eval-ent a-ent ctx el)
+                            (rr %0 ctx el)))))))
+          (lambda (ctx el arg-ents)
+            (ea arg-ents ctx el))))
+
+      (compile-lambda
+        (lambda (ctx el arg-ents)
+          (match arg-ents
+            ((leaf)     (ast-lit %0))
+            ((stem ign) (ast-lit %0))
+            ((fork p-ent r1)
+             (match el
+               ((leaf) (ast-lit %0))
+               ((stem ign-el) (ast-lit %0))
+               ((fork env lvl)
+                (let ((params-se (first p-ent))
+                      (body-ent  (nth-1 r1)))
+                  (let ((params (match params-se ((leaf) %0) ((stem xs) xs) ((fork a b) %0))))
+                    (let ((el2 (push-params params env lvl)))
+                      (wrap-lams params lvl (eval-ent body-ent ctx el2)))))))))))
+
+      (compile-match
+        (lambda (ctx el arg-ents)
+          (match arg-ents
+            ((leaf)     (ast-lit %0))
+            ((stem ign) (ast-lit %0))
+            ((fork subj-ent r1)
+             (match r1
+               ((leaf)      (ast-lit %0))
+               ((stem ign2) (ast-lit %0))
+               ((fork arm1-ent r2)
+                (match r2
+                  ((leaf)      (ast-lit %0))
+                  ((stem ign3) (ast-lit %0))
+                  ((fork arm2-ent r3)
+                   (match el
+                     ((leaf) (ast-lit %0))
+                     ((stem ign-el) (ast-lit %0))
+                     ((fork env lvl)
+                      (let ((arm1-els (first (second arm1-ent)))
+                            (arm2-els (first (second arm2-ent)))
+                            (arm3-els (first (second (nth-1 r3)))))
+                        (match arm2-els
+                          ((leaf) (ast-lit %0))
+                          ((stem ign-a2) (ast-lit %0))
+                          ((fork f-pat-ent f-rest)
+                           (match arm3-els
+                             ((leaf) (ast-lit %0))
+                             ((stem ign-a3) (ast-lit %0))
+                             ((fork c-pat-ent c-rest)
+                              (let ((subj-ast  (eval-ent subj-ent ctx (pair env lvl)))
+                                    (a-ent     (nth-2 arm1-els))
+                                    (f-pat-els (first (second f-pat-ent)))
+                                    (f-ent     (nth-1 f-rest))
+                                    (c-pat-els (first (second c-pat-ent)))
+                                    (c-ent     (nth-1 c-rest)))
+                                (match c-pat-els
+                                  ((leaf) (ast-lit %0))
+                                  ((stem ign-cp) (ast-lit %0))
+                                  ((fork c-kw c-vars)
+                                   (match c-vars
+                                     ((leaf) (ast-lit %0))
+                                     ((stem ign-cv) (ast-lit %0))
+                                     ((fork l-ent r-list)
+                                      (let ((x-name (match (first (nth-2 f-pat-els)) ((leaf) %0) ((stem i) %0) ((fork t bs) bs)))
+                                            (l-name (match (first l-ent) ((leaf) %0) ((stem i) %0) ((fork t bs) bs)))
+                                            (r-name (match (first (nth-1 r-list)) ((leaf) %0) ((stem i) %0) ((fork t bs) bs))))
+                                        (let ((a-ast  (eval-ent a-ent ctx (pair env lvl)))
+                                              (f-ast  (ast-lam lvl (eval-ent f-ent ctx (pair (pair (pair x-name lvl) env) (%0 lvl)))))
+                                              (c-body (eval-ent c-ent ctx (pair (pair (pair r-name (%0 lvl)) (pair (pair l-name lvl) env)) (%0 (%0 lvl))))))
+                                          (let ((c-ast (ast-lam lvl (ast-lam (%0 lvl) c-body))))
+                                            (let ((inner (ast-app (ast-app (ast-lit %0) a-ast) f-ast)))
+                                              (let ((outer (ast-app (ast-app (ast-lit %0) inner) c-ast)))
+                                                (ast-app outer subj-ast))))))))))))))))))))))))))
+
+      (compile-atom
+        (lambda (right ctx el)
+          (match ctx
+            ((leaf) (ast-lit %0))
+            ((stem ign-c) (ast-lit %0))
+            ((fork eq-fn td)
+             (match td
+               ((leaf) (ast-lit %0))
+               ((stem ign-td) (ast-lit %0))
+               ((fork tern-fn dict)
+                (let ((env (first el)))
+                  (match right
+                    ((leaf)     (ast-lit %0))
+                    ((stem ign) (ast-lit %0))
+                    ((fork first-ch rest-ch)
+                     ((match (eq-fn first-ch ch-pct)
+                        ((leaf)
+                         (lambda (u)
+                           (let ((atom-bs (pair first-ch rest-ch)))
+                             (match ((lazy-call assoc-lookup u) eq-fn env atom-bs)
+                               ((leaf)
+                                (match ((lazy-call assoc-lookup u) eq-fn dict atom-bs)
+                                  ((leaf)             (ast-lit %0))
+                                  ((stem val)         (ast-lit val))
+                                  ((fork ign-l ign-r) (ast-lit %0))))
+                               ((stem found-lvl) (ast-var found-lvl))
+                               ((fork ign-l ign-r) (ast-lit %0))))))
+                        ((stem ign)
+                         (lambda (u) (ast-lit ((lazy-call tern-fn u) rest-ch))))
+                        ((fork ign-l ign-r)
+                         (lambda (u) ((lazy-call ast-lit u) %0))))
+                      %0))))))))))
+
+      (compile-list
+        (lambda (c-items ctx el)
+          (match c-items
+            ((leaf)     (ast-lit %0))
+            ((stem ign) (ast-lit %0))
+            ((fork head-ent arg-ents)
+             (match head-ent
+               ((leaf) (ast-lit %0))
+               ((stem ign-he) (ast-lit %0))
+               ((fork head-se head-pair)
+                (let ((eq-fn (first ctx))
+                      (head-ent-re (pair head-se head-pair)))
+                  (let ((head-atom
+                          (match head-se
+                            ((leaf) %0) ((stem i) %0)
+                            ((fork htag hbs)
+                             (match htag ((leaf) (%0 hbs)) ((stem i) %0) ((fork a b) %0))))))
+                    ((match head-atom
+                       ((leaf)
+                        (lambda (u2)
+                          ((lazy-call fold-apps u2)
+                            ((lazy-call eval-ent u2) head-ent-re ctx el)
+                            ((lazy-call eval-arg-list u2) ctx el arg-ents))))
+                       ((stem hbs)
+                        (lambda (u2)
+                          ((match ((lazy-call eq-fn u2) hbs kw-lambda)
+                             ((stem ign2) (lambda (u3) ((lazy-call compile-lambda u3) ctx el arg-ents)))
+                             ((leaf)
+                              (lambda (u3)
+                                ((match ((lazy-call eq-fn u3) hbs kw-let)
+                                   ((stem ign3)
+                                    (lambda (u4)
+                                      (match arg-ents
+                                        ((leaf) ((lazy-call ast-lit u4) %0))
+                                        ((stem ign-ae) ((lazy-call ast-lit u4) %0))
+                                        ((fork binds-ent r1)
+                                         ((lazy-call compile-let u4) ctx
+                                           (nth-1 r1)
+                                           (first (second binds-ent))
+                                           el)))))
+                                   ((leaf)
+                                    (lambda (u4)
+                                      ((match ((lazy-call eq-fn u4) hbs kw-match)
+                                         ((stem ign4) (lambda (u5) ((lazy-call compile-match u5) ctx el arg-ents)))
+                                         ((leaf)
+                                          (lambda (u5)
+                                            ((lazy-call fold-apps u5)
+                                              ((lazy-call eval-ent u5) head-ent-re ctx el)
+                                              ((lazy-call eval-arg-list u5) ctx el arg-ents))))
+                                         ((fork ign-l ign-r) (lambda (u5) ((lazy-call ast-lit u5) %0))))
+                                       u4)))
+                                   ((fork ign-l ign-r) (lambda (u4) ((lazy-call ast-lit u4) %0))))
+                                 u3)))
+                             ((fork ign-l ign-r) (lambda (u3) ((lazy-call ast-lit u3) %0))))
+                           u2)))
+                       ((fork ign-l ign-r) (lambda (u2) ((lazy-call ast-lit u2) %0))))
+                     %0))))))))))
+
+  ;; 100% `para-run` S-expression desugarer (linear `O(N)` tree size at arbitrary nesting depth)!
+  (let ((compile-se
+          (mk-para
+            (pair
+              (pair
+                %0
+                ;; `SEList items` (`Stem items`) -> `(pair (se-list items) (pair compiled-items compile-list))`
+                (lambda (items rec-items)
+                  (pair (se-list items)
+                        (pair (rec-items %0) compile-list))))
+              ;; `Fork (l, r)`: `SEAtom` (`l = Leaf`) or `Cons` (`l != Leaf`)
+              (lambda (left right rec-left rec-right)
+                ((match left
+                   ((leaf)
+                    (lambda (u)
+                      ((lazy-call pair u) (se-atom right)
+                                          (pair right compile-atom))))
+                   ((stem ign)         (lambda (u) (pair (rec-left u) (rec-right u))))
+                   ((fork ign-l ign-r) (lambda (u) (pair (rec-left u) (rec-right u)))))
+                 %0))))))
+
+    ;; Entry point: `sexp-parse (pair dict source-bytes) -> ast`
+    (lambda (req)
+      (match req
+        ((leaf)     (ast-lit %0))
+        ((stem ign) (ast-lit %0))
+        ((fork dict src-bytes)
+         (let ((toks (tokenize eq-para rev-list src-bytes)))
+           (let ((se (parse-tokens rev-list toks)))
+             (let ((tern-fn (lambda (digits) (parse-tern-tree eq-para rev-list digits))))
+               (eval-ent (compile-se se) (pair eq-para (pair tern-fn dict)) (pair %0 %0))))))))))

@@ -810,6 +810,38 @@
  (action
   (run %{exe:self_verify_superopt.exe})))
 
+; Typed / semantic ValidSpec totality checker (closes higher-order loopholes!)
+(executable
+ (name typed_total_tests)
+ (modules typed_total_tests)
+ (libraries tuna tuna_interp tuna_compiler))
+
+(rule
+ (alias runtest)
+ (deps typed_total_tests.exe ../scripts/dialect/para-run.sabra
+  ../scripts/dialect/eq-para.sabra ../scripts/dialect/check-total.sabra
+  ../scripts/dialect/eval-fuel.sabra ../scripts/dialect/check-total-typed.sabra
+  ../scripts/dialect/fast-int-add.sabra ../scripts/dialect/fast-int-mul.sabra
+  ../scripts/dialect/step-arbor.sabra ../scripts/dialect/check-proof.sabra
+  ../stdlib/v1/trees)
+ (action
+  (run %{exe:typed_total_tests.exe})))
+
+; Self-hosting 100% total Sabra parser + compiler (`sexp-parse` + `bracket-compile`)
+(executable
+ (name self_parse_tests)
+ (modules self_parse_tests)
+ (libraries tuna tuna_interp tuna_compiler))
+
+(rule
+ (alias runtest)
+ (deps self_parse_tests.exe ../scripts/dialect/para-run.sabra
+  ../scripts/dialect/eq-para.sabra ../scripts/dialect/check-total.sabra
+  ../scripts/dialect/bracket-compile.sabra ../scripts/dialect/sexp-parse.sabra
+  ../stdlib/v1/trees)
+ (action
+  (run %{exe:self_parse_tests.exe})))
+
 ; the overnight sweep: 4x the generated cases
 (rule
  (alias mode-diff-full)
