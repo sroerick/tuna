@@ -1,0 +1,92 @@
+;; step-arbor.sabra — Arbor: Small-Step CEK Tree-Calculus Machine-as-a-Tree.
+;;
+;; Single-step CEK transition:
+;;   step-arbor : State -> Done (val, steps) | Step State'
+;;
+;; Where every State is itself a binary tree:
+;;   State = pair (pair fn arg) (pair k steps)
+;;     - fn, arg : current focus application `fn @ arg`
+;;     - k       : continuation frame stack (%0 = empty, pair frame rest = cons)
+;;     - steps   : canonical LSB-first binary triage step count
+;;
+;; Continuation frames (matching `interpreter/lib/flat.ml` v0 law):
+;;   - Stem (pair a2 x)       : KStemFirst (a2, x)
+;;   - Fork %0 l              : KStemSecond l
+;;   - Fork %10 v             : KForkAfterFirst v
+;;   - Fork (pair %0 %0) arg2 : KGo arg2
+;;
+;; Result ADT:
+;;   - Stem (pair val steps)  : Done (val, steps)
+;;   - Fork %0 state'         : Step state'
+;;
+;; 100% total (`para-run` for `bin-inc`, zero `rec-fix`), certified by `check-total`.
+
+(let ((lazy-call (lambda (fn unit) ((pair %0 fn) unit)))
+
+      (mk-para (lambda (spec)
+        (pair (%0 (pair (%0 (pair %0 (%0 (%0 para-run)))) %10))
+              (pair %0 spec))))
+
+      (bin-one (pair %0 %0))
+
+      ;; Canonical LSB-first binary increment (`n + 1`) via `para-run`.
+      (bin-inc
+        (mk-para
+          (pair
+            (pair
+              bin-one
+              (lambda (half inc-half) (pair %0 half)))
+            (lambda (tag half inc-tag inc-half)
+              (%0 (inc-half %0))))))
+
+      ;; Deliver value `val` to continuation stack `k` at step count `steps`.
+      (deliver (lambda (val k steps)
+        ((match k
+           ((leaf)     (lambda (unit) (%0 (pair val steps))))
+           ((stem ign) (lambda (unit) (%0 (pair val steps))))
+           ((fork frame rest) (lambda (unit)
+             (match frame
+               ((leaf) (%0 (pair val steps)))
+               ((stem a2x)
+                (pair %0 (pair a2x (pair (pair (pair %0 val) rest) steps))))
+               ((fork tag pay)
+                (match tag
+                  ((leaf)             (pair %0 (pair (pair pay val) (pair rest steps))))
+                  ((stem ign2)        (pair %0 (pair (pair val pay) (pair rest steps))))
+                  ((fork ign-l ign-r) (pair %0 (pair (pair val pay) (pair rest steps))))))))))
+         %0))))
+
+  ;; Single-step CEK transition on `state = pair (pair fn arg) (pair k steps)`.
+  (lambda (state)
+    (let ((focus (first state))
+          (fn    (first focus))
+          (arg   (second focus))
+          (ks    (second state))
+          (k     (first ks))
+          (steps (second ks)))
+      ((match fn
+         ;; Wrapper applications: 0 triage steps, deliver immediately.
+         ((leaf)   (lambda (unit) ((lazy-call deliver unit) (%0 arg) k steps)))
+         ((stem a) (lambda (unit) ((lazy-call deliver unit) (pair a arg) k steps)))
+
+         ;; Triage firing: increments step count by 1.
+         ((fork lhs rhs) (lambda (unit)
+           (let ((steps1 ((lazy-call bin-inc unit) steps)))
+             ((match lhs
+                ;; K rule: Fork (Leaf, rhs) @ arg ==> rhs
+                ((leaf) (lambda (u2) ((lazy-call deliver u2) rhs k steps1)))
+                ;; S rule: Fork (Stem a, rhs) @ arg -> eval a @ arg, push KStemFirst (rhs, arg)
+                ((stem a) (lambda (u2)
+                  (pair %0 (pair (pair a arg)
+                                 (pair (pair (%0 (pair rhs arg)) k) steps1)))))
+                ;; 3-way triage: Fork (Fork (a, b), rhs) @ arg
+                ((fork a b) (lambda (u2)
+                  ((match arg
+                     ((leaf)     (lambda (u3) ((lazy-call deliver u3) a k steps1)))
+                     ((stem u)   (lambda (u3) (pair %0 (pair (pair b u) (pair k steps1)))))
+                     ((fork u v) (lambda (u3)
+                       (pair %0 (pair (pair rhs u)
+                                      (pair (pair (pair %10 v) k) steps1))))))
+                   u2))))
+              unit)))))
+       %0))))

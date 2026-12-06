@@ -1,0 +1,125 @@
+;; run-arbor.sabra — Bounded total (`para-run`) driver for `step-arbor`.
+;;
+;; Signature: `run-arbor fuel (pair fn arg)`
+;;   - `fuel` is a Peano natural (`%0` = 0, `(%0 n)` = n + 1) bounding the
+;;     number of Arbor small-step transitions.
+;;   - Returns `%0` [None] if fuel expires before reaching `Done`.
+;;   - Returns `(%0 (pair val (pair steps (pair trace pf))))` [Some ...] where:
+;;       - `val`   : final normal-form tree
+;;       - `steps` : exact `v0` triage step count in canonical binary
+;;       - `trace` : forward list `[s_0, s_1, ..., s_final]` of Arbor states
+;;       - `pf`    : minimal `EvalCost` derivation tree verifiable by `check-proof.sabra`!
+;;
+;; 100% total (`para-run`, zero `rec-fix`), certified by `check-total`.
+
+(let ((lazy-call (lambda (fn unit) ((pair %0 fn) unit)))
+
+      (mk-para (lambda (spec)
+        (pair (%0 (pair (%0 (pair %0 (%0 (%0 para-run)))) %10))
+              (pair %0 spec))))
+
+      ;; Minimal `EvalCost` derivation constructors matching `check-proof.sabra`.
+      (p-leaf     (lambda (arg) (%0 (pair %0 arg))))
+      (p-stem     (lambda (a arg) (%0 (pair (%0 a) arg))))
+      (p-k        (lambda (a arg) (%0 (pair (pair %0 a) arg))))
+      (p-tri-leaf (lambda (a b c) (%0 (pair (pair (%0 a) b) c))))
+      (p-tri-stem (lambda (a c d1) (pair (pair %0 (pair a c)) d1)))
+      (p-tri-fork (lambda (a b d1 d2) (pair (pair (%0 a) b) (pair d1 d2))))
+      (p-s        (lambda (d1 d2 d3)
+                    (pair (pair (pair %0 %0) %0) (pair d1 (pair d2 d3)))))
+
+      ;; Reverse a list of states via `para-run` (difference-list fold).
+      (rev-list
+        (let ((rev-runner
+                (mk-para
+                  (pair
+                    (pair
+                      (lambda (acc) acc)
+                      (lambda (c rec acc) acc))
+                    (lambda (hd tl rec-hd rec-tl acc)
+                      ((rec-tl %0) (pair hd acc)))))))
+          (lambda (xs) ((rev-runner xs) %0))))
+
+      ;; Given one visited Arbor state `st` and the proof stack `pstack` from
+      ;; all subsequent states in forward execution order, push `st`'s
+      ;; big-step `EvalCost` derivation node onto `pstack`.
+      (push-proof (lambda (st pstack)
+        (let ((focus (first st))
+              (fn    (first focus))
+              (arg   (second focus)))
+          ((match fn
+             ((leaf)   (lambda (u) (pair (p-leaf arg) pstack)))
+             ((stem a) (lambda (u) (pair (p-stem a arg) pstack)))
+             ((fork lhs rhs) (lambda (u)
+               ((match lhs
+                  ((leaf)   (lambda (u2) (pair (p-k rhs arg) pstack)))
+                  ((stem a) (lambda (u2)
+                    (let ((d1 (first pstack))
+                          (r1 (second pstack))
+                          (d2 (first r1))
+                          (r2 (second r1))
+                          (d3 (first r2))
+                          (r3 (second r2)))
+                      (pair (p-s d1 d2 d3) r3))))
+                  ((fork a b) (lambda (u2)
+                    ((match arg
+                       ((leaf)     (lambda (u3) (pair (p-tri-leaf a b rhs) pstack)))
+                       ((stem ign) (lambda (u3)
+                         (let ((d1 (first pstack))
+                               (r1 (second pstack)))
+                           (pair (p-tri-stem a rhs d1) r1))))
+                       ((fork ign1 ign2) (lambda (u3)
+                         (let ((d1 (first pstack))
+                               (r1 (second pstack))
+                               (d2 (first r1))
+                               (r2 (second r1)))
+                           (pair (p-tri-fork a b d1 d2) r2)))))
+                     u2))))
+                u))))
+           %0))))
+
+      ;; Fold forward execution trace into a singleton proof stack `[pf]`.
+      (trace-to-proof
+        (let ((fold-runner
+                (mk-para
+                  (pair
+                    (pair %0 (lambda (c rec) %0))
+                    (lambda (st rest rec-st rec-rest)
+                      (push-proof st (rec-rest %0)))))))
+          (lambda (trace) (first (fold-runner trace)))))
+
+      ;; 0-fuel driver: out of Arbor steps -> None (%0).
+      (base-driver (lambda (flist state rev-trace) %0))
+
+      ;; Step driver: records `state`, executes `step-arbor state`, and either
+      ;; finalizes `(val, (steps, (trace, pf)))` on `Done` or pops fuel on `Step`.
+      (step-driver (lambda (flist state rev-trace)
+        (let ((rev-trace1 (pair state rev-trace)))
+          ((match (step-arbor state)
+             ((leaf) (lambda (u) %0))
+             ((stem done-pair) (lambda (u)
+               (let ((val   (first done-pair))
+                     (steps (second done-pair))
+                     (trace ((lazy-call rev-list u) rev-trace1))
+                     (pf    ((lazy-call trace-to-proof u) trace)))
+                 (%0 (pair val (pair steps (pair trace pf)))))))
+             ((fork ign next-state) (lambda (u)
+               (let ((next-flist (second flist))
+                     (next-drv   (first next-flist)))
+                 ((lazy-call next-drv u) next-flist next-state rev-trace1)))))
+           %0))))
+
+      ;; Build `[step-driver, ..., step-driver, base-driver]` of length `fuel + 1`.
+      (build-fuel-list
+        (mk-para
+          (pair
+            (pair
+              (pair base-driver %0)
+              (lambda (prev rec-prev) (pair step-driver (rec-prev %0))))
+            (lambda (ign-l ign-r rec-l rec-r) (pair base-driver %0))))))
+
+  ;; Entry point: `run-arbor fuel (pair fn arg)`.
+  (lambda (fuel pair-arg)
+    (let ((flist      (build-fuel-list fuel))
+          (init-state (pair pair-arg (pair %0 %0))))
+      ((first flist) flist init-state %0))))

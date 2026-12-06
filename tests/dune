@@ -769,6 +769,21 @@
  (action
   (run %{exe:extracted_eval_tests.exe})))
 
+; Arbor: Small-step CEK machine-as-a-tree (step-arbor + run-arbor + check-proof)
+(executable
+ (name arbor_tests)
+ (modules arbor_tests)
+ (libraries tuna tuna_interp tuna_compiler))
+
+(rule
+ (alias runtest)
+ (deps arbor_tests.exe ../stdlib/v1/trees ../scripts/dialect/para-run.sabra
+  ../scripts/dialect/eq-para.sabra ../scripts/dialect/check-total.sabra
+  ../scripts/dialect/check-proof.sabra ../scripts/dialect/step-arbor.sabra
+  ../scripts/dialect/run-arbor.sabra)
+ (action
+  (run %{exe:arbor_tests.exe})))
+
 (rule
  (alias runtest)
  (deps self_verify_superopt.exe ../proofs/TreeCalc.v ../proofs/ParaTotal.v
