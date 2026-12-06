@@ -959,7 +959,8 @@
        ../scripts/dialect/check-total-typed.sabra
        ../scripts/dialect/intensional-opt.sabra
        ../scripts/dialect/reverse-compose.sabra
-       ../scripts/dialect/bracket-compile.sabra)
+       ../scripts/dialect/bracket-compile.sabra
+       ../scripts/dialect/check-opt-proof.sabra)
  (action
   (run %{exe:egraph_opt_tests.exe})))
 
@@ -979,3 +980,22 @@
        ../scripts/dialect/check-opt-proof.sabra)
  (action
   (run %{exe:certified_track3_tests.exe})))
+
+; Pillar 3 & 4: Intensional Program Analysis Suite + Verified AOT Crypto (Merkle, RSA, LWE)
+(executable
+ (name intensional_crypto_aot_tests)
+ (modules intensional_crypto_aot_tests)
+ (libraries tuna tuna_compiler tuna_interp unix))
+
+(rule
+ (alias runtest)
+ (deps intensional_crypto_aot_tests.exe ../stdlib/v1/trees
+       ../scripts/dialect/para-run.sabra
+       ../scripts/dialect/eq-para.sabra
+       ../scripts/dialect/check-total.sabra
+       ../scripts/dialect/intensional-analyze.sabra
+       ../scripts/dialect/merkle-verify.sabra
+       ../scripts/dialect/fast-modexp.sabra
+       ../scripts/dialect/fast-lwe.sabra)
+ (action
+  (run %{exe:intensional_crypto_aot_tests.exe})))

@@ -19,10 +19,11 @@ coqc -Q . TunaProofs DemandSharing.v
 coqc -Q . TunaProofs EGraphSound.v
 coqc -Q . TunaProofs BracketCompile.v
 coqc -Q . TunaProofs StepBounds.v
+coqc -Q . TunaProofs IntensionalAnalysis.v
 
 echo "=== Checking assumptions (must all be 'Closed under the global context') ==="
 OUT=$(coqtop -Q . TunaProofs -q <<'EOF'
-From TunaProofs Require Import TreeCalc ParaTotal BracketEquiv CostEquiv ProofCheck LevinOptimal Superopt Complexity ExtractEval Arbor TypedTotal Intensional DemandSharing EGraphSound BracketCompile StepBounds.
+From TunaProofs Require Import TreeCalc ParaTotal BracketEquiv CostEquiv ProofCheck LevinOptimal Superopt Complexity ExtractEval Arbor TypedTotal Intensional DemandSharing EGraphSound BracketCompile StepBounds IntensionalAnalysis.
 Print Assumptions Eval_det.
 Print Assumptions para_run_total.
 Print Assumptions eq_para_total_and_correct.
@@ -114,12 +115,21 @@ Print Assumptions bound_triage.
 Print Assumptions static_bound_sound.
 Print Assumptions bound_stdlib_combinators.
 Print Assumptions para_linear_step_bound.
+Print Assumptions is_prim_free_sound.
+Print Assumptions is_pure_tk_eval_no_s.
+Print Assumptions is_pure_tk_bounds.
+Print Assumptions is_pure_tk_examples.
+Print Assumptions exact_const_steps_sound.
+Print Assumptions exact_const_steps_implies_uniform_bound.
+Print Assumptions exact_const_steps_examples.
+Print Assumptions specialize_step_sound.
+Print Assumptions specialize_curried_equiv.
 EOF
 )
 echo "$OUT"
 COUNT=$(echo "$OUT" | grep -c "Closed under the global context" || true)
-if [ "$COUNT" -ne 91 ]; then
-  echo "FAIL: expected 91 axiom-free theorems, got $COUNT" >&2
+if [ "$COUNT" -ne 100 ]; then
+  echo "FAIL: expected 100 axiom-free theorems, got $COUNT" >&2
   exit 1
 fi
-echo "OK: all 91 Rocq theorems verified axiom-free (Closed under the global context)."
+echo "OK: all 100 Rocq theorems verified axiom-free (Closed under the global context)."

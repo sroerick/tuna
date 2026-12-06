@@ -172,6 +172,31 @@ let () =
   verify_equiv "deep opt: eq-para(eq-para, eq-para)"
     eq_para eq_deep [ eq_para; eq_para ];
 
+  (* 3. ZERO-TRUST PROOF-CARRYING OPTIMIZATION LOOP:
+     Call `EG.optimize_with_proof` and verify EVERY emitted certificate inside
+     `v0` using `check-opt-proof.sabra` (proved sound axiom-free in EGraphSound.v)! *)
+  let check_opt_proof = compile d2 "../scripts/dialect/check-opt-proof.sabra" in
+  let bin_cop = Filename.temp_file "tuna_eg_cop_" ".bin" in
+  NC.compile_to_binary ~out_bin:bin_cop check_opt_proof;
+  let verify_with_proof label t expected_opt =
+    let opt, cert, st = EG.optimize_with_proof t in
+    let req = T.Fork (cert, T.Fork (t, opt)) in
+    match NC.run_binary ~mode:NC.Canonical ~fuel:50_000_000L ~bin:bin_cop [ req ] with
+    | NC.Normal (v, v0_st), _ ->
+        let ok = (opt = expected_opt) && (v = T.Stem T.Leaf) in
+        check (Printf.sprintf "Zero-trust cert: %s" label) ok
+          (Printf.sprintf "%d -> %d cert_size=%d v0_verify_steps=%Ld"
+             st.size_before st.size_after (T.size cert) v0_st)
+    | _ -> check (Printf.sprintf "Zero-trust cert: %s" label) false "non-normal"
+  in
+  verify_with_proof "Theorem 65 (20 -> 3)" thm65 (k T.Leaf);
+  verify_with_proof "B-assoc + Triage-Leaf + K-cancel (27 -> 4)" assoc_ex1 (k (T.Stem T.Leaf));
+  verify_with_proof "B-assoc + K-cancel (24 -> 16)" assoc_ex3 (b opaque_f (k T.Leaf));
+  verify_with_proof "S K (K big) -> id_22000 (26 -> 5)" sk_ex id22;
+  verify_with_proof "B (B (Triage a b c) (K Leaf)) I -> K a (44 -> 4)" tri_ex (k (T.Stem T.Leaf));
+  verify_with_proof "check-total identity cert (4015 -> 4015)" check_total check_total;
+  (try Sys.remove bin_cop with _ -> ());
+
   if !failures > 0 then begin
     Printf.eprintf "FAILED: %d egraph_opt checks failed\n" !failures;
     exit 1

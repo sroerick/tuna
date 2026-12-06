@@ -170,6 +170,7 @@ let () =
       | NC.Canonical -> "v0"
       | NC.Sharing -> "v1"
       | NC.Supercompiled -> "fast"
+      | NC.Aot -> "aot"
     in
     match NC.run_binary ~mode ~fuel ~bin:bin_sc [ req ] with
     | NC.Normal (actual, st), dt ->
@@ -191,13 +192,17 @@ let () =
     "eq-para.sabra" "../scripts/dialect/eq-para.sabra" eq_para;
   check_ascii_file ~mode:NC.Supercompiled ~fuel:50_000_000L
     "eq-para.sabra" "../scripts/dialect/eq-para.sabra" eq_para;
-  check_ascii_file ~mode:NC.Supercompiled ~fuel:100_000_000L
+  check_ascii_file ~mode:NC.Aot ~fuel:50_000_000L
+    "eq-para.sabra" "../scripts/dialect/eq-para.sabra" eq_para;
+  check_ascii_file ~mode:NC.Aot ~fuel:100_000_000L
     "check-total.sabra" "../scripts/dialect/check-total.sabra" check_total;
-  check_ascii_file ~mode:NC.Supercompiled ~fuel:200_000_000L
+  check_ascii_file ~mode:NC.Aot ~fuel:200_000_000L
     "bracket-compile.sabra" "../scripts/dialect/bracket-compile.sabra" bracket_compile;
   check_ascii_file ~mode:NC.Sharing ~fuel:500_000_000L
     "sexp-parse.sabra (STAGE1==STAGE2)" "../scripts/dialect/sexp-parse.sabra" sexp_parse;
   check_ascii_file ~mode:NC.Supercompiled ~fuel:500_000_000L
+    "sexp-parse.sabra (STAGE1==STAGE2)" "../scripts/dialect/sexp-parse.sabra" sexp_parse;
+  check_ascii_file ~mode:NC.Aot ~fuel:500_000_000L
     "sexp-parse.sabra (STAGE1==STAGE2)" "../scripts/dialect/sexp-parse.sabra" sexp_parse;
 
   if !failures > 0 then begin

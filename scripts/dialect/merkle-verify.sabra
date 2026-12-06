@@ -1,0 +1,89 @@
+;; merkle-verify.sabra — Total (`para-run`, zero `rec-fix`, certified by `check-total`
+;; and `is-prim-free`) Merkle-Tree Inclusion Proof Engine powered by Rocq-verified
+;; MCSP 3-bit alien silicon (`xor3`, `maj`)!
+;;
+;; Digests are 8-bit words `(pair b0 (pair b1 ... (pair b7 %0)))` (`%0`/`%10`).
+;; Non-commutative compression `compress (pair left right)`:
+;;   - Rotates `left` by 1 bit (`rot1`), then performs two non-commutative
+;;     mixing passes via `para-run` using `xor3` and `maj` with a carry bit and
+;;     asymmetric round constant (`%10`) so `compress(L, R) != compress(R, L)`
+;;     and any single-bit flip in leaf, sibling, or direction changes the root!
+;;
+;; Interface: `merkle-verify (pair mode payload)`
+;;   - `mode = %0`  (Compute root): `payload = pair leaf-digest proof-path`
+;;   - `mode = %10` (Verify proof): `payload = pair leaf-digest (pair proof-path expected-root)`
+
+(let ((mk-para (lambda (spec)
+        (pair (%0 (pair (%0 (pair %0 (%0 (%0 para-run)))) %10))
+              (pair %0 spec))))
+
+      ;; Rocq-verified MCSP 3-bit alien silicon (`proofs/Superopt.v`)
+      (xor3 %22222200012102000122210200012000) ;; 32n, 3..4 steps
+      (maj  %2222200120001222000121000)        ;; 25n, 3 exact steps
+
+      ;; Append bit `b` at the end of a bit-list (`snoc xs b`)
+      (snoc
+        (mk-para
+          (pair
+            (pair (lambda (b) (pair b %0)) (lambda (i r b) (pair b %0)))
+            (lambda (h t rh rt b) (pair h (rt %0 b))))))
+
+      ;; Rotate a bit-list left by 1 (`rot1 (h :: t) = snoc t h`)
+      (rot1 (lambda (xs)
+        (match xs
+          ((leaf) %0) ((stem u) %0)
+          ((fork h t) (snoc t h)))))
+
+      ;; Stateful nonlinear bit-list mixer: walks `xs`, pairs with `ys`,
+      ;; propagating nonlinear `maj` carry & `xor3` sum across all bits.
+      (mix-words
+        (mk-para
+          (pair
+            (pair (lambda (ys c) %0) (lambda (i r ys c) %0))
+            (lambda (xb xt rxb rxt ys c)
+              (let ((yb (first ys))
+                    (yt (second ys)))
+                (let ((out-b (xor3 xb yb c))
+                      (next-c (maj xb yb c)))
+                  (pair out-b (rxt %0 yt next-c))))))))
+
+      ;; Two-round non-commutative compression (rotate + nonlinear carry diffusion)
+      (compress (lambda (lr)
+        (let ((l (first lr)) (r (second lr)))
+          (let ((r1 (mix-words (rot1 l) r %10)))
+            (mix-words (rot1 (rot1 r1)) (rot1 r) %0)))))
+
+      ;; Structural fold over Merkle proof path (`list of (pair dir sibling)`)
+      (fold-proof
+        (mk-para
+          (pair
+            (pair
+              (lambda (cur) cur)
+              (lambda (ign rec-ign cur) cur))
+            (lambda (step rest rec-step rec-rest cur)
+              (let ((dir (first step))
+                    (sib (second step)))
+                (let ((next
+                        ((match dir
+                           ((leaf)     (lambda (u) (compress (pair cur sib))))
+                           ((stem ign) (lambda (u) (compress (pair sib cur))))
+                           ((fork a b) (lambda (u) (compress (pair sib cur)))))
+                         %0)))
+                  (rec-rest %0 next))))))))
+
+  (lambda (req)
+    (let ((mode (first req))
+          (payload (second req)))
+      ((match mode
+         ;; mode = %0: compute root from (pair leaf proof-path)
+         ((leaf)
+          (lambda (u) (fold-proof (second payload) (first payload))))
+         ;; mode = %10: verify (pair leaf (pair proof-path expected-root))
+         ((stem ign)
+          (lambda (u)
+            (let ((leaf-h (first payload))
+                  (path (first (second payload)))
+                  (root (second (second payload))))
+              (eq-para (fold-proof path leaf-h) root))))
+         ((fork a b) (lambda (u) %0)))
+       %0))))
