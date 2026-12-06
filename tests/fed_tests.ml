@@ -960,6 +960,200 @@ let test_l5_backfill_keeps_dictionary () =
   Alcotest.(check int) "the backfill is idempotent" 1 again;
   return ()
 
+(* -- FED3: bridge attribution & bearer parity (borg/federation.borg) ----
+
+   Pre-registered failure 3: a bridge write attributed to any identity
+   other than the true actor (or its delegated identity) -> failure.
+   Pins the four invariants of verify-14-f3-attribution.sh in-process so
+   dune runtest exercises FED3 directly alongside FED1 and FED2:
+   1. Peer's own write attributes op_audit.actor and tree_paths.owner to
+      the peer (never admin), and the peer cannot widen grants outside its
+      own namespace.
+   2. A spoofed-actor fed apply verifies as source data, then re-attributes
+      destination op_audit.actor and tree_paths.owner to the applying peer.
+   3. An out-of-namespace apply is refused (403), plants no path or value,
+      and journals a fed-apply denial row attributed to the peer.
+   4. A revocable runner token authenticates the peer at full bearer parity
+      while live, and authenticates nothing once revoked. *)
+
+let test_f3_peer_write_and_grant_scope () =
+  setup () >>= fun p ->
+  admin p >>= fun me ->
+  let peer_slug = fresh_name "f3peer" in
+  let peer_name = "fed-peer-" ^ peer_slug in
+  let ns = "ns/" ^ peer_slug ^ "/" in
+  peer p peer_name >>= fun pe ->
+  (* Admin seeds a covering grant scoped to the peer's namespace *)
+  Api.grant_mint_core p (auth_of me)
+    (`Assoc
+      [ ("prim", `String "tree/put")
+      ; ("path_prefix", `String ns)
+      ; ("identity", `String pe.S.i_id) ])
+  >>= fun (code, _) ->
+  Alcotest.(check int) "admin seeds peer namespace grant" 201 code;
+  (* Peer cannot widen its grant outside its namespace *)
+  Api.grant_mint_core p (auth_of pe)
+    (`Assoc
+      [ ("prim", `String "tree/put")
+      ; ("path_prefix", `String "elsewhere/") ])
+  >>= fun (widen_code, _) ->
+  Alcotest.(check int) "peer cannot mint grant outside ns" 403 widen_code;
+  (* Peer writes inside its namespace: actor and owner must be the peer *)
+  let path = ns ^ "attr-a" in
+  seed_path p ~actor:pe.S.i_id ~path ~ternary:"10" >>= fun vh ->
+  S.path_get p ~path >>= (function
+    | Some e ->
+        Alcotest.(check string) "path owner is the peer" pe.S.i_id e.S.tp_owner;
+        Alcotest.(check string) "path hash matches" vh e.S.tp_value_hash
+    | None -> Alcotest.fail "peer path missing");
+  ops_with p ~op:"put" ~path >>= (function
+    | [ o ] ->
+        Alcotest.(check string) "ops actor is the peer" pe.S.i_id o.S.o_actor;
+        Alcotest.(check bool) "ops actor is never admin" true
+          (o.S.o_actor <> me.S.i_id)
+    | _ -> Alcotest.fail "expected one put op for peer write");
+  return ()
+
+let test_f3_spoofed_actor_reattributed () =
+  setup () >>= fun p ->
+  admin p >>= fun me ->
+  let peer_slug = fresh_name "f3spoof" in
+  let peer_name = "fed-peer-" ^ peer_slug in
+  let ns = "ns/" ^ peer_slug ^ "/" in
+  peer p peer_name >>= fun pe ->
+  let ternary = "10" in
+  let vh = Tuna.Hash.hex_of_trits ternary in
+  let prev = String.make 64 '0' in
+  let src_path = ns ^ "spoofed" in
+  let src_op =
+    { S.o_seq = 1L
+    ; o_path = src_path
+    ; o_op = "put"
+    ; o_value_hash = Some vh
+    ; o_prev_version = None
+    ; o_version = Some 1L
+    ; o_actor = me.S.i_id (* SPOOFED: claims admin as source actor *)
+    ; o_ts_unix = 1700000001L
+    ; o_op_hash = "" }
+  in
+  let oh = Tuna.Hash.hex_of_string (prev ^ S.tree_op_concat src_op) in
+  let body =
+    `Assoc
+      [ ("src_prefix", `String ns)
+      ; ("dst_prefix", `String ns)
+      ; ( "ops"
+        , `List
+            [ `Assoc
+                [ ("seq", `Int 1)
+                ; ("path", `String src_path)
+                ; ("op", `String "put")
+                ; ("value_hash", `String vh)
+                ; ("prev_version", `Null)
+                ; ("version", `Int 1)
+                ; ("actor", `String me.S.i_id)
+                ; ("ts", `Int 1700000001)
+                ; ("prev_hash", `String prev)
+                ; ("op_hash", `String oh) ] ] )
+      ; ( "values"
+        , `List
+            [ `Assoc
+                [ ("hash", `String vh)
+                ; ("kind", `String "tree")
+                ; ("payload", `String ternary) ] ] ) ]
+  in
+  Api.fed_apply_core p ~auth:(auth_of pe) body >>= fun (code, j) ->
+  Alcotest.(check int) ("spoofed-actor apply 200 (" ^ J.to_string j ^ ")") 200
+    code;
+  (* Destination owner and ops actor MUST be the applying peer, never admin *)
+  S.path_get p ~path:src_path >>= (function
+    | Some e ->
+        Alcotest.(check string) "destination owner re-attributed to peer"
+          pe.S.i_id e.S.tp_owner
+    | None -> Alcotest.fail "destination path missing");
+  ops_with p ~op:"put" ~path:src_path >>= fun rows ->
+  (match List.rev rows with
+   | last :: _ ->
+       Alcotest.(check string) "destination ops actor re-attributed to peer"
+         pe.S.i_id last.S.o_actor
+   | [] -> Alcotest.fail "expected destination put row");
+  return ()
+
+let test_f3_out_of_ns_refused_and_journaled () =
+  setup () >>= fun p ->
+  admin p >>= fun me ->
+  let peer_slug = fresh_name "f3deny" in
+  let peer_name = "fed-peer-" ^ peer_slug in
+  let foreign_ns = "ns/other-" ^ peer_slug ^ "/" in
+  peer p peer_name >>= fun pe ->
+  let ternary = "2202102000" in
+  let vh = Tuna.Hash.hex_of_trits ternary in
+  let prev = String.make 64 '0' in
+  let src_path = "src/x" in
+  let src_op =
+    { S.o_seq = 1L
+    ; o_path = src_path
+    ; o_op = "put"
+    ; o_value_hash = Some vh
+    ; o_prev_version = None
+    ; o_version = Some 1L
+    ; o_actor = me.S.i_id
+    ; o_ts_unix = 1700000002L
+    ; o_op_hash = "" }
+  in
+  let oh = Tuna.Hash.hex_of_string (prev ^ S.tree_op_concat src_op) in
+  let body =
+    `Assoc
+      [ ("src_prefix", `String "src/")
+      ; ("dst_prefix", `String foreign_ns)
+      ; ( "ops"
+        , `List
+            [ `Assoc
+                [ ("seq", `Int 1)
+                ; ("path", `String src_path)
+                ; ("op", `String "put")
+                ; ("value_hash", `String vh)
+                ; ("prev_version", `Null)
+                ; ("version", `Int 1)
+                ; ("actor", `String me.S.i_id)
+                ; ("ts", `Int 1700000002)
+                ; ("prev_hash", `String prev)
+                ; ("op_hash", `String oh) ] ] )
+      ; ( "values"
+        , `List
+            [ `Assoc
+                [ ("hash", `String vh)
+                ; ("kind", `String "tree")
+                ; ("payload", `String ternary) ] ] ) ]
+  in
+  Api.fed_apply_core p ~auth:(auth_of pe) body >>= fun (code, _) ->
+  Alcotest.(check int) "out-of-ns apply refused (403)" 403 code;
+  S.path_get p ~path:(foreign_ns ^ "x") >>= fun planted ->
+  Alcotest.(check bool) "nothing planted on refused apply" true (planted = None);
+  ops_with p ~op:"fed-apply" ~path:foreign_ns >>= (function
+    | [ o ] ->
+        Alcotest.(check string) "refusal journaled to peer" pe.S.i_id
+          o.S.o_actor
+    | _ -> Alcotest.fail "expected one fed-apply refusal row");
+  return ()
+
+let test_f3_revocable_runner_token () =
+  setup () >>= fun p ->
+  let peer_name = "fed-peer-" ^ fresh_name "f3tok" in
+  peer p peer_name >>= fun pe ->
+  S.mint_runner_token p ~identity_id:pe.S.i_id ~name:"pp-bridge-runner"
+  >>= fun (tid, raw_tok) ->
+  S.verify_runner_token p raw_tok >>= (function
+    | Some i ->
+        Alcotest.(check string) "live runner token resolves peer identity"
+          pe.S.i_id i.S.i_id
+    | None -> Alcotest.fail "live runner token did not authenticate");
+  S.revoke_runner_token p ~identity_id:pe.S.i_id ~token_id:tid >>= fun ok ->
+  Alcotest.(check bool) "runner token revoked" true ok;
+  S.verify_runner_token p raw_tok >>= fun after ->
+  Alcotest.(check bool) "revoked runner token authenticates nothing" true
+    (after = None);
+  return ()
+
 let () =
   let lwt name f = Alcotest.test_case name `Quick f in
   Tuna_test_eio.run "fed"
@@ -976,6 +1170,15 @@ let () =
            ; lwt "re-apply shadows, never merges" test_f2_apply_shadow
            ; lwt "rejects: chain/prefix/value/rehash/authz" test_f2_apply_rejects
            ; lwt "admin may write any namespace" test_f2_apply_admin_any_ns ] )
+       ; ( "fed3-bridge-attribution"
+         , [ lwt "peer write attribution and grant scope"
+               test_f3_peer_write_and_grant_scope
+           ; lwt "spoofed source actor re-attributed at boundary"
+               test_f3_spoofed_actor_reattributed
+           ; lwt "out-of-ns apply refused, nothing planted, journaled"
+               test_f3_out_of_ns_refused_and_journaled
+           ; lwt "revocable runner token parity lifecycle"
+               test_f3_revocable_runner_token ] )
        ; ( "dictionary-visibility"
          , [ lwt "private by default, owner/admin/public" test_vis_private_by_default
            ; lwt "ns/<peer>/dict/<id> rows" test_vis_peer_namespace_rows
