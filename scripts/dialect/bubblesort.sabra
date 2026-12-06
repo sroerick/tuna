@@ -1,0 +1,67 @@
+;; bubblesort.sabra — classic bubblesort over cons-lists of Peano nats.
+;;
+;; Lists: nil = %0, cons = (pair head tail)
+;; Nats:  0 = %0, n+1 = (%0 n)
+;;
+;; Repeats adjacent-swap passes until a pass performs zero swaps (O(n^2) worst
+;; case, O(n) best case on already-sorted input).
+
+(let ((lazy-call (lambda (fn unit) ((pair %0 fn) unit)))
+
+      (mk-para (lambda (spec)
+        (pair (%0 (pair (%0 (pair %0 (%0 (%0 para-run)))) %10))
+              (pair %0 spec))))
+
+      ;; Peano `a <= b` on `para-run` (structural on `a`).
+      (nat-le
+        (mk-para
+          (pair
+            (pair
+              (lambda (other) %10)
+              (lambda (prev le-prev other)
+                ((match other
+                   ((leaf)             (lambda (unit) %0))
+                   ((stem other-prev)  (lambda (unit) (le-prev unit other-prev)))
+                   ((fork ign-l ign-r) (lambda (unit) %0)))
+                 %0)))
+            (lambda (ign-l ign-r ign-rl ign-rr other) %0))))
+
+      ;; Single adjacent-swap pass: returns `pair swapped-bool new-list`.
+      (bubble-pass
+        (rec-fix
+          (lambda (self xs)
+            ((match xs
+               ((leaf) (lambda (unit) (pair %0 %0)))
+               ((stem ign) (lambda (unit) (pair %0 xs)))
+               ((fork x rest)
+                (lambda (unit)
+                  ((match rest
+                     ((leaf) (lambda (unit2) (pair %0 xs)))
+                     ((stem ign2) (lambda (unit2) (pair %0 xs)))
+                     ((fork y tail)
+                      (lambda (unit2)
+                        ((match ((lazy-call nat-le unit2) x y)
+                           ;; x > y: swap (y, x) and keep bubbling `x` down `tail`
+                           ((leaf) (lambda (unit3)
+                             (let ((sub ((lazy-call self unit3) (pair x tail))))
+                               (pair %10 (pair y (second sub))))))
+                           ;; x <= y: keep `x`, bubble `rest`
+                           ((stem ign3) (lambda (unit3)
+                             (let ((sub ((lazy-call self unit3) rest)))
+                               (pair (first sub) (pair x (second sub))))))
+                           ((fork ign-l ign-r) (lambda (unit3)
+                             (let ((sub ((lazy-call self unit3) rest)))
+                               (pair (first sub) (pair x (second sub)))))))
+                         %0))))
+                   %0))))
+             %0)))))
+
+  ;; Loop passes until `swapped` is false (%0).
+  (rec-fix
+    (lambda (sort-loop xs)
+      (let ((res (bubble-pass xs)))
+        ((match (first res)
+           ((leaf)             (lambda (unit) (second res)))
+           ((stem ign)         (lambda (unit) ((lazy-call sort-loop unit) (second res))))
+           ((fork ign-l ign-r) (lambda (unit) ((lazy-call sort-loop unit) (second res)))))
+         %0)))))

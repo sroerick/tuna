@@ -1,0 +1,90 @@
+;; mergesort.sabra — top-down O(n log n) mergesort over cons-lists of Peano nats.
+;;
+;; Lists: nil = %0, cons = (pair head tail)
+;; Nats:  0 = %0, n+1 = (%0 n)
+;;
+;; Splits into alternating halves in O(n), sorts each half recursively, and
+;; merges sorted halves in O(n). Extensionally identical to `bubblesort.sabra`,
+;; but a completely different tree with O(n log n) step scaling.
+
+(let ((lazy-call (lambda (fn unit) ((pair %0 fn) unit)))
+
+      (mk-para (lambda (spec)
+        (pair (%0 (pair (%0 (pair %0 (%0 (%0 para-run)))) %10))
+              (pair %0 spec))))
+
+      ;; Peano `a <= b` on `para-run` (structural on `a`).
+      (nat-le
+        (mk-para
+          (pair
+            (pair
+              (lambda (other) %10)
+              (lambda (prev le-prev other)
+                ((match other
+                   ((leaf)             (lambda (unit) %0))
+                   ((stem other-prev)  (lambda (unit) (le-prev unit other-prev)))
+                   ((fork ign-l ign-r) (lambda (unit) %0)))
+                 %0)))
+            (lambda (ign-l ign-r ign-rl ign-rr other) %0))))
+
+      ;; Split list into two alternating halves: `pair left-half right-half`.
+      (split
+        (rec-fix
+          (lambda (self xs)
+            ((match xs
+               ((leaf) (lambda (unit) (pair %0 %0)))
+               ((stem ign) (lambda (unit) (pair %0 %0)))
+               ((fork head tail)
+                (lambda (unit)
+                  (let ((halves ((lazy-call self unit) tail)))
+                    (pair (pair head (second halves)) (first halves))))))
+             %0))))
+
+      ;; Merge two sorted lists in O(n).
+      (merge
+        (rec-fix
+          (lambda (self pair-lists)
+            (let ((xs (first pair-lists))
+                  (ys (second pair-lists)))
+              ((match xs
+                 ((leaf) (lambda (unit) ys))
+                 ((stem ign) (lambda (unit) ys))
+                 ((fork x xtail)
+                  (lambda (unit)
+                    ((match ys
+                       ((leaf) (lambda (unit2) xs))
+                       ((stem ign2) (lambda (unit2) xs))
+                       ((fork y ytail)
+                        (lambda (unit2)
+                          ((match ((lazy-call nat-le unit2) x y)
+                             ;; x > y: take y first
+                             ((leaf) (lambda (unit3)
+                               (pair y ((lazy-call self unit3) (pair xs ytail)))))
+                             ;; x <= y: take x first
+                             ((stem ign3) (lambda (unit3)
+                               (pair x ((lazy-call self unit3) (pair xtail ys)))))
+                             ((fork ign-l ign-r) (lambda (unit3)
+                               (pair x ((lazy-call self unit3) (pair xtail ys))))))
+                           %0))))
+                     %0))))
+               %0))))))
+
+  (rec-fix
+    (lambda (msort xs)
+      ((match xs
+         ((leaf) (lambda (unit) %0))
+         ((stem ign) (lambda (unit) xs))
+         ((fork head tail)
+          (lambda (unit)
+            ((match tail
+               ;; Singleton list is already sorted
+               ((leaf) (lambda (unit2) xs))
+               ((stem ign2) (lambda (unit2) xs))
+               ;; Length >= 2: split, sort both halves, and merge
+               ((fork head2 tail2)
+                (lambda (unit2)
+                  (let ((halves ((lazy-call split unit2) xs)))
+                    (merge (pair (msort (first halves))
+                                 (msort (second halves))))))))
+             %0))))
+       %0))))
