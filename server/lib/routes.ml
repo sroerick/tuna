@@ -60,7 +60,9 @@ let reserved =
       (* 2026-10-28 operator-console homepage (SWARM-2 port; routes.borg
          law 2 book change): the public console page + its /console/feed/*
          htmx fragments, anonymous by design *)
-    ; "console" ]
+    ; "console"
+      (* 2026-12-06 native Tree-Calculus proof workbench (routes.borg law 2) *)
+    ; "proofs" ]
 let reserved_site_path sp =
   match String.index_opt sp '/' with
   | Some i -> List.mem (String.sub sp 0 i) reserved

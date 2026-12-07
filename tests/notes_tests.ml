@@ -504,7 +504,88 @@ let test_roundtrip_and_backlinks () =
          (List.exists (fun (n : Notes.note_item) -> n.Notes.slug = "leibniz-note") rows);
        Alcotest.(check bool) "private note absent from public list" false
          (List.exists (fun (n : Notes.note_item) -> n.Notes.slug = "illinois-landscape") rows)
-   | Error m -> Alcotest.fail ("list_public_notes errored: " ^ m))
+   | Error m -> Alcotest.fail ("list_public_notes errored: " ^ m));
+
+  (* 16. Native Tree-Calculus Proof Workbench & Member Permissions (Barry Jay E2E) *)
+  let barry =
+    match S.fetch_identity_by_name pool "barry-jay" with
+    | Some i -> i
+    | None ->
+        S.bootstrap_identity pool ~is_admin:false ~name:"barry-jay"
+          ~token:"test-barry-token-0001" ()
+  in
+  let outsider =
+    match S.fetch_identity_by_name pool "outsider" with
+    | Some i -> i
+    | None ->
+        S.bootstrap_identity pool ~is_admin:false ~name:"outsider"
+          ~token:"test-outsider-token-0001" ()
+  in
+  let module Proofs = Tuna_server.Proofs in
+  let src_v1 = "(theorem k-law (forall (x y) (= (K x y) x)) (reduce))" in
+  let src_v2 =
+    "(theorem k-law (forall (x y) (= (K x y) x)) (reduce))\n\
+     (theorem b-law (forall (f g x) (= ((b-node f g) x) (f (g x)))) (reduce))"
+  in
+  let c1, j1 =
+    Proofs.api_put pool ~user ~slug:"jay-collab"
+      (`Assoc [ ("title", `String "Jay Collab"); ("source", `String src_v1); ("visibility", `String "private") ])
+  in
+  Alcotest.(check int) "owner creates private proof -> 201" 201 c1;
+  Alcotest.(check string) "verified-ref status" "verified-ref"
+    J.Util.(j1 |> member "status" |> to_string);
+  let c_priv_barry, _ = Proofs.api_get pool ~user:barry ~slug:"jay-collab" in
+  Alcotest.(check int) "private proof hidden from barry-jay (404)" 404 c_priv_barry;
+  let c_sh, j_sh =
+    Proofs.api_permissions pool ~user ~slug:"jay-collab"
+      (`Assoc [ ("visibility", `String "shared"); ("shared_with", `String "barry-jay:view") ])
+  in
+  Alcotest.(check int) "owner shares with barry-jay:view -> 200" 200 c_sh;
+  Alcotest.(check string) "visibility now shared" "shared"
+    J.Util.(j_sh |> member "visibility" |> to_string);
+  let c_view_barry, _ = Proofs.api_get pool ~user:barry ~slug:"jay-collab" in
+  Alcotest.(check int) "barry-jay reads shared proof -> 200" 200 c_view_barry;
+  let c_edit_denied, _ =
+    Proofs.api_put pool ~user:barry ~slug:"jay-collab" (`Assoc [ ("source", `String src_v2) ])
+  in
+  Alcotest.(check int) "barry-jay view-only edit denied -> 403" 403 c_edit_denied;
+  let c_fork, j_fork =
+    Proofs.api_fork pool ~user:barry ~slug:"jay-collab" (`Assoc [])
+  in
+  Alcotest.(check int) "barry-jay forks shared proof -> 201" 201 c_fork;
+  Alcotest.(check string) "fork owned by barry-jay" "barry-jay"
+    J.Util.(j_fork |> member "owner" |> to_string);
+  let c_out_sh, _ = Proofs.api_get pool ~user:outsider ~slug:"jay-collab" in
+  Alcotest.(check int) "outsider cannot see shared proof -> 404" 404 c_out_sh;
+  let c_ed, _ =
+    Proofs.api_permissions pool ~user ~slug:"jay-collab"
+      (`Assoc [ ("visibility", `String "shared"); ("shared_with", `String "barry-jay:edit") ])
+  in
+  Alcotest.(check int) "owner grants barry-jay:edit -> 200" 200 c_ed;
+  let c_coedit, j_coedit =
+    Proofs.api_put pool ~user:barry ~slug:"jay-collab" (`Assoc [ ("source", `String src_v2) ])
+  in
+  Alcotest.(check int) "barry-jay co-edits proof -> 200" 200 c_coedit;
+  Alcotest.(check int) "co-edited proof has 2 verified theorems" 2
+    J.Util.(j_coedit |> member "theorem_count" |> to_int);
+  Alcotest.(check string) "owner unchanged after collaborator edit" "roerick"
+    J.Util.(j_coedit |> member "owner" |> to_string);
+  let c_perm_denied, _ =
+    Proofs.api_permissions pool ~user:barry ~slug:"jay-collab"
+      (`Assoc [ ("visibility", `String "public") ])
+  in
+  Alcotest.(check int) "collaborator cannot change permissions -> 403" 403 c_perm_denied;
+  let c_del_denied, _ = Proofs.api_delete pool ~user:barry ~slug:"jay-collab" in
+  Alcotest.(check int) "collaborator cannot delete -> 403" 403 c_del_denied;
+  let c_pub, _ =
+    Proofs.api_permissions pool ~user ~slug:"jay-collab"
+      (`Assoc [ ("visibility", `String "public") ])
+  in
+  Alcotest.(check int) "owner publishes proof -> 200" 200 c_pub;
+  let c_out_pub, _ = Proofs.api_get pool ~user:outsider ~slug:"jay-collab" in
+  Alcotest.(check int) "outsider reads public proof -> 200" 200 c_out_pub;
+  let c_del_ok, _ = Proofs.api_delete pool ~user ~slug:"jay-collab" in
+  Alcotest.(check int) "owner deletes proof -> 200" 200 c_del_ok
 
 let () =
   Tuna_test_eio.run "notes"

@@ -3778,6 +3778,73 @@ let api_routes pool =
                 Notes.api_op pool ~caller_id:auth.auth_id
                   ~caller_name:auth.auth_name ~slug j
                 >>= fun (code, out) -> j_ok ~code out))
+        (* native Tree-Calculus proof workbench + visibility/member permissions *)
+        ; Web.get "/api/proofs" (with_auth pool (fun auth _req ->
+            let user : Store.identity =
+              { i_id = auth.auth_id; i_name = auth.auth_name; i_token_hash = ""; i_is_admin = auth.auth_is_admin }
+            in
+            Proofs.api_list pool ~user >>= fun (code, out) -> j_ok ~code out))
+        ; Web.post "/api/proofs/verify" (with_auth pool (fun _auth req ->
+            body_json req >>= function
+            | Error msg -> j_err msg
+            | Ok j -> Proofs.api_verify j >>= fun (code, out) -> j_ok ~code out))
+        ; Web.post "/api/proofs" (with_auth pool (fun auth req ->
+            let user : Store.identity =
+              { i_id = auth.auth_id; i_name = auth.auth_name; i_token_hash = ""; i_is_admin = auth.auth_is_admin }
+            in
+            body_json req >>= function
+            | Error msg -> j_err msg
+            | Ok j -> (
+                match get_string_opt j "slug" with
+                | None -> j_err "missing \"slug\""
+                | Some slug ->
+                    Proofs.api_put pool ~user ~slug j
+                    >>= fun (code, out) -> j_ok ~code out)))
+        ; Web.get "/api/proofs/:slug" (with_auth pool (fun auth req ->
+            let user : Store.identity =
+              { i_id = auth.auth_id; i_name = auth.auth_name; i_token_hash = ""; i_is_admin = auth.auth_is_admin }
+            in
+            let slug = Web.param req "slug" in
+            Proofs.api_get pool ~user ~slug >>= fun (code, out) -> j_ok ~code out))
+        ; Web.put "/api/proofs/:slug" (with_auth pool (fun auth req ->
+            let user : Store.identity =
+              { i_id = auth.auth_id; i_name = auth.auth_name; i_token_hash = ""; i_is_admin = auth.auth_is_admin }
+            in
+            let slug = Web.param req "slug" in
+            body_json req >>= function
+            | Error msg -> j_err msg
+            | Ok j ->
+                Proofs.api_put pool ~user ~slug j
+                >>= fun (code, out) -> j_ok ~code out))
+        ; Web.post "/api/proofs/:slug/permissions" (with_auth pool (fun auth req ->
+            let user : Store.identity =
+              { i_id = auth.auth_id; i_name = auth.auth_name; i_token_hash = ""; i_is_admin = auth.auth_is_admin }
+            in
+            let slug = Web.param req "slug" in
+            body_json req >>= function
+            | Error msg -> j_err msg
+            | Ok j ->
+                Proofs.api_permissions pool ~user ~slug j
+                >>= fun (code, out) -> j_ok ~code out))
+        ; Web.post "/api/proofs/:slug/fork" (with_auth pool (fun auth req ->
+            let user : Store.identity =
+              { i_id = auth.auth_id; i_name = auth.auth_name; i_token_hash = ""; i_is_admin = auth.auth_is_admin }
+            in
+            let slug = Web.param req "slug" in
+            body_json req >>= function
+            | Error _ ->
+                Proofs.api_fork pool ~user ~slug (`Assoc [])
+                >>= fun (code, out) -> j_ok ~code out
+            | Ok j ->
+                Proofs.api_fork pool ~user ~slug j
+                >>= fun (code, out) -> j_ok ~code out))
+        ; Web.post "/api/proofs/:slug/delete" (with_auth pool (fun auth req ->
+            let user : Store.identity =
+              { i_id = auth.auth_id; i_name = auth.auth_name; i_token_hash = ""; i_is_admin = auth.auth_is_admin }
+            in
+            let slug = Web.param req "slug" in
+            Proofs.api_delete pool ~user ~slug
+            >>= fun (code, out) -> j_ok ~code out))
         (* coverage board (Midden jurisdiction tracker): agent JSON parity *)
         ; Web.get "/api/coverage" (with_auth pool (fun auth req ->
             Coverage.api_list pool ~caller_id:auth.auth_id req

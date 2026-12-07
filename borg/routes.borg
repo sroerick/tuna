@@ -39,6 +39,9 @@
            port): the public console page + its /console/feed/* htmx
            fragments, anonymous by design.  The anonymous-/ flip to the
            console is a deploy decision left to hollis/roerick.)
+          (2026-12-06: +proofs - the native Tree-Calculus proof workbench
+           (/proofs, /proofs/guide, /proofs/:slug) with private/shared/public
+           member permissions.)
       3. THE ROUTE RECORD IS THE CAPABILITY. Template routes serve
          bytes to any caller, anonymous included - a public site needs
          it. Program routes execute the stored program as a

@@ -2975,3 +2975,175 @@ let list_claims p ?kind ?(limit = 500) () =
            cl_at = text r 7 "claim.at";
          })
        rows)
+
+(* -- native Tree-Calculus proof documents & permissions (Midden proof_doc) *)
+
+type proof_role =
+  | Proof_view
+  | Proof_edit
+
+type proof_doc = {
+  pd_entity : string;
+  pd_slug : string;
+  pd_title : string;
+  pd_owner : string;
+  pd_visibility : string;  (* "private" | "shared" | "public" *)
+  pd_shared_with : string; (* canonical CSV "alice:view,barry-jay:edit" *)
+  pd_status : string;      (* "verified-aot" | "verified-ref" | "failed" | "draft" *)
+  pd_theorem_count : int;
+  pd_proof_hash : string;
+  pd_kernel_hash : string;
+  pd_source_hash : string;
+  pd_summary : string;
+  pd_who : string;
+  pd_updated : int64;
+}
+
+let normalize_proof_visibility s =
+  match String.lowercase_ascii (String.trim s) with
+  | "public" -> "public"
+  | "shared" -> "shared"
+  | _ -> "private"
+
+let parse_proof_acl (s : string) : (string * proof_role) list =
+  let tbl = Hashtbl.create 8 in
+  let add_entry raw =
+    let entry = String.lowercase_ascii (String.trim raw) in
+    if entry <> "" then
+      let name, role =
+        match String.index_opt entry ':' with
+        | Some i ->
+            let nm = String.trim (String.sub entry 0 i) in
+            let rl = String.trim (String.sub entry (i + 1) (String.length entry - i - 1)) in
+            (nm, if rl = "edit" || rl = "write" then Proof_edit else Proof_view)
+        | None -> (entry, Proof_view)
+      in
+      if name <> "" then
+        match Hashtbl.find_opt tbl name with
+        | Some Proof_edit -> ()
+        | _ -> Hashtbl.replace tbl name role
+  in
+  String.split_on_char ',' s
+  |> List.iter (fun chunk ->
+         String.split_on_char '\n' chunk |> List.iter add_entry);
+  Hashtbl.fold (fun k v acc -> (k, v) :: acc) tbl []
+  |> List.sort (fun (a, _) (b, _) -> String.compare a b)
+
+let format_proof_acl (entries : (string * proof_role) list) : string =
+  entries
+  |> List.sort (fun (a, _) (b, _) -> String.compare a b)
+  |> List.map (fun (nm, rl) ->
+         nm ^ ":" ^ match rl with Proof_edit -> "edit" | Proof_view -> "view")
+  |> String.concat ","
+
+let normalize_proof_acl (s : string) : string =
+  format_proof_acl (parse_proof_acl s)
+
+let can_view_proof ~(user : identity option) (pd : proof_doc) : bool =
+  if pd.pd_visibility = "public" then true
+  else
+    match user with
+    | None -> false
+    | Some u ->
+        if u.i_is_admin || u.i_name = pd.pd_owner then true
+        else if pd.pd_visibility = "shared" then
+          List.mem_assoc u.i_name (parse_proof_acl pd.pd_shared_with)
+        else false
+
+let can_edit_proof ~(user : identity) (pd : proof_doc) : bool =
+  if user.i_is_admin || user.i_name = pd.pd_owner then true
+  else if pd.pd_visibility = "shared" || pd.pd_visibility = "public" then
+    List.assoc_opt user.i_name (parse_proof_acl pd.pd_shared_with) = Some Proof_edit
+  else false
+
+let can_manage_proof_permissions ~(user : identity) (pd : proof_doc) : bool =
+  user.i_is_admin || user.i_name = pd.pd_owner
+
+let proof_doc_of_row r =
+  {
+    pd_entity = text r 0 "proof_doc.entity";
+    pd_slug = text r 1 "proof_doc.slug";
+    pd_title = text r 2 "proof_doc.title";
+    pd_owner = text r 3 "proof_doc.owner";
+    pd_visibility = text r 4 "proof_doc.visibility";
+    pd_shared_with = text r 5 "proof_doc.shared-with";
+    pd_status = text r 6 "proof_doc.status";
+    pd_theorem_count = int r 7 "proof_doc.theorem-count";
+    pd_proof_hash = text r 8 "proof_doc.proof-hash";
+    pd_kernel_hash = text r 9 "proof_doc.kernel-hash";
+    pd_source_hash = text r 10 "proof_doc.source-hash";
+    pd_summary = text r 11 "proof_doc.summary";
+    pd_who = text r 12 "proof_doc.who";
+    pd_updated = int64 r 13 "proof_doc.updated";
+  }
+
+let select_proof_doc_cols =
+  "entity::text, slug, title, owner, visibility, \"shared-with\", status, \
+   \"theorem-count\", \"proof-hash\", \"kernel-hash\", \"source-hash\", \
+   summary, who, updated"
+
+let put_proof_doc p ~slug ~title ~owner ~visibility ~shared_with ~status
+    ~theorem_count ~proof_hash ~kernel_hash ~source ~summary ~who () =
+  ensure_midden p;
+  let source_hash = midden_exn "proof_doc blob" (MS.put_blob (Db.midden p) source) in
+  let entity = Midden.Entity_id.of_key ~namespace:"proof_doc" slug in
+  let vis = normalize_proof_visibility visibility in
+  let acl = normalize_proof_acl shared_with in
+  let updated = Int64.of_float (Unix.time ()) in
+  let doc =
+    TS.record
+      [
+        TS.req_str "kernel-hash" kernel_hash;
+        TS.req_str "owner" owner;
+        TS.req_str "proof-hash" proof_hash;
+        TS.req_str "shared-with" acl;
+        TS.req_str "slug" slug;
+        TS.req_str "source-hash" source_hash;
+        TS.req_str "status" status;
+        TS.req_str "summary" summary;
+        TS.req_int "theorem-count" (Int64.of_int theorem_count);
+        TS.req_str "title" title;
+        TS.req_int "updated" updated;
+        TS.req_str "visibility" vis;
+        TS.req_str "who" who;
+      ]
+  in
+  ignore
+    (midden_upsert p ~entity ~schema:TS.proof_doc_hash ~author:who
+       ~reason:("proof_doc:" ^ slug) doc);
+  Db.q ~params:[ p_str slug ] p
+    (Printf.sprintf "SELECT %s FROM proof_doc_index WHERE slug = $1"
+       select_proof_doc_cols)
+  >>= function
+  | [ r ] -> Direct.return (proof_doc_of_row r)
+  | n -> store_error "put_proof_doc: expected 1 row for %s, got %d" slug (List.length n)
+
+let get_proof_doc p ~slug =
+  ensure_midden p;
+  Db.q ~params:[ p_str slug ] p
+    (Printf.sprintf "SELECT %s FROM proof_doc_index WHERE slug = $1"
+       select_proof_doc_cols)
+  >>= function
+  | [] -> Direct.return None
+  | [ r ] -> Direct.return (Some (proof_doc_of_row r))
+  | n -> store_error "get_proof_doc: %d rows for %s" (List.length n) slug
+
+let get_proof_source p (pd : proof_doc) : string =
+  match midden_exn "proof_doc source" (MS.get_blob (Db.midden p) pd.pd_source_hash) with
+  | Some s -> s
+  | None -> ""
+
+let list_proof_docs p ?(limit = 500) () =
+  ensure_midden p;
+  Db.q ~params:[ p_int limit ] p
+    (Printf.sprintf
+       "SELECT %s FROM proof_doc_index ORDER BY updated DESC, slug LIMIT $1"
+       select_proof_doc_cols)
+  >>= fun rows -> Direct.return (List.map proof_doc_of_row rows)
+
+let delete_proof_doc p ~slug ~author =
+  ensure_midden p;
+  let entity = Midden.Entity_id.of_key ~namespace:"proof_doc" slug in
+  ignore (midden_delete_if_live p ~entity ~author ~reason:("proof_doc:del:" ^ slug) ());
+  Direct.return ()
+

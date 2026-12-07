@@ -177,6 +177,22 @@ let op_audit_form =
       field ~opt:true "value-hash" ":string";
       field ~opt:true "version" ":int" ]
 
+let proof_doc_form =
+  schema_form "proof_doc" 1
+    [ field "kernel-hash" ":string";
+      field "owner" ":string";
+      field "proof-hash" ":string";
+      field "shared-with" ":string";
+      field "slug" ":string";
+      field "source-hash" ":string";
+      field "status" ":string";
+      field "summary" ":string";
+      field "theorem-count" ":int";
+      field "title" ":string";
+      field "updated" ":int";
+      field "visibility" ":string";
+      field "who" ":string" ]
+
 let parse_exn f =
   match S.of_csexp f with
   | Ok s -> s
@@ -199,13 +215,14 @@ let pipe_item_schema = parse_exn pipe_item_form
 let claim_schema = parse_exn claim_form
 let tree_compat_schema = parse_exn tree_compat_form
 let op_audit_schema = parse_exn op_audit_form
+let proof_doc_schema = parse_exn proof_doc_form
 
 let all_schemas =
   [ def_schema; def_visibility_schema; repl_session_schema; message_schema;
     retention_policy_schema; cron_run_schema; cron_job_schema;
     cron_heartbeat_schema; todo_schema; note_schema; note_link_schema;
     jurisdiction_schema; feedback_schema; pipe_item_schema; claim_schema;
-    tree_compat_schema; op_audit_schema ]
+    tree_compat_schema; op_audit_schema; proof_doc_schema ]
 
 let schema_hash s = Midden.Borge_binding.schema_hash s
 
@@ -226,6 +243,7 @@ let pipe_item_hash = schema_hash pipe_item_schema
 let claim_hash = schema_hash claim_schema
 let tree_compat_hash = schema_hash tree_compat_schema
 let op_audit_hash = schema_hash op_audit_schema
+let proof_doc_hash = schema_hash proof_doc_schema
 
 let schema_by_name name =
   List.find_opt (fun (s : S.schema) -> String.equal s.name name) all_schemas
@@ -394,12 +412,29 @@ let pipe_statuses_proj =
       form [ atom "group"; atom "pipeline"; atom "status" ];
       form [ atom "aggregate"; form [ atom "count" ] ] ]
 
+let proof_doc_index_proj =
+  form
+    [ atom "projection"; atom "proof_doc_index";
+      form [ atom "reads"; atom "proof_doc"; atom "1" ];
+      form
+        [ atom "columns"; atom "slug"; atom "title"; atom "owner";
+          atom "visibility"; atom "shared-with"; atom "status";
+          atom "theorem-count"; atom "proof-hash"; atom "kernel-hash";
+          atom "source-hash"; atom "summary"; atom "who"; atom "updated" ];
+      form
+        [ atom "index";
+          form [ atom "updated" ];
+          form [ atom "owner"; atom "updated" ];
+          form [ atom "visibility"; atom "updated" ];
+          form [ atom "slug" ] ] ]
+
 let all_projections =
   [ todo_counts_proj; todo_open_proj; todo_by_created_proj;
     note_by_updated_proj; note_index_proj; note_folders_proj; note_backlinks_proj;
     jurisdiction_index_proj; jurisdiction_states_proj; jurisdiction_platforms_proj;
     feedback_index_proj; feedback_counts_proj; feedback_statuses_proj;
     pipe_item_index_proj; pipe_pipelines_proj; pipe_stages_proj; pipe_statuses_proj;
+    proof_doc_index_proj;
     def_view_proj; message_inbox_proj; cron_run_idx_proj; claim_by_kind_proj;
     tree_compat_by_path_proj; op_audit_by_seq_proj ]
 
