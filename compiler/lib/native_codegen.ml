@@ -318,11 +318,44 @@ static inline uint32_t key_hash(uint64_t key) {
   return (uint32_t)mix64(key);
 }
 
+static void memo_evict_done(void) {
+  uint32_t cap = memo_mask + 1;
+  uint32_t inflight_n = 0;
+  for (uint32_t i = 0; i < cap; i++) {
+    if (memo_tbl[i].state == 1) inflight_n++;
+  }
+  uint64_t *keys = inflight_n ? (uint64_t *)malloc((size_t)inflight_n * sizeof(uint64_t)) : NULL;
+  if (inflight_n && !keys) { fprintf(stderr, "OOM memo_evict\n"); exit(2); }
+  uint32_t k = 0;
+  for (uint32_t i = 0; i < cap; i++) {
+    if (memo_tbl[i].state == 1) keys[k++] = memo_tbl[i].key;
+  }
+  memset(memo_tbl, 0, (size_t)cap * sizeof(MemoEntry));
+  memo_used = 0;
+  for (uint32_t i = 0; i < inflight_n; i++) {
+    uint32_t idx = key_hash(keys[i]) & memo_mask;
+    while (memo_tbl[idx].state != 0) idx = (idx + 1) & memo_mask;
+    memo_tbl[idx].key = keys[i];
+    memo_tbl[idx].ans = 0;
+    memo_tbl[idx].state = 1;
+    memo_used++;
+  }
+  free(keys);
+  memo_gen++;
+}
+
 static void memo_grow(void) {
   uint32_t old_cap = memo_tbl ? (memo_mask + 1) : 0;
+  if (old_cap >= (1u << 23)) {
+    memo_evict_done();
+    return;
+  }
   uint32_t new_cap = old_cap ? old_cap * 2 : (1u << 20);
   MemoEntry *nt = (MemoEntry *)calloc((size_t)new_cap, sizeof(MemoEntry));
-  if (!nt) { fprintf(stderr, "OOM memo_grow\n"); exit(2); }
+  if (!nt) {
+    if (old_cap > 0) { memo_evict_done(); return; }
+    fprintf(stderr, "OOM memo_grow\n"); exit(2);
+  }
   uint32_t new_mask = new_cap - 1;
   for (uint32_t i = 0; i < old_cap; i++) {
     if (memo_tbl[i].state != 0) {
