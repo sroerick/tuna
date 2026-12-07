@@ -59,9 +59,9 @@ let () =
   (* 1. Frozen v1 intact + embedded v2 manifest & SHA-256 parity *)
   check (Printf.sprintf "stdlib/v1 frozen intact (%d rows)" (List.length SD.rows))
     (List.length SD.rows = 93);
-  check (Printf.sprintf "stdlib/v2 has 59 embedded rows & manifest entries (%d/%d)"
+  check (Printf.sprintf "stdlib/v2 has 66 embedded rows & manifest entries (%d/%d)"
            (List.length SD.rows_v2) (List.length SD.manifest_v2))
-    (List.length SD.rows_v2 = 59 && List.length SD.manifest_v2 = 59);
+    (List.length SD.rows_v2 = 66 && List.length SD.manifest_v2 = 66);
 
   let d1 = SD.dictionary () in
   let d2 = SD.dictionary_v2 () in
@@ -76,9 +76,9 @@ let () =
         && size t = e.size && e.total && e.prim_free)
       SD.rows_v2 SD.manifest_v2
   in
-  check "All 59 stdlib/v2 entries match SHA-256, size, total=true, prim_free=true" all_hashes_ok;
+  check "All 66 stdlib/v2 entries match SHA-256, size, total=true, prim_free=true" all_hashes_ok;
 
-  (* 2. Verify all 115 serialized proofs in stdlib/v2/proofs + live AOT tree-kernel check *)
+  (* 2. Verify all 151 serialized proofs in stdlib/v2/proofs + live AOT tree-kernel check *)
   let ic = open_in_bin (rel "stdlib/v2/proofs") in
   let proof_rows = ref [] in
   (try
@@ -93,7 +93,7 @@ let () =
    with End_of_file -> close_in ic);
   let proof_rows = List.rev !proof_rows in
   check (Printf.sprintf "stdlib/v2/proofs contains %d serialized native proofs" (List.length proof_rows))
-    (List.length proof_rows = 115);
+    (List.length proof_rows = 151);
 
   let proof_hashes_ok =
     List.for_all
@@ -106,7 +106,7 @@ let () =
         | _ -> false)
       proof_rows
   in
-  check "All 115 serialized proof trees match claim_hash, proof_hash, and node count" proof_hashes_ok;
+  check "All 151 serialized proof trees match claim_hash, proof_hash, and node count" proof_hashes_ok;
 
   (* Compile stdlib/v2's OWN embedded `tree-kernel` to AOT C and verify representative proofs live! *)
   let kernel_v2 = find2 "tree-kernel" in
@@ -115,7 +115,8 @@ let () =
   let spot_thms =
     [ "k:universal"; "id:universal"; "second:pair-universal"; "nat-pred:S";
       "if:true-universal"; "mux:true-universal"; "bool-xor:row2";
-      "is-k-form:ForkLeaf"; "full-adder:row7"; "full-sub:row5" ]
+      "is-k-form:ForkLeaf"; "full-adder:row7"; "full-sub:row5";
+      "half-adder:row3"; "tree-tag:forall-Fork" ]
   in
   List.iter
     (fun target ->

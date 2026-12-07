@@ -692,3 +692,71 @@ let optimize_with_proof ?(max_iters = 12) ?(max_nodes = 200_000) ?(assoc = true)
       ( out,
         cert,
         { st with size_after = Tuna.Tree.size out } )
+
+(* ========================================================================
+ * Dynamic Self-Feeding Verified Rewrite Rules (`Tree_kernel`-Sealed!)
+ * ======================================================================== *)
+
+type verified_rule = {
+  vr_name : string;
+  vr_lhs : Tuna.Tree.t;
+  vr_rhs : Tuna.Tree.t;
+  vr_proof : Tree_kernel.proof;
+}
+
+let verify_combinator_rule ~name ~lhs_tree ~rhs_tree ~proof : verified_rule option =
+  let lhs_e = Tree_kernel.EApp (Tree_kernel.EConst lhs_tree, Tree_kernel.EVar Tree_kernel.v0) in
+  let rhs_e = Tree_kernel.EApp (Tree_kernel.EConst rhs_tree, Tree_kernel.EVar Tree_kernel.v0) in
+  if Tuna.Tree.size rhs_tree < Tuna.Tree.size lhs_tree
+     && Tree_kernel.check_proof [] lhs_e rhs_e proof
+  then Some { vr_name = name; vr_lhs = lhs_tree; vr_rhs = rhs_tree; vr_proof = proof }
+  else None
+
+let rule_name r = r.vr_name
+let rule_lhs r = r.vr_lhs
+let rule_rhs r = r.vr_rhs
+let rule_proof r = r.vr_proof
+let rule_saved_nodes r = Tuna.Tree.size r.vr_lhs - Tuna.Tree.size r.vr_rhs
+
+(* Apply dynamically verified rules strictly inside `SafeCong` callable positions *)
+let apply_verified_rules_safe (rules : verified_rule list) (tree : Tuna.Tree.t) :
+    Tuna.Tree.t * string list =
+  let open Tuna.Tree in
+  let fired = ref [] in
+  let rec rewrite_callable t =
+    let t1 =
+      match t with
+      | Leaf | Stem _ | Fork (Leaf, _) -> t
+      | Fork (Stem (Fork (Leaf, f)), g) ->
+          Fork (Stem (Fork (Leaf, rewrite_callable f)), rewrite_callable g)
+      | Fork (Stem a, b) -> Fork (Stem (rewrite_callable a), rewrite_callable b)
+      | Fork (Fork (a, b), Fork (Leaf, c1)) ->
+          Fork (Fork (a, rewrite_callable b), Fork (Leaf, rewrite_callable c1))
+      | Fork (Fork (a, b), c) ->
+          Fork (Fork (a, rewrite_callable b), rewrite_callable c)
+    in
+    match List.find_opt (fun r -> r.vr_lhs = t1) rules with
+    | Some r ->
+        fired := r.vr_name :: !fired;
+        rewrite_callable r.vr_rhs
+    | None -> t1
+  in
+  let out = rewrite_callable tree in
+  (out, List.rev !fired)
+
+let optimize_with_rules ?(max_iters = 12) ?(max_nodes = 200_000) ?(assoc = true)
+    ~(rules : verified_rule list) (tree : Tuna.Tree.t) :
+    Tuna.Tree.t * stats * string list =
+  let size_before = Tuna.Tree.size tree in
+  let rec loop cur total_rw all_fired rounds_left =
+    let t1, st1 = optimize ~intensional_safe:true ~max_iters ~max_nodes ~assoc cur in
+    let t2, fired = apply_verified_rules_safe rules t1 in
+    let total_rw' = total_rw + st1.rewrites + List.length fired in
+    let all_fired' = all_fired @ fired in
+    if t2 = cur || rounds_left <= 1 then
+      ( t2,
+        { st1 with size_before; size_after = Tuna.Tree.size t2; rewrites = total_rw' },
+        all_fired' )
+    else loop t2 total_rw' all_fired' (rounds_left - 1)
+  in
+  loop tree 0 [] 4

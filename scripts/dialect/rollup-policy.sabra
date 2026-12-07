@@ -1,0 +1,33 @@
+;; rollup-policy.sabra — Pure-Tree Verifiable Merkle State Rollup Transition Policy.
+;; Compiled directly against proof-carrying `stdlib/v2` (`merkle-verify`, `int-add`,
+;; `eq-para`, `bool-and`). Certified 100% total (`check-total`) and prim-free
+;; (`is-prim-free`) BEFORE execution inside `tuna sandbox`!
+;;
+;; Input: `tx = pair merkle_part econ_part`
+;;   - `merkle_part = pair (pair old_leaf new_leaf) (pair proof_path old_root)`
+;;   - `econ_part   = pair (pair old_a old_b) (pair new_a new_b)`
+;;
+;; Checks atomically:
+;;   1. `old_leaf` has a valid Merkle inclusion proof against `old_root`
+;;   2. Total supply is conserved: `int-add old_a old_b == int-add new_a new_b`
+;; Output:
+;;   - If BOTH hold: `pair %10 new_root` (accepted + authenticated new state root!)
+;;   - Otherwise:    `pair %0 %0` (rejected!)
+
+(lambda (tx)
+  (let ((mp (first tx))
+        (ep (second tx)))
+    (let ((leaves (first mp))
+          (pr (second mp))
+          (old-bal (first ep))
+          (new-bal (second ep)))
+      (let ((incl-ok (merkle-verify (pair %10 (pair (first leaves) pr))))
+            (bal-ok  (eq-para (int-add (first old-bal) (second old-bal))
+                              (int-add (first new-bal) (second new-bal)))))
+        ((match (bool-and incl-ok bal-ok)
+           ((leaf) (lambda (u) (pair %0 %0)))
+           ((stem ign)
+            (lambda (u)
+              (pair %10 (merkle-verify (pair %0 (pair (second leaves) (first pr)))))))
+           ((fork a b) (lambda (u) (pair %0 %0))))
+         %0)))))

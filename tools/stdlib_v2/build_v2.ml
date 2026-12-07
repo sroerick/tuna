@@ -331,6 +331,12 @@ let () =
   in
   let tier1 = List.map (fun (n, s) -> (n, "tier1-silicon", Tuna.Canon.parse s)) tier1_raw in
 
+  (* Tier 1b: Auto-Promoted Alien Silicon 3.0 circuits discovered & proved by `Evolve`! *)
+  let silicon3 = Tuna_compiler.Evolve.discover_silicon3 ~max_size:36 () in
+  let tier1b =
+    List.map (fun (d : Tuna_compiler.Evolve.silicon_discovery) -> (d.spec_name, "tier1-silicon3", d.tree)) silicon3
+  in
+
   (* Tier 2: Total Structural Recursion & Tree Operations *)
   let env = Hashtbl.copy v1 in
   let para_run = compile_file env "scripts/dialect/para-run.sabra" in
@@ -478,11 +484,11 @@ let () =
       ("tree-kernel", "tier6-verify", tree_kernel) ]
   in
 
-  let all_entries = tier1 @ tier2 @ tier3 @ tier4 @ tier5 @ tier6 in
+  let all_entries = tier1 @ tier1b @ tier2 @ tier3 @ tier4 @ tier5 @ tier6 in
   let tbl = Hashtbl.create 64 in
   List.iter (fun (n, _, t) -> Hashtbl.replace tbl n t) all_entries;
 
-  (* Compile check-total to AOT native binary to certify all 58 entries in ~1s! *)
+  (* Compile check-total to AOT native binary to certify all entries in ~1s! *)
   Printf.printf "  Compiling check-total.sabra to AOT binary for batch certification...\n%!";
   let tot_bin = Filename.temp_file "tuna_v2_tot_" ".bin" in
   NC.compile_to_binary ~out_bin:tot_bin check_total;
@@ -492,8 +498,14 @@ let () =
     | _ -> false
   in
 
-  (* Generate and verify ALL native `tree-kernel` proof certificates *)
-  let native_proofs = make_native_proofs tbl in
+  (* Generate and verify ALL native `tree-kernel` proof certificates (Tier 1 + promoted Silicon 3.0) *)
+  let silicon3_proofs =
+    List.concat_map
+      (fun (d : Tuna_compiler.Evolve.silicon_discovery) ->
+        List.map (fun th -> (d.spec_name, th)) d.theorems)
+      silicon3
+  in
+  let native_proofs = make_native_proofs tbl @ silicon3_proofs in
   let proof_hash_by_entry = Hashtbl.create 64 in
   let proofs_buf = Buffer.create 65536 in
   List.iter

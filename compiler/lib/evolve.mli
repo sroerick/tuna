@@ -77,6 +77,12 @@ val discover_silicon3 : ?max_size:int -> unit -> silicon_discovery list
     kernel. *)
 val discover_rewrite_rules : unit -> discovered_rule list
 
+(** [discover_combinator_rules ()] discovers and proves closed combinator-level
+    identities (`forall x, lhs_tree @ x = rhs_tree @ x`) natively in [Tree_kernel]
+    and seals them as [Egraph_opt.verified_rule] values ready to feed directly
+    back into [Egraph_opt.optimize_with_rules] (true self-feeding compiler loop!). *)
+val discover_combinator_rules : unit -> Egraph_opt.verified_rule list
+
 (** [run_full ?rounds ?max_size targets] runs all three autonomous self-improvement
     engines across [targets] (e.g. `stdlib/v2` entries) and returns the complete
     proof-carrying [report]. *)

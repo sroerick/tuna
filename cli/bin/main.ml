@@ -753,7 +753,7 @@ let prove_cmd argv off =
   go off;
   let module TK = Tuna_compiler.Tree_kernel in
   let t0 = Unix.gettimeofday () in
-  let thms = TK.prove_core_laws () @ TK.prove_alien_silicon2 () in
+  let thms = TK.prove_core_laws () @ TK.prove_aot_soundness () @ TK.prove_alien_silicon2 () in
   let ok_ref = ref 0 in
   let emit_dt = (Unix.gettimeofday () -. t0) *. 1000.0 in
   let check_fn =
@@ -947,6 +947,67 @@ let evolve_cmd argv off =
         (List.length rep.silicon_discoveries) (List.length rep.discovered_rules)
         rep.total_proofs_verified
 
+let sandbox_cmd argv off =
+  let stdlib = ref "v2" in
+  let require_timing_ni = ref false in
+  let opt = ref true in
+  let fuel = ref 50_000_000L in
+  let rest = ref [] in
+  let value i =
+    if i + 1 < Array.length argv then argv.(i + 1)
+    else (prerr_endline ("sandbox: " ^ argv.(i) ^ " needs a value"); exit 2)
+  in
+  let rec go i =
+    if i < Array.length argv then
+      match argv.(i) with
+      | "--stdlib" -> stdlib := value i; go (i + 2)
+      | "--fuel" -> fuel := Int64.of_string (value i); go (i + 2)
+      | "--require-timing-ni" -> require_timing_ni := true; go (i + 1)
+      | "--no-opt" -> opt := false; go (i + 1)
+      | a -> rest := a :: !rest; go (i + 1)
+  in
+  go (off + 1);
+  let art, _ = compile_std ~stdlib:!stdlib (read_file argv.(off)) in
+  let args =
+    List.rev_map
+      (fun s ->
+        match Tuna.Canon.parse_any s with
+        | Ok t -> t
+        | Error (pos, msg) ->
+            prerr_endline (Printf.sprintf "sandbox: arg parse error at %d: %s" pos msg);
+            exit 2)
+      !rest
+  in
+  let d2 = Tuna_stdlib.Std_dict.dictionary_v2 () in
+  let module SB = Tuna_compiler.Sandbox in
+  let verifiers =
+    SB.create_verifiers
+      ~check_total:(List.assoc "check-total" d2)
+      ~certify_security:(List.assoc "certify-security" d2)
+      ~check_opt_proof:(List.assoc "check-opt-proof" d2)
+  in
+  let policy =
+    {
+      SB.default_policy with
+      require_timing_ni = !require_timing_ni;
+      optimize_with_cert = !opt;
+      fuel = !fuel;
+    }
+  in
+  let outcome = SB.execute ~verifiers ~policy ~program:art.tree args in
+  SB.cleanup_verifiers verifiers;
+  match outcome with
+  | Error rej ->
+      Printf.printf "status %s\n" (SB.rejection_to_string rej);
+      exit 1
+  | Ok r ->
+      Printf.printf
+        "status ADMITTED\nprogram_hash %s\nopt_hash %s\ncert_hash %s\nsize %d -> %d\ntotal %b\nprim_free %b\ntiming_ni %b\ncert_ok %b\nsteps %Ld\nrun_ms %.3f\nresult_hash %s\nresult %s\n"
+        r.program_hash r.opt_hash
+        (Option.value r.cert_hash ~default:"-")
+        r.size_before r.size_after r.total_ok r.prim_free_ok r.timing_ni_ok r.cert_ok
+        r.steps r.run_ms r.result_hash (Tuna.Canon.encode r.result_tree)
+
 let () =
   match Sys.argv.(1) with
   | "fed" -> fed_cmd Sys.argv 2
@@ -965,7 +1026,8 @@ let () =
   | "prove" -> prove_cmd Sys.argv 2
   | "stdlib" -> stdlib_cmd Sys.argv 2
   | "evolve" -> evolve_cmd Sys.argv 2
+  | "sandbox" when Array.length Sys.argv > 2 -> sandbox_cmd Sys.argv 2
   | _ ->
       prerr_endline
-        "usage: tuna eval <corpus-file> | tuna compile <source-file> [--stdlib v1|v2] | tuna eval-compiled <ternary> [args...] | tuna eval-source <source-file> [arg-terms...] [--in TYPE JSON]... [--out TYPE] | tuna run <source-file> [--grant P]... | tuna repl [--dir D] [--grant P]... [--allow-host H]... | tuna native <source-file> [--stdlib v1|v2] [--mode v0|v1|fast|aot] [--fuel N] [args...] | tuna opt <source-file> [--stdlib v1|v2] [--deep] [--cert] | tuna analyze <source-file> [--stdlib v1|v2] | tuna synth [--max-size N] | tuna prove [--aot] | tuna stdlib [v1|v2] | tuna evolve [--rounds N] [--verify-aot] [--file F] [--stdlib v1|v2]";
+        "usage: tuna eval <corpus-file> | tuna compile <source-file> [--stdlib v1|v2] | tuna eval-compiled <ternary> [args...] | tuna eval-source <source-file> [arg-terms...] [--in TYPE JSON]... [--out TYPE] | tuna run <source-file> [--grant P]... | tuna repl [--dir D] [--grant P]... [--allow-host H]... | tuna native <source-file> [--stdlib v1|v2] [--mode v0|v1|fast|aot] [--fuel N] [args...] | tuna opt <source-file> [--stdlib v1|v2] [--deep] [--cert] | tuna analyze <source-file> [--stdlib v1|v2] | tuna synth [--max-size N] | tuna prove [--aot] | tuna stdlib [v1|v2] | tuna evolve [--rounds N] [--verify-aot] [--file F] [--stdlib v1|v2] | tuna sandbox <source-file> [--stdlib v1|v2] [--require-timing-ni] [--no-opt] [--fuel N] [args...]";
       exit 2

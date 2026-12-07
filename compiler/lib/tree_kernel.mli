@@ -76,6 +76,11 @@ val prove_by_reduce : ?max_steps:int -> expr -> expr -> proof option
     `id_21100`, `Triage`-const, `Subst` instantiation). *)
 val prove_core_laws : unit -> theorem list
 
+(** Native Tree-Calculus soundness proofs for every static supercombinator and
+    uncurried `apply_aot2` lowering rule in [Native_codegen] (`--aot`), proved
+    directly as binary-tree proofs checked by [tree-kernel.sabra] with zero Rocq! *)
+val prove_aot_soundness : unit -> theorem list
+
 (** Automatically synthesizes ALL 6 Alien Silicon 2.0 combinators via
     [Silicon_synth.synthesize_all] and emits native Tree-Calculus proofs for
     every truth-table row PLUS universal `forall x : tree` proofs for

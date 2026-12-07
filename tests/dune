@@ -1057,3 +1057,17 @@
  (deps evolve_tests.exe ../stdlib/v2/manifest ../stdlib/v2/trees ../stdlib/v2/proofs)
  (action
   (run %{exe:evolve_tests.exe})))
+
+; Self-Feeding Compiler + Native Tree-Calculus AOT Soundness + Zero-Trust Proof-Carrying Sandbox & Rollup
+(executable
+ (name self_improve_sandbox_tests)
+ (modules self_improve_sandbox_tests)
+ (libraries tuna tuna_compiler tuna_interp tuna_stdlib unix))
+
+(rule
+ (alias runtest)
+ (deps self_improve_sandbox_tests.exe
+       ../scripts/dialect/rollup-policy.sabra
+       ../stdlib/v2/manifest ../stdlib/v2/trees ../stdlib/v2/proofs)
+ (action
+  (run %{exe:self_improve_sandbox_tests.exe})))

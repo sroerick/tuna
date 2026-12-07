@@ -291,19 +291,24 @@ let subst_var v rep e =
   go e
 
 (* Automatically prove `lhs = rhs` universally, trying direct symbolic reduction
-   first and then 1-level `P_Cases` on any free variable in [split_vars]. *)
-let auto_prove_universal ~split_vars lhs rhs : TK.proof option =
+   first and then up to 2-level `P_Cases` on free variables! *)
+let rec auto_prove_universal ~depth ~split_vars lhs rhs : TK.proof option =
   match TK.prove_by_reduce lhs rhs with
   | Some pf when TK.check_proof [] lhs rhs pf -> Some pf
+  | _ when depth <= 0 -> None
   | _ ->
       List.find_map
         (fun (v, a, l, r) ->
+          let next_splits =
+            [ (l, TK.v4, TK.v5, TK.v6); (r, TK.v4, TK.v5, TK.v6); (a, TK.v4, TK.v5, TK.v6) ]
+          in
           match
-            ( TK.prove_by_reduce (subst_var v (TK.EConst Leaf) lhs) (subst_var v (TK.EConst Leaf) rhs),
-              TK.prove_by_reduce
+            ( auto_prove_universal ~depth:(depth - 1) ~split_vars:next_splits
+                (subst_var v (TK.EConst Leaf) lhs) (subst_var v (TK.EConst Leaf) rhs),
+              auto_prove_universal ~depth:(depth - 1) ~split_vars:next_splits
                 (subst_var v (TK.EStem (TK.EVar a)) lhs)
                 (subst_var v (TK.EStem (TK.EVar a)) rhs),
-              TK.prove_by_reduce
+              auto_prove_universal ~depth:(depth - 1) ~split_vars:next_splits
                 (subst_var v (TK.EFork (TK.EVar l, TK.EVar r)) lhs)
                 (subst_var v (TK.EFork (TK.EVar l, TK.EVar r)) rhs) )
           with
@@ -355,7 +360,7 @@ let discover_rewrite_rules () : discovered_rule list =
       let saved = expr_size lhs - expr_size rhs in
       if saved <= 0 then None
       else
-        match auto_prove_universal ~split_vars lhs rhs with
+        match auto_prove_universal ~depth:1 ~split_vars lhs rhs with
         | None -> None
         | Some pf ->
             let pf_tree = TK.encode_proof pf in
@@ -369,6 +374,42 @@ let discover_rewrite_rules () : discovered_rule list =
                 proof_hash = Tuna.Hash.hex_of_tree pf_tree;
                 expr_nodes_saved = saved;
               })
+    candidates
+
+(* Real tree-level combinator identities `lhs_tree -> rhs_tree` proved
+   universally (`forall x, lhs_tree @ x = rhs_tree @ x`) in `Tree_kernel` and
+   sealed directly as `Egraph_opt.verified_rule` values! *)
+let discover_combinator_rules () : EG.verified_rule list =
+  let b f g = Fork (Stem (Fork (Leaf, f)), g) in
+  let k v = Fork (Leaf, v) in
+  let first_t = Tuna.Canon.parse "22020010" in
+  let second_t = Tuna.Canon.parse "2202002022000" in
+  let swap_t = Tuna.Canon.parse "2200212011010" in
+  let id_t = Tuna.Canon.parse "22000" in
+  let nat_pred_t = Tuna.Canon.parse "2202200010" in
+  let is_leaf_t = Tuna.Canon.parse "221020020200" in
+  let is_stem_t = Tuna.Canon.parse "220201020200" in
+  let is_fork_t = Tuna.Canon.parse "220200202010" in
+  let candidates =
+    [
+      ("B-first-swap->second", b first_t swap_t, second_t);
+      ("B-second-swap->first", b second_t swap_t, first_t);
+      ("B-is-leaf-Leaf->K-F", b is_leaf_t Leaf, k Leaf);
+      ("B-is-stem-Leaf->K-T", b is_stem_t Leaf, k (Stem Leaf));
+      ("B-is-fork-Leaf->K-F", b is_fork_t Leaf, k Leaf);
+      ("B-nat-pred-Leaf->id", b nat_pred_t Leaf, id_t);
+      ("B-is-leaf-K-Leaf->K-T", b is_leaf_t (k Leaf), k (Stem Leaf));
+      ("B-is-stem-K-T->K-T", b is_stem_t (k (Stem Leaf)), k (Stem Leaf));
+    ]
+  in
+  let split_vars = [ (TK.v0, TK.v1, TK.v2, TK.v3) ] in
+  List.filter_map
+    (fun (name, lhs_tree, rhs_tree) ->
+      let lhs_e = TK.EApp (TK.EConst lhs_tree, TK.EVar TK.v0) in
+      let rhs_e = TK.EApp (TK.EConst rhs_tree, TK.EVar TK.v0) in
+      match auto_prove_universal ~depth:2 ~split_vars lhs_e rhs_e with
+      | None -> None
+      | Some proof -> EG.verify_combinator_rule ~name ~lhs_tree ~rhs_tree ~proof)
     candidates
 
 (* ========================================================================

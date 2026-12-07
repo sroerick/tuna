@@ -435,6 +435,64 @@ let prove_core_laws () : theorem list =
   [ thm_k; thm_b; thm_b_assoc; thm_id_21100; thm_id_22000; thm_tri_k; thm_subst ]
 
 (* ========================================================================
+ * 4b. Native Tree-Calculus Proof of `--aot` Supercompiler Lowering Soundness
+ *     Every static combinator & uncurried `apply_aot2` rule in `native_codegen.ml`
+ *     proved natively as a binary-tree proof checked by `tree-kernel.sabra`!
+ * ======================================================================== *)
+
+let prove_cases_v name v a l r lhs rhs =
+  let pL = Option.get (prove_by_reduce (subst_expr v (EConst Leaf) lhs) (subst_expr v (EConst Leaf) rhs)) in
+  let pS =
+    Option.get
+      (prove_by_reduce
+         (subst_expr v (EStem (EVar a)) lhs)
+         (subst_expr v (EStem (EVar a)) rhs))
+  in
+  let pF =
+    Option.get
+      (prove_by_reduce
+         (subst_expr v (EFork (EVar l, EVar r)) lhs)
+         (subst_expr v (EFork (EVar l, EVar r)) rhs))
+  in
+  let pf = P_Cases (v, a, l, r, pL, pS, pF) in
+  if not (check_proof [] lhs rhs pf) then failwith ("prove_cases_v failed: " ^ name);
+  { name; ctx = []; lhs; rhs; proof = pf }
+
+let prove_aot_soundness () : theorem list =
+  let x = EVar v0 and y = EVar v1 and z = EVar v2 and w = EVar v3 in
+  let id_22000 = Fork (Fork (Leaf, Leaf), Leaf) in
+  let id_21100 = Fork (Stem (Stem Leaf), Leaf) in
+  let first_t = Tuna.Canon.parse "22020010" in
+  let second_v1 = Tuna.Canon.parse "2202002021100" in
+  let second_v2 = Tuna.Canon.parse "2202002022000" in
+  let is_leaf_t = Tuna.Canon.parse "221020020200" in
+  [
+    (* 1. Core AOT single-arg lowerings *)
+    must_reduce "aot:Leaf" (EApp (EConst Leaf, x)) (EStem x);
+    must_reduce "aot:Stem" (EApp (EStem x, y)) (EFork (x, y));
+    must_reduce "aot:K" (EApp (EFork (EConst Leaf, x), y)) x;
+    prove_cases_v "aot:Id-22000" v0 v1 v2 v3 (EApp (EConst id_22000, x)) x;
+    must_reduce "aot:Id-21100" (EApp (EConst id_21100, x)) x;
+    must_reduce "aot:B-compose" (EApp (e_b x y, z)) (EApp (x, EApp (y, z)));
+    (* 2. Lowered stdlib supercombinators (`first`, `second`, `is-leaf`) *)
+    must_reduce "aot:first-Leaf" (EApp (EConst first_t, EConst Leaf)) (EConst Leaf);
+    must_reduce "aot:first-Stem" (EApp (EConst first_t, EStem x)) (EConst Leaf);
+    must_reduce "aot:first-Fork" (EApp (EConst first_t, EFork (x, y))) x;
+    must_reduce "aot:second-v1-Fork" (EApp (EConst second_v1, EFork (x, y))) y;
+    prove_cases_v "aot:second-v2-Fork" v1 v2 v3 v4 (EApp (EConst second_v2, EFork (x, y))) y;
+    must_reduce "aot:is-leaf-Leaf" (EApp (EConst is_leaf_t, EConst Leaf)) (EConst (Stem Leaf));
+    must_reduce "aot:is-leaf-Stem" (EApp (EConst is_leaf_t, EStem x)) (EConst Leaf);
+    must_reduce "aot:is-leaf-Fork" (EApp (EConst is_leaf_t, EFork (x, y))) (EConst Leaf);
+    (* 3. Uncurried 2-argument hardware-stack `apply_aot2` lowerings *)
+    must_reduce "aot2:K-uncurried" (EApp (EApp (EConst (Stem Leaf), x), y)) x;
+    must_reduce "aot2:Leaf-uncurried" (EApp (EApp (EConst Leaf, x), y)) (EFork (x, y));
+    must_reduce "aot2:Const-uncurried" (EApp (EApp (EFork (EConst Leaf, x), y), z)) (EApp (x, z));
+    must_reduce "aot2:B-uncurried"
+      (EApp (EApp (e_b x y, z), w))
+      (EApp (EApp (x, EApp (y, z)), w));
+  ]
+
+(* ========================================================================
  * 5. Native Proofs for ALL 6 Alien Silicon 2.0 Combinators!
  * ======================================================================== *)
 

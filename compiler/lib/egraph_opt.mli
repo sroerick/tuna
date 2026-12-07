@@ -45,3 +45,32 @@ val optimize_with_proof :
   ?assoc:bool ->
   Tuna.Tree.t ->
   Tuna.Tree.t * Tuna.Tree.t * stats
+
+(** Sealed rewrite rule certified by [Tree_kernel.check_proof] (`forall x, lhs @ x = rhs @ x`)
+    with strictly smaller [rhs]. Impossible to construct without a valid native proof! *)
+type verified_rule
+
+val verify_combinator_rule :
+  name:string ->
+  lhs_tree:Tuna.Tree.t ->
+  rhs_tree:Tuna.Tree.t ->
+  proof:Tree_kernel.proof ->
+  verified_rule option
+
+val rule_name : verified_rule -> string
+val rule_lhs : verified_rule -> Tuna.Tree.t
+val rule_rhs : verified_rule -> Tuna.Tree.t
+val rule_proof : verified_rule -> Tree_kernel.proof
+val rule_saved_nodes : verified_rule -> int
+
+(** [optimize_with_rules ?max_iters ?max_nodes ?assoc ~rules tree] applies
+    intensional-safe E-graph optimization AND dynamically fires every
+    [Tree_kernel]-proved [verified_rule] in `SafeCong` callable positions to
+    fixpoint, returning [(optimized_tree, stats, fired_rule_names)]. *)
+val optimize_with_rules :
+  ?max_iters:int ->
+  ?max_nodes:int ->
+  ?assoc:bool ->
+  rules:verified_rule list ->
+  Tuna.Tree.t ->
+  Tuna.Tree.t * stats * string list
