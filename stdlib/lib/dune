@@ -1,10 +1,10 @@
 ; local chapter L1 (borg/local.borg): the frozen stdlib as a name ->
 ; tree dictionary for offline front ends (CLI, browser).  The reference
 ; is stdlib/v1/trees (= stdlib/v1/manifest); the file is never read at
-; runtime.
+; runtime.  Also embeds proof-carrying stdlib/v2 alongside frozen v1.
 (library
  (name tuna_stdlib)
- (modules std_trees std_dict)
+ (modules std_trees std_trees_v2 std_manifest_v2 std_dict)
  (libraries tuna))
 
 (rule
@@ -14,3 +14,19 @@
   (with-stdout-to %{target}
    (run python3 %{workspace_root}/tools/stdprobe/embed_dict.py
      %{workspace_root}/stdlib/v1/trees))))
+
+(rule
+ (target std_trees_v2.ml)
+ (deps ../v2/trees ../../tools/stdprobe/embed_dict.py)
+ (action
+  (with-stdout-to %{target}
+   (run python3 %{workspace_root}/tools/stdprobe/embed_dict.py
+     %{workspace_root}/stdlib/v2/trees))))
+
+(rule
+ (target std_manifest_v2.ml)
+ (deps ../v2/manifest ../../tools/stdprobe/embed_manifest_v2.py)
+ (action
+  (with-stdout-to %{target}
+   (run python3 %{workspace_root}/tools/stdprobe/embed_manifest_v2.py
+     %{workspace_root}/stdlib/v2/manifest))))

@@ -120,16 +120,21 @@ let read_corpus path =
       prerr_endline (Printf.sprintf "program parse error at %d: %s" off msg);
       exit 2)
 
-(* compile a source string against the frozen stdlib; answers the
-   artifact and the lock (each std name the source resolved, with its
-   sha256, sorted and deduplicated - tool-language T2).  Compile errors
-   exit 1 with the same messages as before. *)
-let compile_std src =
+(* compile a source string against the selected stdlib (`v1` default, or
+   proof-carrying `v2`); answers the artifact and the lock (each std name
+   the source resolved, with its sha256, sorted and deduplicated). *)
+let compile_std ?(stdlib = "v1") src =
+  let dict, all_rows =
+    match stdlib with
+    | "v1" -> (Tuna_stdlib.Std_dict.dictionary (), Tuna_stdlib.Std_dict.rows)
+    | "v2" -> (Tuna_stdlib.Std_dict.dictionary_v2 (), Tuna_stdlib.Std_dict.rows_v2)
+    | other -> prerr_endline ("unknown --stdlib " ^ other ^ " (expected v1 or v2)"); exit 2
+  in
   let resolved = ref [] in
   try
     let art =
       Tuna_compiler.Bracket.compile_source
-        ~dictionary:(Tuna_stdlib.Std_dict.dictionary ())
+        ~dictionary:dict
         ~on_resolve:(fun name _off -> resolved := name :: !resolved)
         src
     in
@@ -138,7 +143,7 @@ let compile_std src =
       |> List.filter_map (fun name ->
              List.find_map
                (fun (n, h, _) -> if n = name then Some (n, h) else None)
-               Tuna_stdlib.Std_dict.rows)
+               all_rows)
     in
     (art, lock)
   with
@@ -149,8 +154,20 @@ let compile_std src =
       prerr_endline (Printf.sprintf "compile failed: %s" msg);
       exit 1
 
-let compile_cmd path =
-  let art, lock = compile_std (read_file path) in
+let compile_cmd argv off =
+  let stdlib = ref "v1" in
+  let path = ref None in
+  let rec go i =
+    if i < Array.length argv then
+      match argv.(i) with
+      | "--stdlib" when i + 1 < Array.length argv ->
+          stdlib := argv.(i + 1); go (i + 2)
+      | a when !path = None -> path := Some a; go (i + 1)
+      | a -> prerr_endline ("compile: unexpected argument " ^ a); exit 2
+  in
+  go off;
+  let p = match !path with Some p -> p | None -> prerr_endline "compile: missing source file"; exit 2 in
+  let art, lock = compile_std ~stdlib:!stdlib (read_file p) in
   Printf.printf
     "hash %s\ntrihex 0t%s\nternary %s\nsize %d\nsteps %d\n"
     art.hash_hex (Tuna.Trihex.encode art.tree) art.ternary
@@ -512,6 +529,7 @@ let fed_cmd argv off =
 let native_cmd argv off =
   let mode = ref Tuna_compiler.Native_codegen.Aot in
   let fuel = ref 50_000_000L in
+  let stdlib = ref "v1" in
   let rest = ref [] in
   let value i =
     if i + 1 < Array.length argv then argv.(i + 1)
@@ -529,10 +547,11 @@ let native_cmd argv off =
            | m -> prerr_endline ("native: unknown mode " ^ m); exit 2);
           go (i + 2)
       | "--fuel" -> fuel := Int64.of_string (value i); go (i + 2)
+      | "--stdlib" -> stdlib := value i; go (i + 2)
       | a -> rest := a :: !rest; go (i + 1)
   in
   go (off + 1);
-  let art, _lock = compile_std (read_file argv.(off)) in
+  let art, _lock = compile_std ~stdlib:!stdlib (read_file argv.(off)) in
   let args =
     List.rev_map
       (fun s ->
@@ -575,15 +594,17 @@ let native_cmd argv off =
 let opt_cmd argv off =
   let deep = ref false in
   let cert = ref false in
+  let stdlib = ref "v1" in
   let rec go i =
     if i < Array.length argv then
       match argv.(i) with
       | "--deep" -> deep := true; go (i + 1)
       | "--cert" -> cert := true; go (i + 1)
+      | "--stdlib" when i + 1 < Array.length argv -> stdlib := argv.(i + 1); go (i + 2)
       | a -> prerr_endline ("opt: unexpected argument " ^ a); exit 2
   in
   go (off + 1);
-  let art, _lock = compile_std (read_file argv.(off)) in
+  let art, _lock = compile_std ~stdlib:!stdlib (read_file argv.(off)) in
   if !cert then (
     let opt_t, cert_t, st = Tuna_compiler.Egraph_opt.optimize_with_proof art.tree in
     let h = Tuna.Hash.hex_of_tree opt_t in
@@ -605,7 +626,18 @@ let opt_cmd argv off =
 
 (* Exact in-process static analyzers mirroring proofs/IntensionalAnalysis.v,
    proofs/StepBounds.v, and proofs/SecurityAndGas.v *)
-let analyze_cmd path =
+let analyze_cmd argv off =
+  let stdlib = ref "v1" in
+  let path = ref None in
+  let rec go i =
+    if i < Array.length argv then
+      match argv.(i) with
+      | "--stdlib" when i + 1 < Array.length argv -> stdlib := argv.(i + 1); go (i + 2)
+      | a when !path = None -> path := Some a; go (i + 1)
+      | a -> prerr_endline ("analyze: unexpected argument " ^ a); exit 2
+  in
+  go off;
+  let path = match !path with Some p -> p | None -> prerr_endline "analyze: missing source file"; exit 2 in
   let open Tuna.Tree in
   let rec is_prim_free = function
     | Leaf -> true
@@ -676,7 +708,7 @@ let analyze_cmd path =
           && certify_timing_ni b && certify_timing_ni c1
       | _ -> false
   in
-  let art, _lock = compile_std (read_file path) in
+  let art, _lock = compile_std ~stdlib:!stdlib (read_file path) in
   let t = art.tree in
   let opt_int = function Some n -> string_of_int n | None -> "none" in
   Printf.printf
@@ -771,23 +803,48 @@ let prove_cmd argv off =
     emit_dt chk_dt;
   if !ok_ref <> List.length thms then exit 1
 
+let stdlib_cmd argv off =
+  let ver = if off < Array.length argv then argv.(off) else "v2" in
+  match ver with
+  | "v1" ->
+      Printf.printf "stdlib v1 (%d entries)\n" (List.length Tuna_stdlib.Std_dict.rows);
+      List.iter
+        (fun (n, h, tern) ->
+          Printf.printf "%-22s size=%5d hash=%s\n" n (String.length tern) (String.sub h 0 12))
+        Tuna_stdlib.Std_dict.rows
+  | "v2" ->
+      let entries = Tuna_stdlib.Std_dict.manifest_v2 in
+      Printf.printf "stdlib v2 (%d entries, proof-carrying total Alien-Silicon)\n"
+        (List.length entries);
+      List.iter
+        (fun (e : Tuna_stdlib.Std_dict.v2_entry) ->
+          Printf.printf "%-20s %-13s size=%5d tot=%-5b pf=%-5b ptk=%-5b tni=%-5b hash=%s proof=%s\n"
+            e.name e.tier e.size e.total e.prim_free e.pure_tk e.timing_ni
+            (String.sub e.hash 0 12)
+            (if e.proof_hash = "-" then "-" else String.sub e.proof_hash 0 12))
+        entries
+  | other ->
+      prerr_endline ("stdlib: unknown version " ^ other ^ " (expected v1 or v2)");
+      exit 2
+
 let () =
   match Sys.argv.(1) with
   | "fed" -> fed_cmd Sys.argv 2
   | "eval" ->
       let program, args, fuel, cap = read_corpus Sys.argv.(2) in
       print_result (Tuna_interp.Eval.eval ~fuel ~size_cap:cap ~program args)
-  | "compile" -> compile_cmd Sys.argv.(2)
+  | "compile" when Array.length Sys.argv > 2 -> compile_cmd Sys.argv 2
   | "eval-compiled" -> eval_compiled_cmd Sys.argv 2
   | "eval-source" when Array.length Sys.argv > 2 -> eval_source_cmd Sys.argv 2
   | "repl" -> repl_cmd Sys.argv 2
   | "run" when Array.length Sys.argv > 2 -> run_cmd Sys.argv 2
   | "native" when Array.length Sys.argv > 2 -> native_cmd Sys.argv 2
   | "opt" when Array.length Sys.argv > 2 -> opt_cmd Sys.argv 2
-  | "analyze" when Array.length Sys.argv > 2 -> analyze_cmd Sys.argv.(2)
+  | "analyze" when Array.length Sys.argv > 2 -> analyze_cmd Sys.argv 2
   | "synth" -> synth_cmd Sys.argv 2
   | "prove" -> prove_cmd Sys.argv 2
+  | "stdlib" -> stdlib_cmd Sys.argv 2
   | _ ->
       prerr_endline
-        "usage: tuna eval <corpus-file> | tuna compile <source-file> | tuna eval-compiled <ternary> [args...] | tuna eval-source <source-file> [arg-terms...] [--in TYPE JSON]... [--out TYPE] | tuna run <source-file> [--grant P]... | tuna repl [--dir D] [--grant P]... [--allow-host H]... | tuna native <source-file> [--mode v0|v1|fast|aot] [--fuel N] [args...] | tuna opt <source-file> [--deep] [--cert] | tuna analyze <source-file> | tuna synth [--max-size N] | tuna prove [--aot]";
+        "usage: tuna eval <corpus-file> | tuna compile <source-file> [--stdlib v1|v2] | tuna eval-compiled <ternary> [args...] | tuna eval-source <source-file> [arg-terms...] [--in TYPE JSON]... [--out TYPE] | tuna run <source-file> [--grant P]... | tuna repl [--dir D] [--grant P]... [--allow-host H]... | tuna native <source-file> [--stdlib v1|v2] [--mode v0|v1|fast|aot] [--fuel N] [args...] | tuna opt <source-file> [--stdlib v1|v2] [--deep] [--cert] | tuna analyze <source-file> [--stdlib v1|v2] | tuna synth [--max-size N] | tuna prove [--aot] | tuna stdlib [v1|v2]";
       exit 2

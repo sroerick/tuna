@@ -1,0 +1,4 @@
+(executable
+ (name build_v2)
+ (modules build_v2)
+ (libraries tuna tuna_compiler tuna_interp unix))
