@@ -3958,7 +3958,8 @@ let router ?(static_dir = "server/static") pool =
   Web.router
     (Web.get "/health" (health pool)
     :: Web.get "/src.tgz" (fun req ->
-         if Layout.is_private () then Web.text ~code:404 "not found"
+         if Layout.is_private () || not (Layout.env_truthy "TUNA_ENABLE_SRC_TGZ")
+         then Web.text ~code:404 "not found"
          else Web.from_filesystem (public_dir ()) "src.tgz" req)
     :: api_routes pool
     @ Pages.open_routes pool

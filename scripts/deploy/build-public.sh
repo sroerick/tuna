@@ -16,6 +16,12 @@ set -e
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 OUT="${1:-${TUNA_PUBLIC_DIR:-/tmp/tuna-pp-public}}"
 
+if [ "${TUNA_ENABLE_SRC_TGZ:-0}" != "1" ]; then
+  rm -f "$OUT/src.tgz"
+  echo "[build-public] src.tgz disabled (set TUNA_ENABLE_SRC_TGZ=1 to enable)"
+  exit 0
+fi
+
 mkdir -p "$OUT"
 tmp="$(mktemp "$OUT/.src.tgz.XXXXXX")"
 trap 'rm -f "$tmp"' EXIT
