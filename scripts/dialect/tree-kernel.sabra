@@ -1,0 +1,524 @@
+;; tree-kernel.sabra — Ultra-Compact Total `para-run` Native Tree-Calculus Proof Kernel.
+;; Exact in-tree mirror of `proofs/KernelSound.v` (`kernel_sound` verified
+;; axiom-free in Rocq!).
+;;
+;; Uses runtime `env` sharing (`((pair %0 helpers) req)`) so every `para-run`
+;; helper (`eq-para`, `is-val-expr`, `has-var`, `subst-expr`, `ctx-has-var`,
+;; `subst-ctx`, `ctx-mem`) is emitted ONCE in the compiled tree (zero inlining
+;; blowup!).
+;;
+;; Signature: `tree-kernel (pair (pair ctx (pair lhs rhs)) pf) -> bool`
+
+(let ((mk-para (lambda (spec)
+        (pair (%0 (pair (%0 (pair %0 (%0 (%0 para-run)))) %10))
+              (pair %0 spec))))
+
+      (lazy-call (lambda (fn unit) ((pair %0 fn) unit)))
+
+      (and-lazy (lambda (a fb)
+        ((match a
+           ((leaf) (lambda (u) %0))
+           ((stem ign) (lambda (u) (fb u)))
+           ((fork x y) (lambda (u) %0)))
+         %0)))
+
+      (or-lazy (lambda (a fb)
+        ((match a
+           ((leaf) (lambda (u) (fb u)))
+           ((stem ign) (lambda (u) %10))
+           ((fork x y) (lambda (u) %10)))
+         %0)))
+
+      (bool-not (lambda (b)
+        (match b ((leaf) %10) ((stem ign) %0) ((fork x y) %0))))
+
+      (is-stem1 (lambda (t) (match t ((leaf) %0) ((fork x y) %0) ((stem u) (is-leaf u)))))
+      (is-stem2 (lambda (t) (match t ((leaf) %0) ((fork x y) %0) ((stem u) (is-stem1 u)))))
+      (is-fork00 (lambda (t) (match t ((leaf) %0) ((stem u) %0) ((fork a b) (bool-and (is-leaf a) (is-leaf b))))))
+      (is-fork01 (lambda (t) (match t ((leaf) %0) ((stem u) %0) ((fork a b) (bool-and (is-leaf a) (is-stem1 b))))))
+      (is-fork (lambda (t) (match t ((leaf) %0) ((stem u) %0) ((fork a b) %10))))
+
+      (is-econst (lambda (e) (match e ((leaf) %0) ((stem u) %0) ((fork t p) (is-leaf t)))))
+      (is-econst-leaf (lambda (e) (match e ((leaf) %0) ((stem u) %0) ((fork t p) (bool-and (is-leaf t) (is-leaf p))))))
+      (is-estem (lambda (e) (match e ((leaf) %0) ((stem u) %0) ((fork t p) (is-stem2 t)))))
+      (is-efork (lambda (e) (match e ((leaf) %0) ((stem u) %0) ((fork t p) (bool-and (is-fork01 t) (is-fork p))))))
+      (is-eapp (lambda (e) (match e ((leaf) %0) ((stem u) %0) ((fork t p) (bool-and (is-fork00 t) (is-fork p))))))
+
+      ;; 1. `is-val-expr`
+      (val-walk
+        (mk-para
+          (pair
+            (pair (pair %0 %0) (lambda (a rec-a) (pair %0 (pair a rec-a))))
+            (lambda (l r rec-l rec-r)
+              (let ((ok
+                      ((match l
+                         ((leaf) (lambda (u) %10))
+                         ((stem s1)
+                          (lambda (u)
+                            ((match s1
+                               ((leaf) (lambda (u2) %10))
+                               ((stem s2)
+                                (lambda (u2) (and-lazy (is-leaf s2) (lambda (u3) (first (rec-r u3))))))
+                               ((fork x y) (lambda (u2) %0)))
+                             %0)))
+                         ((fork fl fr)
+                          (lambda (u)
+                            (and-lazy (bool-and (bool-and (is-leaf fl) (is-stem1 fr)) (is-fork r))
+                              (lambda (u2)
+                                (let ((rch (second (rec-r u2))))
+                                  (and-lazy (first ((first rch) %0))
+                                    (lambda (u3) (first ((second rch) u3))))))))))
+                       %0)))
+                (pair ok (pair rec-l rec-r)))))))
+
+      (is-val-expr (lambda (e) (first (val-walk e))))
+
+      ;; 2. `has-var` (takes `eqf` at runtime to avoid copying `eq-para`!)
+      (has-var-walk
+        (mk-para
+          (pair
+            (pair (pair (lambda (eqf v) %0) %0)
+                  (lambda (a rec-a) (pair (lambda (eqf v) %0) (pair a rec-a))))
+            (lambda (l r rec-l rec-r)
+              (let ((fn
+                      (lambda (eqf v)
+                        ((match l
+                           ((leaf) (lambda (u) %0))
+                           ((stem s1)
+                            (lambda (u)
+                              ((match s1
+                                 ((leaf) (lambda (u2) (eqf r v)))
+                                 ((stem s2)
+                                  (lambda (u2) (and-lazy (is-leaf s2) (lambda (u3) ((first (rec-r u3)) eqf v)))))
+                                 ((fork x y) (lambda (u2) %0)))
+                               %0)))
+                           ((fork fl fr)
+                            (lambda (u)
+                              (and-lazy (bool-and (bool-and (is-leaf fl) (bool-or (is-leaf fr) (is-stem1 fr))) (is-fork r))
+                                (lambda (u2)
+                                  (let ((rch (second (rec-r u2))))
+                                    (or-lazy ((first ((first rch) %0)) eqf v)
+                                      (lambda (u3) ((first ((second rch) u3)) eqf v)))))))))
+                         %0))))
+                (pair fn (pair rec-l rec-r)))))))
+
+      ;; 3. `subst-expr` (takes `eqf` at runtime!)
+      (subst-walk
+        (mk-para
+          (pair
+            (pair (pair (lambda (eqf v rep) %0) %0)
+                  (lambda (a rec-a) (pair (lambda (eqf v rep) (%0 a)) (pair a rec-a))))
+            (lambda (l r rec-l rec-r)
+              (let ((fn
+                      (lambda (eqf v rep)
+                        ((match l
+                           ((leaf) (lambda (u) (pair %0 r)))
+                           ((stem s1)
+                            (lambda (u)
+                              ((match s1
+                                 ((leaf)
+                                  (lambda (u2)
+                                    ((match (eqf r v)
+                                       ((leaf) (lambda (u3) (pair %10 r)))
+                                       ((stem ign) (lambda (u3) rep))
+                                       ((fork x y) (lambda (u3) rep)))
+                                     %0)))
+                                 ((stem s2)
+                                  (lambda (u2)
+                                    ((match (is-leaf s2)
+                                       ((leaf) (lambda (u3) (pair l r)))
+                                       ((fork x y) (lambda (u3) (pair l r)))
+                                       ((stem ign) (lambda (u3) (pair %110 ((first (rec-r u3)) eqf v rep)))))
+                                     %0)))
+                                 ((fork x y) (lambda (u2) (pair l r))))
+                               %0)))
+                           ((fork fl fr)
+                            (lambda (u)
+                              ((match (is-fork r)
+                                 ((leaf) (lambda (u2) (pair l r)))
+                                 ((fork x y) (lambda (u2) (pair l r)))
+                                 ((stem ign)
+                                  (lambda (u2)
+                                    (let ((rch (second (rec-r u2))))
+                                      (pair l
+                                        (pair ((first ((first rch) %0)) eqf v rep)
+                                              ((first ((second rch) %0)) eqf v rep)))))))
+                               %0))))
+                         %0))))
+                (pair fn (pair rec-l rec-r)))))))
+
+      ;; 4. Context walkers (take `hasv`/`subf`/`eqf` at runtime — zero inlining!)
+      (ctx-has-var-walk
+        (mk-para
+          (pair
+            (pair (lambda (hasv v) %0) (lambda (a rec-a hasv v) %0))
+            (lambda (hd tl rec-hd rec-tl hasv v)
+              (and-lazy (is-fork hd)
+                (lambda (u0)
+                  (or-lazy (hasv v (first hd))
+                    (lambda (u1)
+                      (or-lazy (hasv v (second hd))
+                        (lambda (u2) (rec-tl u2 hasv v)))))))))))
+
+      (subst-ctx-walk
+        (mk-para
+          (pair
+            (pair (lambda (subf v rep) %0) (lambda (a rec-a subf v rep) %0))
+            (lambda (hd tl rec-hd rec-tl subf v rep)
+              ((match (is-fork hd)
+                 ((leaf) (lambda (u) %0))
+                 ((fork x y) (lambda (u) %0))
+                 ((stem ign)
+                  (lambda (u)
+                    (pair (pair (subf v rep (first hd)) (subf v rep (second hd)))
+                          (rec-tl %0 subf v rep)))))
+               %0)))))
+
+      (ctx-mem-walk
+        (mk-para
+          (pair
+            (pair (lambda (eqf lhs rhs) %0) (lambda (a rec-a eqf lhs rhs) %0))
+            (lambda (hd tl rec-hd rec-tl eqf lhs rhs)
+              (and-lazy (is-fork hd)
+                (lambda (u0)
+                  (or-lazy
+                    (and-lazy (eqf lhs (first hd)) (lambda (u1) (eqf rhs (second hd))))
+                    (lambda (u2) (rec-tl u2 eqf lhs rhs)))))))))
+
+      ;; Runtime helper bundle layout:
+      ;;   env = pair (pair (pair eqf valf) (pair hasv subf))
+      ;;              (pair (pair chv sctx) cmem)
+      (e-eq   (lambda (env) (first (first (first env)))))
+      (e-val  (lambda (env) (second (first (first env)))))
+      (e-hasv (lambda (env) (first (second (first env)))))
+      (e-sub  (lambda (env) (second (second (first env)))))
+      (e-chv  (lambda (env) (first (first (second env)))))
+      (e-sctx (lambda (env) (second (first (second env)))))
+      (e-cmem (lambda (env) (second (second env))))
+
+      ;; 5. Leaf rules (all read `eqf`/`valf`/`cmem` from `env` -> ZERO copying!)
+      (chk-const-stem (lambda (eqf lhs rhs)
+        (and-lazy (bool-and (is-estem lhs) (is-econst rhs))
+          (lambda (u1)
+            (let ((lp (second lhs)) (rp (second rhs)))
+              (and-lazy (is-econst lp)
+                (lambda (u2)
+                  (match rp ((leaf) %0) ((fork x y) %0) ((stem a2) (eqf (second lp) a2))))))))))
+
+      (chk-const-fork (lambda (eqf lhs rhs)
+        (and-lazy (bool-and (is-efork lhs) (is-econst rhs))
+          (lambda (u1)
+            (let ((ea (first (second lhs))) (eb (second (second lhs))) (rp (second rhs)))
+              (and-lazy (bool-and (bool-and (is-econst ea) (is-econst eb)) (is-fork rp))
+                (lambda (u2)
+                  (and-lazy (eqf (second ea) (first rp))
+                    (lambda (u3) (eqf (second eb) (second rp)))))))))))
+
+      (chk-beta-leaf (lambda (eqf lhs rhs)
+        (and-lazy (bool-and (is-eapp lhs) (is-estem rhs))
+          (lambda (u1)
+            (and-lazy (is-econst-leaf (first (second lhs)))
+              (lambda (u2) (eqf (second (second lhs)) (second rhs))))))))
+
+      (chk-beta-stem (lambda (eqf lhs rhs)
+        (and-lazy (bool-and (is-eapp lhs) (is-efork rhs))
+          (lambda (u1)
+            (let ((f (first (second lhs))) (x (second (second lhs))))
+              (and-lazy (is-estem f)
+                (lambda (u2)
+                  (and-lazy (eqf (second f) (first (second rhs)))
+                    (lambda (u3) (eqf x (second (second rhs))))))))))))
+
+      (chk-beta-k (lambda (eqf valf lhs rhs)
+        (and-lazy (is-eapp lhs)
+          (lambda (u1)
+            (let ((f (first (second lhs))) (x (second (second lhs))))
+              (and-lazy (is-efork f)
+                (lambda (u2)
+                  (and-lazy (is-econst-leaf (first (second f)))
+                    (lambda (u3)
+                      (and-lazy (valf x) (lambda (u4) (eqf (second (second f)) rhs))))))))))))
+
+      (chk-beta-s (lambda (eqf valf lhs rhs)
+        (and-lazy (is-eapp lhs)
+          (lambda (u1)
+            (let ((f (first (second lhs))) (x (second (second lhs))))
+              (and-lazy (is-efork f)
+                (lambda (u2)
+                  (let ((fl (first (second f))) (b (second (second f))))
+                    (and-lazy (is-estem fl)
+                      (lambda (u3)
+                        (let ((a (second fl)))
+                          (and-lazy (valf a)
+                            (lambda (u4)
+                              (and-lazy (valf b)
+                                (lambda (u5)
+                                  (and-lazy (valf x)
+                                    (lambda (u6)
+                                      (eqf rhs (pair %200 (pair (pair %200 (pair a x)) (pair %200 (pair b x))))))))))))))))))))))
+
+      (chk-tri-arg (lambda (eqf valf abc x rhs)
+        (let ((a (first (first abc))) (b (second (first abc))) (c (second abc)))
+          ((match (is-econst-leaf x)
+             ((stem ign) (lambda (u) (eqf rhs a)))
+             ((fork z1 z2) (lambda (u) (eqf rhs a)))
+             ((leaf)
+              (lambda (u)
+                ((match (is-estem x)
+                   ((stem ign)
+                    (lambda (u2)
+                      (let ((xu (second x)))
+                        (and-lazy (valf xu) (lambda (u3) (eqf rhs (pair %200 (pair b xu))))))))
+                   ((fork z1 z2) (lambda (u2) %0))
+                   ((leaf)
+                    (lambda (u2)
+                      (and-lazy (is-efork x)
+                        (lambda (u3)
+                          (let ((xu (first (second x))) (xv (second (second x))))
+                            (and-lazy (valf xu)
+                              (lambda (u4)
+                                (and-lazy (valf xv)
+                                  (lambda (u5) (eqf rhs (pair %200 (pair (pair %200 (pair c xu)) xv)))))))))))))
+                 %0))))
+           %0))))
+
+      (chk-beta-tri (lambda (eqf valf lhs rhs)
+        (and-lazy (is-eapp lhs)
+          (lambda (u1)
+            (let ((f (first (second lhs))) (x (second (second lhs))))
+              (and-lazy (is-efork f)
+                (lambda (u2)
+                  (let ((fl (first (second f))) (c (second (second f))))
+                    (and-lazy (is-efork fl)
+                      (lambda (u3)
+                        (let ((a (first (second fl))) (b (second (second fl))))
+                          (and-lazy (valf a)
+                            (lambda (u4)
+                              (and-lazy (valf b)
+                                (lambda (u5)
+                                  (and-lazy (valf c)
+                                    (lambda (u6) (chk-tri-arg eqf valf (pair (pair a b) c) x rhs))))))))))))))))))
+
+      (check-leaf-rule (lambda (env tag ctx lhs rhs)
+        (let ((eqf (e-eq env)) (valf (e-val env)))
+          ((match tag
+             ((leaf) (lambda (u) (eqf lhs rhs)))
+             ((stem s1)
+              (lambda (u)
+                ((match s1
+                   ((leaf) (lambda (u2) ((e-cmem env) lhs rhs ctx)))
+                   ((stem s2)
+                    (lambda (u2) (and-lazy (is-leaf s2) (lambda (u3) (chk-const-stem eqf lhs rhs)))))
+                   ((fork x y) (lambda (u2) %0)))
+                 %0)))
+             ((fork tf1 tf2)
+              (lambda (u)
+                ((match tf1
+                   ((leaf)
+                    (lambda (u2)
+                      ((match tf2
+                         ((leaf) (lambda (u3) (chk-beta-leaf eqf lhs rhs)))
+                         ((stem s) (lambda (u3) (and-lazy (is-leaf s) (lambda (u4) (chk-beta-stem eqf lhs rhs)))))
+                         ((fork x y) (lambda (u3) %0)))
+                       %0)))
+                   ((stem s1)
+                    (lambda (u2)
+                      (and-lazy (is-leaf s1)
+                        (lambda (u3)
+                          ((match tf2
+                             ((leaf) (lambda (u4) (chk-beta-k eqf valf lhs rhs)))
+                             ((stem s2) (lambda (u4) (and-lazy (is-leaf s2) (lambda (u5) (chk-beta-s eqf valf lhs rhs)))))
+                             ((fork x y) (lambda (u4) %0)))
+                           %0)))))
+                   ((fork tfa tfb)
+                    (lambda (u2)
+                      (and-lazy (bool-and (is-leaf tfa) (is-leaf tfb))
+                        (lambda (u3)
+                          ((match tf2
+                             ((leaf) (lambda (u4) (chk-beta-tri eqf valf lhs rhs)))
+                             ((stem s) (lambda (u4) (and-lazy (is-leaf s) (lambda (u5) (chk-const-fork eqf lhs rhs)))))
+                             ((fork x y) (lambda (u4) %0)))
+                           %0))))))
+                 %0))))
+           %0))))
+
+      ;; 6. Cases / Ind helpers (flat 3-4 arg helpers -> ZERO multi-var `let` blowup!)
+      (fresh-one (lambda (env w goal)
+        (bool-not
+          (or-lazy ((e-chv env) w (first goal))
+            (lambda (u1)
+              (or-lazy ((e-hasv env) w (first (second goal)))
+                (lambda (u2) ((e-hasv env) w (second (second goal))))))))))
+
+      (check-fresh-4 (lambda (env av goal)
+        (and-lazy (fresh-one env (second (first av)) goal)
+          (lambda (u1)
+            (and-lazy (fresh-one env (first (second av)) goal)
+              (lambda (u2)
+                (and-lazy (fresh-one env (second (second av)) goal)
+                  (lambda (u3)
+                    (and-lazy (bool-not ((e-eq env) (first (first av)) (second (first av))))
+                      (lambda (u4)
+                        (and-lazy (bool-not ((e-eq env) (first (first av)) (first (second av))))
+                          (lambda (u5)
+                            (and-lazy (bool-not ((e-eq env) (first (first av)) (second (second av))))
+                              (lambda (u6) (bool-not ((e-eq env) (first (second av)) (second (second av))))))))))))))))))
+
+      (chk-case-arm (lambda (env chk-fn v rep goal)
+        (chk-fn env
+          ((e-sctx env) v rep (first goal))
+          ((e-sub env) v rep (first (second goal)))
+          ((e-sub env) v rep (second (second goal))))))
+
+      (mk-ih (lambda (env v var-id goal)
+        (pair ((e-sub env) v (pair %10 var-id) (first (second goal)))
+              ((e-sub env) v (pair %10 var-id) (second (second goal))))))
+
+      (chk-ind-arm (lambda (env chk-fn ctx2 v rep goal)
+        (chk-fn env ctx2
+          ((e-sub env) v rep (first (second goal)))
+          ((e-sub env) v rep (second (second goal))))))
+
+      (run-cases (lambda (env av goal chks)
+        (and-lazy (chk-case-arm env (first chks) (first (first av)) (pair %0 %0) goal)
+          (lambda (u1)
+            (and-lazy
+              (chk-case-arm env (first ((first (second chks)) u1))
+                (first (first av)) (pair %110 (pair %10 (second (first av)))) goal)
+              (lambda (u2)
+                (chk-case-arm env (first ((second (second chks)) u2))
+                  (first (first av))
+                  (pair %2010 (pair (pair %10 (first (second av))) (pair %10 (second (second av)))))
+                  goal)))))))
+
+      (run-ind (lambda (env av goal chks)
+        (and-lazy (bool-not ((e-chv env) (first (first av)) (first goal)))
+          (lambda (u0)
+            (and-lazy (chk-ind-arm env (first chks) (first goal) (first (first av)) (pair %0 %0) goal)
+              (lambda (u1)
+                (and-lazy
+                  (chk-ind-arm env (first ((first (second chks)) u1))
+                    (pair (mk-ih env (first (first av)) (second (first av)) goal) (first goal))
+                    (first (first av)) (pair %110 (pair %10 (second (first av)))) goal)
+                  (lambda (u2)
+                    (chk-ind-arm env (first ((second (second chks)) u2))
+                      (pair (mk-ih env (first (first av)) (first (second av)) goal)
+                        (pair (mk-ih env (first (first av)) (second (second av)) goal) (first goal)))
+                      (first (first av))
+                      (pair %2010 (pair (pair %10 (first (second av))) (pair %10 (second (second av)))))
+                      goal)))))))))
+
+      (chk-subst-rule (lambda (env vpair goal0 lhs rhs p-chk)
+        (and-lazy (bool-and (is-fork vpair) (is-fork goal0))
+          (lambda (u1)
+            (and-lazy ((e-val env) (second vpair))
+              (lambda (u2)
+                (and-lazy ((e-eq env) ((e-sub env) (first vpair) (second vpair) (first goal0)) lhs)
+                  (lambda (u3)
+                    (and-lazy ((e-eq env) ((e-sub env) (first vpair) (second vpair) (second goal0)) rhs)
+                      (lambda (u4) (p-chk env %0 (first goal0) (second goal0))))))))))))
+
+      ;; 7. Main Proof Kernel (`para-run` structurally recursive on `pf`!)
+      (kernel-walk
+        (mk-para
+          (pair
+            (pair (pair (lambda (env ctx lhs rhs) %0) %0)
+                  (lambda (a rec-a) (pair (lambda (env ctx lhs rhs) %0) (pair a rec-a))))
+            (lambda (l r rec-l rec-r)
+              (let ((chk
+                      (lambda (env ctx lhs rhs)
+                        ((match l
+                           ;; 0-subproof leaf rules
+                           ((leaf) (lambda (u) (check-leaf-rule env r ctx lhs rhs)))
+                           ;; 1-subproof rules
+                           ((stem sl)
+                            (lambda (u)
+                              ((match sl
+                                 ;; Sym
+                                 ((leaf) (lambda (u2) ((first (rec-r u2)) env ctx rhs lhs)))
+                                 ;; CongStem
+                                 ((stem sl2)
+                                  (lambda (u2)
+                                    (and-lazy (bool-and (is-leaf sl2) (bool-and (is-estem lhs) (is-estem rhs)))
+                                      (lambda (u3) ((first (rec-r u3)) env ctx (second lhs) (second rhs))))))
+                                 ;; Subst
+                                 ((fork vpair goal0)
+                                  (lambda (u2)
+                                    (chk-subst-rule env vpair goal0 lhs rhs (first (rec-r u2))))))
+                               %0)))
+                           ;; 2- or 3-subproof rules
+                           ((fork la p1)
+                            (lambda (u)
+                              ((match la
+                                 ;; CongFork
+                                 ((leaf)
+                                  (lambda (u2)
+                                    (and-lazy (bool-and (is-efork lhs) (is-efork rhs))
+                                      (lambda (u3)
+                                        (let ((p1c (first ((second (second (rec-l u3))) %0))))
+                                          (and-lazy (p1c env ctx (first (second lhs)) (first (second rhs)))
+                                            (lambda (u4) ((first (rec-r u4)) env ctx (second (second lhs)) (second (second rhs))))))))))
+                                 ;; CongApp
+                                 ((stem las)
+                                  (lambda (u2)
+                                    (and-lazy (bool-and (is-leaf las) (bool-and (is-eapp lhs) (is-eapp rhs)))
+                                      (lambda (u3)
+                                        (let ((p1c (first ((second (second (rec-l u3))) %0))))
+                                          (and-lazy (p1c env ctx (first (second lhs)) (first (second rhs)))
+                                            (lambda (u4) ((first (rec-r u4)) env ctx (second (second lhs)) (second (second rhs))))))))))
+                                 ;; Trans / Cases / Ind
+                                 ((fork ak av)
+                                  (lambda (u2)
+                                    ((match ak
+                                       ;; Trans
+                                       ((leaf)
+                                        (lambda (u3)
+                                          (let ((p1c (first ((second (second (rec-l u3))) %0))))
+                                            (and-lazy (p1c env ctx lhs av)
+                                              (lambda (u4) ((first (rec-r u4)) env ctx av rhs))))))
+                                       ;; Cases (`ak = %10`) or Ind (`ak = %110`)
+                                       ((stem aks)
+                                        (lambda (u3)
+                                          (and-lazy (bool-and (bool-and (is-fork av) (is-fork r))
+                                                              (bool-and (is-fork (first av)) (is-fork (second av))))
+                                            (lambda (u4)
+                                              (and-lazy (check-fresh-4 env av (pair ctx (pair lhs rhs)))
+                                                (lambda (u5)
+                                                  ((match aks
+                                                     ((leaf) (lambda (u6) (run-cases env av (pair ctx (pair lhs rhs)) (pair (first ((second (second (rec-l u6))) %0)) (second (rec-r u6))))))
+                                                     ((stem aks2)
+                                                      (lambda (u6)
+                                                        (and-lazy (is-leaf aks2)
+                                                          (lambda (u7) (run-ind env av (pair ctx (pair lhs rhs)) (pair (first ((second (second (rec-l u7))) %0)) (second (rec-r u7))))))))
+                                                     ((fork z1 z2) (lambda (u6) %0)))
+                                                   %0)))))))
+                                       ((fork z1 z2) (lambda (u3) %0)))
+                                     %0))))
+                               %0))))
+                         %0))))
+                (pair chk (pair rec-l rec-r)))))))
+
+      ;; Build the shared runtime helper bundle ONCE!
+      (mk-env (lambda (eqf valf hasvw subw chvw sctxw cmemw)
+        (let ((hasv (lambda (v e) ((first (hasvw e)) eqf v)))
+              (subf (lambda (v rep e) ((first (subw e)) eqf v rep))))
+          (pair (pair (pair eqf valf) (pair hasv subf))
+                (pair (pair (lambda (v ctx) (chvw ctx hasv v))
+                            (lambda (v rep ctx) (sctxw ctx subf v rep)))
+                      (lambda (lhs rhs ctx) (cmemw ctx eqf lhs rhs))))))))
+
+  ;; Entry point: prevent compile-time inlining via `((pair %0 ...) req)`!
+  (lambda (req)
+    (let ((env (mk-env
+                 ((pair %0 eq-para) req)
+                 ((pair %0 is-val-expr) req)
+                 ((pair %0 has-var-walk) req)
+                 ((pair %0 subst-walk) req)
+                 ((pair %0 ctx-has-var-walk) req)
+                 ((pair %0 subst-ctx-walk) req)
+                 ((pair %0 ctx-mem-walk) req)))
+          (goal (first req))
+          (pf (second req)))
+      (let ((ctx (first goal))
+            (eqp (second goal)))
+        ((first (kernel-walk pf)) env ctx (first eqp) (second eqp))))))

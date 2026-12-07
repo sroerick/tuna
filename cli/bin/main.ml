@@ -710,6 +710,67 @@ let synth_cmd argv off =
         (Tuna.Canon.encode r.tree))
     results
 
+let prove_cmd argv off =
+  let use_aot = ref false in
+  let rec go i =
+    if i < Array.length argv then
+      match argv.(i) with
+      | "--aot" -> use_aot := true; go (i + 1)
+      | a -> prerr_endline ("prove: unexpected argument " ^ a); exit 2
+  in
+  go off;
+  let module TK = Tuna_compiler.Tree_kernel in
+  let t0 = Unix.gettimeofday () in
+  let thms = TK.prove_core_laws () @ TK.prove_alien_silicon2 () in
+  let ok_ref = ref 0 in
+  let emit_dt = (Unix.gettimeofday () -. t0) *. 1000.0 in
+  let check_fn =
+    if !use_aot && Sys.file_exists "scripts/dialect/tree-kernel.sabra" then (
+      let std = Tuna_stdlib.Std_dict.dictionary () in
+      let para_run =
+        (Tuna_compiler.Bracket.compile_source ~dictionary:std
+           (read_file "scripts/dialect/para-run.sabra")).tree
+      in
+      let eq_para =
+        (Tuna_compiler.Bracket.compile_source
+           ~dictionary:(("para-run", para_run) :: std)
+           (read_file "scripts/dialect/eq-para.sabra")).tree
+      in
+      let kernel =
+        (Tuna_compiler.Bracket.compile_source
+           ~dictionary:(("para-run", para_run) :: ("eq-para", eq_para) :: std)
+           (read_file "scripts/dialect/tree-kernel.sabra")).tree
+      in
+      let tmp_bin = Filename.temp_file "tuna_prove_kernel_" ".bin" in
+      Tuna_compiler.Native_codegen.compile_to_binary ~out_bin:tmp_bin kernel;
+      at_exit (fun () -> try Sys.remove tmp_bin with _ -> ());
+      fun (thm : TK.theorem) ->
+        let req = TK.encode_request thm.ctx thm.lhs thm.rhs thm.proof in
+        match
+          Tuna_compiler.Native_codegen.run_binary
+            ~mode:Tuna_compiler.Native_codegen.Aot ~fuel:50_000_000L ~bin:tmp_bin [ req ]
+        with
+        | Tuna_compiler.Native_codegen.Normal (Tuna.Tree.Stem Tuna.Tree.Leaf, _), _ -> true
+        | _ -> false)
+    else fun (thm : TK.theorem) -> TK.check_proof thm.ctx thm.lhs thm.rhs thm.proof
+  in
+  let t1 = Unix.gettimeofday () in
+  List.iter
+    (fun (thm : TK.theorem) ->
+      let ok = check_fn thm in
+      if ok then incr ok_ref;
+      let pf_tree = TK.encode_proof thm.proof in
+      Printf.printf "%s %-42s proof_nodes=%4d hash=%s\n"
+        (if ok then "QED " else "FAIL")
+        thm.name (Tuna.Tree.size pf_tree)
+        (String.sub (Tuna.Hash.hex_of_tree pf_tree) 0 12))
+    thms;
+  let chk_dt = (Unix.gettimeofday () -. t1) *. 1000.0 in
+  Printf.printf "proved %d/%d mode=%s emit_ms=%.2f check_ms=%.2f\n"
+    !ok_ref (List.length thms) (if !use_aot then "aot-kernel" else "ref-kernel")
+    emit_dt chk_dt;
+  if !ok_ref <> List.length thms then exit 1
+
 let () =
   match Sys.argv.(1) with
   | "fed" -> fed_cmd Sys.argv 2
@@ -725,7 +786,8 @@ let () =
   | "opt" when Array.length Sys.argv > 2 -> opt_cmd Sys.argv 2
   | "analyze" when Array.length Sys.argv > 2 -> analyze_cmd Sys.argv.(2)
   | "synth" -> synth_cmd Sys.argv 2
+  | "prove" -> prove_cmd Sys.argv 2
   | _ ->
       prerr_endline
-        "usage: tuna eval <corpus-file> | tuna compile <source-file> | tuna eval-compiled <ternary> [args...] | tuna eval-source <source-file> [arg-terms...] [--in TYPE JSON]... [--out TYPE] | tuna run <source-file> [--grant P]... | tuna repl [--dir D] [--grant P]... [--allow-host H]... | tuna native <source-file> [--mode v0|v1|fast|aot] [--fuel N] [args...] | tuna opt <source-file> [--deep] [--cert] | tuna analyze <source-file> | tuna synth [--max-size N]";
+        "usage: tuna eval <corpus-file> | tuna compile <source-file> | tuna eval-compiled <ternary> [args...] | tuna eval-source <source-file> [arg-terms...] [--in TYPE JSON]... [--out TYPE] | tuna run <source-file> [--grant P]... | tuna repl [--dir D] [--grant P]... [--allow-host H]... | tuna native <source-file> [--mode v0|v1|fast|aot] [--fuel N] [args...] | tuna opt <source-file> [--deep] [--cert] | tuna analyze <source-file> | tuna synth [--max-size N] | tuna prove [--aot]";
       exit 2

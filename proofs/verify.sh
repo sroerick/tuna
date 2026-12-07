@@ -22,10 +22,11 @@ coqc -Q . TunaProofs StepBounds.v
 coqc -Q . TunaProofs IntensionalAnalysis.v
 coqc -Q . TunaProofs SecurityAndGas.v
 coqc -Q . TunaProofs AlienSilicon2.v
+coqc -Q . TunaProofs KernelSound.v
 
 echo "=== Checking assumptions (must all be 'Closed under the global context') ==="
 OUT=$(coqtop -Q . TunaProofs -q <<'EOF'
-From TunaProofs Require Import TreeCalc ParaTotal BracketEquiv CostEquiv ProofCheck LevinOptimal Superopt Complexity ExtractEval Arbor TypedTotal Intensional DemandSharing EGraphSound BracketCompile StepBounds IntensionalAnalysis SecurityAndGas AlienSilicon2.
+From TunaProofs Require Import TreeCalc ParaTotal BracketEquiv CostEquiv ProofCheck LevinOptimal Superopt Complexity ExtractEval Arbor TypedTotal Intensional DemandSharing EGraphSound BracketCompile StepBounds IntensionalAnalysis SecurityAndGas AlienSilicon2 KernelSound.
 Print Assumptions Eval_det.
 Print Assumptions para_run_total.
 Print Assumptions eq_para_total_and_correct.
@@ -140,12 +141,16 @@ Print Assumptions silicon2_bool_gt_exact.
 Print Assumptions silicon2_is_stem_leaf_universal.
 Print Assumptions silicon2_is_k_form_universal.
 Print Assumptions silicon2_all_pure_tk.
+Print Assumptions kernel_sound.
+Print Assumptions kernel_proves_K_universal.
+Print Assumptions kernel_proves_B_universal.
+Print Assumptions kernel_proves_id_universal.
 EOF
 )
 echo "$OUT"
 COUNT=$(echo "$OUT" | grep -c "Closed under the global context" || true)
-if [ "$COUNT" -ne 114 ]; then
-  echo "FAIL: expected 114 axiom-free theorems, got $COUNT" >&2
+if [ "$COUNT" -ne 118 ]; then
+  echo "FAIL: expected 118 axiom-free theorems, got $COUNT" >&2
   exit 1
 fi
-echo "OK: all 114 Rocq theorems verified axiom-free (Closed under the global context)."
+echo "OK: all 118 Rocq theorems verified axiom-free (Closed under the global context)."

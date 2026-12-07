@@ -1016,3 +1016,20 @@
        ../scripts/dialect/certify-security.sabra)
  (action
   (run %{exe:wave3_tests.exe})))
+
+; Native Tree-Calculus Proof Kernel (universal + Alien Silicon 2.0 + P_Ind structural induction)
+(executable
+ (name tree_kernel_tests)
+ (modules tree_kernel_tests)
+ (libraries tuna tuna_compiler tuna_interp unix))
+
+(rule
+ (alias runtest)
+ (deps tree_kernel_tests.exe ../stdlib/v1/trees
+       ../scripts/dialect/para-run.sabra
+       ../scripts/dialect/eq-para.sabra
+       ../scripts/dialect/check-total.sabra
+       ../scripts/dialect/intensional-analyze.sabra
+       ../scripts/dialect/tree-kernel.sabra)
+ (action
+  (run %{exe:tree_kernel_tests.exe})))
