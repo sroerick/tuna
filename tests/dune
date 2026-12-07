@@ -1083,3 +1083,22 @@
  (deps proof_workbench_tests.exe)
  (action
   (run %{exe:proof_workbench_tests.exe})))
+
+; Native Tree-Calculus proof library (proofs/tc/*.tpf — zero Rocq!)
+(rule
+ (alias runtest)
+ (deps ../cli/bin/main.exe
+       ../proofs/tc/core_laws.tpf
+       ../proofs/tc/superopt.tpf
+       ../proofs/tc/alien_silicon.tpf
+       ../proofs/tc/egraph_rules.tpf
+       ../proofs/tc/aot_laws.tpf
+       ../proofs/tc/induction.tpf)
+ (action
+  (run %{exe:../cli/bin/main.exe} prove
+       %{dep:../proofs/tc/core_laws.tpf}
+       %{dep:../proofs/tc/superopt.tpf}
+       %{dep:../proofs/tc/alien_silicon.tpf}
+       %{dep:../proofs/tc/egraph_rules.tpf}
+       %{dep:../proofs/tc/aot_laws.tpf}
+       %{dep:../proofs/tc/induction.tpf})))

@@ -1615,20 +1615,88 @@ let emit_c (prog : Tuna.Tree.t) : string =
   Buffer.add_string buf c_runtime_main_tail;
   Buffer.contents buf
 
+let mkdir_p dir =
+  let rec go d =
+    if d = "" || d = "/" || d = "." || Sys.file_exists d then ()
+    else (
+      go (Filename.dirname d);
+      try Unix.mkdir d 0o755 with Unix.Unix_error (Unix.EEXIST, _, _) -> ())
+  in
+  go dir
+
+let aot_cache_dir () =
+  match Sys.getenv_opt "TUNA_AOT_CACHE_DIR" with
+  | Some "" | Some "0" | Some "off" -> None
+  | Some d -> Some d
+  | None -> (
+      match Sys.getenv_opt "XDG_CACHE_HOME" with
+      | Some d when String.trim d <> "" -> Some (Filename.concat d "tuna/aot")
+      | _ -> (
+          match Sys.getenv_opt "HOME" with
+          | Some h when String.trim h <> "" ->
+              Some (Filename.concat h ".cache/tuna/aot")
+          | _ -> Some "/tmp/tuna-aot-cache"))
+
+let copy_file ~src ~dst =
+  let ic = open_in_bin src in
+  let oc = open_out_bin dst in
+  let buf = Bytes.create 65536 in
+  let rec loop () =
+    let n = input ic buf 0 65536 in
+    if n > 0 then (
+      output oc buf 0 n;
+      loop ())
+  in
+  loop ();
+  close_in ic;
+  close_out oc;
+  (try Unix.chmod dst 0o755 with _ -> ())
+
 let compile_to_binary ?(cc = "cc") ~out_bin (prog : Tuna.Tree.t) : unit =
   let c_src = emit_c prog in
-  let c_file = out_bin ^ ".c" in
-  let oc = open_out_bin c_file in
-  output_string oc c_src;
-  close_out oc;
-  let cmd =
-    Printf.sprintf "%s -O2 -std=c99 %s -o %s"
-      cc (Filename.quote c_file) (Filename.quote out_bin)
+  let cache_hit =
+    match aot_cache_dir () with
+    | None -> None
+    | Some dir ->
+        let key = Tuna.Hash.hex_of_string (cc ^ "\n" ^ c_src) in
+        let cached = Filename.concat dir (key ^ ".bin") in
+        if Sys.file_exists cached then (
+          (try Sys.remove out_bin with _ -> ());
+          (try Unix.link cached out_bin with _ -> copy_file ~src:cached ~dst:out_bin);
+          Some true)
+        else Some false
   in
-  let rc = Sys.command cmd in
-  (try Sys.remove c_file with _ -> ());
-  if rc <> 0 then
-    failwith (Printf.sprintf "Native_codegen.compile_to_binary: %s exited %d" cmd rc)
+  match cache_hit with
+  | Some true -> ()
+  | _ ->
+      let c_file = out_bin ^ ".c" in
+      let oc = open_out_bin c_file in
+      output_string oc c_src;
+      close_out oc;
+      let cmd =
+        Printf.sprintf "%s -O2 -std=c99 %s -o %s"
+          cc (Filename.quote c_file) (Filename.quote out_bin)
+      in
+      let rc = Sys.command cmd in
+      (try Sys.remove c_file with _ -> ());
+      if rc <> 0 then
+        failwith (Printf.sprintf "Native_codegen.compile_to_binary: %s exited %d" cmd rc);
+      (match aot_cache_dir () with
+       | None -> ()
+       | Some dir -> (
+           try
+             mkdir_p dir;
+             let key = Tuna.Hash.hex_of_string (cc ^ "\n" ^ c_src) in
+             let cached = Filename.concat dir (key ^ ".bin") in
+             if not (Sys.file_exists cached) then (
+               let tmp =
+                 Printf.sprintf "%s.%d.%d.tmp" cached (Unix.getpid ())
+                   (int_of_float (Unix.gettimeofday () *. 1000.0))
+               in
+               copy_file ~src:out_bin ~dst:tmp;
+               try Unix.rename tmp cached
+               with _ -> (try Sys.remove tmp with _ -> ()))
+           with _ -> ()))
 
 let run_binary ?(mode = Canonical) ?(fuel = 500_000_000L) ~bin
     (args : Tuna.Tree.t list) : run_result * float =
@@ -1690,53 +1758,68 @@ let run_batch_parallel ?(mode = Aot) ?(fuel = 500_000_000L) ~bin
     | Supercompiled -> "--fast"
     | Aot -> "--aot"
   in
-  let jobs =
+  let run_chunk chunk =
+    let jobs =
+      List.map
+        (fun args ->
+          let tmp_dir = Filename.temp_dir "tuna_par_" "" in
+          let arg_files =
+            List.mapi
+              (fun i t ->
+                let p = Filename.concat tmp_dir (Printf.sprintf "arg%d.tern" i) in
+                let oc = open_out_bin p in
+                output_string oc (Tuna.Canon.encode t);
+                close_out oc;
+                p)
+              args
+          in
+          let out_file = Filename.concat tmp_dir "out.tern" in
+          let cmd =
+            String.concat " "
+              ([ Filename.quote bin; mode_flag; "--fuel"; Int64.to_string fuel;
+                 "--out"; Filename.quote out_file ]
+               @ List.map Filename.quote arg_files)
+          in
+          let t0 = Unix.gettimeofday () in
+          let ic = Unix.open_process_in cmd in
+          (tmp_dir, arg_files, out_file, t0, ic))
+        chunk
+    in
     List.map
-      (fun args ->
-        let tmp_dir = Filename.temp_dir "tuna_par_" "" in
-        let arg_files =
-          List.mapi
-            (fun i t ->
-              let p = Filename.concat tmp_dir (Printf.sprintf "arg%d.tern" i) in
-              let oc = open_out_bin p in
-              output_string oc (Tuna.Canon.encode t);
-              close_out oc;
-              p)
-            args
+      (fun (tmp_dir, arg_files, out_file, t0, ic) ->
+        let line = try String.trim (input_line ic) with End_of_file -> "" in
+        let status = Unix.close_process_in ic in
+        let dt = Unix.gettimeofday () -. t0 in
+        let result =
+          match status with
+          | Unix.WEXITED 0 -> (
+              match String.split_on_char ' ' line with
+              | [ "NORMAL"; st_s ] ->
+                  let ic_out = open_in_bin out_file in
+                  let len = in_channel_length ic_out in
+                  let tern = really_input_string ic_out len in
+                  close_in ic_out;
+                  Normal (Tuna.Canon.parse tern, Int64.of_string st_s)
+              | [ "LOOP"; st_s ] -> Loop (Int64.of_string st_s)
+              | [ "FUEL"; st_s ] -> Fuel_exhausted (Int64.of_string st_s)
+              | _ -> failwith ("Native_codegen.run_batch_parallel: unexpected: " ^ line))
+          | _ -> failwith ("Native_codegen.run_batch_parallel: failed: " ^ line)
         in
-        let out_file = Filename.concat tmp_dir "out.tern" in
-        let cmd =
-          String.concat " "
-            ([ Filename.quote bin; mode_flag; "--fuel"; Int64.to_string fuel;
-               "--out"; Filename.quote out_file ]
-             @ List.map Filename.quote arg_files)
-        in
-        let t0 = Unix.gettimeofday () in
-        let ic = Unix.open_process_in cmd in
-        (tmp_dir, arg_files, out_file, t0, ic))
-      arg_lists
+        List.iter (fun p -> try Sys.remove p with _ -> ()) (out_file :: arg_files);
+        (try Unix.rmdir tmp_dir with _ -> ());
+        (result, dt))
+      jobs
   in
-  List.map
-    (fun (tmp_dir, arg_files, out_file, t0, ic) ->
-      let line = try String.trim (input_line ic) with End_of_file -> "" in
-      let status = Unix.close_process_in ic in
-      let dt = Unix.gettimeofday () -. t0 in
-      let result =
-        match status with
-        | Unix.WEXITED 0 -> (
-            match String.split_on_char ' ' line with
-            | [ "NORMAL"; st_s ] ->
-                let ic_out = open_in_bin out_file in
-                let len = in_channel_length ic_out in
-                let tern = really_input_string ic_out len in
-                close_in ic_out;
-                Normal (Tuna.Canon.parse tern, Int64.of_string st_s)
-            | [ "LOOP"; st_s ] -> Loop (Int64.of_string st_s)
-            | [ "FUEL"; st_s ] -> Fuel_exhausted (Int64.of_string st_s)
-            | _ -> failwith ("Native_codegen.run_batch_parallel: unexpected: " ^ line))
-        | _ -> failwith ("Native_codegen.run_batch_parallel: failed: " ^ line)
-      in
-      List.iter (fun p -> try Sys.remove p with _ -> ()) (out_file :: arg_files);
-      (try Unix.rmdir tmp_dir with _ -> ());
-      (result, dt))
-    jobs
+  let rec take n xs acc =
+    match (n, xs) with
+    | 0, _ | _, [] -> (List.rev acc, xs)
+    | k, x :: rest -> take (k - 1) rest (x :: acc)
+  in
+  let rec go xs acc =
+    match xs with
+    | [] -> List.concat (List.rev acc)
+    | _ ->
+        let chunk, rest = take 8 xs [] in
+        go rest (run_chunk chunk :: acc)
+  in
+  go arg_lists []

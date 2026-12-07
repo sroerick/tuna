@@ -1,0 +1,27 @@
+;; proofs/tc/aot_laws.tpf — Native Tree-Calculus Soundness Proofs for AOT Lowering
+;; Proves every static supercombinator & uncurried `apply_aot2` lowering law directly in TC!
+
+(theorem aot-leaf (forall (x) (= (0 x) (stem x))) (beta-leaf))
+(theorem aot-stem (forall (a x) (= ((stem a) x) (fork a x))) (beta-stem))
+(theorem aot-k (forall (a x) (= ((k-node a) x) a)) (beta-k))
+(theorem aot-id-22000 (forall (x) (= (%22000 x) x)) (auto-cases x 1))
+(theorem aot-id-21100 (forall (x) (= (%21100 x) x)) (reduce))
+(theorem aot-b-compose (forall (f g x) (= ((b-node f g) x) (f (g x)))) (reduce))
+
+(theorem aot-first-leaf (= (first 0) 0) (reduce))
+(theorem aot-first-stem (forall (a) (= (first (stem a)) 0)) (reduce))
+(theorem aot-first-fork (forall (u v) (= (first (fork u v)) u)) (reduce))
+
+(theorem aot-second-fork
+  (forall (u v) (= (second (fork u v)) v))
+  (auto-cases v 1))
+
+(theorem aot-is-leaf-leaf (= (is-leaf 0) T) (reduce))
+(theorem aot-is-leaf-stem (forall (a) (= (is-leaf (stem a)) F)) (reduce))
+(theorem aot-is-leaf-fork (forall (a b) (= (is-leaf (fork a b)) F)) (reduce))
+
+;; Uncurried apply_aot2 lowering paths
+(theorem aot2-k-uncurried (forall (x y) (= (K x y) x)) (reduce))
+(theorem aot2-leaf-uncurried (forall (x y) (= (0 x y) (fork x y))) (reduce))
+(theorem aot2-const-uncurried (forall (a x y) (= ((k-node (k-node a)) x y) a)) (reduce))
+(theorem aot2-b-uncurried (forall (f g x y) (= ((b-node f g) x y) ((f (g x)) y))) (reduce))

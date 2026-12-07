@@ -1,0 +1,58 @@
+;; proofs/tc/alien_silicon.tpf — Migrated from proofs/AlienSilicon2.v + Alien Silicon 3.0!
+;; Every circuit & universal shape recognizer proved natively in Tree Calculus.
+
+;; Alien Silicon 2.0: bool-xnor, bool-implies, bool-lt, bool-gt
+(theorem silicon2-xnor-ff (= (bool-xnor F F) T) (reduce))
+(theorem silicon2-xnor-ft (= (bool-xnor F T) F) (reduce))
+(theorem silicon2-xnor-tf (= (bool-xnor T F) F) (reduce))
+(theorem silicon2-xnor-tt (= (bool-xnor T T) T) (reduce))
+
+(theorem silicon2-implies-ff (= (bool-implies F F) T) (reduce))
+(theorem silicon2-implies-ft (= (bool-implies F T) T) (reduce))
+(theorem silicon2-implies-tf (= (bool-implies T F) F) (reduce))
+(theorem silicon2-implies-tt (= (bool-implies T T) T) (reduce))
+
+(theorem silicon2-lt-ff (= (bool-lt F F) F) (reduce))
+(theorem silicon2-lt-ft (= (bool-lt F T) T) (reduce))
+(theorem silicon2-lt-tf (= (bool-lt T F) F) (reduce))
+(theorem silicon2-lt-tt (= (bool-lt T T) F) (reduce))
+
+(theorem silicon2-gt-ff (= (bool-gt F F) F) (reduce))
+(theorem silicon2-gt-ft (= (bool-gt F T) F) (reduce))
+(theorem silicon2-gt-tf (= (bool-gt T F) T) (reduce))
+(theorem silicon2-gt-tt (= (bool-gt T T) F) (reduce))
+
+;; Universal shape recognizers: is-stem-leaf & is-k-form (all 5 tree shapes!)
+(theorem silicon2-is-stem-leaf-leaf (= (is-stem-leaf 0) F) (reduce))
+(theorem silicon2-is-stem-leaf-t (= (is-stem-leaf (stem 0)) T) (reduce))
+(theorem silicon2-is-stem-leaf-ss (forall (u) (= (is-stem-leaf (stem (stem u))) F)) (reduce))
+(theorem silicon2-is-stem-leaf-sf (forall (u v) (= (is-stem-leaf (stem (fork u v))) F)) (reduce))
+(theorem silicon2-is-stem-leaf-fork (forall (a b) (= (is-stem-leaf (fork a b)) F)) (reduce))
+
+(theorem silicon2-is-k-form-leaf (= (is-k-form 0) F) (reduce))
+(theorem silicon2-is-k-form-stem (forall (u) (= (is-k-form (stem u)) F)) (reduce))
+(theorem silicon2-is-k-form-fl (forall (v) (= (is-k-form (fork 0 v)) T)) (reduce))
+(theorem silicon2-is-k-form-fs (forall (u v) (= (is-k-form (fork (stem u) v)) F)) (reduce))
+(theorem silicon2-is-k-form-ff (forall (a b v) (= (is-k-form (fork (fork a b) v)) F)) (reduce))
+
+;; Alien Silicon 3.0: half-adder, tree-tag, bool-nand, bool-nor, is-leaf, is-stem, is-fork
+(theorem silicon3-half-adder-00 (= (half-adder F F) (fork F F)) (reduce))
+(theorem silicon3-half-adder-01 (= (half-adder F T) (fork T F)) (reduce))
+(theorem silicon3-half-adder-10 (= (half-adder T F) (fork T F)) (reduce))
+(theorem silicon3-half-adder-11 (= (half-adder T T) (fork F T)) (reduce))
+
+(theorem silicon3-tree-tag-leaf (= (tree-tag 0) 0) (reduce))
+(theorem silicon3-tree-tag-stem (forall (a) (= (tree-tag (stem a)) %10)) (reduce))
+(theorem silicon3-tree-tag-fork (forall (a b) (= (tree-tag (fork a b)) %110)) (reduce))
+
+(theorem silicon3-is-leaf-leaf (= (is-leaf 0) T) (reduce))
+(theorem silicon3-is-leaf-stem (forall (a) (= (is-leaf (stem a)) F)) (reduce))
+(theorem silicon3-is-leaf-fork (forall (a b) (= (is-leaf (fork a b)) F)) (reduce))
+
+(theorem silicon3-is-stem-leaf (= (is-stem 0) F) (reduce))
+(theorem silicon3-is-stem-stem (forall (a) (= (is-stem (stem a)) T)) (reduce))
+(theorem silicon3-is-stem-fork (forall (a b) (= (is-stem (fork a b)) F)) (reduce))
+
+(theorem silicon3-is-fork-leaf (= (is-fork 0) F) (reduce))
+(theorem silicon3-is-fork-stem (forall (a) (= (is-fork (stem a)) F)) (reduce))
+(theorem silicon3-is-fork-fork (forall (a b) (= (is-fork (fork a b)) T)) (reduce))

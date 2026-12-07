@@ -17,7 +17,20 @@
 
 From Stdlib Require Import Arith Bool PeanoNat Lia List.
 Import ListNotations.
-From TunaProofs Require Import TreeCalc ParaTotal Intensional.
+From TunaProofs Require Import TreeCalc ParaTotal.
+
+Lemma tree_eqb_true_iff : forall t1 t2,
+  tree_eqb t1 t2 = true <-> t1 = t2.
+Proof.
+  induction t1; destruct t2; simpl; split; intro H;
+    try discriminate; try reflexivity.
+  - apply IHt1 in H; subst; reflexivity.
+  - inversion H; subst; apply IHt1; reflexivity.
+  - apply andb_true_iff in H as [H1 H2].
+    apply IHt1_1 in H1; apply IHt1_2 in H2; subst; reflexivity.
+  - inversion H; subst; apply andb_true_iff; split;
+      [ apply IHt1_1 | apply IHt1_2 ]; reflexivity.
+Qed.
 
 (* ========================================================================
  * 1. Open Expressions, Value Expressions, Free Variables, and Substitution

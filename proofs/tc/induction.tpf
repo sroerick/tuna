@@ -1,0 +1,12 @@
+;; proofs/tc/induction.tpf — Full Binary-Tree Structural Induction (`P_Ind`) in Native TC!
+
+(def-eval tree-id para-run
+  (pair (pair %0 (lambda (a rec-a) (%0 (rec-a %0))))
+        (lambda (l r rec-l rec-r) ((%0 (rec-l %0)) (rec-r %0)))))
+
+(theorem ind-tree-id-universal
+  (forall (x) (= (tree-id x) x))
+  (ind x (a b c)
+    (auto)
+    (auto)
+    (auto)))

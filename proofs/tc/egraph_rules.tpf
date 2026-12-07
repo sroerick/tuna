@@ -1,0 +1,58 @@
+;; proofs/tc/egraph_rules.tpf — Migrated E-Graph Rules (from EGraphSound.v)
+;; + All 8 Dynamically Evolved Self-Feeding Combinator Rewrite Rules!
+
+;; Core E-Graph Equational Rules (universal over all trees)
+(theorem egraph-rule7-triage-leaf
+  (forall (a b c) (= ((tri-node a b c) 0) a))
+  (beta-tri))
+
+(theorem egraph-rule8-b-right-id
+  (forall (f x) (= ((b-node f I) x) (f x)))
+  (reduce))
+
+(theorem egraph-rule9-k-cancel-total
+  (forall (a b x) (= ((b-node (k-node a) (k-node b)) x) a))
+  (reduce))
+
+(theorem egraph-rule10-sk-total
+  (forall (a b x) (= ((s-node (k-node a) (k-node b)) x) (a b)))
+  (reduce))
+
+(theorem egraph-rule11-b-assoc
+  (forall (f g x)
+    (= ((b-node (b-node f g) 0) x)
+       ((b-node f (b-node g 0)) x)))
+  (reduce))
+
+;; All 8 Self-Feeding Evolved Combinator Rewrite Rules (verified via 1- and 2-level P_Cases!)
+(theorem evolve-b-first-swap-is-second
+  (forall (x) (= ((b-node first swap) x) (second x)))
+  (auto-cases x 2))
+
+(theorem evolve-b-second-swap-is-first
+  (forall (x) (= ((b-node second swap) x) (first x)))
+  (auto-cases x 2))
+
+(theorem evolve-b-is-leaf-leaf-is-kf
+  (forall (x) (= ((b-node is-leaf 0) x) ((k-node F) x)))
+  (reduce))
+
+(theorem evolve-b-is-stem-leaf-is-kt
+  (forall (x) (= ((b-node is-stem 0) x) ((k-node T) x)))
+  (reduce))
+
+(theorem evolve-b-is-fork-leaf-is-kf
+  (forall (x) (= ((b-node is-fork 0) x) ((k-node F) x)))
+  (reduce))
+
+(theorem evolve-b-nat-pred-leaf-is-id
+  (forall (x) (= ((b-node nat-pred 0) x) (id x)))
+  (auto-cases x 1))
+
+(theorem evolve-b-is-leaf-k-leaf-is-kt
+  (forall (x) (= ((b-node is-leaf (k-node 0)) x) ((k-node T) x)))
+  (reduce))
+
+(theorem evolve-b-is-stem-k-t-is-kt
+  (forall (x) (= ((b-node is-stem (k-node T)) x) ((k-node T) x)))
+  (reduce))

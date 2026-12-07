@@ -744,54 +744,59 @@ let synth_cmd argv off =
 
 let prove_cmd argv off =
   let use_aot = ref false in
-  let file = ref None in
+  let files = ref [] in
   let rec go i =
     if i < Array.length argv then
       match argv.(i) with
       | "--aot" -> use_aot := true; go (i + 1)
-      | a when String.length a > 0 && a.[0] <> '-' && !file = None ->
-          file := Some a; go (i + 1)
+      | a when String.length a > 0 && a.[0] <> '-' ->
+          files := a :: !files; go (i + 1)
       | a -> prerr_endline ("prove: unexpected argument " ^ a); exit 2
   in
   go off;
-  match !file with
-  | Some path -> (
+  match List.rev !files with
+  | (_ :: _ as paths) ->
       let d2 = Tuna_stdlib.Std_dict.dictionary_v2 () in
       let kernel_tree = List.assoc_opt "tree-kernel" d2 in
-      match
-        Tuna_compiler.Proof_dsl.verify_source ~dictionary:d2 ?kernel_tree
-          ~use_aot:!use_aot (read_file path)
-      with
-      | Error msg ->
-          prerr_endline ("prove error: " ^ msg);
-          exit 1
-      | Ok rep ->
-          List.iter
-            (fun (r : Tuna_compiler.Proof_dsl.theorem_report) ->
-              let ok = r.ref_ok && Option.value r.aot_ok ~default:true in
-              let extra =
-                match (r.aot_steps, r.aot_ms) with
-                | Some st, Some ms -> Printf.sprintf " aot_steps=%Ld aot_ms=%.2f" st ms
-                | _ -> ""
-              in
-              Printf.printf "%s %-38s nodes=%6d hash=%s%s\n"
-                (if ok then "QED " else "FAIL")
-                r.name r.proof_nodes (String.sub r.proof_hash 0 12) extra)
-            rep.theorems;
-          let passed =
-            List.length
-              (List.filter
-                 (fun (r : Tuna_compiler.Proof_dsl.theorem_report) ->
-                   r.ref_ok && Option.value r.aot_ok ~default:true)
-                 rep.theorems)
-          in
-          Printf.printf "proved %d/%d mode=%s bundle=%s kernel=%s elapsed_ms=%.2f\n"
-            passed (List.length rep.theorems) rep.mode
-            (String.sub rep.bundle_hash 0 12)
-            (if String.length rep.kernel_hash >= 12 then String.sub rep.kernel_hash 0 12 else rep.kernel_hash)
-            rep.elapsed_ms;
-          if not rep.ok then exit 1)
-  | None ->
+      let t_all0 = Unix.gettimeofday () in
+      let total_ok = ref 0 in
+      let total_n = ref 0 in
+      let any_fail = ref false in
+      List.iter
+        (fun path ->
+          match
+            Tuna_compiler.Proof_dsl.verify_source ~dictionary:d2 ?kernel_tree
+              ~use_aot:!use_aot (read_file path)
+          with
+          | Error msg ->
+              prerr_endline (Printf.sprintf "prove error (%s): %s" path msg);
+              any_fail := true
+          | Ok rep ->
+              List.iter
+                (fun (r : Tuna_compiler.Proof_dsl.theorem_report) ->
+                  let ok = r.ref_ok && Option.value r.aot_ok ~default:true in
+                  incr total_n;
+                  if ok then incr total_ok else any_fail := true;
+                  let extra =
+                    match (r.aot_steps, r.aot_ms) with
+                    | Some st, Some ms -> Printf.sprintf " aot_steps=%Ld aot_ms=%.2f" st ms
+                    | _ -> ""
+                  in
+                  Printf.printf "%s %-40s nodes=%6d hash=%s%s\n"
+                    (if ok then "QED " else "FAIL")
+                    r.name r.proof_nodes (String.sub r.proof_hash 0 12) extra)
+                rep.theorems;
+              if List.length paths > 1 then
+                Printf.printf "  -- %s: %d theorems (%s, %.1fms)\n"
+                  path (List.length rep.theorems) rep.mode rep.elapsed_ms)
+        paths;
+      let total_ms = (Unix.gettimeofday () -. t_all0) *. 1000.0 in
+      Printf.printf "proved %d/%d across %d file(s) mode=%s total_ms=%.2f\n"
+        !total_ok !total_n (List.length paths)
+        (if !use_aot then "aot-kernel" else "ref-kernel")
+        total_ms;
+      if !any_fail then exit 1
+  | [] ->
   let module TK = Tuna_compiler.Tree_kernel in
   let t0 = Unix.gettimeofday () in
   let thms = TK.prove_core_laws () @ TK.prove_aot_soundness () @ TK.prove_alien_silicon2 () in
@@ -1070,5 +1075,5 @@ let () =
   | "sandbox" when Array.length Sys.argv > 2 -> sandbox_cmd Sys.argv 2
   | _ ->
       prerr_endline
-        "usage: tuna eval <corpus-file> | tuna compile <source-file> [--stdlib v1|v2] | tuna eval-compiled <ternary> [args...] | tuna eval-source <source-file> [arg-terms...] [--in TYPE JSON]... [--out TYPE] | tuna run <source-file> [--grant P]... | tuna repl [--dir D] [--grant P]... [--allow-host H]... | tuna native <source-file> [--stdlib v1|v2] [--mode v0|v1|fast|aot] [--fuel N] [args...] | tuna opt <source-file> [--stdlib v1|v2] [--deep] [--cert] | tuna analyze <source-file> [--stdlib v1|v2] | tuna synth [--max-size N] | tuna prove [<file.tpf>] [--aot] | tuna stdlib [v1|v2] | tuna evolve [--rounds N] [--verify-aot] [--file F] [--stdlib v1|v2] | tuna sandbox <source-file> [--stdlib v1|v2] [--require-timing-ni] [--no-opt] [--fuel N] [args...]";
+        "usage: tuna eval <corpus-file> | tuna compile <source-file> [--stdlib v1|v2] | tuna eval-compiled <ternary> [args...] | tuna eval-source <source-file> [arg-terms...] [--in TYPE JSON]... [--out TYPE] | tuna run <source-file> [--grant P]... | tuna repl [--dir D] [--grant P]... [--allow-host H]... | tuna native <source-file> [--stdlib v1|v2] [--mode v0|v1|fast|aot] [--fuel N] [args...] | tuna opt <source-file> [--stdlib v1|v2] [--deep] [--cert] | tuna analyze <source-file> [--stdlib v1|v2] | tuna synth [--max-size N] | tuna prove [<file.tpf>...] [--aot] | tuna stdlib [v1|v2] | tuna evolve [--rounds N] [--verify-aot] [--file F] [--stdlib v1|v2] | tuna sandbox <source-file> [--stdlib v1|v2] [--require-timing-ni] [--no-opt] [--fuel N] [args...]";
       exit 2

@@ -1,0 +1,86 @@
+;; proofs/tc/superopt.tpf — Migrated from proofs/Superopt.v to Native Tree Calculus!
+;; Proves exact correctness of superoptimized combinators & multi-input circuits
+;; directly inside `tree-kernel` (zero Rocq!).
+
+;; 1. 1-step identity (`%22000`)
+(theorem superopt-id-22000
+  (forall (x) (= (%22000 x) x))
+  (auto-cases x 1))
+
+;; 2. Fastest AND (`%2220012000`, 2 steps) & smallest AND (`%21210100`, 8 nodes)
+(theorem superopt-and-fast-ff (= (%2220012000 F F) F) (reduce))
+(theorem superopt-and-fast-ft (= (%2220012000 F T) F) (reduce))
+(theorem superopt-and-fast-tf (= (%2220012000 T F) F) (reduce))
+(theorem superopt-and-fast-tt (= (%2220012000 T T) T) (reduce))
+
+(theorem superopt-and-small-ff (= (%21210100 F F) F) (reduce))
+(theorem superopt-and-small-ft (= (%21210100 F T) F) (reduce))
+(theorem superopt-and-small-tf (= (%21210100 T F) F) (reduce))
+(theorem superopt-and-small-tt (= (%21210100 T T) T) (reduce))
+
+;; 3. Fastest OR (`%2222000121000`, 2 steps) & smallest OR (`%2121110010`, 10 nodes)
+(theorem superopt-or-fast-ff (= (%2222000121000 F F) F) (reduce))
+(theorem superopt-or-fast-ft (= (%2222000121000 F T) T) (reduce))
+(theorem superopt-or-fast-tf (= (%2222000121000 T F) T) (reduce))
+(theorem superopt-or-fast-tt (= (%2222000121000 T T) T) (reduce))
+
+(theorem superopt-or-small-ff (= (%2121110010 F F) F) (reduce))
+(theorem superopt-or-small-ft (= (%2121110010 F T) T) (reduce))
+(theorem superopt-or-small-tf (= (%2121110010 T F) T) (reduce))
+(theorem superopt-or-small-tt (= (%2121110010 T T) T) (reduce))
+
+;; 4. Universal structural combinators: second, nat-pred, swap
+(theorem superopt-second-leaf (= (second 0) 0) (reduce))
+(theorem superopt-second-stem (forall (a) (= (second (stem a)) 0)) (reduce))
+(theorem superopt-second-fork
+  (forall (u v) (= (second (fork u v)) v))
+  (auto-cases v 1))
+
+(theorem superopt-nat-pred-leaf (= (nat-pred 0) 0) (reduce))
+(theorem superopt-nat-pred-stem
+  (forall (u) (= (nat-pred (stem u)) u))
+  (auto-cases u 1))
+
+(theorem superopt-swap-fork
+  (forall (u v) (= (%2200212011010 (fork u v)) (fork v u)))
+  (reduce))
+
+;; 5. XOR (fastest `%222200012102000` & MCSP-optimal 14-node `%21110210220100`)
+(theorem superopt-xor-fast-ff (= (%222200012102000 F F) F) (reduce))
+(theorem superopt-xor-fast-ft (= (%222200012102000 F T) T) (reduce))
+(theorem superopt-xor-fast-tf (= (%222200012102000 T F) T) (reduce))
+(theorem superopt-xor-fast-tt (= (%222200012102000 T T) F) (reduce))
+
+(theorem superopt-xor-small-ff (= (%21110210220100 F F) F) (reduce))
+(theorem superopt-xor-small-ft (= (%21110210220100 F T) T) (reduce))
+(theorem superopt-xor-small-tf (= (%21110210220100 T F) T) (reduce))
+(theorem superopt-xor-small-tt (= (%21110210220100 T T) F) (reduce))
+
+;; 6. NAND (`%22201012102000`), NOR (`%2222102000100`), IFF (`%222210200012000`)
+(theorem superopt-nand-ff (= (%22201012102000 F F) T) (reduce))
+(theorem superopt-nand-ft (= (%22201012102000 F T) T) (reduce))
+(theorem superopt-nand-tf (= (%22201012102000 T F) T) (reduce))
+(theorem superopt-nand-tt (= (%22201012102000 T T) F) (reduce))
+
+(theorem superopt-nor-ff (= (%2222102000100 F F) T) (reduce))
+(theorem superopt-nor-ft (= (%2222102000100 F T) F) (reduce))
+(theorem superopt-nor-tf (= (%2222102000100 T F) F) (reduce))
+(theorem superopt-nor-tt (= (%2222102000100 T T) F) (reduce))
+
+(theorem superopt-iff-ff (= (%222210200012000 F F) T) (reduce))
+(theorem superopt-iff-ft (= (%222210200012000 F T) F) (reduce))
+(theorem superopt-iff-tf (= (%222210200012000 T F) F) (reduce))
+(theorem superopt-iff-tt (= (%222210200012000 T T) T) (reduce))
+
+;; 7. 8-node 2-step 3-input Boolean MUX (`%22120000`)
+(theorem superopt-mux-select-false-f
+  (forall (b) (= (%22120000 F b F) F))
+  (reduce))
+
+(theorem superopt-mux-select-false-t
+  (forall (b) (= (%22120000 F b T) T))
+  (reduce))
+
+(theorem superopt-mux-select-true
+  (forall (b c) (= (%22120000 T b c) b))
+  (reduce))

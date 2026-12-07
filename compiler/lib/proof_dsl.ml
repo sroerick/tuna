@@ -834,30 +834,42 @@ let verify_source ~dictionary ?kernel_tree ?(use_aot = false) (src : string) :
         | Some kt -> (Tuna.Hash.hex_of_tree kt, None)
         | None -> ("ref-only", None)
       in
-      let reports =
+      let prepared =
         List.map
           (fun (thm : TK.theorem) ->
             let ref_ok = TK.check_proof thm.ctx thm.lhs thm.rhs thm.proof in
             let pf_tree = TK.encode_proof thm.proof in
             let proof_nodes = T.size pf_tree in
             let proof_hash = Tuna.Hash.hex_of_tree pf_tree in
-            let aot_ok, aot_steps, aot_ms =
-              match aot_bin_opt with
-              | None -> (None, None, None)
-              | Some bin -> (
-                  let req = TK.encode_request thm.ctx thm.lhs thm.rhs thm.proof in
-                  match
-                    Native_codegen.run_binary ~mode:Native_codegen.Aot
-                      ~fuel:50_000_000L ~bin [ req ]
-                  with
-                  | Native_codegen.Normal (T.Stem T.Leaf, steps), dt ->
-                      (Some true, Some steps, Some (dt *. 1000.0))
-                  | Native_codegen.Normal (_, steps), dt ->
-                      (Some false, Some steps, Some (dt *. 1000.0))
-                  | Native_codegen.Loop steps, dt
-                  | Native_codegen.Fuel_exhausted steps, dt ->
-                      (Some false, Some steps, Some (dt *. 1000.0)))
+            (thm, ref_ok, proof_nodes, proof_hash))
+          thms
+      in
+      let aot_results =
+        match aot_bin_opt with
+        | None -> List.map (fun _ -> (None, None, None)) prepared
+        | Some bin ->
+            let arg_lists =
+              List.map
+                (fun ((thm : TK.theorem), _, _, _) ->
+                  [ TK.encode_request thm.ctx thm.lhs thm.rhs thm.proof ])
+                prepared
             in
+            Native_codegen.run_batch_parallel ~mode:Native_codegen.Aot
+              ~fuel:50_000_000L ~bin arg_lists
+            |> List.map (fun (res, dt) ->
+                   match res with
+                   | Native_codegen.Normal (T.Stem T.Leaf, steps) ->
+                       (Some true, Some steps, Some (dt *. 1000.0))
+                   | Native_codegen.Normal (_, steps) ->
+                       (Some false, Some steps, Some (dt *. 1000.0))
+                   | Native_codegen.Loop steps
+                   | Native_codegen.Fuel_exhausted steps ->
+                       (Some false, Some steps, Some (dt *. 1000.0)))
+      in
+      let reports =
+        List.map2
+          (fun ((thm : TK.theorem), ref_ok, proof_nodes, proof_hash)
+               (aot_ok, aot_steps, aot_ms) ->
             {
               name = thm.name;
               ref_ok;
@@ -868,7 +880,7 @@ let verify_source ~dictionary ?kernel_tree ?(use_aot = false) (src : string) :
               proof_hash;
               statement = format_statement thm;
             })
-          thms
+          prepared aot_results
       in
       let ok =
         List.for_all

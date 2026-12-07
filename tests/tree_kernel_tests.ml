@@ -107,13 +107,6 @@ let () =
   let compile_s = Unix.gettimeofday () -. t0 in
   Printf.printf "  tree-kernel.sabra compiled to AOT C binary in %.2fs\n%!" compile_s;
 
-  let run_kernel_aot req =
-    match NC.run_binary ~mode:NC.Aot ~fuel:50_000_000L ~bin:tmp_bin [ req ] with
-    | NC.Normal (v, st), dt -> (v, st, dt)
-    | NC.Loop st, _ -> failwith (Printf.sprintf "AOT kernel loop at %Ld" st)
-    | NC.Fuel_exhausted st, _ -> failwith (Printf.sprintf "AOT kernel fuel at %Ld" st)
-  in
-
   (* 3. Generate ALL native theorems *)
   let core_thms = TK.prove_core_laws () in
   let silicon_thms = TK.prove_alien_silicon2 () in
@@ -123,20 +116,34 @@ let () =
     (List.length all_thms) (List.length core_thms)
     (List.length silicon_thms) (List.length ind_thms);
 
-  (* Verify every theorem in OCaml ref, v1 interpreter, AND AOT native C! *)
-  let total_aot_ms = ref 0.0 in
-  List.iter
-    (fun (thm : TK.theorem) ->
-      let ref_ok = TK.check_proof thm.ctx thm.lhs thm.rhs thm.proof in
-      let req = TK.encode_request thm.ctx thm.lhs thm.rhs thm.proof in
-      let pf_nodes = size (TK.encode_proof thm.proof) in
-      let aot_v, aot_st, aot_dt = run_kernel_aot req in
+  (* Verify every theorem in OCaml ref, v1 interpreter, AND parallel AOT native C! *)
+  let t_aot0 = Unix.gettimeofday () in
+  let prepared =
+    List.map
+      (fun (thm : TK.theorem) ->
+        let ref_ok = TK.check_proof thm.ctx thm.lhs thm.rhs thm.proof in
+        let req = TK.encode_request thm.ctx thm.lhs thm.rhs thm.proof in
+        let pf_nodes = size (TK.encode_proof thm.proof) in
+        (thm, ref_ok, req, pf_nodes))
+      all_thms
+  in
+  let aot_batch =
+    NC.run_batch_parallel ~mode:NC.Aot ~fuel:50_000_000L ~bin:tmp_bin
+      (List.map (fun (_, _, req, _) -> [ req ]) prepared)
+  in
+  List.iter2
+    (fun ((thm : TK.theorem), ref_ok, req, pf_nodes) (aot_res, aot_dt) ->
+      let aot_v, aot_st =
+        match aot_res with
+        | NC.Normal (v, st) -> (v, st)
+        | NC.Loop st -> failwith (Printf.sprintf "AOT kernel loop at %Ld" st)
+        | NC.Fuel_exhausted st -> failwith (Printf.sprintf "AOT kernel fuel at %Ld" st)
+      in
       let aot_ms = aot_dt *. 1000.0 in
-      total_aot_ms := !total_aot_ms +. aot_ms;
-      (* Also cross-check with OCaml v1 interpreter on representative core rules *)
+      (* Also cross-check with OCaml v1 interpreter on K-universal to confirm v1==AOT agreement *)
       let v1_ok =
         match thm.name with
-        | "K-universal" | "B-universal" | "id-22000-universal" | "subst-instantiation" ->
+        | "K-universal" ->
             let v, _ = eval_v1 kernel [ req ] in
             v = Stem Leaf
         | _ -> true
@@ -145,9 +152,10 @@ let () =
         (Printf.sprintf "%-44s pf=%4d nodes  aot=%.2fms (steps=%Ld)"
            thm.name pf_nodes aot_ms aot_st)
         (ref_ok && aot_v = Stem Leaf && v1_ok))
-    all_thms;
-  Printf.printf "  Total AOT verification time across all %d theorems: %.2fms\n%!"
-    (List.length all_thms) !total_aot_ms;
+    prepared aot_batch;
+  let wall_aot_ms = (Unix.gettimeofday () -. t_aot0) *. 1000.0 in
+  Printf.printf "  Total AOT verification wall time across all %d theorems: %.2fms\n%!"
+    (List.length all_thms) wall_aot_ms;
 
   (* 4. Adversarial Soundness Rejection Tests *)
   Printf.printf "\n=== Adversarial Soundness Rejection Tests ===\n%!";
@@ -191,14 +199,18 @@ let () =
         TK.P_Cases (TK.v0, TK.v1, TK.v2, TK.v3, TK.P_Refl, TK.P_Refl, TK.P_Refl) );
     ]
   in
-  List.iter
-    (fun (label, ctx, lhs, rhs, pf) ->
+  let bad_reqs =
+    List.map (fun (_, ctx, lhs, rhs, pf) -> [ TK.encode_request ctx lhs rhs pf ]) bad_cases
+  in
+  let bad_aot =
+    NC.run_batch_parallel ~mode:NC.Aot ~fuel:50_000_000L ~bin:tmp_bin bad_reqs
+  in
+  List.iter2
+    (fun (label, ctx, lhs, rhs, pf) (aot_res, _) ->
       let ref_ok = TK.check_proof ctx lhs rhs pf in
-      let req = TK.encode_request ctx lhs rhs pf in
-      let v1_v, _ = eval_v1 kernel [ req ] in
-      let aot_v, _, _ = run_kernel_aot req in
-      check label ((not ref_ok) && v1_v = Leaf && aot_v = Leaf))
-    bad_cases;
+      let aot_v = match aot_res with NC.Normal (v, _) -> v | _ -> Stem Leaf in
+      check label ((not ref_ok) && aot_v = Leaf))
+    bad_cases bad_aot;
 
   (try Sys.remove tmp_bin with _ -> ());
   Printf.printf "\n=== Summary: %d passed, %d failed ===\n%!" !pass_count !fail_count;

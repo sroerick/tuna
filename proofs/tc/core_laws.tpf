@@ -1,0 +1,47 @@
+;; proofs/tc/core_laws.tpf — Fundamental Combinator, Triage, & Substitution Laws
+;; Verified natively inside Tree Calculus (`tree-kernel`, zero Rocq!).
+
+(theorem k-node-beta
+  (forall (x y) (= ((k-node x) y) x))
+  (beta-k))
+
+(theorem k-universal
+  (forall (x y) (= (K x y) x))
+  (reduce))
+
+(theorem b-universal
+  (forall (f g x) (= ((b-node f g) x) (f (g x))))
+  (reduce))
+
+(theorem b-assoc-universal
+  (forall (f g x)
+    (= ((b-node (b-node f g) 0) x)
+       ((b-node f (b-node g 0)) x)))
+  (reduce))
+
+(theorem id-21100-universal
+  (forall (x) (= (I x) x))
+  (reduce))
+
+(theorem id-22000-universal
+  (forall (x) (= (id x) x))
+  (cases x (a b c)
+    (reduce)
+    (reduce)
+    (reduce)))
+
+(theorem triage-const-universal
+  (forall (a x)
+    (= ((tri-node a (k-node a) (k-node (k-node a))) x) a))
+  (cases x (u v w)
+    (reduce)
+    (reduce)
+    (reduce)))
+
+(theorem subst-id-instantiation
+  (= (id (fork (stem 0) 0)) (fork (stem 0) 0))
+  (subst x (fork (stem 0) 0) (id x) x
+    (cases x (a b c)
+      (reduce)
+      (reduce)
+      (reduce))))
