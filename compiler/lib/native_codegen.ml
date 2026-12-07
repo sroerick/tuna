@@ -1162,7 +1162,10 @@ static inline uint32_t apply_aot2(uint32_t f, uint32_t x, uint32_t y) {
   return apply_aot(apply_aot(f, x), y);
 }
 
-static uint32_t apply_aot(uint32_t f, uint32_t x) {
+static uint32_t aot_depth = 0;
+static uint32_t aot_max_depth = 120000u;
+
+static uint32_t apply_aot_body(uint32_t f, uint32_t x) {
   for (;;) {
     if (__builtin_expect(f < INIT_LEN + 8 && aot_table[f] != NULL, 0)) {
       return aot_table[f](x);
@@ -1282,6 +1285,13 @@ static uint32_t apply_aot(uint32_t f, uint32_t x) {
     return ans;
   }
 }
+
+static uint32_t apply_aot(uint32_t f, uint32_t x) {
+  if (__builtin_expect(++aot_depth > aot_max_depth, 0)) longjmp(aot_jmp, 3);
+  uint32_t r = apply_aot_body(f, x);
+  aot_depth--;
+  return r;
+}
 |}
 
 let c_runtime_main_tail = {|
@@ -1289,21 +1299,34 @@ static int run_aot(uint32_t prog, uint32_t *args, int nargs, int64_t fuel,
                    uint32_t *out_val, int64_t *out_steps) {
   /* Raise stack limit to 128 MB so 32k+ deep ASCII lists run directly on hardware stack */
   struct rlimit rl;
+  rlim_t effective_stack = 4ULL * 1024ULL * 1024ULL;
   if (getrlimit(RLIMIT_STACK, &rl) == 0) {
     rlim_t want = 128ULL * 1024ULL * 1024ULL;
     if (rl.rlim_cur < want) {
       rl.rlim_cur = (rl.rlim_max == RLIM_INFINITY || rl.rlim_max >= want) ? want : rl.rlim_max;
       setrlimit(RLIMIT_STACK, &rl);
     }
+    if (getrlimit(RLIMIT_STACK, &rl) == 0) effective_stack = rl.rlim_cur;
   }
+  aot_max_depth =
+    (effective_stack == RLIM_INFINITY || effective_stack >= (96ULL * 1024ULL * 1024ULL))
+      ? 120000u : 8000u;
   fc_init_small();
   aot_init_table();
   aot_fuel = fuel;
   aot_steps = 0;
+  aot_depth = 0;
 
   int jrc = setjmp(aot_jmp);
   if (jrc != 0) {
     free(fast_cache);
+    fast_cache = NULL;
+    aot_depth = 0;
+    if (jrc == 3) {
+      /* Hardware stack depth cap reached (e.g. OpenBSD 32MB stack): cleanly fall
+         back to heap-allocated supercompiled CEK machine for exact result. */
+      return run_supercompiled(prog, args, nargs, fuel, out_val, out_steps);
+    }
     *out_steps = aot_steps;
     return jrc;
   }
