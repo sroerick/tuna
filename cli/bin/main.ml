@@ -827,6 +827,126 @@ let stdlib_cmd argv off =
       prerr_endline ("stdlib: unknown version " ^ other ^ " (expected v1 or v2)");
       exit 2
 
+let evolve_cmd argv off =
+  let rounds = ref 2 in
+  let max_size = ref 36 in
+  let verify_aot = ref false in
+  let stdlib = ref "v2" in
+  let file = ref None in
+  let rec go i =
+    if i < Array.length argv then
+      match argv.(i) with
+      | "--rounds" when i + 1 < Array.length argv ->
+          rounds := int_of_string argv.(i + 1); go (i + 2)
+      | "--max-size" when i + 1 < Array.length argv ->
+          max_size := int_of_string argv.(i + 1); go (i + 2)
+      | "--stdlib" when i + 1 < Array.length argv ->
+          stdlib := argv.(i + 1); go (i + 2)
+      | "--file" when i + 1 < Array.length argv ->
+          file := Some argv.(i + 1); go (i + 2)
+      | "--verify-aot" -> verify_aot := true; go (i + 1)
+      | a -> prerr_endline ("evolve: unexpected argument " ^ a); exit 2
+  in
+  go off;
+  let module EV = Tuna_compiler.Evolve in
+  let module NC = Tuna_compiler.Native_codegen in
+  let module TK = Tuna_compiler.Tree_kernel in
+  let d2 = Tuna_stdlib.Std_dict.dictionary_v2 () in
+  let verify_opt_cert_aot_opt =
+    if not !verify_aot then None
+    else
+      let cop = List.assoc "check-opt-proof" d2 in
+      let bin = Filename.temp_file "tuna_evolve_cop_" ".bin" in
+      NC.compile_to_binary ~out_bin:bin cop;
+      at_exit (fun () -> try Sys.remove bin with _ -> ());
+      Some
+        (fun (c : EV.compress_result) ->
+          let req = Tuna.Tree.Fork (c.cert_tree, Tuna.Tree.Fork (c.orig_tree, c.opt_tree)) in
+          match NC.run_binary ~mode:NC.Aot ~fuel:50_000_000L ~bin [ req ] with
+          | NC.Normal (Tuna.Tree.Stem Tuna.Tree.Leaf, _), _ -> true
+          | _ -> false)
+  in
+  let verify_kernel_aot_opt =
+    if not !verify_aot then None
+    else
+      let tk = List.assoc "tree-kernel" d2 in
+      let bin = Filename.temp_file "tuna_evolve_tk_" ".bin" in
+      NC.compile_to_binary ~out_bin:bin tk;
+      at_exit (fun () -> try Sys.remove bin with _ -> ());
+      Some
+        (fun ctx lhs rhs pf ->
+          let req = TK.encode_request ctx lhs rhs pf in
+          match NC.run_binary ~mode:NC.Aot ~fuel:50_000_000L ~bin [ req ] with
+          | NC.Normal (Tuna.Tree.Stem Tuna.Tree.Leaf, _), _ -> true
+          | _ -> false)
+  in
+  match !file with
+  | Some path ->
+      let art, _ = compile_std ~stdlib:!stdlib (read_file path) in
+      let c = EV.evolve_tree ~rounds:!rounds path art.tree in
+      let aot_ok =
+        match verify_opt_cert_aot_opt with None -> true | Some f -> f c
+      in
+      Printf.printf
+        "target %s\nsize_before %d\nsize_after %d\nsaved %d\nrewrites %d\ncert_size %d\nprim_free %b\ncert_verified_aot %b\nhash %s\n"
+        c.target_name c.size_before c.size_after c.saved_nodes c.rewrites
+        (Tuna.Tree.size c.cert_tree) c.prim_free aot_ok (Tuna.Hash.hex_of_tree c.opt_tree);
+      if not aot_ok then exit 1
+  | None ->
+      let targets =
+        List.filter (fun (_, t) -> Tuna.Tree.size t <= 12000) d2
+      in
+      let rep = EV.run_full ~rounds:!rounds ~max_size:!max_size targets in
+      Printf.printf "=== tuna evolve report (elapsed=%.2fs, verify_aot=%b) ===\n"
+        rep.elapsed_s !verify_aot;
+      Printf.printf "\n[1] Proof-Carrying E-Graph Compressions (%d targets scanned, total_saved=%d nodes):\n"
+        (List.length rep.compressions) rep.total_nodes_saved;
+      List.iter
+        (fun (c : EV.compress_result) ->
+          if c.saved_nodes > 0 then (
+            let aot_ok =
+              match verify_opt_cert_aot_opt with None -> true | Some f -> f c
+            in
+            Printf.printf "  %-20s %5d -> %5d (-%d nodes, rw=%d, cert=%dn, aot_cert=%b)\n"
+              c.target_name c.size_before c.size_after c.saved_nodes c.rewrites
+              (Tuna.Tree.size c.cert_tree) aot_ok;
+            if not aot_ok then exit 1))
+        rep.compressions;
+      Printf.printf "\n[2] Alien Silicon 3.0 Discoveries + Native Tree-Kernel Proofs (%d circuits):\n"
+        (List.length rep.silicon_discoveries);
+      List.iter
+        (fun (d : EV.silicon_discovery) ->
+          let aot_ok =
+            match verify_kernel_aot_opt with
+            | None -> true
+            | Some f ->
+                let th = List.hd d.theorems in
+                f th.ctx th.lhs th.rhs th.proof
+          in
+          Printf.printf "  %-18s size=%2d max_steps=%2d s_free=%-5b proofs=%2d (%4dn) aot=%b ternary=%s\n"
+            d.spec_name d.size d.max_steps d.s_free (List.length d.theorems)
+            d.proof_nodes_total aot_ok (Tuna.Canon.encode d.tree);
+          if not aot_ok then exit 1)
+        rep.silicon_discoveries;
+      Printf.printf "\n[3] Discovered Universal Rewrite Rules (%d rules proved natively):\n"
+        (List.length rep.discovered_rules);
+      List.iter
+        (fun (r : EV.discovered_rule) ->
+          let aot_ok =
+            match verify_kernel_aot_opt with
+            | None -> true
+            | Some f -> f [] r.lhs r.rhs r.proof
+          in
+          Printf.printf "  %-24s saved=%2d expr_nodes  pf=%4dn  hash=%s  aot=%b\n"
+            r.rule_name r.expr_nodes_saved r.proof_nodes
+            (String.sub r.proof_hash 0 12) aot_ok;
+          if not aot_ok then exit 1)
+        rep.discovered_rules;
+      Printf.printf "\nsummary compressions=%d saved_nodes=%d silicon3=%d rewrite_rules=%d proofs_verified=%d\n"
+        (List.length rep.compressions) rep.total_nodes_saved
+        (List.length rep.silicon_discoveries) (List.length rep.discovered_rules)
+        rep.total_proofs_verified
+
 let () =
   match Sys.argv.(1) with
   | "fed" -> fed_cmd Sys.argv 2
@@ -844,7 +964,8 @@ let () =
   | "synth" -> synth_cmd Sys.argv 2
   | "prove" -> prove_cmd Sys.argv 2
   | "stdlib" -> stdlib_cmd Sys.argv 2
+  | "evolve" -> evolve_cmd Sys.argv 2
   | _ ->
       prerr_endline
-        "usage: tuna eval <corpus-file> | tuna compile <source-file> [--stdlib v1|v2] | tuna eval-compiled <ternary> [args...] | tuna eval-source <source-file> [arg-terms...] [--in TYPE JSON]... [--out TYPE] | tuna run <source-file> [--grant P]... | tuna repl [--dir D] [--grant P]... [--allow-host H]... | tuna native <source-file> [--stdlib v1|v2] [--mode v0|v1|fast|aot] [--fuel N] [args...] | tuna opt <source-file> [--stdlib v1|v2] [--deep] [--cert] | tuna analyze <source-file> [--stdlib v1|v2] | tuna synth [--max-size N] | tuna prove [--aot] | tuna stdlib [v1|v2]";
+        "usage: tuna eval <corpus-file> | tuna compile <source-file> [--stdlib v1|v2] | tuna eval-compiled <ternary> [args...] | tuna eval-source <source-file> [arg-terms...] [--in TYPE JSON]... [--out TYPE] | tuna run <source-file> [--grant P]... | tuna repl [--dir D] [--grant P]... [--allow-host H]... | tuna native <source-file> [--stdlib v1|v2] [--mode v0|v1|fast|aot] [--fuel N] [args...] | tuna opt <source-file> [--stdlib v1|v2] [--deep] [--cert] | tuna analyze <source-file> [--stdlib v1|v2] | tuna synth [--max-size N] | tuna prove [--aot] | tuna stdlib [v1|v2] | tuna evolve [--rounds N] [--verify-aot] [--file F] [--stdlib v1|v2]";
       exit 2

@@ -1045,3 +1045,15 @@
  (deps stdlib_v2_tests.exe ../stdlib/v2/manifest ../stdlib/v2/trees ../stdlib/v2/proofs)
  (action
   (run %{exe:stdlib_v2_tests.exe})))
+
+; tuna evolve: closed-loop proof-carrying self-improvement engine (E-Graph + Alien Silicon 3.0 + Rewrite Discovery)
+(executable
+ (name evolve_tests)
+ (modules evolve_tests)
+ (libraries tuna tuna_compiler tuna_interp tuna_stdlib unix))
+
+(rule
+ (alias runtest)
+ (deps evolve_tests.exe ../stdlib/v2/manifest ../stdlib/v2/trees ../stdlib/v2/proofs)
+ (action
+  (run %{exe:evolve_tests.exe})))
