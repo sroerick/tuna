@@ -38,7 +38,7 @@ After that one-time trust anchor, **proofs are written, checked, hashed, and sha
 
 | Rocq Concept / Tactic | Tuna `.tpf` Equivalent | Kernel Constructor |
 | :--- | :--- | :--- |
-| `Inductive tree := Leaf \| Stem \| Fork` | `0` / `(leaf)`, `(stem a)`, `(fork a b)` | `EConst`, `EStem`, `EFork` |
+| `Inductive tree` (`Leaf`, `Stem`, `Fork`) | `0` / `(leaf)`, `(stem a)`, `(fork a b)` | `EConst`, `EStem`, `EFork` |
 | `Definition f := ...` | `(def f <term>)` or `(def-eval f fn arg)` | closed `EConst` |
 | `Theorem T : forall x y, lhs = rhs.` | `(theorem T (forall (x y) (= lhs rhs)) ...)` | `theorem` (free vars implicitly `forall`) |
 | `H1 : a = b -> H2 : c = d -> lhs = rhs` | `(forall (...) (assume (= a b) (= c d)) (= lhs rhs))` | `ctx` |
@@ -50,9 +50,9 @@ After that one-time trust anchor, **proofs are written, checked, hashed, and sha
 | `simpl.` (folding closed `Stem`/`Fork`) | `(const-stem)`, `(const-fork)` | `P_ConstStem`, `P_ConstFork` |
 | 1-step CBV reduction | `(beta-leaf)`, `(beta-stem)`, `(beta-k)`, `(beta-s)`, `(beta-tri)` | `P_Beta*` |
 | `cbv; reflexivity.` | `(reduce)` or `(reduce <max-steps>)` | emits explicit `P_Beta*` + `P_Cong*` + `P_Trans` |
-| `destruct x as [\| a \| b c].` | `(cases x (a b c) p-leaf p-stem p-fork)` | `P_Cases` |
+| `destruct x.` (Leaf / Stem / Fork cases) | `(cases x (a b c) p-leaf p-stem p-fork)` | `P_Cases` |
 | `destruct x; cbv; reflexivity.` | `(auto-cases x)` or `(auto-cases x 2)` | emits nested `P_Cases` + reduction |
-| `induction x as [\| a IHa \| b IHb c IHc].` | `(ind x (a b c) p-leaf p-stem p-fork)` | `P_Ind` |
+| `induction x.` (structural induction + IHs) | `(ind x (a b c) p-leaf p-stem p-fork)` | `P_Ind` |
 | `cbv; rewrite IH; cbv; reflexivity.` | `(auto)` (freezes IH calls, rewrites via `ctx`, reduces) | emits `P_Cong*` + `P_Hyp` + `P_Beta*` |
 | `pose proof (lemma ...) as H.` | `(subst x rep lhs0 rhs0 proof-of-lemma)` | `P_Subst` |
 
@@ -83,10 +83,10 @@ In Rocq, every term terminates, so `K x y = x` holds for *any* `y` — even an u
 
 In untyped Call-by-Value Tree Calculus, **non-termination exists** (e.g. `Omega`). Under CBV Kleene equivalence, `K @ x @ Omega` **diverges**, whereas `x` terminates! Therefore:
 
-1. **`(beta-k)`, `(beta-s)`, and `(beta-tri)` require value expressions** (`is_val_expr = true`, built only from constants, variables, `stem`, and `fork` — **no** unreduced applications).
+1. `(beta-k)`, `(beta-s)`, and `(beta-tri)` **require value expressions** (`is_val_expr = true`, built only from constants, variables, `stem`, and `fork` — **no** unreduced applications).
    - Because free variables in `(forall (x y) ...)` range over **values** (binary trees), `((k-node x) y) = x` is valid in one `(beta-k)` step.
    - By contrast, `((k-node x) (f y)) = x` is **rejected** unless `(f y)` is first reduced or proved equal to a value.
-2. **`(subst x rep lhs0 rhs0 p)` requires `rep` to be a value expression** for the exact same reason: instantiating a universally quantified variable with an arbitrary unreduced application could smuggle a diverging term into a sound theorem.
+2. `(subst x rep lhs0 rhs0 p)` **requires `rep` to be a value expression** for the exact same reason: instantiating a universally quantified variable with an arbitrary unreduced application could smuggle a diverging term into a sound theorem.
 
 If the checker rejects a `beta-k` or `subst` step, check whether one of its arguments is an unreduced application rather than a value expression.
 
@@ -240,7 +240,7 @@ Behind the scenes, `(auto)` symbolically reduces `tree-id (Stem a)` until it rea
 ### In the Web Workbench (`/proofs`)
 
 1. **Sign in** at `/login` with your Tuna identity.
-2. Open **`/proofs`** to browse your own proofs, proofs shared with you, public proofs, and ready-to-run starter templates.
+2. Open `/proofs` to browse your own proofs, proofs shared with you, public proofs, and ready-to-run starter templates.
 3. Edit `.tpf` scripts in the browser and verify them live — every verified proof receives a content-addressed proof hash and kernel hash.
 
 ### Visibility & Member Permissions (`private` / `shared` / `public`)
@@ -249,9 +249,9 @@ Every proof document in Tuna has explicit owner-controlled visibility and collab
 
 | Visibility | Who can view & verify? | Who can edit & save? |
 | :--- | :--- | :--- |
-| **`private`** (default) | Owner & admins only (returns 404 to everyone else) | Owner & admins |
-| **`shared`** | Owner, admins, and explicitly listed members | Owner, admins, and members granted `:edit` |
-| **`public`** | Anyone (members at `/proofs/:slug`, and public visitors at `/p/proofs/:slug`) | Owner, admins, and members granted `:edit` |
+| `private` (default) | Owner & admins only (returns 404 to everyone else) | Owner & admins |
+| `shared` | Owner, admins, and explicitly listed members | Owner, admins, and members granted `:edit` |
+| `public` | Anyone (members at `/proofs/:slug`, and public visitors at `/p/proofs/:slug`) | Owner, admins, and members granted `:edit` |
 
 Any member with read access (`view` or `public`) can **Fork to My Proofs** in one click to experiment on their own private copy without modifying the original.
 
