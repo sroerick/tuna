@@ -88,13 +88,13 @@
    (run python3 %{workspace_root}/tools/stdprobe/embed_pipe.py
      %{workspace_root}))))
 
-; native tree-calculus proof guide (Coming from Rocq)
+; native tree-calculus proof guide (How to Write Proofs in Tuna)
 (rule
  (target proof_guide_embed.ml)
  (deps
-  ../../docs/tree-calculus-proofs-from-rocq.md
+  ../../docs/how-to-write-proofs-in-tuna.md
   ../../tools/stdprobe/embed_proof_guide.py)
  (action
   (with-stdout-to %{target}
    (run python3 %{workspace_root}/tools/stdprobe/embed_proof_guide.py
-     %{workspace_root}/docs/tree-calculus-proofs-from-rocq.md))))
+     %{workspace_root}/docs/how-to-write-proofs-in-tuna.md))))

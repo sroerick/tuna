@@ -183,7 +183,7 @@ let view_index pool (user : S.identity) req =
     Printf.sprintf
       {|<h2>Tree-Calculus Proof Workbench</h2>
 <p class="muted">Write universal &amp; structural-induction proofs directly in Tree Calculus, verified by <code>stdlib/v2</code>'s embedded <code>tree-kernel</code> (zero Rocq at check time).
-&nbsp;&middot;&nbsp;<a href="/proofs/guide"><strong>Guide: Coming from Rocq &rarr;</strong></a>
+&nbsp;&middot;&nbsp;<a href="/proofs/guide"><strong>How to Write Proofs in Tuna &rarr;</strong></a>
 &nbsp;&middot;&nbsp;<a href="/p/proofs">Public proofs</a></p>
 %s
 <section><h3>My Proofs (%d)</h3>%s</section>
@@ -227,7 +227,7 @@ let view_index pool (user : S.identity) req =
 
 let view_guide _pool (user : S.identity) _req =
   let html = Notes.render_public_markdown Proof_guide_embed.markdown in
-  L.page ~user ~title:"How to Write Proofs in Tree Calculus (Coming from Rocq)"
+  L.page ~user ~title:"How to Write Proofs in Tuna"
     (Printf.sprintf
        {|<p class="muted"><a href="/proofs">&larr; Proof Workbench</a> &middot; <a href="/p/proofs/guide">Public link</a></p>
 <article style="max-width:56rem;line-height:1.58">%s</article>|}
@@ -235,7 +235,7 @@ let view_guide _pool (user : S.identity) _req =
 
 let view_public_guide _pool _req =
   let html = Notes.render_public_markdown Proof_guide_embed.markdown in
-  L.page ~title:"How to Write Proofs in Tree Calculus (Coming from Rocq)"
+  L.page ~title:"How to Write Proofs in Tuna"
     (Printf.sprintf
        {|<p class="muted"><a href="/p/proofs">&larr; Public Proofs</a> &middot; <a href="/login">Sign in to write proofs</a></p>
 <article style="max-width:56rem;line-height:1.58">%s</article>|}
@@ -364,7 +364,7 @@ let view_proof pool (user : S.identity) req =
           in
           let meta_line =
             Printf.sprintf
-              {|<p class="muted"><a href="/proofs">&larr; Proof Workbench</a> &middot; <a href="/proofs/guide">Coming from Rocq guide</a></p>
+              {|<p class="muted"><a href="/proofs">&larr; Proof Workbench</a> &middot; <a href="/proofs/guide">How to Write Proofs in Tuna</a></p>
 <h2>%s</h2>
 <p>%s %s &middot; owner: <code>%s</code> &middot; last edited by <code>%s</code> at %s</p>
 <p class="muted">slug: <code>%s</code> &middot; theorems: <strong>%d</strong> &middot; proof hash: <code>%s</code> &middot; kernel: <code>%s</code></p>|}
@@ -553,7 +553,7 @@ let view_public_index pool _req =
     (Printf.sprintf
        {|<h2>Public Tree-Calculus Proofs</h2>
 <p class="muted">Proof documents published as <code>public</code> on Tuna and checked by <code>stdlib/v2</code>'s native <code>tree-kernel</code>.
-&nbsp;&middot;&nbsp;<a href="/p/proofs/guide"><strong>Guide: Coming from Rocq &rarr;</strong></a>
+&nbsp;&middot;&nbsp;<a href="/p/proofs/guide"><strong>How to Write Proofs in Tuna &rarr;</strong></a>
 &nbsp;&middot;&nbsp;<a href="/login">Sign in to write proofs</a></p>
 %s|}
        (proof_table_html ~base_href:"/p/proofs" pub_docs))
@@ -567,7 +567,7 @@ let view_public_proof pool req =
         let source = S.get_proof_source pool pd in
         L.page ~title:pd.pd_title
           (Printf.sprintf
-             {|<p class="muted"><a href="/p/proofs">&larr; Public Proofs</a> &middot; <a href="/p/proofs/guide">Coming from Rocq guide</a> &middot; <a href="/proofs/%s">Open in Workbench</a></p>
+             {|<p class="muted"><a href="/p/proofs">&larr; Public Proofs</a> &middot; <a href="/p/proofs/guide">How to Write Proofs in Tuna</a> &middot; <a href="/proofs/%s">Open in Workbench</a></p>
 <article style="max-width:56rem">
 <h2>%s</h2>
 <p>%s %s &middot; author: <code>%s</code> &middot; updated %s</p>
