@@ -97,9 +97,38 @@ let workspace_name () =
   | Some s when String.trim s <> "" -> String.trim s
   | _ -> "Workspace"
 
+let contains_substr ~sub s =
+  let sl = String.length sub and hl = String.length s in
+  if sl = 0 then true
+  else if sl > hl then false
+  else
+    let rec go i =
+      i + sl <= hl && (String.sub s i sl = sub || go (i + 1))
+    in
+    go 0
+
+let is_tomato_workspace () =
+  is_workspace ()
+  && contains_substr ~sub:"tomato" (String.lowercase_ascii (workspace_name ()))
+
+let tomato_svg_inline =
+  {|<svg viewBox="0 0 32 32" width="18" height="18" focusable="false" aria-hidden="true"><circle cx="16" cy="19.5" r="11" fill="#e0362c"/><ellipse cx="12.2" cy="16.2" rx="4.4" ry="3.2" fill="#ffffff" opacity="0.22" transform="rotate(-28 12.2 16.2)"/><path d="M16 10.2C14.4 8.2 12 7.7 10 8.6c1 1.6 3.2 2.4 6 2 2.8.4 5-.4 6-2-2-.9-4.4-.4-6 1.6z" fill="#2f9e44"/><path d="M16 10.2c.05-1.6.5-2.9 1.4-3.9" fill="none" stroke="#2f9e44" stroke-width="1.7" stroke-linecap="round"/></svg>|}
+
+let brand_icon_html () =
+  if is_tomato_workspace () then
+    {|<span class="ws-brand-icon" aria-hidden="true">|} ^ tomato_svg_inline
+    ^ {|</span>|}
+  else ""
+
+let favicon_link_tag () =
+  if is_tomato_workspace () then
+    {|<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%20viewBox='0%200%2032%2032'%3E%3Ccircle%20cx='16'%20cy='19.5'%20r='11'%20fill='%23e0362c'/%3E%3Cellipse%20cx='12.2'%20cy='16.2'%20rx='4.4'%20ry='3.2'%20fill='%23ffffff'%20opacity='0.22'%20transform='rotate(-28%2012.2%2016.2)'/%3E%3Cpath%20d='M16%2010.2C14.4%208.2%2012%207.7%2010%208.6c1%201.6%203.2%202.4%206%202%202.8.4%205-.4%206-2-2-.9-4.4-.4-6%201.6z'%20fill='%232f9e44'/%3E%3Cpath%20d='M16%2010.2c.05-1.6.5-2.9%201.4-3.9'%20fill='none'%20stroke='%232f9e44'%20stroke-width='1.7'%20stroke-linecap='round'/%3E%3C/svg%3E"/>|}
+  else ""
+
 let nav user =
   if is_workspace () then
     let brand = esc (workspace_name ()) in
+    let icon = brand_icon_html () in
     let right =
       match user with
       | Some i ->
@@ -115,8 +144,8 @@ let nav user =
       | None -> ""
     in
     Printf.sprintf
-      {|<header class="ws-header"><nav class="ws-nav"><a class="ws-brand" href="/">%s</a>%s%s</nav></header>|}
-      brand links right
+      {|<header class="ws-header"><nav class="ws-nav"><a class="ws-brand" href="/">%s%s</a>%s%s</nav></header>|}
+      icon brand links right
   else if is_private () && Option.is_none user then
     {|<nav><strong>tuna</strong> <a href="/login">login</a></nav>|}
   else
@@ -221,11 +250,23 @@ a:hover { text-decoration: underline; }
   gap: 1.5rem;
 }
 .ws-brand {
+  display: inline-flex;
+  align-items: center;
+  gap: .45rem;
   font-weight: 700;
   font-size: 1.05rem;
   color: var(--ink);
   letter-spacing: -0.01em;
 }
+.ws-brand-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  flex: 0 0 auto;
+}
+.ws-brand-icon svg { display: block; width: 100%; height: 100%; }
 .ws-brand:hover { text-decoration: none; color: var(--accent); }
 .nav-links { display: flex; gap: 1.1rem; }
 .nav-links a { color: var(--ink); font-weight: 500; padding: .25rem .45rem; border-radius: 6px; }
@@ -639,6 +680,7 @@ let page ?(code = 200) ?user ~title body =
     if live_js <> "" then Printf.sprintf "<script id=\"tuna-live-js\">\n%s\n</script>" live_js
     else ""
   in
+  let favicon_tag = favicon_link_tag () in
   Web.html ~code
     (Printf.sprintf
        {|<!doctype html>
@@ -647,7 +689,7 @@ let page ?(code = 200) ?user ~title body =
 <meta charset="utf-8"/>
 <meta name="viewport" content="width=device-width, initial-scale=1"/>
 <title>%s</title>
-<script src="/static/htmx.min.js"></script>
+%s<script src="/static/htmx.min.js"></script>
 <style>
 %s
 </style>
@@ -662,7 +704,7 @@ let page ?(code = 200) ?user ~title body =
 %s
 </body>
 </html>|}
-       (esc full_title) css live_css_tag (nav user) body drawer live_js_tag)
+       (esc full_title) favicon_tag css live_css_tag (nav user) body drawer live_js_tag)
 
 (* 404 rendered inside the shell (no-JS navigable error surface). *)
 let not_found ?(user : S.identity option) what =
