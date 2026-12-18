@@ -20,7 +20,7 @@ module J = Yojson.Basic
 let note_schema = "note"
 let link_schema = "note_link"
 let public_folder = "public"
-let page_size = 24
+let page_size = 10
 let run_fuel = 10_000_000
 let run_size_cap = 200_000
 
@@ -717,24 +717,18 @@ let list_notes pool ~caller_id ?(folder = "") ?(offset = 0) () =
     if f = "" then "" else "folder=" ^ f
   in
   let cursor_arg = if offset <= 0 then "" else string_of_int offset in
-  let rec attempt lim =
-    mint_run pool ~caller_id ~name:"notes-list"
-      ~inputs:[ tree_str filter_arg; tree_str cursor_arg; tree_str (string_of_int lim) ]
-      ~grants:[ ("midden/query", note_schema) ]
-    >>= function
-    | Error m -> return (Error m)
-    | Ok (row, journal) -> (
-        match parse_run_result row journal with
-        | Error (`Conflict m | `Error m)
-          when lim > 5 && contains_ci ~needle:"journal payload cap" m ->
-            attempt (max 5 (lim / 2))
-        | Error (`Conflict m | `Error m) -> return (Error m)
-        | Ok t -> (
-            match list_of_tree t with
-            | None -> return (Error "notes-list answered a wrong shape")
-            | Some (rows, folders) -> return (Ok (row, rows, folders))))
-  in
-  attempt page_size
+  mint_run pool ~caller_id ~name:"notes-list"
+    ~inputs:[ tree_str filter_arg; tree_str cursor_arg; tree_str "100" ]
+    ~grants:[ ("midden/query", note_schema) ]
+  >>= function
+  | Error m -> return (Error m)
+  | Ok (row, journal) -> (
+      match parse_run_result row journal with
+      | Error (`Conflict m | `Error m) -> return (Error m)
+      | Ok t -> (
+          match list_of_tree t with
+          | None -> return (Error "notes-list answered a wrong shape")
+          | Some (rows, folders) -> return (Ok (row, rows, folders))))
 
 let get_note pool ~caller_id ~slug =
   let slug = normalize_slug slug in

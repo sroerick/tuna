@@ -1,13 +1,13 @@
 ; notes-list.sabra — Midden-backed paginated notes index + folder counts (notes v0).
 ;
-; Queries `note_index` (body-free metadata rows so 24-item pages stay well
-; under Prims.payload_cap, newest-first, optional folder= filter) and
-; `note_folders` (`(group folder) (aggregate (count))`), returning
-; `(pair rows folders)`.
+; Queries `note_index` (body-free metadata rows, 10 rows/page so even rows
+; with long titles stay well under Prims.payload_cap, newest-first,
+; optional folder= filter) and `note_folders` (`(group folder) (aggregate (count))`),
+; returning `(pair rows folders)`.
 
 (lambda (filter)
   (lambda (cursor)
     (lambda (folders_limit)
       (pair
-        (prim "midden/query" "note_index" filter cursor "24")
+        (prim "midden/query" "note_index" filter cursor "10")
         (prim "midden/query" "note_folders" "" "" folders_limit)))))
