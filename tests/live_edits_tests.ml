@@ -86,6 +86,8 @@ let test_layout_live_overrides () =
   Alcotest.(check bool) "clear restores stock without live js" false
     (contains resp_stock.body "id=\"tuna-live-js\"")
 
+module F = Tuna_server.Feedback
+
 let test_ask_prompt_builder () =
   let ctx =
     `Assoc
@@ -101,6 +103,66 @@ let test_ask_prompt_builder () =
   Alcotest.(check bool) "prompt contains fact" true (contains p "State: needs_human");
   Alcotest.(check bool) "prompt contains question" true (contains p "Question: Why needs_human?")
 
+let test_fix_prompt_streamlined () =
+  let base : F.item =
+    {
+      fid = "bug-1";
+      kind = "bug";
+      status = "in_progress";
+      title = "Header spacing";
+      details = "Tighten icon spacing";
+      context_url = "";
+      context_entity = "";
+      rfc_slug = "";
+      who = "roerick";
+      created = 1797610000L;
+      head = "h1";
+    }
+  in
+  let p_min = F.build_fix_prompt base in
+  Alcotest.(check bool) "omits coverage.get when context_entity empty" false
+    (contains p_min "`coverage.get`");
+  Alcotest.(check bool) "omits notes.get when rfc_slug empty" false
+    (contains p_min "`notes.get`");
+  Alcotest.(check bool) "instructs not to browse unrelated notes" true
+    (contains p_min "Do NOT browse unrelated Notes folders");
+  let p_full =
+    F.build_fix_prompt
+      {
+        base with
+        fid = "feat-2";
+        kind = "feature";
+        rfc_slug = "rfc-feat-2";
+        context_entity = "il-school-109";
+      }
+  in
+  Alcotest.(check bool) "includes notes.get when rfc_slug set" true
+    (contains p_full "`notes.get` (`slug=rfc-feat-2`)");
+  Alcotest.(check bool) "includes coverage.get when context_entity set" true
+    (contains p_full "`coverage.get` (`jid=il-school-109`)")
+
+let test_tomato_brand_and_favicon () =
+  let prev_mode = Option.value ~default:"" (Sys.getenv_opt "TUNA_UI_MODE") in
+  let prev_name = Option.value ~default:"" (Sys.getenv_opt "TUNA_WORKSPACE_NAME") in
+  Fun.protect
+    ~finally:(fun () ->
+      Unix.putenv "TUNA_UI_MODE" prev_mode;
+      Unix.putenv "TUNA_WORKSPACE_NAME" prev_name)
+    (fun () ->
+      Unix.putenv "TUNA_UI_MODE" "workspace";
+      Unix.putenv "TUNA_WORKSPACE_NAME" "Tomato Thrower";
+      let resp = L.page ~title:"Notes" "<p>body</p>" in
+      Alcotest.(check bool) "has ws-brand-icon in header" true
+        (contains resp.body {|<a class="ws-brand" href="/"><span class="ws-brand-icon"|});
+      Alcotest.(check bool) "has svg favicon in head" true
+        (contains resp.body {|<link rel="icon" type="image/svg+xml"|});
+      Unix.putenv "TUNA_WORKSPACE_NAME" "Plain Workspace";
+      let resp_plain = L.page ~title:"Notes" "<p>body</p>" in
+      Alcotest.(check bool) "non-tomato workspace omits ws-brand-icon span" false
+        (contains resp_plain.body {|<span class="ws-brand-icon"|});
+      Alcotest.(check bool) "non-tomato workspace omits svg favicon" false
+        (contains resp_plain.body "data:image/svg+xml"))
+
 let () =
   Alcotest.run "live-edits-and-ask"
     [
@@ -109,9 +171,12 @@ let () =
           Alcotest.test_case "validation & injection guards" `Quick test_validation;
           Alcotest.test_case "manifest json roundtrip" `Quick test_manifest_json_roundtrip;
           Alcotest.test_case "layout live overrides inject and clear" `Quick test_layout_live_overrides;
+          Alcotest.test_case "tomato brand icon and favicon" `Quick test_tomato_brand_and_favicon;
         ] );
       ( "ask",
         [
           Alcotest.test_case "assistant prompt builder" `Quick test_ask_prompt_builder;
+          Alcotest.test_case "fix prompt includes only relevant inspect calls" `Quick
+            test_fix_prompt_streamlined;
         ] );
     ]

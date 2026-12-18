@@ -610,12 +610,22 @@ let build_fix_prompt (it : item) =
     Buffer.add_string buf (Printf.sprintf "Linked RFC Note: /notes/%s\n" it.rfc_slug);
   if String.trim it.details <> "" then
     Buffer.add_string buf ("\nDetails:\n" ^ String.trim it.details ^ "\n");
+  let inspect_calls =
+    let xs = ref [ Printf.sprintf "`feedback.get` (`fid=%s`)" it.fid; "`live_edit.list`" ] in
+    if String.trim it.rfc_slug <> "" then
+      xs := Printf.sprintf "`notes.get` (`slug=%s`)" (String.trim it.rfc_slug) :: !xs;
+    if String.trim it.context_entity <> "" then
+      xs := Printf.sprintf "`coverage.get` (`jid=%s`)" (String.trim it.context_entity) :: !xs;
+    String.concat ", " (List.rev !xs)
+  in
   Buffer.add_string buf
-    "\nInstructions:\n\
-     1. Inspect the relevant live workspace state using `feedback.get`, `notes.get`, `coverage.get`, and `live_edit.list`.\n\
-     2. To apply an immediate UI/behavior hot-fix, call `live_edit.put` with `kind='css'` or `kind='js'` and `fid` set to this item's ID (every edit is versioned in Midden and can be rolled back or disabled on `/feedback/live-edits`).\n\
-     3. For OCaml/backend code changes that require rebuilding the binary, stage the full updated file with `live_edit.put` using `kind='patch'` and `target_path` (repo-relative path, e.g. `tuna/server/lib/pages/...`), so it can be reviewed and exported into the git repo via `/feedback/live-edits` or `tuna/scripts/sync-live-edits.sh`.\n\
-     4. Update the feedback status with `feedback.status` when fixed or staged, and cite exact `slug`, version, and `target_path`.";
+    (Printf.sprintf
+       "\nInstructions:\n\
+        1. Inspect focused live workspace state with %s. Do NOT browse unrelated Notes folders (`strategy`, `digests`, `tooling`, `roadmap`) unless this item or its RFC explicitly references them.\n\
+        2. Admin click on Start Fix Turn authorizes applying a reversible hot-fix now (do not stall on boilerplate RFC TODOs). Call `live_edit.put` with `kind='css'` or `kind='js'` and `fid='%s'` — prefer `kind='css'` over `kind='js'` whenever CSS suffices, and target the exact selectors from the Workspace UI & DOM Cheat Sheet in your policy instead of generic SPA heuristics.\n\
+        3. For OCaml/backend code changes that require rebuilding the binary, stage the full updated file with `live_edit.put` using `kind='patch'` and `target_path` (repo-relative path, e.g. `tuna/server/lib/pages/...`) so it can be reviewed and exported via `/feedback/live-edits` or `tuna/scripts/sync-live-edits.sh`.\n\
+        4. Update feedback status with `feedback.status` when fixed or staged, and cite exact `slug`, version, `target_path`, and `/feedback/live-edits` rollback path."
+       inspect_calls it.fid);
   Buffer.contents buf
 
 let start_fix_post pool (user : S.identity) req =
@@ -627,10 +637,14 @@ let start_fix_post pool (user : S.identity) req =
     | Error m -> L.err_page ~user m
     | Ok (_, None) -> L.not_found ~user ("no feedback item " ^ fid)
     | Ok (_, Some it) -> (
-        (if it.status = "open" || it.status = "approved" || it.status = "needs_review" then
-           ignore (update_status pool ~caller_id:user.S.i_id ~fid:it.fid ~new_status:"in_progress"));
+        let prompt_item =
+          if it.status = "open" || it.status = "approved" || it.status = "needs_review" then (
+            ignore (update_status pool ~caller_id:user.S.i_id ~fid:it.fid ~new_status:"in_progress");
+            { it with status = "in_progress" })
+          else it
+        in
         let title = Printf.sprintf "Fix %s: %s" it.fid it.title in
-        let prompt = build_fix_prompt it in
+        let prompt = build_fix_prompt prompt_item in
         match Assistant.start_session ~user ~title ~prompt () with
         | Ok (_sid, surl) -> Web.redirect req surl
         | Error m ->
