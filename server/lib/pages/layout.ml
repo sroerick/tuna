@@ -11,6 +11,15 @@ module S = Tuna_store.Store
 
 let esc = Web.html_escape
 
+let live_css_ref : string ref = ref ""
+let live_js_ref : string ref = ref ""
+
+let set_live_overrides ~css ~js =
+  live_css_ref := css;
+  live_js_ref := js
+
+let live_overrides () = (!live_css_ref, !live_js_ref)
+
 let is_htmx req =
   match Web.header req "HX-Request" with
   | Some "true" -> true
@@ -446,63 +455,89 @@ let ask_drawer_html =
   const bodyEl = document.getElementById('ask-body');
   const formEl = document.getElementById('ask-form');
   const inputEl = document.getElementById('ask-input');
-  let cur = { schema: 'workspace', id: 'overview', label: 'Workspace' };
+  let cur = { schema: 'workspace', id: 'overview', label: 'Workspace', sessionId: null };
+  let lastCtx = null;
+  let pollToken = 0;
 
   function esc(s) {
     return String(s || '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
   }
   function close() {
+    pollToken++;
     drawer.classList.remove('open');
     backdrop.classList.remove('open');
   }
   function renderContext(ctx, answerObj) {
-    titleEl.textContent = ctx.title || cur.label || cur.id;
-    subEl.textContent = (ctx.schema || cur.schema) + ' · ' + (ctx.id || cur.id) +
-      (ctx.llm_enabled ? (' · LLM ' + (ctx.llm_model || '')) : ' · Grounded Midden');
+    if (ctx && Object.keys(ctx).length) lastCtx = ctx;
+    const c = ctx && Object.keys(ctx).length ? ctx : (lastCtx || {});
+    titleEl.textContent = c.title || cur.label || cur.id;
+    subEl.textContent = (c.schema || cur.schema) + ' · ' + (c.id || cur.id) +
+      (c.llm_enabled ? (' · ' + (c.llm_model || 'Assistant')) : ' · Grounded Midden');
     let html = '';
-    if (answerObj && answerObj.answer) {
-      html += '<div class="ask-answer">' + esc(answerObj.answer) +
-        (answerObj.note ? ('<div class="muted" style="font-size:.76rem;margin-top:.45rem">' + esc(answerObj.note) + '</div>') : '') +
-        '</div>';
-    } else if (ctx.summary) {
-      html += '<p style="margin:0 0 .7rem 0;font-size:.9rem">' + esc(ctx.summary) + '</p>';
+    if (answerObj) {
+      html += '<div class="ask-answer">';
+      if (answerObj.question) {
+        html += '<div class="muted" style="font-size:.8rem;margin-bottom:.35rem"><strong>You:</strong> ' + esc(answerObj.question) + '</div>';
+      }
+      if (answerObj.session_url) {
+        html += '<div style="margin-bottom:.4rem;font-size:.8rem;display:flex;justify-content:space-between;align-items:center;gap:.5rem">' +
+          '<span class="muted">Status: <strong id="ask-status-text">' + esc(answerObj.status || 'running') + '</strong></span>' +
+          '<a href="' + esc(answerObj.session_url) + '">Open in Assistant &rarr;</a></div>';
+      }
+      if (answerObj.tool_calls && answerObj.tool_calls.length) {
+        html += '<div class="muted" style="font-size:.76rem;margin-bottom:.35rem">Tools: ' +
+          answerObj.tool_calls.map(t => '<code>' + esc(t) + '</code>').join(' ') + '</div>';
+      }
+      if (answerObj.answer) {
+        html += '<div style="white-space:pre-wrap">' + esc(answerObj.answer) + '</div>';
+      } else if (answerObj.status === 'running') {
+        html += '<div class="muted" style="font-size:.85rem">Thinking and checking workspace tools...</div>';
+      }
+      if (answerObj.note) {
+        html += '<div class="muted" style="font-size:.76rem;margin-top:.45rem">' + esc(answerObj.note) + '</div>';
+      }
+      html += '</div>';
+    } else if (c.summary) {
+      html += '<p style="margin:0 0 .7rem 0;font-size:.9rem">' + esc(c.summary) + '</p>';
     }
-    const chips = (ctx.schema === 'jurisdiction')
+    const chips = (c.schema === 'jurisdiction')
       ? ['Why is it in this state?', 'What overlaps this body?', 'What notes or digests cite this?']
-      : (ctx.schema === 'note'
+      : (c.schema === 'note'
           ? ['Summarize this note', 'What links here?', 'Any related bugs or RFCs?']
           : ['Summarize current status', 'What needs attention next?']);
     html += '<div class="ask-chips">' +
-      chips.map(c => '<button type="button" class="ask-chip" data-ask-q="' + esc(c) + '">' + esc(c) + '</button>').join('') +
+      chips.map(ch => '<button type="button" class="ask-chip" data-ask-q="' + esc(ch) + '">' + esc(ch) + '</button>').join('') +
       '</div>';
-    if (ctx.facts && ctx.facts.length) {
+    if (c.facts && c.facts.length) {
       html += '<dl class="ask-facts">' +
-        ctx.facts.map(f => '<dt>' + esc(f.label) + '</dt><dd>' + esc(f.value) + '</dd>').join('') +
+        c.facts.map(f => '<dt>' + esc(f.label) + '</dt><dd>' + esc(f.value) + '</dd>').join('') +
         '</dl>';
     }
-    if (ctx.links && ctx.links.length) {
+    if (c.links && c.links.length) {
       html += '<div class="ask-links">' +
-        ctx.links.map(l => '<a href="' + esc(l.url) + '"' + (l.url.startsWith('http') ? ' target="_blank" rel="noopener"' : '') + '>' + esc(l.label) + '</a>').join('') +
+        c.links.map(l => '<a href="' + esc(l.url) + '"' + (l.url.startsWith('http') ? ' target="_blank" rel="noopener"' : '') + '>' + esc(l.label) + '</a>').join('') +
         '</div>';
     }
-    if (ctx.overlapping && ctx.overlapping.length) {
+    if (c.overlapping && c.overlapping.length) {
       html += '<div style="margin-bottom:.75rem"><strong style="font-size:.82rem">Overlapping Governments (PostGIS)</strong><ul style="margin:.3rem 0 0 1.1rem;padding:0;font-size:.83rem">' +
-        ctx.overlapping.map(o => '<li>' + esc(o.name) + ' <span class="muted">(' + esc(o.unit_type) + ' · ' + esc(o.state || 'untracked') + ')</span></li>').join('') +
+        c.overlapping.map(o => '<li>' + esc(o.name) + ' <span class="muted">(' + esc(o.unit_type) + ' · ' + esc(o.state || 'untracked') + ')</span></li>').join('') +
         '</ul></div>';
     }
-    if (ctx.backlinks && ctx.backlinks.length) {
+    if (c.backlinks && c.backlinks.length) {
       html += '<div style="margin-bottom:.75rem"><strong style="font-size:.82rem">Cited In Notes</strong><div class="ask-links" style="margin-top:.3rem">' +
-        ctx.backlinks.map(b => '<a href="' + esc(b.url) + '">[[' + esc(b.slug) + ']]</a>').join('') +
+        c.backlinks.map(b => '<a href="' + esc(b.url) + '">[[' + esc(b.slug) + ']]</a>').join('') +
         '</div></div>';
     }
-    if (ctx.excerpt) {
+    if (c.excerpt) {
       html += '<details><summary style="cursor:pointer;font-size:.83rem;color:var(--muted)">Linked note / provenance excerpt</summary>' +
-        '<pre style="white-space:pre-wrap;font-size:.8rem;margin:.4rem 0 0 0;background:var(--bg);padding:.6rem;border-radius:6px;border:1px solid var(--border)">' + esc(ctx.excerpt) + '</pre></details>';
+        '<pre style="white-space:pre-wrap;font-size:.8rem;margin:.4rem 0 0 0;background:var(--bg);padding:.6rem;border-radius:6px;border:1px solid var(--border)">' + esc(c.excerpt) + '</pre></details>';
     }
     bodyEl.innerHTML = html;
   }
   async function openAsk(schema, id, label) {
-    cur = { schema: schema || 'workspace', id: id || 'overview', label: label || id || 'Workspace' };
+    pollToken++;
+    cur = { schema: schema || 'workspace', id: id || 'overview', label: label || id || 'Workspace', sessionId: null };
+    lastCtx = null;
     titleEl.textContent = cur.label;
     subEl.textContent = 'Loading Midden provenance...';
     bodyEl.innerHTML = '<p class="muted" style="font-size:.88rem">Loading live context from Midden...</p>';
@@ -512,16 +547,53 @@ let ask_drawer_html =
     const ctx = await resp.json();
     renderContext(ctx, null);
   }
+  async function pollAssistantSession(sessionId, sessionUrl, q, token) {
+    for (let i = 0; i < 120; i++) {
+      if (token !== pollToken) return;
+      await new Promise(r => setTimeout(r, 1000));
+      if (token !== pollToken) return;
+      const resp = await fetch('/assistant/api/sessions/' + encodeURIComponent(sessionId));
+      if (!resp.ok) continue;
+      const st = await resp.json();
+      if (token !== pollToken) return;
+      const ansText = st.last_answer || (st.last_error ? ('Error: ' + st.last_error) : '');
+      renderContext(lastCtx || {}, {
+        question: q,
+        session_url: st.session_url || sessionUrl,
+        status: st.status || 'running',
+        tool_calls: st.tool_calls || [],
+        answer: ansText
+      });
+      if (st.status && st.status !== 'running') {
+        subEl.textContent = (cur.schema) + ' · ' + (cur.id) + ' · Assistant (' + st.status + ')';
+        return;
+      }
+    }
+  }
   async function submitQuestion(q) {
     if (!q) return;
-    subEl.textContent = 'Answering from Midden...';
+    const myToken = ++pollToken;
+    subEl.textContent = 'Sending to Assistant...';
+    renderContext(lastCtx || {}, { question: q, status: 'running', answer: '' });
     const resp = await fetch('/ask/query', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ schema: cur.schema, id: cur.id, question: q })
+      body: JSON.stringify({ schema: cur.schema, id: cur.id, question: q, session_id: cur.sessionId || '' })
     });
     const data = await resp.json();
-    renderContext(data.context || {}, data);
+    if (myToken !== pollToken) return;
+    if (data.mode === 'assistant' && data.session_id) {
+      cur.sessionId = data.session_id;
+      renderContext(data.context || {}, {
+        question: q,
+        session_url: data.session_url,
+        status: data.status || 'running',
+        answer: data.answer || ''
+      });
+      pollAssistantSession(data.session_id, data.session_url, q, myToken);
+    } else {
+      renderContext(data.context || {}, Object.assign({ question: q }, data));
+    }
   }
   document.addEventListener('click', (e) => {
     const btn = e.target.closest('[data-ask-schema]');
@@ -558,6 +630,15 @@ let page ?(code = 200) ?user ~title body =
   let drawer =
     if Option.is_some user && is_workspace () then ask_drawer_html else ""
   in
+  let live_css, live_js = live_overrides () in
+  let live_css_tag =
+    if live_css <> "" then Printf.sprintf "<style id=\"tuna-live-css\">\n%s\n</style>" live_css
+    else ""
+  in
+  let live_js_tag =
+    if live_js <> "" then Printf.sprintf "<script id=\"tuna-live-js\">\n%s\n</script>" live_js
+    else ""
+  in
   Web.html ~code
     (Printf.sprintf
        {|<!doctype html>
@@ -570,6 +651,7 @@ let page ?(code = 200) ?user ~title body =
 <style>
 %s
 </style>
+%s
 </head>
 <body>
 %s
@@ -577,9 +659,10 @@ let page ?(code = 200) ?user ~title body =
 %s
 </main>
 %s
+%s
 </body>
 </html>|}
-       (esc full_title) css (nav user) body drawer)
+       (esc full_title) css live_css_tag (nav user) body drawer live_js_tag)
 
 (* 404 rendered inside the shell (no-JS navigable error surface). *)
 let not_found ?(user : S.identity option) what =

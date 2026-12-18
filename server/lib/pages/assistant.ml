@@ -462,9 +462,18 @@ let skin_workspace_html ~(user : S.identity) (html : string) : string =
   </div>
 </div>|}
         in
+        let live_css, live_js = L.live_overrides () in
+        let live_css_tag =
+          if live_css <> "" then Printf.sprintf "<style id=\"tuna-live-css\">\n%s\n</style>\n" live_css
+          else ""
+        in
+        let live_js_tag =
+          if live_js <> "" then Printf.sprintf "<script id=\"tuna-live-js\">\n%s\n</script>\n" live_js
+          else ""
+        in
         html
         |> replace_once ~needle:"</head>"
-             ~with_:(Printf.sprintf "<style>%s</style>\n</head>" workspace_assistant_css)
+             ~with_:(Printf.sprintf "<style>%s</style>\n%s</head>" workspace_assistant_css live_css_tag)
         |> replace_header_top ~replacement:(L.nav (Some user))
         |> replace_once ~needle:"<main>" ~with_:("<main>" ^ subbar)
         |> replace_once
@@ -473,7 +482,59 @@ let skin_workspace_html ~(user : S.identity) (html : string) : string =
         |> replace_once ~needle:"hx-on::after-request="
              ~with_:"hx-on:htmx:after:request="
         |> replace_once ~needle:"</body>"
-             ~with_:(L.ask_drawer_html ^ "\n</body>")
+             ~with_:(L.ask_drawer_html ^ "\n" ^ live_js_tag ^ "</body>")
+
+let agent_enabled () : bool =
+  Option.is_some (agent_upstream ()) && Option.is_some !Web.current_env
+
+let start_session ~(user : S.identity) ~title ~prompt ?(session_id = "") ()
+    : (string * string, string) result =
+  match (agent_upstream (), !Web.current_env) with
+  | None, _ | _, None -> Error "assistant sidecar not configured (TUNA_AGENT_URL)"
+  | Some (host, port), Some env -> (
+      let net = Eio.Stdenv.net env in
+      let addr = `Tcp (Eio.Net.Ipaddr.V4.loopback, port) in
+      let payload =
+        J.to_string
+          (`Assoc
+            ([ ("title", `String title); ("prompt", `String prompt) ]
+            @ (if String.trim session_id <> "" then [ ("session_id", `String (String.trim session_id)) ]
+               else [])))
+      in
+      let raw_req =
+        Printf.sprintf
+          "POST /api/sessions/ask HTTP/1.1\r\nHost: %s:%d\r\nConnection: close\r\nX-Tuna-User: %s\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n%s"
+          host port user.S.i_name (String.length payload) payload
+      in
+      Eio.Switch.run @@ fun sw ->
+      match try Ok (Eio.Net.connect ~sw net addr) with exn -> Error (Printexc.to_string exn) with
+      | Error m -> Error ("assistant sidecar unreachable: " ^ m)
+      | Ok flow -> (
+          try
+            Eio.Flow.copy_string raw_req flow;
+            let br = Eio.Buf_read.of_flow ~max_size:(2 * 1024 * 1024) flow in
+            let status = status_of_line (read_line_cr br) in
+            let hs = read_upstream_headers br in
+            let raw_body =
+              match header_ci hs "transfer-encoding" with
+              | Some te when String.lowercase_ascii te = "chunked" -> read_chunked_all br
+              | _ -> (
+                  match header_ci hs "content-length" with
+                  | Some cl -> (
+                      match int_of_string_opt (String.trim cl) with
+                      | Some n when n >= 0 -> Eio.Buf_read.take n br
+                      | _ -> Eio.Buf_read.take_all br)
+                  | None -> Eio.Buf_read.take_all br)
+            in
+            if status < 200 || status >= 300 then
+              Error (Printf.sprintf "assistant HTTP %d: %s" status raw_body)
+            else
+              let j = J.from_string raw_body in
+              match (J.Util.member "session_id" j, J.Util.member "session_url" j) with
+              | `String sid, `String surl -> Ok (sid, surl)
+              | `String sid, _ -> Ok (sid, "/assistant/sessions/" ^ sid)
+              | _ -> Error "assistant response missing session_id"
+          with exn -> Error (Printexc.to_string exn)))
 
 let proxy_request pool (user : S.identity) (req : Web.req) =
   match (agent_upstream (), !Web.current_env) with
