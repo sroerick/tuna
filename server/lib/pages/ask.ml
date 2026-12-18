@@ -28,11 +28,36 @@ let env_nonempty k =
   | Some s when String.trim s <> "" -> Some (String.trim s)
   | _ -> None
 
-let llm_api_key () = env_nonempty "TUNA_LLM_API_KEY"
-let llm_host () = Option.value (env_nonempty "TUNA_LLM_HOST") ~default:"api.openai.com"
-let llm_path () = Option.value (env_nonempty "TUNA_LLM_PATH") ~default:"/v1/chat/completions"
-let llm_model () = Option.value (env_nonempty "TUNA_LLM_MODEL") ~default:"gpt-4o-mini"
+let llm_api_key () =
+  match env_nonempty "TUNA_LLM_API_KEY" with
+  | Some _ as k -> k
+  | None -> env_nonempty "SYNTHETIC_API_KEY"
+
+let using_synthetic_fallback () =
+  Option.is_none (env_nonempty "TUNA_LLM_API_KEY")
+  && Option.is_some (env_nonempty "SYNTHETIC_API_KEY")
+
+let llm_host () =
+  Option.value (env_nonempty "TUNA_LLM_HOST")
+    ~default:(if using_synthetic_fallback () then "api.synthetic.new" else "api.openai.com")
+
+let llm_path () =
+  Option.value (env_nonempty "TUNA_LLM_PATH")
+    ~default:
+      (if using_synthetic_fallback () then "/openai/v1/chat/completions"
+       else "/v1/chat/completions")
+
+let llm_model () =
+  Option.value (env_nonempty "TUNA_LLM_MODEL")
+    ~default:(if using_synthetic_fallback () then "hf:zai-org/GLM-4.7-Flash" else "gpt-4o-mini")
+
 let llm_enabled () = Option.is_some (llm_api_key ())
+let effective_llm_enabled () = llm_enabled () || Assistant.agent_enabled ()
+
+let effective_llm_model () =
+  if Assistant.agent_enabled () && Option.is_none (env_nonempty "TUNA_LLM_MODEL") then
+    "assistant"
+  else llm_model ()
 
 let truncate_text max_len s =
   let s = String.trim s in
@@ -249,8 +274,8 @@ let jurisdiction_context pool ~jid : J.t =
       ("schema", `String "jurisdiction");
       ("id", `String jid);
       ("title", `String name);
-      ("llm_enabled", `Bool (llm_enabled ()));
-      ("llm_model", `String (llm_model ()));
+      ("llm_enabled", `Bool (effective_llm_enabled ()));
+      ("llm_model", `String (effective_llm_model ()));
       ("summary", `String summary);
       ("facts", `List facts);
       ("links", `List links);
@@ -309,8 +334,8 @@ let note_context pool ~slug : J.t =
       ("schema", `String "note");
       ("id", `String slug);
       ("title", `String title);
-      ("llm_enabled", `Bool (llm_enabled ()));
-      ("llm_model", `String (llm_model ()));
+      ("llm_enabled", `Bool (effective_llm_enabled ()));
+      ("llm_model", `String (effective_llm_model ()));
       ("summary", `String summary);
       ("facts", `List facts);
       ("links", `List links);
@@ -385,8 +410,8 @@ let feedback_context pool ~fid : J.t =
       ("schema", `String "feedback");
       ("id", `String fid);
       ("title", `String title);
-      ("llm_enabled", `Bool (llm_enabled ()));
-      ("llm_model", `String (llm_model ()));
+      ("llm_enabled", `Bool (effective_llm_enabled ()));
+      ("llm_model", `String (effective_llm_model ()));
       ("summary", `String summary);
       ("facts", `List facts);
       ("links", `List links);
@@ -460,8 +485,8 @@ let workspace_context pool : J.t =
       ("schema", `String "workspace");
       ("id", `String "overview");
       ("title", `String (Layout.workspace_name () ^ " Workspace"));
-      ("llm_enabled", `Bool (llm_enabled ()));
-      ("llm_model", `String (llm_model ()));
+      ("llm_enabled", `Bool (effective_llm_enabled ()));
+      ("llm_model", `String (effective_llm_model ()));
       ("summary", `String summary);
       ("facts", `List facts);
       ("links", `List links);
@@ -656,11 +681,80 @@ let json_query pool (j : J.t) =
 let web_context pool _user req =
   json_context pool req >>= fun (code, j) -> Web.json ~code (J.to_string j)
 
-let web_query pool _user req =
+let build_assistant_prompt (ctx : J.t) ~schema ~id ~question =
+  let str k = match J.Util.member k ctx with `String s -> s | _ -> "" in
+  let title = str "title" in
+  let summary = str "summary" in
+  let excerpt = truncate_text 1400 (str "excerpt") in
+  let facts_s =
+    match J.Util.member "facts" ctx with
+    | `List xs ->
+        xs
+        |> List.filter_map (fun f ->
+               match (J.Util.member "label" f, J.Util.member "value" f) with
+               | `String l, `String v -> Some (Printf.sprintf "- %s: %s" l v)
+               | _ -> None)
+        |> String.concat "\n"
+    | _ -> ""
+  in
+  let buf = Buffer.create 1024 in
+  Buffer.add_string buf
+    (Printf.sprintf
+       "Context: user clicked `? Ask` on workspace element `%s:%s` (%s).\n"
+       schema id (if title = "" then id else title));
+  if summary <> "" then Buffer.add_string buf ("Summary: " ^ summary ^ "\n");
+  if facts_s <> "" then Buffer.add_string buf ("Facts:\n" ^ facts_s ^ "\n");
+  if excerpt <> "" then Buffer.add_string buf ("Excerpt:\n" ^ excerpt ^ "\n");
+  Buffer.add_string buf ("\nQuestion: " ^ question);
+  Buffer.contents buf
+
+let web_query pool user req =
   let raw = Web.body req in
   match (try Ok (J.from_string raw) with exn -> Error (Printexc.to_string exn)) with
   | Error m ->
       Web.json ~code:400
         (J.to_string (`Assoc [ ("error", `String ("invalid JSON: " ^ m)) ]))
-  | Ok j ->
-      json_query pool j >>= fun (code, out) -> Web.json ~code (J.to_string out)
+  | Ok j -> (
+      let str k d = match J.Util.member k j with `String s -> String.trim s | _ -> d in
+      let schema = str "schema" "workspace" in
+      let id = str "id" "overview" in
+      let question = str "question" "" in
+      let session_id = str "session_id" "" in
+      if question <> "" && Assistant.agent_enabled () then
+        let ctx = context_json pool ~schema ~id in
+        let title_s =
+          match J.Util.member "title" ctx with
+          | `String t when String.trim t <> "" -> "Ask: " ^ truncate_text 48 t
+          | _ -> Printf.sprintf "Ask: %s/%s" schema id
+        in
+        let prompt = build_assistant_prompt ctx ~schema ~id ~question in
+        match Assistant.start_session ~user ~title:title_s ~prompt ~session_id () with
+        | Ok (sid, surl) ->
+            Web.json ~code:200
+              (J.to_string
+                 (`Assoc
+                   [
+                     ("mode", `String "assistant");
+                     ("model", `String "assistant");
+                     ("session_id", `String sid);
+                     ("session_url", `String surl);
+                     ("status", `String "running");
+                     ("question", `String question);
+                     ("answer", `String "");
+                     ("note", `String "");
+                     ("context", ctx);
+                   ]))
+        | Error err ->
+            json_query pool j >>= fun (code, out) ->
+            let out2 =
+              match out with
+              | `Assoc kvs ->
+                  let kvs =
+                    List.filter (fun (k, _) -> k <> "note") kvs
+                    @ [ ("note", `String ("Assistant fallback (" ^ err ^ ")")) ]
+                  in
+                  `Assoc kvs
+              | other -> other
+            in
+            Web.json ~code (J.to_string out2)
+      else json_query pool j >>= fun (code, out) -> Web.json ~code (J.to_string out))

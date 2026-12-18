@@ -1084,6 +1084,18 @@
  (action
   (run %{exe:proof_workbench_tests.exe})))
 
+; Live Edits (validation, manifest roundtrip, Layout override injection) & Ask prompt builder
+(executable
+ (name live_edits_tests)
+ (modules live_edits_tests)
+ (libraries tuna_server alcotest yojson unix))
+
+(rule
+ (alias runtest)
+ (deps live_edits_tests.exe)
+ (action
+  (run %{exe:live_edits_tests.exe})))
+
 ; Native Tree-Calculus proof library (proofs/tc/*.tpf — zero Rocq!)
 (rule
  (alias runtest)

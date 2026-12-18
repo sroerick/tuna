@@ -410,6 +410,7 @@ let view_board pool user req =
             tab "" "All" (Int64.add bug_ct feat_ct);
             tab "bug" "Bugs (Factory Lane)" bug_ct;
             tab "feature" "Feature Requests (RFC Review)" feat_ct;
+            {|<a class="pill" href="/feedback/live-edits">Live Edits &amp; Rollback</a>|};
           ]
       in
       let render_row (it : item) =
@@ -451,6 +452,15 @@ let view_board pool user req =
             valid_statuses
           |> String.concat ""
         in
+        let fix_btn =
+          if user.S.i_is_admin then
+            Printf.sprintf
+              {|<form method="post" action="/feedback/%s/fix" style="display:inline;margin-left:.35rem">
+      <button type="submit" style="padding:.18rem .5rem;font-size:.8rem">Start Fix Turn</button>
+    </form>|}
+              (L.esc it.fid)
+          else ""
+        in
         Printf.sprintf
           {|<tr>
   <td>%s <a href="/feedback/%s"><strong>%s</strong></a><button type="button" class="ask-btn" data-ask-schema="feedback" data-ask-id="%s" data-ask-label="%s" title="Ask about this feedback item">?</button><div class="muted" style="font-size:.82em">by %s &middot; %s</div></td>
@@ -462,12 +472,13 @@ let view_board pool user req =
       <button type="submit" style="padding:.18rem .45rem;font-size:.8rem">Save</button>
     </form>
     %s
+    %s
   </td>
 </tr>|}
           kind_badge (L.esc it.fid) (L.esc it.title) (L.esc it.fid) (L.esc it.title) (L.esc it.who)
           (L.esc (Notes.iso_of_epoch it.created))
           (status_badge_class it.status) (L.esc (status_label it.status))
-          ctx_html (L.esc it.fid) status_opts rfc_html
+          ctx_html (L.esc it.fid) status_opts fix_btn rfc_html
       in
       let table =
         if rows = [] then
@@ -526,11 +537,24 @@ let view_detail pool user req =
             (L.esc it.rfc_slug) (L.esc it.rfc_slug)
         else ""
       in
+      let fix_bar =
+        if user.S.i_is_admin then
+          Printf.sprintf
+            {|<div style="display:flex;gap:.5rem;flex-wrap:wrap;margin-bottom:.85rem">
+  <form method="post" action="/feedback/%s/fix" style="display:inline">
+    <button class="primary" type="submit">Start Fix Turn in Assistant</button>
+  </form>
+  <a class="pill" href="/feedback/live-edits">Live Edits &amp; Rollback &rarr;</a>
+</div>|}
+            (L.esc it.fid)
+        else ""
+      in
       L.page ~user ~title:it.title
         (Printf.sprintf
            {|<p class="muted"><a href="/feedback">&larr; All feedback</a></p>
 <h2>%s</h2>
 <p class="muted"><span class="badge %s">%s</span> &middot; <code>%s</code> &middot; Submitted by <strong>%s</strong> on %s</p>
+%s
 %s
 <div class="card">
   <h3>Details</h3>
@@ -542,7 +566,7 @@ let view_detail pool user req =
 </div>|}
            (L.esc it.title) (status_badge_class it.status)
            (L.esc (status_label it.status)) (L.esc it.fid) (L.esc it.who)
-           (L.esc (Notes.iso_of_epoch it.created)) rfc_btn
+           (L.esc (Notes.iso_of_epoch it.created)) fix_bar rfc_btn
            (if String.trim it.details = "" then "<p class=\"muted\">No extra details provided.</p>"
             else Notes.render_body_html it.details)
            (if it.context_url = "" then "none" else L.esc it.context_url)
@@ -571,6 +595,46 @@ let status_post pool user req =
       update_status pool ~caller_id:user.S.i_id ~fid ~new_status >>= function
       | Error m -> L.err_page ~user m
       | Ok _ -> Web.redirect req "/feedback"
+
+let build_fix_prompt (it : item) =
+  let buf = Buffer.create 1024 in
+  Buffer.add_string buf
+    (Printf.sprintf "Live bugfix turn requested for Feedback item `%s` (%s, status `%s`).\n\n"
+       it.fid it.kind it.status);
+  Buffer.add_string buf (Printf.sprintf "Title: %s\n" it.title);
+  if it.context_url <> "" then
+    Buffer.add_string buf (Printf.sprintf "Context URL: %s\n" it.context_url);
+  if it.context_entity <> "" then
+    Buffer.add_string buf (Printf.sprintf "Context Entity: %s\n" it.context_entity);
+  if it.rfc_slug <> "" then
+    Buffer.add_string buf (Printf.sprintf "Linked RFC Note: /notes/%s\n" it.rfc_slug);
+  if String.trim it.details <> "" then
+    Buffer.add_string buf ("\nDetails:\n" ^ String.trim it.details ^ "\n");
+  Buffer.add_string buf
+    "\nInstructions:\n\
+     1. Inspect the relevant live workspace state using `feedback.get`, `notes.get`, `coverage.get`, and `live_edit.list`.\n\
+     2. To apply an immediate UI/behavior hot-fix, call `live_edit.put` with `kind='css'` or `kind='js'` and `fid` set to this item's ID (every edit is versioned in Midden and can be rolled back or disabled on `/feedback/live-edits`).\n\
+     3. For OCaml/backend code changes that require rebuilding the binary, stage the full updated file with `live_edit.put` using `kind='patch'` and `target_path` (repo-relative path, e.g. `tuna/server/lib/pages/...`), so it can be reviewed and exported into the git repo via `/feedback/live-edits` or `tuna/scripts/sync-live-edits.sh`.\n\
+     4. Update the feedback status with `feedback.status` when fixed or staged, and cite exact `slug`, version, and `target_path`.";
+  Buffer.contents buf
+
+let start_fix_post pool (user : S.identity) req =
+  if not user.S.i_is_admin then
+    L.err_page ~code:403 ~user "Only workspace admins may start a live fix turn."
+  else
+    let fid = Web.param req "fid" in
+    get_item pool ~caller_id:user.S.i_id ~fid >>= function
+    | Error m -> L.err_page ~user m
+    | Ok (_, None) -> L.not_found ~user ("no feedback item " ^ fid)
+    | Ok (_, Some it) -> (
+        (if it.status = "open" || it.status = "approved" || it.status = "needs_review" then
+           ignore (update_status pool ~caller_id:user.S.i_id ~fid:it.fid ~new_status:"in_progress"));
+        let title = Printf.sprintf "Fix %s: %s" it.fid it.title in
+        let prompt = build_fix_prompt it in
+        match Assistant.start_session ~user ~title ~prompt () with
+        | Ok (_sid, surl) -> Web.redirect req surl
+        | Error m ->
+            L.err_page ~code:502 ~user ("Could not start fix turn in Assistant: " ^ m))
 
 (* -- JSON API (/api/feedback, Factory + Agent parity) ------------------ *)
 

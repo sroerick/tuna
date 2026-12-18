@@ -3883,6 +3883,32 @@ let api_routes pool =
             | Ok j ->
                 Feedback.api_status pool ~caller_id:auth.auth_id ~fid j
                 >>= fun (code, out) -> j_ok ~code out))
+        (* live-edits (Midden-backed hot-overrides + staged repo patches) *)
+        ; Web.get "/api/live-edits" (with_auth pool (fun _auth _req ->
+            Live_edits.api_list pool
+            >>= fun (code, out) -> j_ok ~code out))
+        ; Web.post "/api/live-edits" (with_auth pool (fun auth req ->
+            body_json req >>= function
+            | Error msg -> j_err msg
+            | Ok j ->
+                Live_edits.api_put pool ~caller_id:auth.auth_id
+                  ~caller_name:auth.auth_name ~is_admin:auth.auth_is_admin j
+                >>= fun (code, out) -> j_ok ~code out))
+        ; Web.get "/api/live-edits/export" (with_auth pool (fun _auth _req ->
+            Live_edits.api_export pool
+            >>= fun (code, out) -> j_ok ~code out))
+        ; Web.get "/api/live-edits/:slug" (with_auth pool (fun _auth req ->
+            let slug = Web.param req "slug" in
+            Live_edits.api_get pool ~slug
+            >>= fun (code, out) -> j_ok ~code out))
+        ; Web.post "/api/live-edits/:slug/restore" (with_auth pool (fun auth req ->
+            let slug = Web.param req "slug" in
+            body_json req >>= function
+            | Error msg -> j_err msg
+            | Ok j ->
+                Live_edits.api_restore pool ~caller_id:auth.auth_id
+                  ~caller_name:auth.auth_name ~is_admin:auth.auth_is_admin ~slug j
+                >>= fun (code, out) -> j_ok ~code out))
         (* in-app assistant policy (admin-only write, authenticated read) *)
         ; Web.get "/api/assistant/policy" (with_auth pool (fun _auth _req ->
             Assistant.api_get_policy pool
@@ -4089,6 +4115,7 @@ let serve ~env ~sw ~port ~bootstrap_token =
       | Error (code, msg) -> Error (Printf.sprintf "%d: %s" code msg))
     ();
   Geo.boot pool;
+  Live_edits.boot_refresh pool;
   Web.log "boot: identity bootstrap ok";
   Web.serve ~env ~sw ~interface:"127.0.0.1" ~port
     (Web.logger
