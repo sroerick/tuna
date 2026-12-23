@@ -57,7 +57,10 @@ release(handle)
 collect(roots) -> roots'
 ```
 
-A strategy is admissible only if it preserves:
+The formal strategy-neutral interface model and its kernel-checked laws are in
+[`MEMORY_INTERFACE.md`](MEMORY_INTERFACE.md) /
+`examples/memory_interface_obligations.tpf`. A strategy is admissible only if
+it preserves:
 
 1. **Value preservation** — a reachable value retains its tree constructor
    shape (`leaf` / `stem` / `fork`) and contents for its entire live lifetime.
@@ -118,7 +121,10 @@ The proof stack is split into three layers:
 Kernel-checked algebraic/structural invariants for each memory component, such
 as allocation preservation, forwarding lookup, descriptor remapping, and root
 remapping. These live in `examples/memory_obligations.tpf` and related numeric
-model files.
+model files. The strategy-neutral interface/event/baseline/certificate laws
+live in `examples/memory_interface_obligations.tpf`, specified in
+[`MEMORY_INTERFACE.md`](MEMORY_INTERFACE.md) and checked by
+`test-memory-proofs` (currently **53 proved / 0 open**).
 
 ### 6.2 Strategy correctness and selection proofs
 
@@ -244,6 +250,19 @@ beyond this registry can add an independent binary/disassembly proof of the
 assembler encoding itself; the current refinement checker proves the emitted
 instruction-list builder contracts against the kernel-checked model.
 
+Strategy-neutral interface registry (`examples/memory_interface_obligations.tsv`)
+currently has **53 proved / 0 open** laws:
+
+- allocation visibility, bump-append length, and heap projection laws;
+- root publish/release membership and liveness laws;
+- encoded alloc/publish/release/collect/live event transition and trace laws;
+- baseline copying-GC collect equivalence: descriptor shape/length
+  preservation, root remapping/length preservation, published-root liveness
+  under the empty map, and empty-map state identity;
+- certificate boundary for Step 3: GC/stack/region safety predicates,
+  certified selection, unsafe/invalid fallback to GC, and common interface-step
+  dispatch for certified/fallback specialized runs.
+
 Adjacent slice/sequence model obligations (`examples/numeric_obligations.tpf`)
 currently prove 27 laws, including `take`/`drop` reassembly, raw direct byte
 compare vs `take`/equality, clamp idempotence, and prefilter laws. AOT slice
@@ -255,7 +274,9 @@ Beyond the closed memory obligation registry (future work):
 - Independent binary/disassembly proof of the assembler encoding and final
   machine bytes (the current refinement checker proves the emitted
   instruction-list builder contracts against the kernel-checked model).
-- Non-GC strategies (stack, region, RC) and their selection certificates.
+- Non-GC strategy handler refinement and emitted-code certificates (the Step 3
+  certificate boundary and abstract laws are now in place).
+- Reference-counted/unboxed strategies and their selection certificates.
 - General runtime strategy switching/deoptimization soundness.
 
 `examples/allocator_laws.tpf` is a free-list allocator model; it is **not** the
@@ -268,8 +289,10 @@ production runtime heap, which is bump-allocation plus copying GC.
      and emitted instruction-list refinement checker are all wired into
      `test-memory-proofs`; no open obligation rows remain.
    - Future hardening: independent assembler/binary encoding proof.
-2. **Define the strategy-neutral memory interface**
-   - Formal allocation/root/liveness events and baseline equivalence.
+2. **Define the strategy-neutral memory interface (formalized)**
+   - `MEMORY_INTERFACE.md` + `examples/memory_interface_obligations.tpf`/`.tsv`
+     define allocation/root/liveness events, baseline copying-GC equivalence,
+     and the certificate/fallback boundary wired into `test-memory-proofs`.
 3. **Implement one specialized strategy with GC fallback**
    - Candidate: inferred stack/region allocation for non-escaping values, or
      acyclic RC.

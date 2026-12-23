@@ -1,0 +1,55 @@
+# Strategy-neutral memory interface obligations (Roadmap Step 2).
+# Columns: rule, source_ref, status, theorem, proof_file, claim
+memory.interface.tree.eq.refl	MEMORY_INTERFACE.md:tree-equality	proved	iface-tree-eq-refl	examples/memory_interface_obligations.tpf	structural tree equality is reflexive in the interface model
+memory.interface.heap.append.read	MEMORY_INTERFACE.md:allocation	proved	iface-heap-append-read	examples/memory_interface_obligations.tpf	bump append makes the new descriptor readable at handle len(heap)
+memory.interface.heap.append.length	MEMORY_INTERFACE.md:allocation	proved	iface-heap-append-length	examples/memory_interface_obligations.tpf	bump append increases modeled heap length by exactly one
+memory.interface.remap.node.empty	MEMORY_INTERFACE.md:copying-gc-baseline	proved	iface-remap-node-empty	examples/memory_interface_obligations.tpf	descriptor remapping with the empty forwarding map is identity
+memory.interface.remap.node.shape	MEMORY_INTERFACE.md:copying-gc-baseline	proved	iface-remap-node-shape	examples/memory_interface_obligations.tpf	descriptor remapping preserves recursive leaf/stem/fork shape
+memory.interface.scan.heap.shape	MEMORY_INTERFACE.md:copying-gc-baseline	proved	iface-scan-heap-shape	examples/memory_interface_obligations.tpf	copying-GC heap scan preserves heap descriptor shape
+memory.interface.scan.heap.length	MEMORY_INTERFACE.md:copying-gc-baseline	proved	iface-scan-heap-length	examples/memory_interface_obligations.tpf	copying-GC heap scan preserves modeled heap length
+memory.interface.scan.heap.empty	MEMORY_INTERFACE.md:copying-gc-baseline	proved	iface-scan-heap-empty	examples/memory_interface_obligations.tpf	scanning with an empty forwarding map returns the original heap
+memory.interface.remap.roots.empty	MEMORY_INTERFACE.md:copying-gc-baseline	proved	iface-remap-roots-empty	examples/memory_interface_obligations.tpf	root remapping with an empty forwarding map is identity
+memory.interface.remap.roots.length	MEMORY_INTERFACE.md:copying-gc-baseline	proved	iface-remap-roots-length	examples/memory_interface_obligations.tpf	copying-GC root remapping preserves root-list length
+memory.interface.remap.roots.published	MEMORY_INTERFACE.md:copying-gc-baseline	proved	iface-remap-roots-published	examples/memory_interface_obligations.tpf	root remapping distributes over a published head and remapped tail
+memory.interface.root.published.live	MEMORY_INTERFACE.md:root-events	proved	iface-root-published-live	examples/memory_interface_obligations.tpf	publishing a handle makes that handle live
+memory.interface.root.release.published	MEMORY_INTERFACE.md:root-events	proved	iface-root-release-published	examples/memory_interface_obligations.tpf	releasing a published head restores the prior root-list tail
+memory.interface.root.release.sole.not-live	MEMORY_INTERFACE.md:root-events	proved	iface-root-release-sole-not-live	examples/memory_interface_obligations.tpf	releasing the sole published root makes the handle not live
+memory.interface.alloc.handle	MEMORY_INTERFACE.md:allocation	proved	iface-alloc-handle	examples/memory_interface_obligations.tpf	alloc(v) returns fresh handle len(heap)
+memory.interface.alloc.state.heap	MEMORY_INTERFACE.md:allocation	proved	iface-alloc-state-heap	examples/memory_interface_obligations.tpf	alloc(v) produces a state whose heap is heap-append v heap
+memory.interface.alloc.new.read	MEMORY_INTERFACE.md:allocation	proved	iface-alloc-new-read	examples/memory_interface_obligations.tpf	reading the allocated handle in the new state returns v
+memory.interface.event.alloc.heap	MEMORY_INTERFACE.md:event-trace	proved	iface-event-alloc-heap	examples/memory_interface_obligations.tpf	alloc event updates the state heap by bump append
+memory.interface.event.alloc.read	MEMORY_INTERFACE.md:event-trace	proved	iface-event-alloc-read	examples/memory_interface_obligations.tpf	alloc event stores value readable at the fresh handle
+memory.interface.event.publish.live	MEMORY_INTERFACE.md:event-trace	proved	iface-event-publish-live	examples/memory_interface_obligations.tpf	publish event makes the published handle live
+memory.interface.event.publish.live.roots	MEMORY_INTERFACE.md:event-trace	proved	iface-event-publish-live-roots	examples/memory_interface_obligations.tpf	published head is live in the root list
+memory.interface.event.release.published	MEMORY_INTERFACE.md:event-trace	proved	iface-event-release-published	examples/memory_interface_obligations.tpf	publish followed by release restores the root list
+memory.interface.event.release.sole.not-live	MEMORY_INTERFACE.md:event-trace	proved	iface-event-release-sole-not-live	examples/memory_interface_obligations.tpf	release of sole published root makes it dead
+memory.interface.event.collect.heap	MEMORY_INTERFACE.md:event-trace	proved	iface-event-collect-heap-read	examples/memory_interface_obligations.tpf	collect event exposes the scanned heap
+memory.interface.event.live.readonly	MEMORY_INTERFACE.md:liveness	proved	iface-event-live-readonly	examples/memory_interface_obligations.tpf	liveness query event leaves the state unchanged
+memory.interface.run.empty	MEMORY_INTERFACE.md:event-trace	proved	iface-run-empty	examples/memory_interface_obligations.tpf	empty event trace is the identity
+memory.interface.run.live.leaf	MEMORY_INTERFACE.md:event-trace	proved	iface-run-live-leaf	examples/memory_interface_obligations.tpf	single live-query trace leaves the state unchanged
+memory.interface.run.alloc.publish.read	MEMORY_INTERFACE.md:event-trace	proved	iface-run-alloc-publish-read	examples/memory_interface_obligations.tpf	allocate then publish then read returns the allocated value
+memory.interface.run.publish.release.identity	MEMORY_INTERFACE.md:event-trace	proved	iface-run-publish-release-identity	examples/memory_interface_obligations.tpf	publish/release trace preserves roots
+memory.interface.baseline.collect.heap.shape	MEMORY_INTERFACE.md:copying-gc-baseline	proved	iface-baseline-collect-heap-shape	examples/memory_interface_obligations.tpf	baseline collect preserves heap descriptor shape
+memory.interface.baseline.collect.heap.length	MEMORY_INTERFACE.md:copying-gc-baseline	proved	iface-baseline-collect-heap-length	examples/memory_interface_obligations.tpf	baseline collect preserves heap length
+memory.interface.baseline.collect.roots.remap	MEMORY_INTERFACE.md:copying-gc-baseline	proved	iface-baseline-collect-roots-remap	examples/memory_interface_obligations.tpf	baseline collect remaps roots through iremap-roots
+memory.interface.baseline.collect.roots.length	MEMORY_INTERFACE.md:copying-gc-baseline	proved	iface-baseline-collect-roots-length	examples/memory_interface_obligations.tpf	baseline collect preserves root-list length
+memory.interface.baseline.collect.leaf.roots.published	MEMORY_INTERFACE.md:copying-gc-baseline	proved	iface-baseline-collect-leaf-roots-published	examples/memory_interface_obligations.tpf	empty-map baseline collect preserves a published root head
+memory.interface.baseline.collect.published.root	MEMORY_INTERFACE.md:copying-gc-baseline	proved	iface-baseline-collect-published-root	examples/memory_interface_obligations.tpf	empty-map baseline collect preserves published-root liveness
+memory.interface.iheap.mkstate	MEMORY_INTERFACE.md:allocation	proved	iface-iheap-mkstate	examples/memory_interface_obligations.tpf	state projection recovers heap from imkstate
+memory.interface.iroots.mkstate	MEMORY_INTERFACE.md:allocation	proved	iface-iroots-mkstate	examples/memory_interface_obligations.tpf	state projection recovers roots from imkstate
+memory.interface.baseline.collect.empty.identity	MEMORY_INTERFACE.md:copying-gc-baseline	proved	iface-baseline-collect-empty-identity	examples/memory_interface_obligations.tpf	empty-map baseline collection leaves a well-formed state unchanged
+memory.interface.cert.gc.safe	MEMORY_INTERFACE.md:certificate-boundary	proved	iface-cert-gc-safe	examples/memory_interface_obligations.tpf	GC strategy certificate is always safe
+memory.interface.cert.stack.safe.if.nonescape	MEMORY_INTERFACE.md:certificate-boundary	proved	iface-cert-stack-safe-if-nonescape	examples/memory_interface_obligations.tpf	stack certificate safe iff nonescape is true
+memory.interface.cert.stack.unsafe.if.escape	MEMORY_INTERFACE.md:certificate-boundary	proved	iface-cert-stack-unsafe-if-escape	examples/memory_interface_obligations.tpf	stack certificate unsafe when escape is true
+memory.interface.cert.region.safe.if.bounded	MEMORY_INTERFACE.md:certificate-boundary	proved	iface-cert-region-safe-if-bounded	examples/memory_interface_obligations.tpf	region certificate safe iff bounded lifetime is true
+memory.interface.cert.region.unsafe.if.unbounded	MEMORY_INTERFACE.md:certificate-boundary	proved	iface-cert-region-unsafe-if-unbounded	examples/memory_interface_obligations.tpf	region certificate unsafe when lifetime is unbounded
+memory.interface.select.gc	MEMORY_INTERFACE.md:certificate-boundary	proved	iface-select-gc	examples/memory_interface_obligations.tpf	GC certificate selects the GC strategy
+memory.interface.select.stack.certified	MEMORY_INTERFACE.md:certificate-boundary	proved	iface-select-stack-certified	examples/memory_interface_obligations.tpf	safe stack certificate selects stack strategy
+memory.interface.select.stack.fallback.gc	MEMORY_INTERFACE.md:certificate-boundary	proved	iface-select-stack-fallback-gc	examples/memory_interface_obligations.tpf	unsafe stack certificate falls back to GC
+memory.interface.select.region.certified	MEMORY_INTERFACE.md:certificate-boundary	proved	iface-select-region-certified	examples/memory_interface_obligations.tpf	safe region certificate selects region strategy
+memory.interface.select.region.fallback.gc	MEMORY_INTERFACE.md:certificate-boundary	proved	iface-select-region-fallback-gc	examples/memory_interface_obligations.tpf	unsafe region certificate falls back to GC
+memory.interface.select.unknown.fallback.gc	MEMORY_INTERFACE.md:certificate-boundary	proved	iface-select-unknown-fallback-gc	examples/memory_interface_obligations.tpf	unknown strategy tag falls back to GC
+memory.interface.cert.run.stack.fallback.gc	MEMORY_INTERFACE.md:certificate-boundary	proved	iface-cert-run-stack-fallback-gc	examples/memory_interface_obligations.tpf	fallback stack run uses the common interface event step
+memory.interface.cert.run.region.fallback.gc	MEMORY_INTERFACE.md:certificate-boundary	proved	iface-cert-run-region-fallback-gc	examples/memory_interface_obligations.tpf	fallback region run uses the common interface event step
+memory.interface.cert.run.stack.certified	MEMORY_INTERFACE.md:certificate-boundary	proved	iface-cert-run-stack-certified	examples/memory_interface_obligations.tpf	certified stack run matches the common interface event step
+memory.interface.cert.run.region.certified	MEMORY_INTERFACE.md:certificate-boundary	proved	iface-cert-run-region-certified	examples/memory_interface_obligations.tpf	certified region run matches the common interface event step

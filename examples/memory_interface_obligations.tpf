@@ -1,0 +1,656 @@
+;; Strategy-neutral memory interface model (Roadmap Step 2)
+;;
+;; Event/state algebra for the common memory interface. Handles are modeled as
+;; Peano indices (leaf = 0, stem = successor); heaps are descriptor lists
+;; (leaf = empty, fork = cons); roots are handle lists. Values are arbitrary
+;; tree descriptors. This file records kernel-checked interface laws and the
+;; certificate/fallback boundary for specialized strategies.
+
+;; --- Boolean / structural equality and list algebra ---
+
+(defn itand (a b)
+  (match a
+    (leaf leaf)
+    (stem u b)
+    (fork x y leaf)))
+
+(defn rec iteq (a b)
+  (match a
+    (leaf
+      (match b
+        (leaf (stem leaf))
+        (stem x leaf)
+        (fork x y leaf)))
+    (stem a1
+      (match b
+        (leaf leaf)
+        (stem b1 (iteq a1 b1))
+        (fork x y leaf)))
+    (fork a1 a2
+      (match b
+        (leaf leaf)
+        (stem x leaf)
+        (fork b1 b2 (itand (iteq a1 b1) (iteq a2 b2)))))))
+
+(theorem iface-tree-eq-refl
+  (forall (x) (= (iteq x x) (stem leaf)))
+  (ind x (a l r) (reduce) (reduce) (reduce)))
+
+(defn rec ilen (xs)
+  (match xs
+    (leaf leaf)
+    (stem a (stem (ilen a)))
+    (fork h t (stem (ilen t)))))
+
+(defn rec iappend (xs ys)
+  (match xs
+    (leaf ys)
+    (stem a (stem (iappend a ys)))
+    (fork h t (fork h (iappend t ys)))))
+
+;; --- Heap descriptor list: bump allocation appends at handle = len ---
+
+(defn rec heap-append (obj h)
+  (match h
+    (leaf (fork obj leaf))
+    (stem a (stem (heap-append obj a)))
+    (fork entry rest (fork entry (heap-append obj rest)))))
+
+;; Total index read: normal tree lists are leaf/fork; the stem clauses keep
+;; the universal append/length law true for all tree encodings.
+(defn rec heap-ref (i h)
+  (match i
+    (leaf
+      (match h
+        (leaf leaf)
+        (stem x leaf)
+        (fork entry rest entry)))
+    (stem ip
+      (match h
+        (leaf leaf)
+        (stem hp (heap-ref ip hp))
+        (fork entry rest (heap-ref ip rest))))
+    (fork x y leaf)))
+
+(theorem iface-heap-append-read
+  (forall (h v) (= (heap-ref (ilen h) (heap-append v h)) v))
+  (ind h (a l r) (reduce) (reduce) (reduce)))
+
+(theorem iface-heap-append-length
+  (forall (h v) (= (ilen (heap-append v h)) (stem (ilen h))))
+  (ind h (a l r) (reduce) (reduce) (reduce)))
+
+;; --- Copying-GC forwarding/remap model used as the baseline ---
+
+(defn rec ifw-lookup (h fm)
+  (match fm
+    (leaf leaf)
+    (stem x leaf)
+    (fork entry rest
+      (match entry
+        (leaf (ifw-lookup h rest))
+        (stem x (ifw-lookup h rest))
+        (fork old new
+          (match (iteq old h)
+            (leaf (ifw-lookup h rest))
+            (stem u (fork old new))
+            (fork x y (ifw-lookup h rest))))))))
+
+(defn ifw-add (old new fm) (fork (fork old new) fm))
+
+(defn iremap-handle (fm h)
+  (match (ifw-lookup h fm)
+    (leaf h)
+    (stem x h)
+    (fork old new new)))
+
+(defn rec iremap-node (fm node)
+  (match node
+    (leaf leaf)
+    (stem h (stem (iremap-handle fm h)))
+    (fork a b (fork (iremap-node fm a) (iremap-node fm b)))))
+
+(defn rec iremap-roots (fm roots)
+  (match roots
+    (leaf leaf)
+    (stem x (stem (iremap-roots fm x)))
+    (fork h t (fork (iremap-handle fm h) (iremap-roots fm t)))))
+
+(defn rec iscan-heap (fm heap)
+  (match heap
+    (leaf leaf)
+    (stem a (stem (iscan-heap fm a)))
+    (fork node rest (fork (iremap-node fm node) (iscan-heap fm rest)))))
+
+(defn rec same-node-shape (a b)
+  (match a
+    (leaf
+      (match b
+        (leaf (stem leaf))
+        (stem x leaf)
+        (fork x y leaf)))
+    (stem a1
+      (match b
+        (leaf leaf)
+        (stem b1 (stem leaf))
+        (fork x y leaf)))
+    (fork a1 a2
+      (match b
+        (leaf leaf)
+        (stem x leaf)
+        (fork b1 b2
+          (itand (same-node-shape a1 b1)
+                 (same-node-shape a2 b2)))))))
+
+(defn rec heap-shape-eq (old new)
+  (match old
+    (leaf
+      (match new
+        (leaf (stem leaf))
+        (stem x leaf)
+        (fork x y leaf)))
+    (stem a
+      (match new
+        (leaf leaf)
+        (stem b (heap-shape-eq a b))
+        (fork x y leaf)))
+    (fork a b
+      (match new
+        (leaf leaf)
+        (stem x leaf)
+        (fork c d
+          (itand (same-node-shape a c)
+                 (heap-shape-eq b d)))))))
+
+(theorem iface-remap-node-empty
+  (forall (node) (= (iremap-node leaf node) node))
+  (ind node (a l r) (reduce) (reduce) (reduce)))
+
+(theorem iface-remap-node-shape
+  (forall (fm node)
+    (= (same-node-shape node (iremap-node fm node)) (stem leaf)))
+  (ind node (a l r) (reduce) (reduce) (reduce)))
+
+(theorem iface-scan-heap-shape
+  (forall (fm heap)
+    (= (heap-shape-eq heap (iscan-heap fm heap)) (stem leaf)))
+  (using (iface-remap-node-shape)
+    (ind heap (a l r) (reduce) (reduce) (reduce))))
+
+(theorem iface-scan-heap-length
+  (forall (fm heap)
+    (= (ilen (iscan-heap fm heap)) (ilen heap)))
+  (ind heap (a l r) (reduce) (reduce) (reduce)))
+
+(theorem iface-scan-heap-empty
+  (forall (heap) (= (iscan-heap leaf heap) heap))
+  (using (iface-remap-node-empty)
+    (ind heap (a l r) (reduce) (reduce) (reduce))))
+
+(theorem iface-remap-roots-empty
+  (forall (roots) (= (iremap-roots leaf roots) roots))
+  (ind roots (a l r) (reduce) (reduce) (reduce)))
+
+(theorem iface-remap-roots-length
+  (forall (fm roots)
+    (= (ilen (iremap-roots fm roots)) (ilen roots)))
+  (ind roots (a l r) (reduce) (reduce) (reduce)))
+
+(theorem iface-remap-roots-published
+  (forall (fm h rest)
+    (= (iremap-roots fm (fork h rest))
+       (fork (iremap-handle fm h) (iremap-roots fm rest))))
+  (reduce))
+
+;; --- Root membership/removal and liveness events ---
+
+(defn rec iroot-member (h roots)
+  (match roots
+    (leaf leaf)
+    (stem x leaf)
+    (fork r rest
+      (match (iteq r h)
+        (leaf (iroot-member h rest))
+        (stem u (stem leaf))
+        (fork x y (iroot-member h rest))))))
+
+;; Remove the first matching root obligation. Removing a published head
+;; cancels the publish exactly, even if older duplicate obligations exist.
+(defn rec iroot-remove (h roots)
+  (match roots
+    (leaf leaf)
+    (stem x (stem (iroot-remove h x)))
+    (fork r rest
+      (match (iteq r h)
+        (leaf (fork r (iroot-remove h rest)))
+        (stem u rest)
+        (fork x y (fork r (iroot-remove h rest)))))))
+
+(theorem iface-root-published-live
+  (forall (h rest)
+    (= (iroot-member h (fork h rest)) (stem leaf)))
+  (using (iface-tree-eq-refl) (reduce)))
+
+(theorem iface-root-release-published
+  (forall (h rest)
+    (= (iroot-remove h (fork h rest)) rest))
+  (using (iface-tree-eq-refl) (reduce)))
+
+(theorem iface-root-release-sole-not-live
+  (forall (h)
+    (= (iroot-member h (iroot-remove h (fork h leaf))) leaf))
+  (using (iface-tree-eq-refl) (reduce)))
+
+;; --- Strategy-neutral state and allocation/root/collect events ---
+
+(defn imkstate (heap roots) (fork heap roots))
+
+(defn iheap (s)
+  (match s
+    (leaf leaf)
+    (stem x leaf)
+    (fork heap roots heap)))
+
+(defn iroots (s)
+  (match s
+    (leaf leaf)
+    (stem x leaf)
+    (fork heap roots roots)))
+
+(defn ipair-fst (p)
+  (match p
+    (leaf leaf)
+    (stem x leaf)
+    (fork a b a)))
+
+(defn ipair-snd (p)
+  (match p
+    (leaf leaf)
+    (stem x leaf)
+    (fork a b b)))
+
+;; alloc(v) returns <new-handle, state'> with fresh handle = len(heap).
+(defn ialloc (heap roots v)
+  (fork (ilen heap) (imkstate (heap-append v heap) roots)))
+
+(theorem iface-alloc-handle
+  (forall (heap roots v)
+    (= (ipair-fst (ialloc heap roots v)) (ilen heap)))
+  (reduce))
+
+(theorem iface-alloc-state-heap
+  (forall (heap roots v)
+    (= (iheap (ipair-snd (ialloc heap roots v)))
+       (heap-append v heap)))
+  (reduce))
+
+(theorem iface-alloc-new-read
+  (forall (heap roots v)
+    (= (heap-ref (ipair-fst (ialloc heap roots v))
+                 (iheap (ipair-snd (ialloc heap roots v))))
+       v))
+  (ind heap (a l r) (reduce)
+    (using (iface-heap-append-read) (reduce))
+    (using (iface-heap-append-read) (reduce))))
+
+(defn ilive (h s) (iroot-member h (iroots s)))
+
+(defn ievent-alloc (s payload)
+  (imkstate (heap-append payload (iheap s)) (iroots s)))
+
+(defn ievent-publish (s h)
+  (imkstate (iheap s) (fork h (iroots s))))
+
+(defn ievent-release (s h)
+  (imkstate (iheap s) (iroot-remove h (iroots s))))
+
+(defn ievent-collect (s fm)
+  (imkstate (iscan-heap fm (iheap s)) (iremap-roots fm (iroots s))))
+
+;; Read-only liveness query event (observer, does not mutate state).
+(defn ievent-live (s h) s)
+
+;; Event encoding: <code, payload> with Peano codes:
+;;   0 alloc, 1 publish, 2 release, 3 collect, 4 live-query.
+(defn ev-alloc (v) (fork leaf v))
+(defn ev-publish (h) (fork (stem leaf) h))
+(defn ev-release (h) (fork (stem (stem leaf)) h))
+(defn ev-collect (fm) (fork (stem (stem (stem leaf))) fm))
+(defn ev-live (h) (fork (stem (stem (stem (stem leaf)))) h))
+
+(defn iface-step (s ev)
+  (match ev
+    (leaf s)
+    (stem x s)
+    (fork code payload
+      (match code
+        (leaf (ievent-alloc s payload))
+        (stem c1
+          (match c1
+            (leaf (ievent-publish s payload))
+            (stem c2
+              (match c2
+                (leaf (ievent-release s payload))
+                (stem c3
+                  (match c3
+                    (leaf (ievent-collect s payload))
+                    (stem c4
+                      (match c4
+                        (leaf (ievent-live s payload))
+                        (stem c5 s)
+                        (fork x y s)))
+                    (fork x y s)))
+                (fork x y s)))
+            (fork x y s)))
+        (fork x y s)))))
+
+(defn rec iface-run (s trace)
+  (match trace
+    (leaf s)
+    (stem x (stem (iface-run s x)))
+    (fork ev rest (iface-run (iface-step s ev) rest))))
+
+(theorem iface-event-alloc-heap
+  (forall (s v)
+    (= (iheap (iface-step s (ev-alloc v)))
+       (heap-append v (iheap s))))
+  (reduce))
+
+(theorem iface-event-alloc-read
+  (forall (heap roots v)
+    (= (heap-ref (ilen heap)
+                 (iheap (iface-step (imkstate heap roots) (ev-alloc v))))
+       v))
+  (ind heap (a l r) (reduce)
+    (using (iface-heap-append-read) (reduce))
+    (using (iface-heap-append-read) (reduce))))
+
+(theorem iface-event-publish-live
+  (forall (s h)
+    (= (ilive h (iface-step s (ev-publish h))) (stem leaf)))
+  (using (iface-tree-eq-refl) (reduce)))
+
+(theorem iface-event-publish-live-roots
+  (forall (h rest)
+    (= (iroot-member h (fork h rest)) (stem leaf)))
+  (using (iface-tree-eq-refl) (reduce)))
+
+(theorem iface-event-release-published
+  (forall (s h)
+    (= (iroots (iface-step (iface-step s (ev-publish h)) (ev-release h)))
+       (iroots s)))
+  (using (iface-tree-eq-refl) (reduce)))
+
+(theorem iface-event-release-sole-not-live
+  (forall (s h)
+    (= (ilive h
+         (iface-step
+           (iface-step (imkstate (iheap s) leaf) (ev-publish h))
+           (ev-release h)))
+       leaf))
+  (using (iface-tree-eq-refl) (reduce)))
+
+(theorem iface-event-collect-heap-read
+  (forall (s fm)
+    (= (iheap (iface-step s (ev-collect fm)))
+       (iscan-heap fm (iheap s))))
+  (reduce))
+
+(theorem iface-event-live-readonly
+  (forall (s h) (= (iface-step s (ev-live h)) s))
+  (reduce))
+
+(theorem iface-run-empty
+  (forall (s) (= (iface-run s leaf) s))
+  (reduce))
+
+(theorem iface-run-live-leaf
+  (forall (s h)
+    (= (iface-run s (fork (ev-live h) leaf)) s))
+  (using (iface-event-live-readonly) (reduce)))
+
+(theorem iface-run-alloc-publish-read
+  (forall (heap roots v)
+    (= (heap-ref (ilen heap)
+                 (iheap
+                   (iface-run (imkstate heap roots)
+                     (fork (ev-alloc v)
+                       (fork (ev-publish (ilen heap)) leaf)))))
+       v))
+  (ind heap (a l r) (reduce)
+    (using (iface-heap-append-read) (reduce))
+    (using (iface-heap-append-read) (reduce))))
+
+(theorem iface-run-publish-release-identity
+  (forall (s h)
+    (= (iroots
+         (iface-run s
+           (fork (ev-publish h) (fork (ev-release h) leaf))))
+       (iroots s)))
+  (using (iface-tree-eq-refl) (reduce)))
+
+;; --- Baseline equivalence against the copying-GC collect model ---
+
+(theorem iface-baseline-collect-heap-shape
+  (forall (heap roots fm)
+    (= (heap-shape-eq heap
+                      (iheap (ievent-collect (imkstate heap roots) fm)))
+       (stem leaf)))
+  (ind heap (a l r)
+    (reduce)
+    (using (iface-scan-heap-shape) (reduce))
+    (using (iface-remap-node-shape iface-scan-heap-shape) (reduce))))
+
+(theorem iface-baseline-collect-heap-length
+  (forall (heap roots fm)
+    (= (ilen (iheap (ievent-collect (imkstate heap roots) fm)))
+       (ilen heap)))
+  (ind heap (a l r)
+    (reduce)
+    (using (iface-scan-heap-length) (reduce))
+    (using (iface-scan-heap-length) (reduce))))
+
+(theorem iface-baseline-collect-roots-remap
+  (forall (heap roots fm)
+    (= (iroots (ievent-collect (imkstate heap roots) fm))
+       (iremap-roots fm roots)))
+  (reduce))
+
+(theorem iface-baseline-collect-roots-length
+  (forall (heap roots fm)
+    (= (ilen (iroots (ievent-collect (imkstate heap roots) fm)))
+       (ilen roots)))
+  (ind roots (a l r)
+    (reduce)
+    (using (iface-remap-roots-length) (reduce))
+    (using (iface-remap-roots-length) (reduce))))
+
+(theorem iface-baseline-collect-leaf-roots-published
+  (forall (heap roots h)
+    (= (iroots (ievent-collect (imkstate heap (fork h roots)) leaf))
+       (fork h (iremap-roots leaf roots))))
+  (reduce))
+
+(theorem iface-baseline-collect-published-root
+  (forall (heap roots h)
+    (= (iroot-member h
+                     (iroots
+                       (ievent-collect
+                         (imkstate heap (fork h roots)) leaf)))
+       (stem leaf)))
+  (using (iface-tree-eq-refl iface-baseline-collect-leaf-roots-published) (reduce)))
+
+(theorem iface-iheap-mkstate
+  (forall (h r) (= (iheap (imkstate h r)) h))
+  (reduce))
+
+(theorem iface-iroots-mkstate
+  (forall (h r) (= (iroots (imkstate h r)) r))
+  (reduce))
+
+(theorem iface-baseline-collect-empty-identity
+  (forall (heap roots)
+    (= (ievent-collect (imkstate heap roots) leaf)
+       (imkstate heap roots)))
+  (cases heap (ha hl hr)
+    (cases roots (ra rl rr)
+      (using (iface-scan-heap-empty iface-remap-node-empty iface-remap-roots-empty iface-iheap-mkstate iface-iroots-mkstate) (reduce))
+      (using (iface-scan-heap-empty iface-remap-node-empty iface-remap-roots-empty iface-iheap-mkstate iface-iroots-mkstate) (reduce))
+      (using (iface-scan-heap-empty iface-remap-node-empty iface-remap-roots-empty iface-iheap-mkstate iface-iroots-mkstate) (reduce)))
+    (cases roots (ra rl rr)
+      (using (iface-scan-heap-empty iface-remap-node-empty iface-remap-roots-empty iface-iheap-mkstate iface-iroots-mkstate) (reduce))
+      (using (iface-scan-heap-empty iface-remap-node-empty iface-remap-roots-empty iface-iheap-mkstate iface-iroots-mkstate) (reduce))
+      (using (iface-scan-heap-empty iface-remap-node-empty iface-remap-roots-empty iface-iheap-mkstate iface-iroots-mkstate) (reduce)))
+    (cases roots (ra rl rr)
+      (using (iface-scan-heap-empty iface-remap-node-empty iface-remap-roots-empty iface-iheap-mkstate iface-iroots-mkstate) (reduce))
+      (using (iface-scan-heap-empty iface-remap-node-empty iface-remap-roots-empty iface-iheap-mkstate iface-iroots-mkstate) (reduce))
+      (using (iface-scan-heap-empty iface-remap-node-empty iface-remap-roots-empty iface-iheap-mkstate iface-iroots-mkstate) (reduce)))))
+
+;; --- Certificate boundary and GC fallback selection ---
+
+
+(defn cert (strat nonescape bounded)
+  (fork strat (fork nonescape bounded)))
+
+(defn cert-strategy (c)
+  (match c
+    (leaf leaf)
+    (stem x leaf)
+    (fork strat rest strat)))
+
+(defn cert-nonescape (c)
+  (match c
+    (leaf leaf)
+    (stem x leaf)
+    (fork strat rest
+      (match rest
+        (leaf leaf)
+        (stem x leaf)
+        (fork ne bd ne)))))
+
+(defn cert-bounded (c)
+  (match c
+    (leaf leaf)
+    (stem x leaf)
+    (fork strat rest
+      (match rest
+        (leaf leaf)
+        (stem x leaf)
+        (fork ne bd bd)))))
+
+(defn cert-safe (c)
+  (match (cert-strategy c)
+    (leaf (stem leaf))
+    (stem s
+      (match s
+        (leaf (cert-nonescape c))
+        (stem r (cert-bounded c))
+        (fork x y leaf)))
+    (fork x y leaf)))
+
+(defn cert-select (c)
+  (match (cert-strategy c)
+    (leaf leaf)
+    (stem s
+      (match s
+        (leaf
+          (match (cert-nonescape c)
+            (leaf leaf)
+            (stem u (stem leaf))
+            (fork x y leaf)))
+        (stem r
+          (match (cert-bounded c)
+            (leaf leaf)
+            (stem u (stem (stem leaf)))
+            (fork x y leaf)))
+        (fork x y leaf)))
+    (fork x y leaf)))
+
+(defn strategy-event (strat s ev)
+  (match strat
+    (leaf (iface-step s ev))
+    (stem x (iface-step s ev))
+    (fork a b (iface-step s ev))))
+
+(defn cert-run-event (c s ev)
+  (strategy-event (cert-select c) s ev))
+
+(theorem iface-cert-gc-safe
+  (forall (ne bd)
+    (= (cert-safe (cert leaf ne bd)) (stem leaf)))
+  (reduce))
+
+(theorem iface-cert-stack-safe-if-nonescape
+  (forall (bd)
+    (= (cert-safe (cert (stem leaf) (stem leaf) bd)) (stem leaf)))
+  (reduce))
+
+(theorem iface-cert-stack-unsafe-if-escape
+  (forall (bd)
+    (= (cert-safe (cert (stem leaf) leaf bd)) leaf))
+  (reduce))
+
+(theorem iface-cert-region-safe-if-bounded
+  (forall (ne)
+    (= (cert-safe (cert (stem (stem leaf)) ne (stem leaf))) (stem leaf)))
+  (reduce))
+
+(theorem iface-cert-region-unsafe-if-unbounded
+  (forall (ne)
+    (= (cert-safe (cert (stem (stem leaf)) ne leaf)) leaf))
+  (reduce))
+
+(theorem iface-select-gc
+  (forall (ne bd)
+    (= (cert-select (cert leaf ne bd)) leaf))
+  (reduce))
+
+(theorem iface-select-stack-certified
+  (forall (bd)
+    (= (cert-select (cert (stem leaf) (stem leaf) bd)) (stem leaf)))
+  (reduce))
+
+(theorem iface-select-stack-fallback-gc
+  (forall (bd)
+    (= (cert-select (cert (stem leaf) leaf bd)) leaf))
+  (reduce))
+
+(theorem iface-select-region-certified
+  (forall (ne)
+    (= (cert-select (cert (stem (stem leaf)) ne (stem leaf)))
+       (stem (stem leaf))))
+  (reduce))
+
+(theorem iface-select-region-fallback-gc
+  (forall (ne)
+    (= (cert-select (cert (stem (stem leaf)) ne leaf)) leaf))
+  (reduce))
+
+(theorem iface-select-unknown-fallback-gc
+  (forall (a b ne bd)
+    (= (cert-select (cert (fork a b) ne bd)) leaf))
+  (reduce))
+
+(theorem iface-cert-run-stack-fallback-gc
+  (forall (s ev bd)
+    (= (cert-run-event (cert (stem leaf) leaf bd) s ev)
+       (iface-step s ev)))
+  (reduce))
+
+(theorem iface-cert-run-region-fallback-gc
+  (forall (s ev ne)
+    (= (cert-run-event (cert (stem (stem leaf)) ne leaf) s ev)
+       (iface-step s ev)))
+  (reduce))
+
+(theorem iface-cert-run-stack-certified
+  (forall (s ev bd)
+    (= (cert-run-event (cert (stem leaf) (stem leaf) bd) s ev)
+       (iface-step s ev)))
+  (reduce))
+
+(theorem iface-cert-run-region-certified
+  (forall (s ev ne)
+    (= (cert-run-event (cert (stem (stem leaf)) ne (stem leaf)) s ev)
+       (iface-step s ev)))
+  (reduce))

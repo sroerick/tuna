@@ -4,46 +4,56 @@ cd "$(dirname "$0")"
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
-registry=examples/memory_obligations.tsv
-[[ -f $registry ]]
+registries=(
+  examples/memory_obligations.tsv
+  examples/memory_interface_obligations.tsv
+)
 
-while IFS= read -r proof; do
-  bin/tuna prove "$proof" > "$work/$(basename "$proof").out"
-done < <(awk -F'\t' '!/^#/ && NF && $3 == "proved" { print $5 }' "$registry" | sort -u)
+for registry in "${registries[@]}"; do
+  [[ -f $registry ]]
+  while IFS= read -r proof; do
+    bin/tuna prove "$proof" > "$work/$(basename "$proof").out"
+  done < <(awk -F'\t' '!/^#/ && NF && $3 == "proved" { print $5 }' "$registry" | sort -u)
+done
 
-proved=0
-open=0
-while IFS=$'\t' read -r rule src status theorem proof claim; do
-  [[ -z ${rule:-} || $rule == \#* ]] && continue
-  case $status in
-    proved)
-      [[ -n ${theorem:-} && -n ${proof:-} && $theorem != - && $proof != - ]]
-      out="$work/$(basename "$proof").out"
-      [[ -f $out ]]
-      grep -Fxq "  QED  $theorem" "$out" || {
-        echo "Missing kernel-checked obligation $theorem for $rule" >&2
+check_registry() {
+  local registry="$1" label="$2"
+  local proved=0 open=0
+  while IFS=$'\t' read -r rule src status theorem proof claim; do
+    [[ -z ${rule:-} || $rule == \#* ]] && continue
+    case $status in
+      proved)
+        [[ -n ${theorem:-} && -n ${proof:-} && $theorem != - && $proof != - ]]
+        out="$work/$(basename "$proof").out"
+        [[ -f $out ]]
+        grep -Fxq "  QED  $theorem" "$out" || {
+          echo "Missing kernel-checked obligation $theorem for $rule" >&2
+          exit 1
+        }
+        path=${src%%:*}
+        symbol=${src#*:}
+        [[ -f $path ]]
+        grep -Fq "$symbol" "$path" || {
+          echo "Missing source symbol for $rule: $symbol in $path" >&2
+          exit 1
+        }
+        proved=$((proved + 1))
+        ;;
+      open)
+        [[ $theorem == - && $proof == - ]]
+        open=$((open + 1))
+        ;;
+      *)
+        echo "Unknown obligation status for $rule: $status" >&2
         exit 1
-      }
-      path=${src%%:*}
-      symbol=${src#*:}
-      [[ -f $path ]]
-      grep -Fq "$symbol" "$path" || {
-        echo "Missing source symbol for $rule: $symbol in $path" >&2
-        exit 1
-      }
-      proved=$((proved + 1))
-      ;;
-    open)
-      [[ $theorem == - && $proof == - ]]
-      open=$((open + 1))
-      ;;
-    *)
-      echo "Unknown obligation status for $rule: $status" >&2
-      exit 1
-      ;;
-  esac
-done < "$registry"
+        ;;
+    esac
+  done < "$registry"
+  [[ $proved -ge 10 && $open -ge 0 ]]
+  echo "$label (proved=$proved open=$open)"
+}
+
+check_registry examples/memory_obligations.tsv "Memory proof obligation checks passed"
+check_registry examples/memory_interface_obligations.tsv "Memory interface obligation checks passed"
 
 python3 examples/memory_refinement_check.py
-[[ $proved -ge 10 && $open -ge 0 ]]
-echo "Memory proof obligation checks passed (proved=$proved open=$open)"
