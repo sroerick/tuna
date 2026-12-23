@@ -348,6 +348,8 @@ def host_prim_names = [
   "tcp.close"; "http.fetch"; "http.fetch_stream";
   "host.now_ns"; "host.random_bytes"; "host.rss_bytes"; "host.env_get";
   "host.vault_keys"; "tuna.compile"; "jit.exec";
+  "gpu.alloc"; "gpu.free"; "gpu.upload"; "gpu.upload_file";
+  "gpu.download"; "gpu.load_ptx"; "gpu.launch"; "gpu.gemm";
   "actor.self"; "actor.spawn"; "actor.send"; "actor.recv"
 ]
 
@@ -357,6 +359,36 @@ def rec append_lists left right =
   | <head, rest> -> head :: append_lists rest right
 
 def all_prim_names = sort_uniq_strings (append_lists pure_prim_names host_prim_names)
+
+-- Host-primitive marker tree. TPK3 encodes ext_prim nodes as
+-- Fork(cprim_gate, Fork(encoded_name_bytes, Leaf)); constructing that shape
+-- with ordinary trees lets bootstrap compiler-package versions introduce new
+-- host primitives without already knowing them. TPK3 decode converts the
+-- marker back into an ext_prim node, and collect_tree_caps recognizes it.
+def prim_bit_tree b =
+  let rec go v =
+    match v == 0 with
+    | true -> <>
+    | false ->
+        let bit = match (v % 2) == 0 with
+          | true -> <>
+          | false -> <<>>
+        in
+        <bit, go (v / 2)>
+  in
+  go b
+
+def prim_bytes_tree s =
+  let n = prim("bytes.len", s) in
+  let rec go i acc =
+    match i < 0 with
+    | true -> acc
+    | false ->
+        go (i - 1) (<prim_bit_tree (prim("bytes.at", s, i)), acc>)
+  in
+  go (n - 1) <>
+
+def host_prim_marker name = <<<<<<>>>>>, <prim_bytes_tree name, <>>>
 
 def pack_prims = [
   <"tree.eq", fn x -> prim("tree.eq", x)>;
@@ -404,6 +436,14 @@ def pack_prims = [
   <"host.vault_keys", fn x -> prim("host.vault_keys", x)>;
   <"tuna.compile", fn x -> prim("tuna.compile", x)>;
   <"jit.exec", fn x -> prim("jit.exec", x)>;
+  <"gpu.alloc", host_prim_marker "gpu.alloc">;
+  <"gpu.free", host_prim_marker "gpu.free">;
+  <"gpu.upload", host_prim_marker "gpu.upload">;
+  <"gpu.upload_file", host_prim_marker "gpu.upload_file">;
+  <"gpu.download", host_prim_marker "gpu.download">;
+  <"gpu.load_ptx", host_prim_marker "gpu.load_ptx">;
+  <"gpu.launch", host_prim_marker "gpu.launch">;
+  <"gpu.gemm", host_prim_marker "gpu.gemm">;
   <"actor.self", fn x -> prim("actor.self", x)>;
   <"actor.spawn", fn x -> prim("actor.spawn", x)>;
   <"actor.send", fn x -> prim("actor.send", x)>;

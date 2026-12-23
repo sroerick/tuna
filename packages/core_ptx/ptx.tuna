@@ -1,0 +1,1796 @@
+-- core/ptx: Pure-Tuna PTX 7.0 (sm_75+) GPU Kernel Emitter (caps []).
+-- Emits NVIDIA PTX assembly as PackBytes for gpu.load_ptx / gpu.launch.
+
+import "core/std" [bytes_contains, bytes_join, list_map, list_concat]
+
+spec core_ptx
+  "Pure-Tuna PTX 7.0 kernel emitter for vector, activation, bf16 cast, and RMSNorm GPU kernels (caps [])."
+  status implemented
+  caps []
+  accept "vec_add_f32 emits valid PTX 7.0 entry and ret" =
+    let s = ptx_vec_add_f32 "sm_75" in
+    bytes_contains s ".version 7.0"
+    && bytes_contains s ".target sm_75"
+    && bytes_contains s ".visible .entry vec_add_f32"
+    && bytes_contains s "add.f32"
+    && bytes_contains s "ret;"
+  accept "axpy_f32 emits fma.rn.f32 kernel" =
+    let s = ptx_axpy_f32 "sm_80" in
+    bytes_contains s ".target sm_80"
+    && bytes_contains s ".visible .entry axpy_f32"
+    && bytes_contains s "fma.rn.f32"
+  accept "silu_mul_f32 emits ex2 sigmoid and product" =
+    let s = ptx_silu_mul_f32 "sm_75" in
+    bytes_contains s ".visible .entry silu_mul_f32"
+    && bytes_contains s "ex2.approx.f32"
+    && bytes_contains s "rcp.approx.f32"
+  accept "bf16_to_f32 emits u16 load and 16-bit left shift" =
+    let s = ptx_bf16_to_f32 "sm_75" in
+    bytes_contains s ".visible .entry bf16_to_f32"
+    && bytes_contains s "ld.global.u16"
+    && bytes_contains s "shl.b32"
+  accept "rmsnorm_f32 emits rsqrt norm kernel" =
+    let s = ptx_rmsnorm_f32 "sm_75" in
+    bytes_contains s ".visible .entry rmsnorm_f32"
+    && bytes_contains s "rsqrt.approx.f32"
+    && bytes_contains s "st.global.f32"
+  accept "ptx_qwen_module emits all Qwen2.5 inference and LoRA training kernels" =
+    let m = ptx_qwen_module "sm_75" in
+    bytes_contains m ".version 7.0"
+    && bytes_contains m ".visible .entry vec_add_f32"
+    && bytes_contains m ".visible .entry fill_zero_f32"
+    && bytes_contains m ".visible .entry embed_gather_f32"
+    && bytes_contains m ".visible .entry add_bias_row_f32"
+    && bytes_contains m ".visible .entry rmsnorm_fwd_f32"
+    && bytes_contains m ".visible .entry rmsnorm_bwd_f32"
+    && bytes_contains m ".visible .entry rope_f32"
+    && bytes_contains m ".visible .entry kv_cache_append_f32"
+    && bytes_contains m ".visible .entry gqa_attn_fwd_f32"
+    && bytes_contains m ".visible .entry gqa_attn_bwd_f32"
+    && bytes_contains m ".visible .entry silu_mul_bwd_f32"
+    && bytes_contains m ".visible .entry ce_loss_grad_f32"
+    && bytes_contains m ".visible .entry argmax_f32"
+    && bytes_contains m ".visible .entry lora_init_a_f32"
+    && bytes_contains m ".visible .entry adamw_step_f32"
+    && bytes_contains m ".visible .entry max_abs_diff_f32"
+    && bytes_contains m ".visible .entry sample_temp_f32"
+    && bytes_contains m ".visible .entry copy_f32"
+    && bytes_contains m ".visible .entry add_rmsnorm_fwd_f32"
+    && bytes_contains m ".visible .entry qkv_bias_rope_kv_f32"
+
+export def ptx_header target =
+  ".version 7.0\n.target " ++ target ++ "\n.address_size 64\n\n"
+
+def format_param p =
+  match p with
+  | <ty, name> -> "  .param " ++ ty ++ " " ++ name
+  | _ -> ""
+
+export def ptx_entry name params body_lines =
+  let p_str = bytes_join ",\n" (list_map format_param params) in
+  let b_str = bytes_join "\n" body_lines in
+  ".visible .entry " ++ name ++ "(\n" ++ p_str ++ "\n)\n{\n" ++ b_str ++ "\n}\n"
+
+def ptx_1d_idx_guard reg_n reg_idx done_lbl =
+  [
+    "  ld.param.u32 " ++ reg_n ++ ", [p_n];";
+    "  mov.u32 %r1, %ctaid.x;";
+    "  mov.u32 %r2, %ntid.x;";
+    "  mov.u32 %r3, %tid.x;";
+    "  mad.lo.u32 " ++ reg_idx ++ ", %r1, %r2, %r3;";
+    "  setp.ge.u32 %p0, " ++ reg_idx ++ ", " ++ reg_n ++ ";";
+    "  @%p0 bra " ++ done_lbl ++ ";"
+  ]
+
+def ptx_1d_body_vec_add =
+  list_concat [
+    [
+      "  .reg .pred %p<2>;";
+      "  .reg .u32 %r<6>;";
+      "  .reg .u64 %rd<8>;";
+      "  .reg .f32 %f<4>;"
+    ];
+    ptx_1d_idx_guard "%r0" "%r4" "done";
+    [
+      "  ld.param.u64 %rd0, [p_a];";
+      "  ld.param.u64 %rd1, [p_b];";
+      "  ld.param.u64 %rd2, [p_out];";
+      "  mul.wide.u32 %rd3, %r4, 4;";
+      "  add.u64 %rd4, %rd0, %rd3;";
+      "  add.u64 %rd5, %rd1, %rd3;";
+      "  add.u64 %rd6, %rd2, %rd3;";
+      "  ld.global.f32 %f0, [%rd4];";
+      "  ld.global.f32 %f1, [%rd5];";
+      "  add.f32 %f2, %f0, %f1;";
+      "  st.global.f32 [%rd6], %f2;";
+      "done:";
+      "  ret;"
+    ]
+  ]
+
+export def ptx_vec_add_f32 target =
+  let params = [
+    <".u64", "p_a">;
+    <".u64", "p_b">;
+    <".u64", "p_out">;
+    <".u32", "p_n">
+  ] in
+  ptx_header target ++ ptx_entry "vec_add_f32" params ptx_1d_body_vec_add
+
+def ptx_1d_body_axpy =
+  list_concat [
+    [
+      "  .reg .pred %p<2>;";
+      "  .reg .u32 %r<6>;";
+      "  .reg .u64 %rd<8>;";
+      "  .reg .f32 %f<5>;"
+    ];
+    ptx_1d_idx_guard "%r0" "%r4" "done";
+    [
+      "  ld.param.u64 %rd0, [p_a];";
+      "  ld.param.u64 %rd1, [p_b];";
+      "  ld.param.u64 %rd2, [p_out];";
+      "  ld.param.f32 %f2, [p_alpha];";
+      "  mul.wide.u32 %rd3, %r4, 4;";
+      "  add.u64 %rd4, %rd0, %rd3;";
+      "  add.u64 %rd5, %rd1, %rd3;";
+      "  add.u64 %rd6, %rd2, %rd3;";
+      "  ld.global.f32 %f0, [%rd4];";
+      "  ld.global.f32 %f1, [%rd5];";
+      "  fma.rn.f32 %f3, %f2, %f1, %f0;";
+      "  st.global.f32 [%rd6], %f3;";
+      "done:";
+      "  ret;"
+    ]
+  ]
+
+export def ptx_axpy_f32 target =
+  let params = [
+    <".u64", "p_a">;
+    <".u64", "p_b">;
+    <".u64", "p_out">;
+    <".f32", "p_alpha">;
+    <".u32", "p_n">
+  ] in
+  ptx_header target ++ ptx_entry "axpy_f32" params ptx_1d_body_axpy
+
+def ptx_1d_body_silu_mul =
+  list_concat [
+    [
+      "  .reg .pred %p<2>;";
+      "  .reg .u32 %r<6>;";
+      "  .reg .u64 %rd<8>;";
+      "  .reg .f32 %f<5>;"
+    ];
+    ptx_1d_idx_guard "%r0" "%r4" "done";
+    [
+      "  ld.param.u64 %rd0, [p_gate];";
+      "  ld.param.u64 %rd1, [p_up];";
+      "  ld.param.u64 %rd2, [p_out];";
+      "  mul.wide.u32 %rd3, %r4, 4;";
+      "  add.u64 %rd4, %rd0, %rd3;";
+      "  add.u64 %rd5, %rd1, %rd3;";
+      "  add.u64 %rd6, %rd2, %rd3;";
+      "  ld.global.f32 %f0, [%rd4];";
+      "  ld.global.f32 %f1, [%rd5];";
+      "  neg.f32 %f2, %f0;";
+      "  mul.f32 %f2, %f2, 0f3FB8AA3B;";
+      "  ex2.approx.f32 %f2, %f2;";
+      "  add.f32 %f2, %f2, 0f3F800000;";
+      "  rcp.approx.f32 %f2, %f2;";
+      "  mul.f32 %f2, %f0, %f2;";
+      "  mul.f32 %f3, %f2, %f1;";
+      "  st.global.f32 [%rd6], %f3;";
+      "done:";
+      "  ret;"
+    ]
+  ]
+
+export def ptx_silu_mul_f32 target =
+  let params = [
+    <".u64", "p_gate">;
+    <".u64", "p_up">;
+    <".u64", "p_out">;
+    <".u32", "p_n">
+  ] in
+  ptx_header target ++ ptx_entry "silu_mul_f32" params ptx_1d_body_silu_mul
+
+def ptx_1d_body_bf16_to_f32 =
+  list_concat [
+    [
+      "  .reg .pred %p<2>;";
+      "  .reg .u16 %rs<2>;";
+      "  .reg .u32 %r<7>;";
+      "  .reg .u64 %rd<7>;"
+    ];
+    ptx_1d_idx_guard "%r0" "%r4" "done";
+    [
+      "  ld.param.u64 %rd0, [p_in];";
+      "  ld.param.u64 %rd1, [p_out];";
+      "  mul.wide.u32 %rd2, %r4, 2;";
+      "  add.u64 %rd3, %rd0, %rd2;";
+      "  ld.global.u16 %rs0, [%rd3];";
+      "  cvt.u32.u16 %r5, %rs0;";
+      "  shl.b32 %r5, %r5, 16;";
+      "  mul.wide.u32 %rd4, %r4, 4;";
+      "  add.u64 %rd5, %rd1, %rd4;";
+      "  st.global.u32 [%rd5], %r5;";
+      "done:";
+      "  ret;"
+    ]
+  ]
+
+export def ptx_bf16_to_f32 target =
+  let params = [
+    <".u64", "p_in">;
+    <".u64", "p_out">;
+    <".u32", "p_n">
+  ] in
+  ptx_header target ++ ptx_entry "bf16_to_f32" params ptx_1d_body_bf16_to_f32
+
+def ptx_body_rmsnorm =
+  [
+    "  .reg .pred %p<4>;";
+    "  .reg .u32 %r<6>;";
+    "  .reg .u64 %rd<10>;";
+    "  .reg .f32 %f<8>;";
+    "  mov.u32 %r0, %ctaid.x;";
+    "  ld.param.u32 %r1, [p_dim];";
+    "  ld.param.u64 %rd0, [p_x];";
+    "  ld.param.u64 %rd1, [p_w];";
+    "  ld.param.u64 %rd2, [p_out];";
+    "  ld.param.f32 %f2, [p_eps];";
+    "  mul.wide.u32 %rd3, %r0, %r1;";
+    "  shl.b64 %rd3, %rd3, 2;";
+    "  add.u64 %rd4, %rd0, %rd3;";
+    "  add.u64 %rd5, %rd2, %rd3;";
+    "  mov.f32 %f0, 0f00000000;";
+    "  mov.u32 %r2, 0;";
+    "sum_loop:";
+    "  setp.ge.u32 %p0, %r2, %r1;";
+    "  @%p0 bra sum_done;";
+    "  mul.wide.u32 %rd6, %r2, 4;";
+    "  add.u64 %rd7, %rd4, %rd6;";
+    "  ld.global.f32 %f1, [%rd7];";
+    "  fma.rn.f32 %f0, %f1, %f1, %f0;";
+    "  add.u32 %r2, %r2, 1;";
+    "  bra sum_loop;";
+    "sum_done:";
+    "  cvt.rn.f32.u32 %f3, %r1;";
+    "  rcp.approx.f32 %f3, %f3;";
+    "  mul.f32 %f4, %f0, %f3;";
+    "  add.f32 %f4, %f4, %f2;";
+    "  rsqrt.approx.f32 %f4, %f4;";
+    "  mov.u32 %r2, 0;";
+    "norm_loop:";
+    "  setp.ge.u32 %p1, %r2, %r1;";
+    "  @%p1 bra norm_done;";
+    "  mul.wide.u32 %rd6, %r2, 4;";
+    "  add.u64 %rd7, %rd4, %rd6;";
+    "  add.u64 %rd8, %rd1, %rd6;";
+    "  add.u64 %rd9, %rd5, %rd6;";
+    "  ld.global.f32 %f5, [%rd7];";
+    "  ld.global.f32 %f6, [%rd8];";
+    "  mul.f32 %f7, %f5, %f4;";
+    "  mul.f32 %f7, %f7, %f6;";
+    "  st.global.f32 [%rd9], %f7;";
+    "  add.u32 %r2, %r2, 1;";
+    "  bra norm_loop;";
+    "norm_done:";
+    "  ret;"
+  ]
+
+export def ptx_rmsnorm_f32 target =
+  let params = [
+    <".u64", "p_x">;
+    <".u64", "p_w">;
+    <".u64", "p_out">;
+    <".u32", "p_dim">;
+    <".f32", "p_eps">
+  ] in
+  ptx_header target ++ ptx_entry "rmsnorm_f32" params ptx_body_rmsnorm
+
+-- ── Qwen2.5 Inference, Flash GQA, LoRA Backward & AdamW Kernels ─────────────
+
+-- Unrolled shared-memory reduction helper for smem[tid] across strides.
+-- Every thread in the block executes every bar.sync 0.
+def ptx_smem_reduce op lbl_pfx strides tid_reg sbase_reg =
+  let step stride =
+    let s_str = prim("int.to_bytes", stride) in
+    let skip_lbl = lbl_pfx ++ "_rskip_" ++ s_str in
+    [
+      "  setp.ge.u32 %p7, " ++ tid_reg ++ ", " ++ s_str ++ ";";
+      "  @%p7 bra " ++ skip_lbl ++ ";";
+      "  add.u32 %r30, " ++ tid_reg ++ ", " ++ s_str ++ ";";
+      "  mul.wide.u32 %rd28, " ++ tid_reg ++ ", 4;";
+      "  add.u64 %rd28, " ++ sbase_reg ++ ", %rd28;";
+      "  mul.wide.u32 %rd29, %r30, 4;";
+      "  add.u64 %rd29, " ++ sbase_reg ++ ", %rd29;";
+      "  ld.shared.f32 %f30, [%rd28];";
+      "  ld.shared.f32 %f31, [%rd29];";
+      "  " ++ op ++ " %f30, %f30, %f31;";
+      "  st.shared.f32 [%rd28], %f30;";
+      skip_lbl ++ ":";
+      "  bar.sync 0;"
+    ]
+  in
+  list_concat (list_map step strides)
+
+def ptx_entry_fill_zero =
+  let params = [ <".u64", "p_buf">; <".u32", "p_n"> ] in
+  let body = list_concat [
+    [
+      "  .reg .pred %p<2>;";
+      "  .reg .u32 %r<5>;";
+      "  .reg .u64 %rd<4>;";
+      "  .reg .f32 %f<2>;"
+    ];
+    ptx_1d_idx_guard "%r0" "%r4" "done";
+    [
+      "  ld.param.u64 %rd0, [p_buf];";
+      "  mul.wide.u32 %rd1, %r4, 4;";
+      "  add.u64 %rd2, %rd0, %rd1;";
+      "  mov.f32 %f0, 0f00000000;";
+      "  st.global.f32 [%rd2], %f0;";
+      "done:";
+      "  ret;"
+    ]
+  ] in
+  ptx_entry "fill_zero_f32" params body
+
+def ptx_entry_embed_gather =
+  let params = [
+    <".u64", "p_table">;
+    <".u64", "p_ids">;
+    <".u64", "p_out">;
+    <".u32", "p_seq">;
+    <".u32", "p_hidden">
+  ] in
+  let body = [
+    "  .reg .pred %p<3>;";
+    "  .reg .u32 %r<8>;";
+    "  .reg .u64 %rd<10>;";
+    "  .reg .f32 %f<2>;";
+    "  mov.u32 %r0, %ctaid.x;";
+    "  ld.param.u32 %r1, [p_seq];";
+    "  setp.ge.u32 %p0, %r0, %r1;";
+    "  @%p0 bra done;";
+    "  ld.param.u64 %rd0, [p_table];";
+    "  ld.param.u64 %rd1, [p_ids];";
+    "  ld.param.u64 %rd2, [p_out];";
+    "  ld.param.u32 %r2, [p_hidden];";
+    "  mul.wide.u32 %rd3, %r0, 4;";
+    "  add.u64 %rd4, %rd1, %rd3;";
+    "  ld.global.u32 %r3, [%rd4];";
+    "  mul.wide.u32 %rd5, %r3, %r2;";
+    "  shl.b64 %rd5, %rd5, 2;";
+    "  add.u64 %rd5, %rd0, %rd5;";
+    "  mul.wide.u32 %rd6, %r0, %r2;";
+    "  shl.b64 %rd6, %rd6, 2;";
+    "  add.u64 %rd6, %rd2, %rd6;";
+    "  mov.u32 %r4, %tid.x;";
+    "loop:";
+    "  setp.ge.u32 %p1, %r4, %r2;";
+    "  @%p1 bra done;";
+    "  mul.wide.u32 %rd7, %r4, 4;";
+    "  add.u64 %rd8, %rd5, %rd7;";
+    "  add.u64 %rd9, %rd6, %rd7;";
+    "  ld.global.f32 %f0, [%rd8];";
+    "  st.global.f32 [%rd9], %f0;";
+    "  add.u32 %r4, %r4, 256;";
+    "  bra loop;";
+    "done:";
+    "  ret;"
+  ] in
+  ptx_entry "embed_gather_f32" params body
+
+def ptx_entry_add_bias_row =
+  let params = [
+    <".u64", "p_x">;
+    <".u64", "p_bias">;
+    <".u32", "p_seq">;
+    <".u32", "p_dim">
+  ] in
+  let body = [
+    "  .reg .pred %p<2>;";
+    "  .reg .u32 %r<8>;";
+    "  .reg .u64 %rd<7>;";
+    "  .reg .f32 %f<4>;";
+    "  ld.param.u32 %r0, [p_seq];";
+    "  ld.param.u32 %r1, [p_dim];";
+    "  mul.lo.u32 %r2, %r0, %r1;";
+    "  mov.u32 %r3, %ctaid.x;";
+    "  mov.u32 %r4, %ntid.x;";
+    "  mov.u32 %r5, %tid.x;";
+    "  mad.lo.u32 %r6, %r3, %r4, %r5;";
+    "  setp.ge.u32 %p0, %r6, %r2;";
+    "  @%p0 bra done;";
+    "  rem.u32 %r7, %r6, %r1;";
+    "  ld.param.u64 %rd0, [p_x];";
+    "  ld.param.u64 %rd1, [p_bias];";
+    "  mul.wide.u32 %rd2, %r6, 4;";
+    "  add.u64 %rd3, %rd0, %rd2;";
+    "  mul.wide.u32 %rd4, %r7, 4;";
+    "  add.u64 %rd5, %rd1, %rd4;";
+    "  ld.global.f32 %f0, [%rd3];";
+    "  ld.global.f32 %f1, [%rd5];";
+    "  add.f32 %f2, %f0, %f1;";
+    "  st.global.f32 [%rd3], %f2;";
+    "done:";
+    "  ret;"
+  ] in
+  ptx_entry "add_bias_row_f32" params body
+
+def ptx_entry_rmsnorm_fwd =
+  let params = [
+    <".u64", "p_x">;
+    <".u64", "p_w">;
+    <".u64", "p_out">;
+    <".u64", "p_rstd">;
+    <".u32", "p_seq">;
+    <".u32", "p_dim">;
+    <".f32", "p_eps">
+  ] in
+  let body = list_concat [
+    [
+      "  .shared .align 4 .f32 smem[256];";
+      "  .reg .pred %p<8>;";
+      "  .reg .u32 %r<32>;";
+      "  .reg .u64 %rd<32>;";
+      "  .reg .f32 %f<32>;";
+      "  mov.u32 %r0, %ctaid.x;";
+      "  ld.param.u32 %r1, [p_seq];";
+      "  setp.ge.u32 %p0, %r0, %r1;";
+      "  @%p0 bra done;";
+      "  ld.param.u32 %r2, [p_dim];";
+      "  ld.param.u64 %rd0, [p_x];";
+      "  ld.param.u64 %rd1, [p_w];";
+      "  ld.param.u64 %rd2, [p_out];";
+      "  ld.param.u64 %rd3, [p_rstd];";
+      "  ld.param.f32 %f0, [p_eps];";
+      "  mul.wide.u32 %rd4, %r0, %r2;";
+      "  shl.b64 %rd4, %rd4, 2;";
+      "  add.u64 %rd5, %rd0, %rd4;";
+      "  add.u64 %rd6, %rd2, %rd4;";
+      "  mov.u32 %r3, %tid.x;";
+      "  mov.f32 %f1, 0f00000000;";
+      "  mov.u32 %r4, %r3;";
+      "ss_loop:";
+      "  setp.ge.u32 %p1, %r4, %r2;";
+      "  @%p1 bra ss_done;";
+      "  mul.wide.u32 %rd7, %r4, 4;";
+      "  add.u64 %rd8, %rd5, %rd7;";
+      "  ld.global.f32 %f2, [%rd8];";
+      "  fma.rn.f32 %f1, %f2, %f2, %f1;";
+      "  add.u32 %r4, %r4, 256;";
+      "  bra ss_loop;";
+      "ss_done:";
+      "  mov.u64 %rd20, smem;";
+      "  mul.wide.u32 %rd7, %r3, 4;";
+      "  add.u64 %rd8, %rd20, %rd7;";
+      "  st.shared.f32 [%rd8], %f1;";
+      "  bar.sync 0;"
+    ];
+    ptx_smem_reduce "add.f32" "rnf" [ 128; 64; 32; 16; 8; 4; 2; 1 ] "%r3" "%rd20";
+    [
+      "  ld.shared.f32 %f3, [%rd20];";
+      "  cvt.rn.f32.u32 %f4, %r2;";
+      "  div.rn.f32 %f5, %f3, %f4;";
+      "  add.f32 %f5, %f5, %f0;";
+      "  sqrt.rn.f32 %f6, %f5;";
+      "  div.rn.f32 %f7, 0f3F800000, %f6;";
+      "  setp.ne.u32 %p2, %r3, 0;";
+      "  @%p2 bra skip_rstd;";
+      "  mul.wide.u32 %rd9, %r0, 4;";
+      "  add.u64 %rd10, %rd3, %rd9;";
+      "  st.global.f32 [%rd10], %f7;";
+      "skip_rstd:";
+      "  mov.u32 %r4, %r3;";
+      "wr_loop:";
+      "  setp.ge.u32 %p3, %r4, %r2;";
+      "  @%p3 bra done;";
+      "  mul.wide.u32 %rd7, %r4, 4;";
+      "  add.u64 %rd8, %rd5, %rd7;";
+      "  add.u64 %rd9, %rd1, %rd7;";
+      "  add.u64 %rd10, %rd6, %rd7;";
+      "  ld.global.f32 %f8, [%rd8];";
+      "  ld.global.f32 %f9, [%rd9];";
+      "  mul.f32 %f10, %f8, %f7;";
+      "  mul.f32 %f10, %f10, %f9;";
+      "  st.global.f32 [%rd10], %f10;";
+      "  add.u32 %r4, %r4, 256;";
+      "  bra wr_loop;";
+      "done:";
+      "  ret;"
+    ]
+  ] in
+  ptx_entry "rmsnorm_fwd_f32" params body
+
+def ptx_entry_rmsnorm_bwd =
+  let params = [
+    <".u64", "p_x">;
+    <".u64", "p_w">;
+    <".u64", "p_rstd">;
+    <".u64", "p_dout">;
+    <".u64", "p_dx">;
+    <".u32", "p_seq">;
+    <".u32", "p_dim">
+  ] in
+  let body = list_concat [
+    [
+      "  .shared .align 4 .f32 smem[256];";
+      "  .reg .pred %p<8>;";
+      "  .reg .u32 %r<32>;";
+      "  .reg .u64 %rd<32>;";
+      "  .reg .f32 %f<32>;";
+      "  mov.u32 %r0, %ctaid.x;";
+      "  ld.param.u32 %r1, [p_seq];";
+      "  setp.ge.u32 %p0, %r0, %r1;";
+      "  @%p0 bra done;";
+      "  ld.param.u32 %r2, [p_dim];";
+      "  ld.param.u64 %rd0, [p_x];";
+      "  ld.param.u64 %rd1, [p_w];";
+      "  ld.param.u64 %rd2, [p_rstd];";
+      "  ld.param.u64 %rd3, [p_dout];";
+      "  ld.param.u64 %rd4, [p_dx];";
+      "  mul.wide.u32 %rd5, %r0, 4;";
+      "  add.u64 %rd6, %rd2, %rd5;";
+      "  ld.global.f32 %f0, [%rd6];";
+      "  mul.wide.u32 %rd7, %r0, %r2;";
+      "  shl.b64 %rd7, %rd7, 2;";
+      "  add.u64 %rd8, %rd0, %rd7;";
+      "  add.u64 %rd9, %rd3, %rd7;";
+      "  add.u64 %rd10, %rd4, %rd7;";
+      "  mov.u32 %r3, %tid.x;";
+      "  mov.f32 %f1, 0f00000000;";
+      "  mov.u32 %r4, %r3;";
+      "dot_loop:";
+      "  setp.ge.u32 %p1, %r4, %r2;";
+      "  @%p1 bra dot_done;";
+      "  mul.wide.u32 %rd11, %r4, 4;";
+      "  add.u64 %rd12, %rd8, %rd11;";
+      "  add.u64 %rd13, %rd1, %rd11;";
+      "  add.u64 %rd14, %rd9, %rd11;";
+      "  ld.global.f32 %f2, [%rd12];";
+      "  ld.global.f32 %f3, [%rd13];";
+      "  ld.global.f32 %f4, [%rd14];";
+      "  mul.f32 %f5, %f4, %f3;";
+      "  fma.rn.f32 %f1, %f5, %f2, %f1;";
+      "  add.u32 %r4, %r4, 256;";
+      "  bra dot_loop;";
+      "dot_done:";
+      "  mov.u64 %rd20, smem;";
+      "  mul.wide.u32 %rd11, %r3, 4;";
+      "  add.u64 %rd12, %rd20, %rd11;";
+      "  st.shared.f32 [%rd12], %f1;";
+      "  bar.sync 0;"
+    ];
+    ptx_smem_reduce "add.f32" "rnb" [ 128; 64; 32; 16; 8; 4; 2; 1 ] "%r3" "%rd20";
+    [
+      "  ld.shared.f32 %f6, [%rd20];";
+      "  cvt.rn.f32.u32 %f7, %r2;";
+      "  mul.f32 %f8, %f0, %f0;";
+      "  mul.f32 %f8, %f6, %f8;";
+      "  div.rn.f32 %f8, %f8, %f7;";
+      "  mov.u32 %r4, %r3;";
+      "dx_loop:";
+      "  setp.ge.u32 %p2, %r4, %r2;";
+      "  @%p2 bra done;";
+      "  mul.wide.u32 %rd11, %r4, 4;";
+      "  add.u64 %rd12, %rd8, %rd11;";
+      "  add.u64 %rd13, %rd1, %rd11;";
+      "  add.u64 %rd14, %rd9, %rd11;";
+      "  add.u64 %rd15, %rd10, %rd11;";
+      "  ld.global.f32 %f2, [%rd12];";
+      "  ld.global.f32 %f3, [%rd13];";
+      "  ld.global.f32 %f4, [%rd14];";
+      "  mul.f32 %f5, %f4, %f3;";
+      "  mul.f32 %f9, %f2, %f8;";
+      "  sub.f32 %f5, %f5, %f9;";
+      "  mul.f32 %f5, %f5, %f0;";
+      "  st.global.f32 [%rd15], %f5;";
+      "  add.u32 %r4, %r4, 256;";
+      "  bra dx_loop;";
+      "done:";
+      "  ret;"
+    ]
+  ] in
+  ptx_entry "rmsnorm_bwd_f32" params body
+
+def ptx_entry_rope =
+  let params = [
+    <".u64", "p_x">;
+    <".u32", "p_pos_off">;
+    <".u32", "p_seq">;
+    <".u32", "p_nheads">;
+    <".u32", "p_hdim">;
+    <".f32", "p_log2_theta">;
+    <".f32", "p_sign">
+  ] in
+  let body = [
+    "  .reg .pred %p<2>;";
+    "  .reg .u32 %r<16>;";
+    "  .reg .u64 %rd<8>;";
+    "  .reg .f32 %f<16>;";
+    "  ld.param.u32 %r0, [p_seq];";
+    "  ld.param.u32 %r1, [p_nheads];";
+    "  ld.param.u32 %r2, [p_hdim];";
+    "  shr.u32 %r3, %r2, 1;";
+    "  mul.lo.u32 %r4, %r1, %r3;";
+    "  mul.lo.u32 %r5, %r0, %r4;";
+    "  mov.u32 %r6, %ctaid.x;";
+    "  mov.u32 %r7, %ntid.x;";
+    "  mov.u32 %r8, %tid.x;";
+    "  mad.lo.u32 %r9, %r6, %r7, %r8;";
+    "  setp.ge.u32 %p0, %r9, %r5;";
+    "  @%p0 bra done;";
+    "  div.u32 %r10, %r9, %r4;";
+    "  rem.u32 %r11, %r9, %r4;";
+    "  div.u32 %r12, %r11, %r3;";
+    "  rem.u32 %r13, %r11, %r3;";
+    "  ld.param.u32 %r14, [p_pos_off];";
+    "  add.u32 %r14, %r14, %r10;";
+    "  mul.lo.u32 %r15, %r10, %r1;";
+    "  add.u32 %r15, %r15, %r12;";
+    "  mul.wide.u32 %rd0, %r15, %r2;";
+    "  mul.wide.u32 %rd1, %r13, 4;";
+    "  shl.b64 %rd0, %rd0, 2;";
+    "  add.u64 %rd0, %rd0, %rd1;";
+    "  mul.wide.u32 %rd2, %r3, 4;";
+    "  add.u64 %rd3, %rd0, %rd2;";
+    "  ld.param.u64 %rd4, [p_x];";
+    "  add.u64 %rd5, %rd4, %rd0;";
+    "  add.u64 %rd6, %rd4, %rd3;";
+    "  shl.b32 %r15, %r13, 1;";
+    "  cvt.rn.f32.u32 %f0, %r15;";
+    "  cvt.rn.f32.u32 %f1, %r2;";
+    "  div.rn.f32 %f2, %f0, %f1;";
+    "  neg.f32 %f2, %f2;";
+    "  ld.param.f32 %f3, [p_log2_theta];";
+    "  mul.f32 %f4, %f2, %f3;";
+    "  ex2.approx.f32 %f5, %f4;";
+    "  cvt.rn.f32.u32 %f6, %r14;";
+    "  ld.param.f32 %f7, [p_sign];";
+    "  mul.f32 %f8, %f6, %f5;";
+    "  mul.f32 %f8, %f8, %f7;";
+    "  sin.approx.f32 %f9, %f8;";
+    "  cos.approx.f32 %f10, %f8;";
+    "  ld.global.f32 %f11, [%rd5];";
+    "  ld.global.f32 %f12, [%rd6];";
+    "  mul.f32 %f13, %f11, %f10;";
+    "  mul.f32 %f14, %f12, %f9;";
+    "  sub.f32 %f13, %f13, %f14;";
+    "  mul.f32 %f14, %f12, %f10;";
+    "  fma.rn.f32 %f14, %f11, %f9, %f14;";
+    "  st.global.f32 [%rd5], %f13;";
+    "  st.global.f32 [%rd6], %f14;";
+    "done:";
+    "  ret;"
+  ] in
+  ptx_entry "rope_f32" params body
+
+def ptx_entry_kv_cache_append =
+  let params = [
+    <".u64", "p_k_in">;
+    <".u64", "p_v_in">;
+    <".u64", "p_k_cache">;
+    <".u64", "p_v_cache">;
+    <".u32", "p_pos_off">;
+    <".u32", "p_seq">;
+    <".u32", "p_kv_dim">
+  ] in
+  let body = [
+    "  .reg .pred %p<2>;";
+    "  .reg .u32 %r<10>;";
+    "  .reg .u64 %rd<12>;";
+    "  .reg .f32 %f<4>;";
+    "  ld.param.u32 %r0, [p_seq];";
+    "  ld.param.u32 %r1, [p_kv_dim];";
+    "  mul.lo.u32 %r2, %r0, %r1;";
+    "  mov.u32 %r3, %ctaid.x;";
+    "  mov.u32 %r4, %ntid.x;";
+    "  mov.u32 %r5, %tid.x;";
+    "  mad.lo.u32 %r6, %r3, %r4, %r5;";
+    "  setp.ge.u32 %p0, %r6, %r2;";
+    "  @%p0 bra done;";
+    "  ld.param.u32 %r7, [p_pos_off];";
+    "  mul.lo.u32 %r8, %r7, %r1;";
+    "  add.u32 %r9, %r6, %r8;";
+    "  ld.param.u64 %rd0, [p_k_in];";
+    "  ld.param.u64 %rd1, [p_v_in];";
+    "  ld.param.u64 %rd2, [p_k_cache];";
+    "  ld.param.u64 %rd3, [p_v_cache];";
+    "  mul.wide.u32 %rd4, %r6, 4;";
+    "  mul.wide.u32 %rd5, %r9, 4;";
+    "  add.u64 %rd6, %rd0, %rd4;";
+    "  add.u64 %rd7, %rd2, %rd5;";
+    "  ld.global.f32 %f0, [%rd6];";
+    "  st.global.f32 [%rd7], %f0;";
+    "  add.u64 %rd8, %rd1, %rd4;";
+    "  add.u64 %rd9, %rd3, %rd5;";
+    "  ld.global.f32 %f1, [%rd8];";
+    "  st.global.f32 [%rd9], %f1;";
+    "done:";
+    "  ret;"
+  ] in
+  ptx_entry "kv_cache_append_f32" params body
+
+def ptx_entry_gqa_attn_fwd =
+  let params = [
+    <".u64", "p_q">;
+    <".u64", "p_k">;
+    <".u64", "p_v">;
+    <".u64", "p_out">;
+    <".u64", "p_lse">;
+    <".u32", "p_seq">;
+    <".u32", "p_pos_off">;
+    <".u32", "p_nheads">;
+    <".u32", "p_nkv">;
+    <".u32", "p_hdim">;
+    <".f32", "p_scale">
+  ] in
+  let body = list_concat [
+    [
+      "  .shared .align 4 .f32 smem[128];";
+      "  .reg .pred %p<8>;";
+      "  .reg .u32 %r<32>;";
+      "  .reg .u64 %rd<32>;";
+      "  .reg .f32 %f<32>;";
+      "  mov.u32 %r0, %ctaid.x;";
+      "  mov.u32 %r1, %ctaid.y;";
+      "  mov.u32 %r2, %tid.x;";
+      "  ld.param.u32 %r3, [p_seq];";
+      "  ld.param.u32 %r4, [p_pos_off];";
+      "  ld.param.u32 %r5, [p_nheads];";
+      "  ld.param.u32 %r6, [p_nkv];";
+      "  ld.param.u32 %r7, [p_hdim];";
+      "  div.u32 %r8, %r5, %r6;";
+      "  div.u32 %r9, %r1, %r8;";
+      "  mul.lo.u32 %r10, %r6, %r7;";
+      "  add.u32 %r11, %r4, %r0;";
+      "  setp.lt.u32 %p0, %r2, %r7;";
+      "  ld.param.u64 %rd0, [p_q];";
+      "  ld.param.u64 %rd1, [p_k];";
+      "  ld.param.u64 %rd2, [p_v];";
+      "  ld.param.u64 %rd3, [p_out];";
+      "  ld.param.u64 %rd4, [p_lse];";
+      "  ld.param.f32 %f0, [p_scale];";
+      "  mul.lo.u32 %r12, %r0, %r5;";
+      "  add.u32 %r12, %r12, %r1;";
+      "  mul.wide.u32 %rd5, %r12, %r7;";
+      "  mul.wide.u32 %rd6, %r2, 4;";
+      "  shl.b64 %rd5, %rd5, 2;";
+      "  add.u64 %rd5, %rd5, %rd6;";
+      "  add.u64 %rd7, %rd0, %rd5;";
+      "  mov.f32 %f1, 0f00000000;";
+      "  @%p0 ld.global.f32 %f1, [%rd7];";
+      "  mov.f32 %f2, 0f00000000;";
+      "  mov.f32 %f3, 0fF149F2CA;";
+      "  mov.f32 %f4, 0f00000000;";
+      "  mov.u64 %rd20, smem;";
+      "  add.u64 %rd21, %rd20, %rd6;";
+      "  mul.wide.u32 %rd10, %r9, %r7;";
+      "  shl.b64 %rd10, %rd10, 2;";
+      "  add.u64 %rd10, %rd10, %rd6;";
+      "  mov.u32 %r13, 0;";
+      "t_loop:";
+      "  setp.gt.u32 %p1, %r13, %r11;";
+      "  @%p1 bra t_done;";
+      "  mul.wide.u32 %rd11, %r13, %r10;";
+      "  shl.b64 %rd11, %rd11, 2;";
+      "  add.u64 %rd11, %rd11, %rd10;";
+      "  add.u64 %rd12, %rd1, %rd11;";
+      "  mov.f32 %f5, 0f00000000;";
+      "  @%p0 ld.global.f32 %f5, [%rd12];";
+      "  mul.f32 %f6, %f1, %f5;";
+      "  st.shared.f32 [%rd21], %f6;";
+      "  bar.sync 0;"
+    ];
+    ptx_smem_reduce "add.f32" "gqaf" [ 64; 32; 16; 8; 4; 2; 1 ] "%r2" "%rd20";
+    [
+      "  ld.shared.f32 %f7, [%rd20];";
+      "  mul.f32 %f8, %f7, %f0;";
+      "  max.f32 %f9, %f3, %f8;";
+      "  sub.f32 %f10, %f3, %f9;";
+      "  mul.f32 %f10, %f10, 0f3FB8AA3B;";
+      "  ex2.approx.f32 %f10, %f10;";
+      "  sub.f32 %f11, %f8, %f9;";
+      "  mul.f32 %f11, %f11, 0f3FB8AA3B;";
+      "  ex2.approx.f32 %f11, %f11;";
+      "  mul.f32 %f4, %f4, %f10;";
+      "  add.f32 %f4, %f4, %f11;";
+      "  add.u64 %rd13, %rd2, %rd11;";
+      "  mov.f32 %f12, 0f00000000;";
+      "  @%p0 ld.global.f32 %f12, [%rd13];";
+      "  mul.f32 %f2, %f2, %f10;";
+      "  fma.rn.f32 %f2, %f11, %f12, %f2;";
+      "  mov.f32 %f3, %f9;";
+      "  bar.sync 0;";
+      "  add.u32 %r13, %r13, 1;";
+      "  bra t_loop;";
+      "t_done:";
+      "  div.rn.f32 %f13, 0f3F800000, %f4;";
+      "  mul.f32 %f14, %f2, %f13;";
+      "  add.u64 %rd14, %rd3, %rd5;";
+      "  @%p0 st.global.f32 [%rd14], %f14;";
+      "  setp.ne.u32 %p2, %r2, 0;";
+      "  @%p2 bra done;";
+      "  lg2.approx.f32 %f15, %f4;";
+      "  fma.rn.f32 %f16, %f15, 0f3F317218, %f3;";
+      "  mul.wide.u32 %rd15, %r12, 4;";
+      "  add.u64 %rd16, %rd4, %rd15;";
+      "  st.global.f32 [%rd16], %f16;";
+      "done:";
+      "  ret;"
+    ]
+  ] in
+  ptx_entry "gqa_attn_fwd_f32" params body
+
+def ptx_entry_gqa_attn_bwd =
+  let params = [
+    <".u64", "p_q">;
+    <".u64", "p_k">;
+    <".u64", "p_v">;
+    <".u64", "p_out">;
+    <".u64", "p_lse">;
+    <".u64", "p_dout">;
+    <".u64", "p_dq">;
+    <".u64", "p_dk">;
+    <".u64", "p_dv">;
+    <".u32", "p_seq">;
+    <".u32", "p_nheads">;
+    <".u32", "p_nkv">;
+    <".u32", "p_hdim">;
+    <".f32", "p_scale">
+  ] in
+  let body = list_concat [
+    [
+      "  .shared .align 4 .f32 smem[128];";
+      "  .reg .pred %p<8>;";
+      "  .reg .u32 %r<32>;";
+      "  .reg .u64 %rd<32>;";
+      "  .reg .f32 %f<32>;";
+      "  mov.u32 %r0, %ctaid.x;";
+      "  mov.u32 %r1, %ctaid.y;";
+      "  mov.u32 %r2, %tid.x;";
+      "  ld.param.u32 %r3, [p_seq];";
+      "  ld.param.u32 %r4, [p_nheads];";
+      "  ld.param.u32 %r5, [p_nkv];";
+      "  ld.param.u32 %r6, [p_hdim];";
+      "  div.u32 %r7, %r4, %r5;";
+      "  div.u32 %r8, %r1, %r7;";
+      "  mul.lo.u32 %r9, %r5, %r6;";
+      "  setp.lt.u32 %p0, %r2, %r6;";
+      "  ld.param.u64 %rd0, [p_q];";
+      "  ld.param.u64 %rd1, [p_k];";
+      "  ld.param.u64 %rd2, [p_v];";
+      "  ld.param.u64 %rd3, [p_out];";
+      "  ld.param.u64 %rd4, [p_lse];";
+      "  ld.param.u64 %rd5, [p_dout];";
+      "  ld.param.u64 %rd6, [p_dq];";
+      "  ld.param.u64 %rd7, [p_dk];";
+      "  ld.param.u64 %rd8, [p_dv];";
+      "  ld.param.f32 %f0, [p_scale];";
+      "  mul.lo.u32 %r10, %r0, %r4;";
+      "  add.u32 %r10, %r10, %r1;";
+      "  mul.wide.u32 %rd9, %r10, %r6;";
+      "  mul.wide.u32 %rd10, %r2, 4;";
+      "  shl.b64 %rd9, %rd9, 2;";
+      "  add.u64 %rd9, %rd9, %rd10;";
+      "  add.u64 %rd11, %rd0, %rd9;";
+      "  add.u64 %rd12, %rd3, %rd9;";
+      "  add.u64 %rd13, %rd5, %rd9;";
+      "  mov.f32 %f1, 0f00000000;";
+      "  mov.f32 %f2, 0f00000000;";
+      "  mov.f32 %f3, 0f00000000;";
+      "  @%p0 ld.global.f32 %f1, [%rd11];";
+      "  @%p0 ld.global.f32 %f2, [%rd12];";
+      "  @%p0 ld.global.f32 %f3, [%rd13];";
+      "  mul.wide.u32 %rd14, %r10, 4;";
+      "  add.u64 %rd14, %rd4, %rd14;";
+      "  ld.global.f32 %f4, [%rd14];";
+      "  mov.u64 %rd20, smem;";
+      "  add.u64 %rd21, %rd20, %rd10;";
+      "  mul.f32 %f5, %f3, %f2;";
+      "  st.shared.f32 [%rd21], %f5;";
+      "  bar.sync 0;"
+    ];
+    ptx_smem_reduce "add.f32" "gqabd" [ 64; 32; 16; 8; 4; 2; 1 ] "%r2" "%rd20";
+    list_concat [
+      [
+        "  ld.shared.f32 %f6, [%rd20];";
+        "  bar.sync 0;";
+        "  mov.f32 %f7, 0f00000000;";
+        "  mul.wide.u32 %rd15, %r8, %r6;";
+        "  shl.b64 %rd15, %rd15, 2;";
+        "  add.u64 %rd15, %rd15, %rd10;";
+        "  mov.u32 %r11, 0;";
+        "tb_loop:";
+        "  setp.gt.u32 %p1, %r11, %r0;";
+        "  @%p1 bra tb_done;";
+        "  mul.wide.u32 %rd16, %r11, %r9;";
+        "  shl.b64 %rd16, %rd16, 2;";
+        "  add.u64 %rd16, %rd16, %rd15;";
+        "  add.u64 %rd17, %rd1, %rd16;";
+        "  add.u64 %rd18, %rd2, %rd16;";
+        "  mov.f32 %f8, 0f00000000;";
+        "  mov.f32 %f9, 0f00000000;";
+        "  @%p0 ld.global.f32 %f8, [%rd17];";
+        "  @%p0 ld.global.f32 %f9, [%rd18];";
+        "  mul.f32 %f10, %f1, %f8;";
+        "  st.shared.f32 [%rd21], %f10;";
+        "  bar.sync 0;"
+      ];
+      ptx_smem_reduce "add.f32" "gqabk" [ 64; 32; 16; 8; 4; 2; 1 ] "%r2" "%rd20";
+      list_concat [
+        [
+          "  ld.shared.f32 %f11, [%rd20];";
+          "  bar.sync 0;";
+          "  mul.f32 %f11, %f11, %f0;";
+          "  sub.f32 %f12, %f11, %f4;";
+          "  mul.f32 %f12, %f12, 0f3FB8AA3B;";
+          "  ex2.approx.f32 %f12, %f12;";
+          "  mul.f32 %f13, %f3, %f9;";
+          "  st.shared.f32 [%rd21], %f13;";
+          "  bar.sync 0;"
+        ];
+        ptx_smem_reduce "add.f32" "gqabv" [ 64; 32; 16; 8; 4; 2; 1 ] "%r2" "%rd20";
+        [
+          "  ld.shared.f32 %f14, [%rd20];";
+          "  bar.sync 0;";
+          "  sub.f32 %f15, %f14, %f6;";
+          "  mul.f32 %f15, %f15, %f12;";
+          "  mul.f32 %f15, %f15, %f0;";
+          "  fma.rn.f32 %f7, %f15, %f8, %f7;";
+          "  setp.lt.u32 %p2, %r2, %r6;";
+          "  @!%p2 bra skip_atom;";
+          "  add.u64 %rd19, %rd7, %rd16;";
+          "  mul.f32 %f16, %f15, %f1;";
+          "  atom.global.add.f32 %f20, [%rd19], %f16;";
+          "  add.u64 %rd22, %rd8, %rd16;";
+          "  mul.f32 %f17, %f12, %f3;";
+          "  atom.global.add.f32 %f21, [%rd22], %f17;";
+          "skip_atom:";
+          "  add.u32 %r11, %r11, 1;";
+          "  bra tb_loop;";
+          "tb_done:";
+          "  add.u64 %rd23, %rd6, %rd9;";
+          "  @%p0 st.global.f32 [%rd23], %f7;";
+          "  ret;"
+        ]
+      ]
+    ]
+  ] in
+  ptx_entry "gqa_attn_bwd_f32" params body
+
+def ptx_entry_silu_mul_bwd =
+  let params = [
+    <".u64", "p_gate">;
+    <".u64", "p_up">;
+    <".u64", "p_dout">;
+    <".u64", "p_dgate">;
+    <".u64", "p_dup">;
+    <".u32", "p_n">
+  ] in
+  let body = list_concat [
+    [
+      "  .reg .pred %p<2>;";
+      "  .reg .u32 %r<5>;";
+      "  .reg .u64 %rd<12>;";
+      "  .reg .f32 %f<14>;"
+    ];
+    ptx_1d_idx_guard "%r0" "%r4" "done";
+    [
+      "  ld.param.u64 %rd0, [p_gate];";
+      "  ld.param.u64 %rd1, [p_up];";
+      "  ld.param.u64 %rd2, [p_dout];";
+      "  ld.param.u64 %rd3, [p_dgate];";
+      "  ld.param.u64 %rd4, [p_dup];";
+      "  mul.wide.u32 %rd5, %r4, 4;";
+      "  add.u64 %rd6, %rd0, %rd5;";
+      "  add.u64 %rd7, %rd1, %rd5;";
+      "  add.u64 %rd8, %rd2, %rd5;";
+      "  add.u64 %rd9, %rd3, %rd5;";
+      "  add.u64 %rd10, %rd4, %rd5;";
+      "  ld.global.f32 %f0, [%rd6];";
+      "  ld.global.f32 %f1, [%rd7];";
+      "  ld.global.f32 %f2, [%rd8];";
+      "  neg.f32 %f3, %f0;";
+      "  mul.f32 %f3, %f3, 0f3FB8AA3B;";
+      "  ex2.approx.f32 %f3, %f3;";
+      "  add.f32 %f3, %f3, 0f3F800000;";
+      "  div.rn.f32 %f4, 0f3F800000, %f3;";
+      "  mul.f32 %f5, %f0, %f4;";
+      "  mul.f32 %f6, %f2, %f5;";
+      "  st.global.f32 [%rd10], %f6;";
+      "  sub.f32 %f7, 0f3F800000, %f4;";
+      "  fma.rn.f32 %f8, %f0, %f7, 0f3F800000;";
+      "  mul.f32 %f9, %f4, %f8;";
+      "  mul.f32 %f9, %f9, %f1;";
+      "  mul.f32 %f9, %f9, %f2;";
+      "  st.global.f32 [%rd9], %f9;";
+      "done:";
+      "  ret;"
+    ]
+  ] in
+  ptx_entry "silu_mul_bwd_f32" params body
+
+def ptx_entry_ce_loss_grad =
+  let params = [
+    <".u64", "p_logits">;
+    <".u64", "p_targets">;
+    <".u64", "p_dlogits">;
+    <".u64", "p_losses">;
+    <".u32", "p_seq">;
+    <".u32", "p_vocab">;
+    <".u32", "p_valid_count">
+  ] in
+  let body = list_concat [
+    [
+      "  .shared .align 4 .f32 smem[256];";
+      "  .reg .pred %p<8>;";
+      "  .reg .s32 %rs<4>;";
+      "  .reg .u32 %r<32>;";
+      "  .reg .u64 %rd<32>;";
+      "  .reg .f32 %f<32>;";
+      "  mov.u32 %r0, %ctaid.x;";
+      "  ld.param.u32 %r1, [p_seq];";
+      "  setp.ge.u32 %p0, %r0, %r1;";
+      "  @%p0 bra done;";
+      "  ld.param.u32 %r2, [p_vocab];";
+      "  ld.param.u32 %r3, [p_valid_count];";
+      "  ld.param.u64 %rd0, [p_logits];";
+      "  ld.param.u64 %rd1, [p_targets];";
+      "  ld.param.u64 %rd2, [p_dlogits];";
+      "  ld.param.u64 %rd3, [p_losses];";
+      "  mov.u32 %r4, %tid.x;";
+      "  mul.wide.u32 %rd4, %r0, 4;";
+      "  add.u64 %rd5, %rd1, %rd4;";
+      "  add.u64 %rd6, %rd3, %rd4;";
+      "  ld.global.s32 %rs0, [%rd5];";
+      "  mul.wide.u32 %rd7, %r0, %r2;";
+      "  shl.b64 %rd7, %rd7, 2;";
+      "  add.u64 %rd8, %rd0, %rd7;";
+      "  add.u64 %rd9, %rd2, %rd7;";
+      "  setp.lt.s32 %p1, %rs0, 0;";
+      "  @%p1 bra masked_row;";
+      "  mov.f32 %f0, 0fF149F2CA;";
+      "  mov.u32 %r5, %r4;";
+      "mx_loop:";
+      "  setp.ge.u32 %p2, %r5, %r2;";
+      "  @%p2 bra mx_done;";
+      "  mul.wide.u32 %rd10, %r5, 4;";
+      "  add.u64 %rd11, %rd8, %rd10;";
+      "  ld.global.f32 %f1, [%rd11];";
+      "  max.f32 %f0, %f0, %f1;";
+      "  add.u32 %r5, %r5, 256;";
+      "  bra mx_loop;";
+      "mx_done:";
+      "  mov.u64 %rd20, smem;";
+      "  mul.wide.u32 %rd10, %r4, 4;";
+      "  add.u64 %rd11, %rd20, %rd10;";
+      "  st.shared.f32 [%rd11], %f0;";
+      "  bar.sync 0;"
+    ];
+    ptx_smem_reduce "max.f32" "cem" [ 128; 64; 32; 16; 8; 4; 2; 1 ] "%r4" "%rd20";
+    list_concat [
+      [
+        "  ld.shared.f32 %f2, [%rd20];";
+        "  bar.sync 0;";
+        "  mov.f32 %f3, 0f00000000;";
+        "  mov.u32 %r5, %r4;";
+        "se_loop:";
+        "  setp.ge.u32 %p3, %r5, %r2;";
+        "  @%p3 bra se_done;";
+        "  mul.wide.u32 %rd10, %r5, 4;";
+        "  add.u64 %rd11, %rd8, %rd10;";
+        "  ld.global.f32 %f4, [%rd11];";
+        "  sub.f32 %f5, %f4, %f2;";
+        "  mul.f32 %f5, %f5, 0f3FB8AA3B;";
+        "  ex2.approx.f32 %f5, %f5;";
+        "  add.f32 %f3, %f3, %f5;";
+        "  add.u32 %r5, %r5, 256;";
+        "  bra se_loop;";
+        "se_done:";
+        "  mul.wide.u32 %rd10, %r4, 4;";
+        "  add.u64 %rd11, %rd20, %rd10;";
+        "  st.shared.f32 [%rd11], %f3;";
+        "  bar.sync 0;"
+      ];
+      ptx_smem_reduce "add.f32" "ces" [ 128; 64; 32; 16; 8; 4; 2; 1 ] "%r4" "%rd20";
+      [
+        "  ld.shared.f32 %f6, [%rd20];";
+        "  setp.ne.u32 %p4, %r4, 0;";
+        "  @%p4 bra skip_loss;";
+        "  cvt.u32.s32 %r6, %rs0;";
+        "  mul.wide.u32 %rd12, %r6, 4;";
+        "  add.u64 %rd13, %rd8, %rd12;";
+        "  ld.global.f32 %f7, [%rd13];";
+        "  lg2.approx.f32 %f8, %f6;";
+        "  fma.rn.f32 %f9, %f8, 0f3F317218, %f2;";
+        "  sub.f32 %f10, %f9, %f7;";
+        "  st.global.f32 [%rd6], %f10;";
+        "skip_loss:";
+        "  bar.sync 0;";
+        "  div.rn.f32 %f11, 0f3F800000, %f6;";
+        "  cvt.rn.f32.u32 %f12, %r3;";
+        "  div.rn.f32 %f13, 0f3F800000, %f12;";
+        "  cvt.u32.s32 %r6, %rs0;";
+        "  mov.u32 %r5, %r4;";
+        "gr_loop:";
+        "  setp.ge.u32 %p5, %r5, %r2;";
+        "  @%p5 bra done;";
+        "  mul.wide.u32 %rd10, %r5, 4;";
+        "  add.u64 %rd11, %rd8, %rd10;";
+        "  add.u64 %rd14, %rd9, %rd10;";
+        "  ld.global.f32 %f14, [%rd11];";
+        "  sub.f32 %f15, %f14, %f2;";
+        "  mul.f32 %f15, %f15, 0f3FB8AA3B;";
+        "  ex2.approx.f32 %f15, %f15;";
+        "  mul.f32 %f16, %f15, %f11;";
+        "  setp.eq.u32 %p6, %r5, %r6;";
+        "  @!%p6 bra not_tgt;";
+        "  sub.f32 %f16, %f16, 0f3F800000;";
+        "not_tgt:";
+        "  mul.f32 %f16, %f16, %f13;";
+        "  st.global.f32 [%rd14], %f16;";
+        "  add.u32 %r5, %r5, 256;";
+        "  bra gr_loop;";
+        "masked_row:";
+        "  mov.f32 %f20, 0f00000000;";
+        "  setp.ne.u32 %p4, %r4, 0;";
+        "  @%p4 bra zero_g;";
+        "  st.global.f32 [%rd6], %f20;";
+        "zero_g:";
+        "  mov.u32 %r5, %r4;";
+        "zg_loop:";
+        "  setp.ge.u32 %p5, %r5, %r2;";
+        "  @%p5 bra done;";
+        "  mul.wide.u32 %rd10, %r5, 4;";
+        "  add.u64 %rd14, %rd9, %rd10;";
+        "  st.global.f32 [%rd14], %f20;";
+        "  add.u32 %r5, %r5, 256;";
+        "  bra zg_loop;";
+        "done:";
+        "  ret;"
+      ]
+    ]
+  ] in
+  ptx_entry "ce_loss_grad_f32" params body
+
+def ptx_argmax_reduce strides =
+  let step stride =
+    let s_str = prim("int.to_bytes", stride) in
+    let skip_lbl = "argm_skip_" ++ s_str in
+    [
+      "  setp.ge.u32 %p2, %r1, " ++ s_str ++ ";";
+      "  @%p2 bra " ++ skip_lbl ++ ";";
+      "  add.u32 %r3, %r1, " ++ s_str ++ ";";
+      "  mul.wide.u32 %rd3, %r1, 4;";
+      "  mul.wide.u32 %rd4, %r3, 4;";
+      "  add.u64 %rd5, %rd20, %rd3;";
+      "  add.u64 %rd6, %rd20, %rd4;";
+      "  add.u64 %rd7, %rd21, %rd3;";
+      "  add.u64 %rd8, %rd21, %rd4;";
+      "  ld.shared.f32 %f3, [%rd5];";
+      "  ld.shared.f32 %f4, [%rd6];";
+      "  ld.shared.u32 %r4, [%rd7];";
+      "  ld.shared.u32 %r5, [%rd8];";
+      "  setp.gt.f32 %p3, %f4, %f3;";
+      "  @!%p3 bra " ++ skip_lbl ++ ";";
+      "  st.shared.f32 [%rd5], %f4;";
+      "  st.shared.u32 [%rd7], %r5;";
+      skip_lbl ++ ":";
+      "  bar.sync 0;"
+    ]
+  in
+  list_concat (list_map step strides)
+
+def ptx_entry_argmax =
+  let params = [
+    <".u64", "p_logits">;
+    <".u64", "p_out_id">;
+    <".u32", "p_vocab">
+  ] in
+  let body = list_concat [
+    [
+      "  .shared .align 4 .f32 sval[256];";
+      "  .shared .align 4 .u32 sidx[256];";
+      "  .reg .pred %p<5>;";
+      "  .reg .u32 %r<8>;";
+      "  .reg .u64 %rd<32>;";
+      "  .reg .f32 %f<6>;";
+      "  ld.param.u64 %rd0, [p_logits];";
+      "  ld.param.u64 %rd1, [p_out_id];";
+      "  ld.param.u32 %r0, [p_vocab];";
+      "  mov.u32 %r1, %tid.x;";
+      "  mov.f32 %f0, 0fF149F2CA;";
+      "  mov.u32 %r6, 0;";
+      "  mov.u32 %r2, %r1;";
+      "loop:";
+      "  setp.ge.u32 %p0, %r2, %r0;";
+      "  @%p0 bra loop_done;";
+      "  mul.wide.u32 %rd2, %r2, 4;";
+      "  add.u64 %rd3, %rd0, %rd2;";
+      "  ld.global.f32 %f1, [%rd3];";
+      "  setp.gt.f32 %p1, %f1, %f0;";
+      "  selp.f32 %f0, %f1, %f0, %p1;";
+      "  selp.u32 %r6, %r2, %r6, %p1;";
+      "  add.u32 %r2, %r2, 256;";
+      "  bra loop;";
+      "loop_done:";
+      "  mov.u64 %rd20, sval;";
+      "  mov.u64 %rd21, sidx;";
+      "  mul.wide.u32 %rd3, %r1, 4;";
+      "  add.u64 %rd5, %rd20, %rd3;";
+      "  add.u64 %rd7, %rd21, %rd3;";
+      "  st.shared.f32 [%rd5], %f0;";
+      "  st.shared.u32 [%rd7], %r6;";
+      "  bar.sync 0;"
+    ];
+    ptx_argmax_reduce [ 128; 64; 32; 16; 8; 4; 2; 1 ];
+    [
+      "  setp.ne.u32 %p4, %r1, 0;";
+      "  @%p4 bra done;";
+      "  ld.shared.u32 %r7, [%rd21];";
+      "  st.global.u32 [%rd1], %r7;";
+      "done:";
+      "  ret;"
+    ]
+  ] in
+  ptx_entry "argmax_f32" params body
+
+def ptx_entry_lora_init_a =
+  let params = [
+    <".u64", "p_buf">;
+    <".u32", "p_n">;
+    <".u32", "p_seed">;
+    <".f32", "p_scale">
+  ] in
+  let body = list_concat [
+    [
+      "  .reg .pred %p<2>;";
+      "  .reg .u32 %r<8>;";
+      "  .reg .u64 %rd<4>;";
+      "  .reg .f32 %f<6>;"
+    ];
+    ptx_1d_idx_guard "%r0" "%r4" "done";
+    [
+      "  ld.param.u64 %rd0, [p_buf];";
+      "  ld.param.u32 %r5, [p_seed];";
+      "  ld.param.f32 %f0, [p_scale];";
+      "  xor.b32 %r6, %r4, %r5;";
+      "  shr.u32 %r7, %r6, 16;";
+      "  xor.b32 %r6, %r6, %r7;";
+      "  mul.lo.u32 %r6, %r6, 0x45d9f3b;";
+      "  shr.u32 %r7, %r6, 16;";
+      "  xor.b32 %r6, %r6, %r7;";
+      "  mul.lo.u32 %r6, %r6, 0x45d9f3b;";
+      "  shr.u32 %r7, %r6, 16;";
+      "  xor.b32 %r6, %r6, %r7;";
+      "  and.b32 %r6, %r6, 0xFFFF;";
+      "  cvt.rn.f32.u32 %f1, %r6;";
+      "  div.rn.f32 %f2, %f1, 0f47000000;";
+      "  sub.f32 %f2, %f2, 0f3F800000;";
+      "  mul.f32 %f3, %f2, %f0;";
+      "  mul.wide.u32 %rd1, %r4, 4;";
+      "  add.u64 %rd2, %rd0, %rd1;";
+      "  st.global.f32 [%rd2], %f3;";
+      "done:";
+      "  ret;"
+    ]
+  ] in
+  ptx_entry "lora_init_a_f32" params body
+
+def ptx_entry_adamw_step =
+  let params = [
+    <".u64", "p_param">;
+    <".u64", "p_grad">;
+    <".u64", "p_m">;
+    <".u64", "p_v">;
+    <".u32", "p_n">;
+    <".f32", "p_lr">;
+    <".f32", "p_b1">;
+    <".f32", "p_b2">;
+    <".f32", "p_eps">;
+    <".f32", "p_wd">;
+    <".u32", "p_step">
+  ] in
+  let body = list_concat [
+    [
+      "  .reg .pred %p<3>;";
+      "  .reg .u32 %r<8>;";
+      "  .reg .u64 %rd<10>;";
+      "  .reg .f32 %f<20>;"
+    ];
+    ptx_1d_idx_guard "%r0" "%r4" "done";
+    [
+      "  ld.param.u64 %rd0, [p_param];";
+      "  ld.param.u64 %rd1, [p_grad];";
+      "  ld.param.u64 %rd2, [p_m];";
+      "  ld.param.u64 %rd3, [p_v];";
+      "  ld.param.f32 %f0, [p_lr];";
+      "  ld.param.f32 %f1, [p_b1];";
+      "  ld.param.f32 %f2, [p_b2];";
+      "  ld.param.f32 %f3, [p_eps];";
+      "  ld.param.f32 %f4, [p_wd];";
+      "  ld.param.u32 %r5, [p_step];";
+      "  mov.f32 %f5, 0f3F800000;";
+      "  mov.f32 %f6, 0f3F800000;";
+      "  mov.u32 %r6, 0;";
+      "pow_loop:";
+      "  setp.ge.u32 %p1, %r6, %r5;";
+      "  @%p1 bra pow_done;";
+      "  mul.f32 %f5, %f5, %f1;";
+      "  mul.f32 %f6, %f6, %f2;";
+      "  add.u32 %r6, %r6, 1;";
+      "  bra pow_loop;";
+      "pow_done:";
+      "  mul.wide.u32 %rd4, %r4, 4;";
+      "  add.u64 %rd5, %rd0, %rd4;";
+      "  add.u64 %rd6, %rd1, %rd4;";
+      "  add.u64 %rd7, %rd2, %rd4;";
+      "  add.u64 %rd8, %rd3, %rd4;";
+      "  ld.global.f32 %f7, [%rd5];";
+      "  ld.global.f32 %f8, [%rd6];";
+      "  ld.global.f32 %f9, [%rd7];";
+      "  ld.global.f32 %f10, [%rd8];";
+      "  sub.f32 %f11, 0f3F800000, %f1;";
+      "  mul.f32 %f9, %f9, %f1;";
+      "  fma.rn.f32 %f9, %f11, %f8, %f9;";
+      "  sub.f32 %f12, 0f3F800000, %f2;";
+      "  mul.f32 %f13, %f8, %f8;";
+      "  mul.f32 %f10, %f10, %f2;";
+      "  fma.rn.f32 %f10, %f12, %f13, %f10;";
+      "  st.global.f32 [%rd7], %f9;";
+      "  st.global.f32 [%rd8], %f10;";
+      "  sub.f32 %f14, 0f3F800000, %f5;";
+      "  div.rn.f32 %f14, %f9, %f14;";
+      "  sub.f32 %f15, 0f3F800000, %f6;";
+      "  div.rn.f32 %f15, %f10, %f15;";
+      "  sqrt.rn.f32 %f15, %f15;";
+      "  add.f32 %f15, %f15, %f3;";
+      "  div.rn.f32 %f16, %f14, %f15;";
+      "  mul.f32 %f17, %f0, %f4;";
+      "  sub.f32 %f17, 0f3F800000, %f17;";
+      "  mul.f32 %f7, %f7, %f17;";
+      "  mul.f32 %f18, %f0, %f16;";
+      "  sub.f32 %f7, %f7, %f18;";
+      "  st.global.f32 [%rd5], %f7;";
+      "  mov.f32 %f19, 0f00000000;";
+      "  st.global.f32 [%rd6], %f19;";
+      "done:";
+      "  ret;"
+    ]
+  ] in
+  ptx_entry "adamw_step_f32" params body
+
+def ptx_entry_max_abs_diff =
+  let params = [
+    <".u64", "p_a">;
+    <".u64", "p_b">;
+    <".u64", "p_out">;
+    <".u32", "p_n">
+  ] in
+  let body = list_concat [
+    [
+      "  .shared .align 4 .f32 smem[256];";
+      "  .reg .pred %p<8>;";
+      "  .reg .u32 %r<32>;";
+      "  .reg .u64 %rd<32>;";
+      "  .reg .f32 %f<32>;";
+      "  ld.param.u64 %rd0, [p_a];";
+      "  ld.param.u64 %rd1, [p_b];";
+      "  ld.param.u64 %rd2, [p_out];";
+      "  ld.param.u32 %r0, [p_n];";
+      "  mov.u32 %r1, %tid.x;";
+      "  mov.f32 %f0, 0f00000000;";
+      "  mov.u32 %r2, %r1;";
+      "loop:";
+      "  setp.ge.u32 %p0, %r2, %r0;";
+      "  @%p0 bra loop_done;";
+      "  mul.wide.u32 %rd3, %r2, 4;";
+      "  add.u64 %rd4, %rd0, %rd3;";
+      "  add.u64 %rd5, %rd1, %rd3;";
+      "  ld.global.f32 %f1, [%rd4];";
+      "  ld.global.f32 %f2, [%rd5];";
+      "  sub.f32 %f3, %f1, %f2;";
+      "  abs.f32 %f3, %f3;";
+      "  max.f32 %f0, %f0, %f3;";
+      "  add.u32 %r2, %r2, 256;";
+      "  bra loop;";
+      "loop_done:";
+      "  mov.u64 %rd20, smem;";
+      "  mul.wide.u32 %rd3, %r1, 4;";
+      "  add.u64 %rd4, %rd20, %rd3;";
+      "  st.shared.f32 [%rd4], %f0;";
+      "  bar.sync 0;"
+    ];
+    ptx_smem_reduce "max.f32" "mad" [ 128; 64; 32; 16; 8; 4; 2; 1 ] "%r1" "%rd20";
+    [
+      "  setp.ne.u32 %p1, %r1, 0;";
+      "  @%p1 bra done;";
+      "  ld.shared.f32 %f4, [%rd20];";
+      "  st.global.f32 [%rd2], %f4;";
+      "done:";
+      "  ret;"
+    ]
+  ] in
+  ptx_entry "max_abs_diff_f32" params body
+
+def ptx_entry_sample_temp =
+  let params = [
+    <".u64", "p_logits">;
+    <".u64", "p_out_id">;
+    <".u32", "p_vocab">;
+    <".f32", "p_inv_temp">;
+    <".u32", "p_seed">
+  ] in
+  let body = list_concat [
+    [
+      "  .shared .align 4 .f32 sval[256];";
+      "  .shared .align 4 .u32 sidx[256];";
+      "  .reg .pred %p<6>;";
+      "  .reg .u32 %r<14>;";
+      "  .reg .u64 %rd<32>;";
+      "  .reg .f32 %f<12>;";
+      "  ld.param.u64 %rd0, [p_logits];";
+      "  ld.param.u64 %rd1, [p_out_id];";
+      "  ld.param.u32 %r0, [p_vocab];";
+      "  ld.param.f32 %f1, [p_inv_temp];";
+      "  ld.param.u32 %r7, [p_seed];";
+      "  mov.u32 %r1, %tid.x;";
+      "  mov.f32 %f0, 0fF149F2CA;";
+      "  mov.u32 %r6, 0;";
+      "  mov.u32 %r2, %r1;";
+      "loop:";
+      "  setp.ge.u32 %p0, %r2, %r0;";
+      "  @%p0 bra loop_done;";
+      "  mul.wide.u32 %rd2, %r2, 4;";
+      "  add.u64 %rd3, %rd0, %rd2;";
+      "  ld.global.f32 %f2, [%rd3];";
+      "  xor.b32 %r8, %r2, %r7;";
+      "  shr.u32 %r9, %r8, 16;";
+      "  xor.b32 %r8, %r8, %r9;";
+      "  mul.lo.u32 %r8, %r8, 0x45d9f3b;";
+      "  shr.u32 %r9, %r8, 16;";
+      "  xor.b32 %r8, %r8, %r9;";
+      "  mul.lo.u32 %r8, %r8, 0x45d9f3b;";
+      "  shr.u32 %r9, %r8, 16;";
+      "  xor.b32 %r8, %r8, %r9;";
+      "  and.b32 %r8, %r8, 0xFFFFFF;";
+      "  max.u32 %r8, %r8, 1;";
+      "  cvt.rn.f32.u32 %f3, %r8;";
+      "  div.rn.f32 %f3, %f3, 0f4B800000;";
+      "  lg2.approx.f32 %f3, %f3;";
+      "  mul.f32 %f3, %f3, 0f3F317218;";
+      "  neg.f32 %f3, %f3;";
+      "  max.f32 %f3, %f3, 0f322BCC77;";
+      "  lg2.approx.f32 %f3, %f3;";
+      "  mul.f32 %f3, %f3, 0f3F317218;";
+      "  neg.f32 %f3, %f3;";
+      "  fma.rn.f32 %f4, %f2, %f1, %f3;";
+      "  setp.gt.f32 %p1, %f4, %f0;";
+      "  selp.f32 %f0, %f4, %f0, %p1;";
+      "  selp.u32 %r6, %r2, %r6, %p1;";
+      "  add.u32 %r2, %r2, 256;";
+      "  bra loop;";
+      "loop_done:";
+      "  mov.u64 %rd20, sval;";
+      "  mov.u64 %rd21, sidx;";
+      "  mul.wide.u32 %rd3, %r1, 4;";
+      "  add.u64 %rd5, %rd20, %rd3;";
+      "  add.u64 %rd7, %rd21, %rd3;";
+      "  st.shared.f32 [%rd5], %f0;";
+      "  st.shared.u32 [%rd7], %r6;";
+      "  bar.sync 0;"
+    ];
+    ptx_argmax_reduce [ 128; 64; 32; 16; 8; 4; 2; 1 ];
+    [
+      "  setp.ne.u32 %p4, %r1, 0;";
+      "  @%p4 bra done;";
+      "  ld.shared.u32 %r10, [%rd21];";
+      "  st.global.u32 [%rd1], %r10;";
+      "done:";
+      "  ret;"
+    ]
+  ] in
+  ptx_entry "sample_temp_f32" params body
+
+def ptx_entry_copy =
+  let params = [
+    <".u64", "p_src">;
+    <".u64", "p_dst">;
+    <".u32", "p_n">
+  ] in
+  let body = list_concat [
+    [
+      "  .reg .pred %p<2>;";
+      "  .reg .u32 %r<6>;";
+      "  .reg .u64 %rd<6>;";
+      "  .reg .f32 %f<2>;"
+    ];
+    ptx_1d_idx_guard "%r0" "%r4" "done";
+    [
+      "  ld.param.u64 %rd0, [p_src];";
+      "  ld.param.u64 %rd1, [p_dst];";
+      "  mul.wide.u32 %rd2, %r4, 4;";
+      "  add.u64 %rd3, %rd0, %rd2;";
+      "  add.u64 %rd4, %rd1, %rd2;";
+      "  ld.global.f32 %f0, [%rd3];";
+      "  st.global.f32 [%rd4], %f0;";
+      "done:";
+      "  ret;"
+    ]
+  ] in
+  ptx_entry "copy_f32" params body
+
+def ptx_entry_add_rmsnorm_fwd =
+  let params = [
+    <".u64", "p_a">;
+    <".u64", "p_b">;
+    <".u64", "p_w">;
+    <".u64", "p_out_sum">;
+    <".u64", "p_out_norm">;
+    <".u64", "p_rstd">;
+    <".u32", "p_seq">;
+    <".u32", "p_dim">;
+    <".f32", "p_eps">
+  ] in
+  let body = list_concat [
+    [
+      "  .shared .align 4 .f32 smem[256];";
+      "  .reg .pred %p<8>;";
+      "  .reg .u32 %r<32>;";
+      "  .reg .u64 %rd<32>;";
+      "  .reg .f32 %f<32>;";
+      "  mov.u32 %r0, %ctaid.x;";
+      "  ld.param.u32 %r1, [p_seq];";
+      "  setp.ge.u32 %p0, %r0, %r1;";
+      "  @%p0 bra done;";
+      "  ld.param.u32 %r2, [p_dim];";
+      "  ld.param.u64 %rd0, [p_a];";
+      "  ld.param.u64 %rd1, [p_b];";
+      "  ld.param.u64 %rd2, [p_w];";
+      "  ld.param.u64 %rd3, [p_out_sum];";
+      "  ld.param.u64 %rd11, [p_out_norm];";
+      "  ld.param.u64 %rd12, [p_rstd];";
+      "  ld.param.f32 %f0, [p_eps];";
+      "  mul.wide.u32 %rd4, %r0, %r2;";
+      "  shl.b64 %rd4, %rd4, 2;";
+      "  add.u64 %rd5, %rd0, %rd4;";
+      "  add.u64 %rd6, %rd1, %rd4;";
+      "  add.u64 %rd13, %rd3, %rd4;";
+      "  add.u64 %rd14, %rd11, %rd4;";
+      "  mov.u32 %r3, %tid.x;";
+      "  mov.f32 %f1, 0f00000000;";
+      "  mov.u32 %r4, %r3;";
+      "ss_loop:";
+      "  setp.ge.u32 %p1, %r4, %r2;";
+      "  @%p1 bra ss_done;";
+      "  mul.wide.u32 %rd7, %r4, 4;";
+      "  add.u64 %rd8, %rd5, %rd7;";
+      "  add.u64 %rd9, %rd6, %rd7;";
+      "  add.u64 %rd10, %rd13, %rd7;";
+      "  ld.global.f32 %f2, [%rd8];";
+      "  ld.global.f32 %f11, [%rd9];";
+      "  add.f32 %f12, %f2, %f11;";
+      "  st.global.f32 [%rd10], %f12;";
+      "  fma.rn.f32 %f1, %f12, %f12, %f1;";
+      "  add.u32 %r4, %r4, 256;";
+      "  bra ss_loop;";
+      "ss_done:";
+      "  mov.u64 %rd20, smem;";
+      "  mul.wide.u32 %rd7, %r3, 4;";
+      "  add.u64 %rd8, %rd20, %rd7;";
+      "  st.shared.f32 [%rd8], %f1;";
+      "  bar.sync 0;"
+    ];
+    ptx_smem_reduce "add.f32" "arnf" [ 128; 64; 32; 16; 8; 4; 2; 1 ] "%r3" "%rd20";
+    [
+      "  ld.shared.f32 %f3, [%rd20];";
+      "  cvt.rn.f32.u32 %f4, %r2;";
+      "  div.rn.f32 %f5, %f3, %f4;";
+      "  add.f32 %f5, %f5, %f0;";
+      "  sqrt.rn.f32 %f6, %f5;";
+      "  div.rn.f32 %f7, 0f3F800000, %f6;";
+      "  setp.ne.u32 %p2, %r3, 0;";
+      "  @%p2 bra skip_rstd;";
+      "  mul.wide.u32 %rd9, %r0, 4;";
+      "  add.u64 %rd10, %rd12, %rd9;";
+      "  st.global.f32 [%rd10], %f7;";
+      "skip_rstd:";
+      "  mov.u32 %r4, %r3;";
+      "wr_loop:";
+      "  setp.ge.u32 %p3, %r4, %r2;";
+      "  @%p3 bra done;";
+      "  mul.wide.u32 %rd7, %r4, 4;";
+      "  add.u64 %rd8, %rd13, %rd7;";
+      "  add.u64 %rd9, %rd2, %rd7;";
+      "  add.u64 %rd10, %rd14, %rd7;";
+      "  ld.global.f32 %f8, [%rd8];";
+      "  ld.global.f32 %f9, [%rd9];";
+      "  mul.f32 %f10, %f8, %f7;";
+      "  mul.f32 %f10, %f10, %f9;";
+      "  st.global.f32 [%rd10], %f10;";
+      "  add.u32 %r4, %r4, 256;";
+      "  bra wr_loop;";
+      "done:";
+      "  ret;"
+    ]
+  ] in
+  ptx_entry "add_rmsnorm_fwd_f32" params body
+
+def ptx_entry_qkv_bias_rope_kv =
+  let params = [
+    <".u64", "p_q">;
+    <".u64", "p_k">;
+    <".u64", "p_v">;
+    <".u64", "p_qb">;
+    <".u64", "p_kb">;
+    <".u64", "p_vb">;
+    <".u64", "p_kcache">;
+    <".u64", "p_vcache">;
+    <".u32", "p_pos_off">;
+    <".u32", "p_seq">;
+    <".u32", "p_nh">;
+    <".u32", "p_nkv">;
+    <".u32", "p_hd">;
+    <".f32", "p_log2_theta">
+  ] in
+  let body = [
+    "  .reg .pred %p<4>;";
+    "  .reg .u32 %r<18>;";
+    "  .reg .u64 %rd<16>;";
+    "  .reg .f32 %f<16>;";
+    "  mov.u32 %r0, %ctaid.x;";
+    "  mov.u32 %r1, %ctaid.y;";
+    "  mov.u32 %r2, %tid.x;";
+    "  ld.param.u32 %r3, [p_seq];";
+    "  ld.param.u32 %r4, [p_nh];";
+    "  ld.param.u32 %r5, [p_nkv];";
+    "  ld.param.u32 %r6, [p_hd];";
+    "  shr.u32 %r7, %r6, 1;";
+    "  setp.ge.u32 %p0, %r0, %r3;";
+    "  @%p0 bra done;";
+    "  setp.ge.u32 %p1, %r2, %r7;";
+    "  @%p1 bra done;";
+    "  mul.wide.u32 %rd12, %r7, 4;";
+    "  setp.lt.u32 %p2, %r1, %r4;";
+    "  @%p2 bra do_q;";
+    "  add.u32 %r8, %r4, %r5;";
+    "  setp.lt.u32 %p2, %r1, %r8;";
+    "  @%p2 bra do_k;";
+    "  add.u32 %r9, %r8, %r5;";
+    "  setp.ge.u32 %p2, %r1, %r9;";
+    "  @%p2 bra done;";
+    "  sub.u32 %r10, %r1, %r8;";
+    "  mul.lo.u32 %r11, %r5, %r6;";
+    "  mad.lo.u32 %r12, %r10, %r6, %r2;";
+    "  mad.lo.u32 %r13, %r0, %r11, %r12;";
+    "  ld.param.u32 %r14, [p_pos_off];";
+    "  add.u32 %r14, %r14, %r0;";
+    "  mad.lo.u32 %r15, %r14, %r11, %r12;";
+    "  mul.wide.u32 %rd0, %r12, 4;";
+    "  mul.wide.u32 %rd1, %r13, 4;";
+    "  mul.wide.u32 %rd2, %r15, 4;";
+    "  ld.param.u64 %rd3, [p_v];";
+    "  ld.param.u64 %rd4, [p_vb];";
+    "  ld.param.u64 %rd5, [p_vcache];";
+    "  add.u64 %rd6, %rd3, %rd1;";
+    "  add.u64 %rd7, %rd4, %rd0;";
+    "  add.u64 %rd8, %rd5, %rd2;";
+    "  ld.global.f32 %f0, [%rd6];";
+    "  ld.global.f32 %f1, [%rd7];";
+    "  add.f32 %f2, %f0, %f1;";
+    "  st.global.f32 [%rd8], %f2;";
+    "  add.u64 %rd6, %rd6, %rd12;";
+    "  add.u64 %rd7, %rd7, %rd12;";
+    "  add.u64 %rd8, %rd8, %rd12;";
+    "  ld.global.f32 %f3, [%rd6];";
+    "  ld.global.f32 %f4, [%rd7];";
+    "  add.f32 %f5, %f3, %f4;";
+    "  st.global.f32 [%rd8], %f5;";
+    "  bra done;";
+    "do_q:";
+    "  mul.lo.u32 %r11, %r4, %r6;";
+    "  mad.lo.u32 %r12, %r1, %r6, %r2;";
+    "  mad.lo.u32 %r13, %r0, %r11, %r12;";
+    "  mul.wide.u32 %rd0, %r12, 4;";
+    "  mul.wide.u32 %rd1, %r13, 4;";
+    "  ld.param.u64 %rd3, [p_q];";
+    "  ld.param.u64 %rd4, [p_qb];";
+    "  add.u64 %rd6, %rd3, %rd1;";
+    "  add.u64 %rd7, %rd4, %rd0;";
+    "  add.u64 %rd8, %rd6, %rd12;";
+    "  add.u64 %rd9, %rd7, %rd12;";
+    "  ld.global.f32 %f0, [%rd6];";
+    "  ld.global.f32 %f1, [%rd7];";
+    "  add.f32 %f11, %f0, %f1;";
+    "  ld.global.f32 %f2, [%rd8];";
+    "  ld.global.f32 %f3, [%rd9];";
+    "  add.f32 %f12, %f2, %f3;";
+    "  mov.u64 %rd10, %rd6;";
+    "  mov.u64 %rd11, %rd8;";
+    "  bra do_rope;";
+    "do_k:";
+    "  sub.u32 %r10, %r1, %r4;";
+    "  mul.lo.u32 %r11, %r5, %r6;";
+    "  mad.lo.u32 %r12, %r10, %r6, %r2;";
+    "  mad.lo.u32 %r13, %r0, %r11, %r12;";
+    "  ld.param.u32 %r14, [p_pos_off];";
+    "  add.u32 %r14, %r14, %r0;";
+    "  mad.lo.u32 %r15, %r14, %r11, %r12;";
+    "  mul.wide.u32 %rd0, %r12, 4;";
+    "  mul.wide.u32 %rd1, %r13, 4;";
+    "  mul.wide.u32 %rd2, %r15, 4;";
+    "  ld.param.u64 %rd3, [p_k];";
+    "  ld.param.u64 %rd4, [p_kb];";
+    "  ld.param.u64 %rd5, [p_kcache];";
+    "  add.u64 %rd6, %rd3, %rd1;";
+    "  add.u64 %rd7, %rd4, %rd0;";
+    "  add.u64 %rd8, %rd6, %rd12;";
+    "  add.u64 %rd9, %rd7, %rd12;";
+    "  ld.global.f32 %f0, [%rd6];";
+    "  ld.global.f32 %f1, [%rd7];";
+    "  add.f32 %f11, %f0, %f1;";
+    "  ld.global.f32 %f2, [%rd8];";
+    "  ld.global.f32 %f3, [%rd9];";
+    "  add.f32 %f12, %f2, %f3;";
+    "  add.u64 %rd10, %rd5, %rd2;";
+    "  add.u64 %rd11, %rd10, %rd12;";
+    "do_rope:";
+    "  shl.b32 %r16, %r2, 1;";
+    "  cvt.rn.f32.u32 %f4, %r16;";
+    "  cvt.rn.f32.u32 %f5, %r6;";
+    "  div.rn.f32 %f6, %f4, %f5;";
+    "  neg.f32 %f6, %f6;";
+    "  ld.param.f32 %f7, [p_log2_theta];";
+    "  mul.f32 %f6, %f6, %f7;";
+    "  ex2.approx.f32 %f7, %f6;";
+    "  ld.param.u32 %r17, [p_pos_off];";
+    "  add.u32 %r17, %r17, %r0;";
+    "  cvt.rn.f32.u32 %f8, %r17;";
+    "  mul.f32 %f8, %f8, %f7;";
+    "  sin.approx.f32 %f9, %f8;";
+    "  cos.approx.f32 %f10, %f8;";
+    "  mul.f32 %f13, %f11, %f10;";
+    "  mul.f32 %f14, %f12, %f9;";
+    "  sub.f32 %f13, %f13, %f14;";
+    "  mul.f32 %f14, %f12, %f10;";
+    "  fma.rn.f32 %f14, %f11, %f9, %f14;";
+    "  st.global.f32 [%rd10], %f13;";
+    "  st.global.f32 [%rd11], %f14;";
+    "done:";
+    "  ret;"
+  ] in
+  ptx_entry "qkv_bias_rope_kv_f32" params body
+
+export def ptx_qwen_module target =
+  bytes_join "\n" [
+    ptx_header target;
+    ptx_entry "vec_add_f32" [ <".u64", "p_a">; <".u64", "p_b">; <".u64", "p_out">; <".u32", "p_n"> ] ptx_1d_body_vec_add;
+    ptx_entry "axpy_f32" [ <".u64", "p_a">; <".u64", "p_b">; <".u64", "p_out">; <".f32", "p_alpha">; <".u32", "p_n"> ] ptx_1d_body_axpy;
+    ptx_entry "silu_mul_f32" [ <".u64", "p_gate">; <".u64", "p_up">; <".u64", "p_out">; <".u32", "p_n"> ] ptx_1d_body_silu_mul;
+    ptx_entry "bf16_to_f32" [ <".u64", "p_in">; <".u64", "p_out">; <".u32", "p_n"> ] ptx_1d_body_bf16_to_f32;
+    ptx_entry "rmsnorm_f32" [ <".u64", "p_x">; <".u64", "p_w">; <".u64", "p_out">; <".u32", "p_dim">; <".f32", "p_eps"> ] ptx_body_rmsnorm;
+    ptx_entry_fill_zero;
+    ptx_entry_embed_gather;
+    ptx_entry_add_bias_row;
+    ptx_entry_rmsnorm_fwd;
+    ptx_entry_rmsnorm_bwd;
+    ptx_entry_rope;
+    ptx_entry_kv_cache_append;
+    ptx_entry_gqa_attn_fwd;
+    ptx_entry_gqa_attn_bwd;
+    ptx_entry_silu_mul_bwd;
+    ptx_entry_ce_loss_grad;
+    ptx_entry_argmax;
+    ptx_entry_lora_init_a;
+    ptx_entry_adamw_step;
+    ptx_entry_max_abs_diff;
+    ptx_entry_sample_temp;
+    ptx_entry_copy;
+    ptx_entry_add_rmsnorm_fwd;
+    ptx_entry_qkv_bias_rope_kv
+  ]

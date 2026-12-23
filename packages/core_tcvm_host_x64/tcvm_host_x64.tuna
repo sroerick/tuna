@@ -22,12 +22,13 @@ import "core/linux_sys" [
   nr_read, nr_write, nr_close, nr_lseek, nr_mprotect, nr_dup2, nr_getpid,
   nr_socket, nr_connect, nr_accept, nr_bind, nr_listen, nr_getsockname,
   nr_setsockopt, nr_fork, nr_execve, nr_wait4, nr_fcntl, nr_clock_gettime,
-  nr_openat, nr_unlinkat, nr_pipe2, nr_getrandom,
+  nr_openat, nr_unlinkat, nr_pipe2, nr_getrandom, nr_exit,
   at_fdcwd, o_rdonly, o_wronly_creat_trunc, af_unix, af_inet, sock_stream,
   f_getfl, f_setfl, o_nonblock, eagain, clock_realtime
 ]
 import "core/tcvm_heap_x64" [
   vm_off_b_off, vm_off_b_len, vm_off_b_buf, vm_off_res_h,
+  vm_off_nodes, vm_off_ints, mask30,
   status_normal
 ]
 
@@ -48,8 +49,18 @@ export def rim_off_err_len       = 80
 export def rim_off_err_buf       = 96    -- 160B formatted error scratch (up to 255)
 export def rim_off_fd_table      = 256   -- 256 * 8 = 2048B (OS fd or -1)
 export def rim_off_fd_write_off  = 2304  -- 256 * 8 = 2048B partial tcp.write cursor (total 4352 <= 8192)
+-- GPU fields start after the FS layout reservation (file table 4352..6399, fs root 6400)
+export def rim_off_gpu_in        = 6416  -- parent write fd to persistent helper stdin (-1 if not running)
+export def rim_off_gpu_out       = 6424  -- parent read fd from persistent helper stdout (-1 if not running)
+export def rim_off_gpu_pid       = 6432  -- persistent helper pid (0 if not running)
+export def rim_off_gpu_wlen      = 6440  -- buffered bytes queued in rim_off_gpu_wbuf
+export def rim_off_gpu_wbuf      = 6448  -- 65536B mmap write buffer for pipelined WT1 RPCs
 
 export def rim_fd_cap            = 256
+
+-- Linux syscall bits used by the GPU helper child setup.
+def nr_rt_sigaction = 13
+def sigpipe_num     = 13
 
 export def cap_mask_store        = 15       -- bits 0..3
 export def cap_mask_tcp          = 1008     -- bits 4..9
@@ -57,12 +68,13 @@ export def cap_mask_http         = 3072     -- bits 10..11
 export def cap_mask_host         = 126976   -- bits 12..16
 export def cap_mask_compile      = 131072   -- bit 17
 export def cap_mask_jit          = 262144   -- bit 18
+export def cap_mask_gpu          = 1095216660480 -- bits 32..39 (0xff << 32), above FS bits 19..31
 
 export def cap_mask_public       = 1008     -- tcp
 export def cap_mask_data         = 140287   -- tcp | store | host.random_bytes | compile
 export def cap_mask_admin        = 258063   -- store | compile | host
 export def cap_mask_worker       = 134159   -- store | http | compile
-export def cap_mask_all          = 524287   -- all 19 host prims
+export def cap_mask_all          = 1099511627775 -- all 40 host prims (bits 0..39)
 
 export def rim_out_ok            = 0
 export def rim_out_wait_read     = 1
@@ -91,6 +103,15 @@ def host_rodata = asm_pack_items [
   x_label "_op_host_vkeys";    x_bytes "host.vault_keys";
   x_label "_op_tuna_compile";  x_bytes "tuna.compile";
   x_label "_op_jit_exec";      x_bytes "jit.exec";
+  x_label "_op_gpu_alloc";     x_bytes "gpu.alloc";
+  x_label "_op_gpu_free";      x_bytes "gpu.free";
+  x_label "_op_gpu_upload";    x_bytes "gpu.upload";
+  x_label "_op_gpu_upfile";    x_bytes "gpu.upload_file";
+  x_label "_op_gpu_download";  x_bytes "gpu.download";
+  x_label "_op_gpu_load_ptx";  x_bytes "gpu.load_ptx";
+  x_label "_op_gpu_launch";    x_bytes "gpu.launch";
+  x_label "_op_gpu_gemm";      x_bytes "gpu.gemm";
+  x_label "_op_gpu_pfx";       x_bytes "gpu.";
 
   x_label "_cap_kw_store";     x_bytes "store";
   x_label "_cap_kw_tcp";       x_bytes "tcp";
@@ -98,6 +119,7 @@ def host_rodata = asm_pack_items [
   x_label "_cap_kw_host";      x_bytes "host";
   x_label "_cap_kw_compile";   x_bytes "compile";
   x_label "_cap_kw_jit";       x_bytes "jit";
+  x_label "_cap_kw_gpu";       x_bytes "gpu";
   x_label "_cap_kw_all";       x_bytes "all";
 
   x_label "_auth_public";      x_bytes "public";
@@ -173,7 +195,12 @@ def host_rodata = asm_pack_items [
   x_label "_err_no_comp";      x_bytes "tuna.compile: compiler pair not loaded";
   x_label "_err_comp_fail";    x_bytes "tuna.compile: compiler VM failed";
   x_label "_err_http_exec";    x_bytes "http.fetch: curl exec failed";
-  x_label "_err_tcp_fail";     x_bytes "tcp: socket syscall failed"
+  x_label "_err_tcp_fail";     x_bytes "tcp: socket syscall failed";
+  x_label "_gpu_env_pfx";      x_bytes "TCVM_GPU_HELPER=";
+  x_label "_gpu_def_path";     x_bytes "./tcvm-gpu-helper\x00";
+  x_label "_err_gpu_spawn";    x_bytes "gpu: failed to spawn tcvm-gpu-helper";
+  x_label "_err_gpu_crash";    x_bytes "gpu: helper crashed; context reset";
+  x_label "_err_gpu_proto";    x_bytes "gpu: malformed helper response"
 ]
 
 -- ── Rim Lifecycle, Capabilities, Authority & Vault Setup ────────────────────
@@ -233,6 +260,26 @@ def host_init_code = asm_pack_items [
   x_store_disp rbx rim_off_cap_mask r13;
   x_store_disp rbx rim_off_store r12;
   x_store_disp rbx rim_off_envp r14;
+  x_mov_imm64 rax (-1);
+  x_store_disp rbx rim_off_gpu_in rax;
+  x_store_disp rbx rim_off_gpu_out rax;
+  x_mov_imm64 rax 0;
+  x_store_disp rbx rim_off_gpu_pid rax;
+  x_store_disp rbx rim_off_gpu_wlen rax;
+  x_mov_imm64 rdi 65536; x_call "_mmap_anon";
+  x_store_disp rbx rim_off_gpu_wbuf rax;
+  -- Ignore SIGPIPE so persistent helper crashes yield EPIPE instead of killing tcvm-native.
+  x_sub_ri rsp 32;
+  x_mov_imm64 rax 1; x_store_disp rsp 0 rax;
+  x_mov_imm64 rax 0;
+  x_store_disp rsp 8 rax; x_store_disp rsp 16 rax; x_store_disp rsp 24 rax;
+  x_mov_imm64 rax nr_rt_sigaction;
+  x_mov_imm64 rdi sigpipe_num;
+  x_mov_rr rsi rsp;
+  x_mov_imm64 rdx 0;
+  x_mov_imm64 r10 8;
+  x_syscall;
+  x_add_ri rsp 32;
   x_mov_imm64 rcx 0; x_mov_imm64 rdx (-1);
   x_mov_rr r8 rbx; x_add_ri r8 rim_off_fd_table;
   x_label "_rc_fd_init";
@@ -340,8 +387,12 @@ def host_init_code = asm_pack_items [
   x_mov_imm64 rax cap_mask_tcp; x_pop r12; x_pop rbx; x_ret;
   x_label "_rcm_t3c";
   x_mov_rr rdi rbx; x_mov_abs64 rsi "_cap_kw_jit"; x_mov_imm64 rdx 3; x_call "_memeq_bytes";
-  x_test_rr rax rax; x_jz "_rcm_exact";
+  x_test_rr rax rax; x_jz "_rcm_t3d";
   x_mov_imm64 rax cap_mask_jit; x_pop r12; x_pop rbx; x_ret;
+  x_label "_rcm_t3d";
+  x_mov_rr rdi rbx; x_mov_abs64 rsi "_cap_kw_gpu"; x_mov_imm64 rdx 3; x_call "_memeq_bytes";
+  x_test_rr rax rax; x_jz "_rcm_exact";
+  x_mov_imm64 rax cap_mask_gpu; x_pop r12; x_pop rbx; x_ret;
   x_label "_rcm_n3";
   x_cmp_ri r12 4; x_jnz "_rcm_n4";
   x_mov_rr rdi rbx; x_mov_abs64 rsi "_cap_kw_http"; x_mov_imm64 rdx 4; x_call "_memeq_bytes";
@@ -402,10 +453,43 @@ def host_init_code = asm_pack_items [
 -- Even simpler and position-free: let _rim_op_id compare with x_mov_abs64 directly instead of mutable pointers in rodata!
 -- (No writable rodata needed!)
 def host_op_id_code = asm_pack_items [
-  -- _rim_op_id_pure(rdi = op_ptr, rsi = op_len) -> rax = 0..18 | -1
+  -- _rim_op_id_fn(rdi = op_ptr, rsi = op_len) -> rax = 0..39 | -1
   x_label "_rim_op_id_fn";
   x_push rbx; x_push r12;
   x_mov_rr rbx rdi; x_mov_rr r12 rsi;
+
+  -- gpu.* operation ids (32..39)
+  x_mov_rr rdi rbx; x_mov_abs64 rsi "_op_gpu_pfx"; x_mov_imm64 rdx 4; x_call "_memeq_bytes";
+  x_test_rr rax rax; x_jz "_ro_not_gpu";
+  x_cmp_ri r12 8; x_jnz "_ro_gpu_9";
+  x_mov_rr rdi rbx; x_mov_abs64 rsi "_op_gpu_free"; x_mov_imm64 rdx 8; x_call "_memeq_bytes";
+  x_test_rr rax rax; x_jz "_ro_gpu_8b"; x_mov_imm64 rax 33; x_pop r12; x_pop rbx; x_ret;
+  x_label "_ro_gpu_8b";
+  x_mov_rr rdi rbx; x_mov_abs64 rsi "_op_gpu_gemm"; x_mov_imm64 rdx 8; x_call "_memeq_bytes";
+  x_test_rr rax rax; x_jz "_ro_miss"; x_mov_imm64 rax 39; x_pop r12; x_pop rbx; x_ret;
+  x_label "_ro_gpu_9";
+  x_cmp_ri r12 9; x_jnz "_ro_gpu_10";
+  x_mov_rr rdi rbx; x_mov_abs64 rsi "_op_gpu_alloc"; x_mov_imm64 rdx 9; x_call "_memeq_bytes";
+  x_test_rr rax rax; x_jz "_ro_miss"; x_mov_imm64 rax 32; x_pop r12; x_pop rbx; x_ret;
+  x_label "_ro_gpu_10";
+  x_cmp_ri r12 10; x_jnz "_ro_gpu_12";
+  x_mov_rr rdi rbx; x_mov_abs64 rsi "_op_gpu_upload"; x_mov_imm64 rdx 10; x_call "_memeq_bytes";
+  x_test_rr rax rax; x_jz "_ro_gpu_10b"; x_mov_imm64 rax 34; x_pop r12; x_pop rbx; x_ret;
+  x_label "_ro_gpu_10b";
+  x_mov_rr rdi rbx; x_mov_abs64 rsi "_op_gpu_launch"; x_mov_imm64 rdx 10; x_call "_memeq_bytes";
+  x_test_rr rax rax; x_jz "_ro_miss"; x_mov_imm64 rax 38; x_pop r12; x_pop rbx; x_ret;
+  x_label "_ro_gpu_12";
+  x_cmp_ri r12 12; x_jnz "_ro_gpu_15";
+  x_mov_rr rdi rbx; x_mov_abs64 rsi "_op_gpu_download"; x_mov_imm64 rdx 12; x_call "_memeq_bytes";
+  x_test_rr rax rax; x_jz "_ro_gpu_12b"; x_mov_imm64 rax 36; x_pop r12; x_pop rbx; x_ret;
+  x_label "_ro_gpu_12b";
+  x_mov_rr rdi rbx; x_mov_abs64 rsi "_op_gpu_load_ptx"; x_mov_imm64 rdx 12; x_call "_memeq_bytes";
+  x_test_rr rax rax; x_jz "_ro_miss"; x_mov_imm64 rax 37; x_pop r12; x_pop rbx; x_ret;
+  x_label "_ro_gpu_15";
+  x_cmp_ri r12 15; x_jnz "_ro_miss";
+  x_mov_rr rdi rbx; x_mov_abs64 rsi "_op_gpu_upfile"; x_mov_imm64 rdx 15; x_call "_memeq_bytes";
+  x_test_rr rax rax; x_jz "_ro_miss"; x_mov_imm64 rax 35; x_pop r12; x_pop rbx; x_ret;
+  x_label "_ro_not_gpu";
 
   -- length 8: tcp.read (7), jit.exec (18)
   x_cmp_ri r12 8; x_jnz "_ro_n8";
@@ -1900,6 +1984,14 @@ def host_compile_dispatch_code = asm_pack_items [
   x_mov_abs64 rdi "_op_host_vkeys";   x_mov_imm64 rsi 15; x_call "_bpl_add_named";
   x_mov_abs64 rdi "_op_tuna_compile"; x_mov_imm64 rsi 12; x_call "_bpl_add_named";
   x_mov_abs64 rdi "_op_jit_exec";     x_mov_imm64 rsi 8;  x_call "_bpl_add_named";
+  x_mov_abs64 rdi "_op_gpu_alloc";    x_mov_imm64 rsi 9;  x_call "_bpl_add_named";
+  x_mov_abs64 rdi "_op_gpu_free";     x_mov_imm64 rsi 8;  x_call "_bpl_add_named";
+  x_mov_abs64 rdi "_op_gpu_upload";   x_mov_imm64 rsi 10; x_call "_bpl_add_named";
+  x_mov_abs64 rdi "_op_gpu_upfile";   x_mov_imm64 rsi 15; x_call "_bpl_add_named";
+  x_mov_abs64 rdi "_op_gpu_download"; x_mov_imm64 rsi 12; x_call "_bpl_add_named";
+  x_mov_abs64 rdi "_op_gpu_load_ptx"; x_mov_imm64 rsi 12; x_call "_bpl_add_named";
+  x_mov_abs64 rdi "_op_gpu_launch";   x_mov_imm64 rsi 10; x_call "_bpl_add_named";
+  x_mov_abs64 rdi "_op_gpu_gemm";     x_mov_imm64 rsi 8;  x_call "_bpl_add_named";
   x_mov_rr rax rbx;
   x_pop r12; x_pop rbx; x_ret;
 
@@ -2085,7 +2177,12 @@ def host_compile_dispatch_code = asm_pack_items [
   x_label "_rd_n16";
   x_cmp_ri rax 17; x_jnz "_rd_n17"; x_call "_rh_tuna_compile";   x_jmp "_rd_ret";
   x_label "_rd_n17";
-  x_call "_rh_jit_exec";
+  x_cmp_ri rax 18; x_jnz "_rd_gpu_chk";
+  x_call "_rh_jit_exec"; x_jmp "_rd_ret";
+  x_label "_rd_gpu_chk";
+  x_cmp_ri rax 32; x_jl "_rd_unknown";
+  x_cmp_ri rax 39; x_jg "_rd_unknown";
+  x_call "_rh_gpu_rpc";
   x_label "_rd_ret";
   x_pop r14; x_pop r13; x_pop r12; x_pop rbx; x_ret;
 
@@ -2102,13 +2199,412 @@ def host_compile_dispatch_code = asm_pack_items [
   x_jmp "_rd_ret"
 ]
 
+def host_gpu_code = asm_pack_items [
+  -- _gpu_write_exact(rdi = fd, rsi = ptr, rdx = len) -> rax = 0 ok / -1 err
+  x_label "_gpu_write_exact";
+  x_push rbx; x_push r12; x_push r13;
+  x_mov_rr rbx rdi; x_mov_rr r12 rsi; x_mov_rr r13 rdx;
+  x_label "_gwe_l";
+  x_test_rr r13 r13; x_jz "_gwe_ok";
+  x_mov_imm64 rax nr_write;
+  x_mov_rr rdi rbx; x_mov_rr rsi r12; x_mov_rr rdx r13;
+  x_syscall;
+  x_cmp_ri rax (-4); x_jz "_gwe_l";       -- EINTR
+  x_cmp_ri rax 0; x_jle "_gwe_err";
+  x_add_rr r12 rax; x_sub_rr r13 rax;
+  x_jmp "_gwe_l";
+  x_label "_gwe_ok"; x_mov_imm64 rax 0; x_pop r13; x_pop r12; x_pop rbx; x_ret;
+  x_label "_gwe_err"; x_mov_imm64 rax (-1); x_pop r13; x_pop r12; x_pop rbx; x_ret;
+
+  -- _gpu_read_exact(rdi = fd, rsi = ptr, rdx = len) -> rax = 0 ok / -1 err
+  x_label "_gpu_read_exact";
+  x_push rbx; x_push r12; x_push r13;
+  x_mov_rr rbx rdi; x_mov_rr r12 rsi; x_mov_rr r13 rdx;
+  x_label "_gre_l";
+  x_test_rr r13 r13; x_jz "_gre_ok";
+  x_mov_imm64 rax nr_read;
+  x_mov_rr rdi rbx; x_mov_rr rsi r12; x_mov_rr rdx r13;
+  x_syscall;
+  x_cmp_ri rax (-4); x_jz "_gre_l";       -- EINTR
+  x_cmp_ri rax 0; x_jle "_gre_err";
+  x_add_rr r12 rax; x_sub_rr r13 rax;
+  x_jmp "_gre_l";
+  x_label "_gre_ok"; x_mov_imm64 rax 0; x_pop r13; x_pop r12; x_pop rbx; x_ret;
+  x_label "_gre_err"; x_mov_imm64 rax (-1); x_pop r13; x_pop r12; x_pop rbx; x_ret;
+
+  -- _gpu_find_helper_path(r14 = rim*) -> rax = NUL-terminated path cstr
+  x_label "_gpu_find_helper_path";
+  x_push rbx; x_push r12;
+  x_load_disp rbx r14 rim_off_envp;
+  x_test_rr rbx rbx; x_jz "_gfhp_def";
+  x_mov_imm64 r12 0;
+  x_label "_gfhp_loop";
+  x_load_sib8 rdi rbx r12;
+  x_test_rr rdi rdi; x_jz "_gfhp_def";
+  x_push rdi;
+  x_call "_cstr_len";
+  x_pop rdi;
+  x_cmp_ri rax 17; x_jl "_gfhp_next";     -- need >= "TCVM_GPU_HELPER=x"
+  x_push rdi;
+  x_mov_abs64 rsi "_gpu_env_pfx"; x_mov_imm64 rdx 16;
+  x_call "_memeq_bytes";
+  x_pop rdi;
+  x_test_rr rax rax; x_jz "_gfhp_next";
+  x_mov_rr rax rdi; x_add_ri rax 16;
+  x_pop r12; x_pop rbx; x_ret;
+  x_label "_gfhp_next";
+  x_add_ri r12 1; x_jmp "_gfhp_loop";
+  x_label "_gfhp_def";
+  x_mov_abs64 rax "_gpu_def_path";
+  x_pop r12; x_pop rbx; x_ret;
+
+  -- _gpu_reset_helper(r14 = rim*) -> closes fds, reaps child pid, resets fields
+  x_label "_gpu_reset_helper";
+  x_load_disp rdi r14 rim_off_gpu_in;
+  x_cmp_ri rdi 0; x_jl "_grh_no_in";
+  x_mov_imm64 rax nr_close; x_syscall;
+  x_label "_grh_no_in";
+  x_load_disp rdi r14 rim_off_gpu_out;
+  x_cmp_ri rdi 0; x_jl "_grh_no_out";
+  x_mov_imm64 rax nr_close; x_syscall;
+  x_label "_grh_no_out";
+  x_load_disp rdi r14 rim_off_gpu_pid;
+  x_cmp_ri rdi 0; x_jle "_grh_no_pid";
+  x_sub_ri rsp 16;
+  x_mov_imm64 rax nr_wait4; x_mov_rr rsi rsp; x_mov_imm64 rdx 0; x_mov_imm64 r10 0;
+  x_syscall;
+  x_add_ri rsp 16;
+  x_label "_grh_no_pid";
+  x_mov_imm64 rax (-1);
+  x_store_disp r14 rim_off_gpu_in rax;
+  x_store_disp r14 rim_off_gpu_out rax;
+  x_mov_imm64 rax 0;
+  x_store_disp r14 rim_off_gpu_pid rax;
+  x_store_disp r14 rim_off_gpu_wlen rax;
+  x_ret;
+
+  -- _gpu_ensure_helper(r14 = rim*) -> rax = 0 ok / -1 err
+  x_label "_gpu_ensure_helper";
+  x_load_disp rax r14 rim_off_gpu_in;
+  x_cmp_ri rax 0; x_jl "_geh_spawn";
+  x_mov_imm64 rax 0; x_ret;
+  x_label "_geh_spawn";
+  x_push rbx; x_push r12; x_push r13;
+  x_sub_ri rsp 48;
+  -- [0..7]=pipe_in (2xi32), [8..15]=pipe_out (2xi32), [16..31]=argv[2], [32]=null_env, [40]=path
+  x_call "_gpu_find_helper_path";
+  x_store_disp rsp 40 rax;
+  x_mov_imm64 rax nr_pipe2; x_mov_rr rdi rsp; x_mov_imm64 rsi 0; x_syscall;
+  x_test_rr rax rax; x_jnz "_geh_fail";
+  x_mov_imm64 rax nr_pipe2; x_mov_rr rdi rsp; x_add_ri rdi 8; x_mov_imm64 rsi 0; x_syscall;
+  x_test_rr rax rax; x_jnz "_geh_fail_p1";
+
+  x_mov_imm64 rax nr_fork; x_syscall;
+  x_cmp_ri rax 0; x_jl "_geh_fail_p2";
+  x_test_rr rax rax; x_jnz "_geh_parent";
+
+  -- Child process: dup2(in[0], 0), dup2(out[1], 1), close pipe fds, execve
+  x_load32_disp rdi rsp 0; x_mov_imm64 rsi 0; x_mov_imm64 rax nr_dup2; x_syscall;
+  x_load32_disp rdi rsp 12; x_mov_imm64 rsi 1; x_mov_imm64 rax nr_dup2; x_syscall;
+  x_load32_disp rdi rsp 0; x_cmp_ri rdi 1; x_jle "_geh_c1"; x_mov_imm64 rax nr_close; x_syscall; x_label "_geh_c1";
+  x_load32_disp rdi rsp 4; x_cmp_ri rdi 1; x_jle "_geh_c2"; x_mov_imm64 rax nr_close; x_syscall; x_label "_geh_c2";
+  x_load32_disp rdi rsp 8; x_cmp_ri rdi 1; x_jle "_geh_c3"; x_mov_imm64 rax nr_close; x_syscall; x_label "_geh_c3";
+  x_load32_disp rdi rsp 12; x_cmp_ri rdi 1; x_jle "_geh_c4"; x_mov_imm64 rax nr_close; x_syscall; x_label "_geh_c4";
+  x_load_disp rdi rsp 40;
+  x_store_disp rsp 16 rdi;
+  x_mov_imm64 rax 0; x_store_disp rsp 24 rax; x_store_disp rsp 32 rax;
+  x_mov_rr rsi rsp; x_add_ri rsi 16;
+  x_load_disp rdx r14 rim_off_envp;
+  x_test_rr rdx rdx; x_jnz "_geh_has_env";
+  x_mov_rr rdx rsp; x_add_ri rdx 32;
+  x_label "_geh_has_env";
+  x_mov_imm64 rax nr_execve;
+  x_syscall;
+  x_mov_imm64 rax nr_exit; x_mov_imm64 rdi 127; x_syscall;
+
+  -- Parent process
+  x_label "_geh_parent";
+  x_mov_rr r12 rax;                       -- child_pid
+  x_load32_disp rdi rsp 0; x_mov_imm64 rax nr_close; x_syscall;
+  x_load32_disp rdi rsp 12; x_mov_imm64 rax nr_close; x_syscall;
+  x_load32_disp rax rsp 4; x_store_disp r14 rim_off_gpu_in rax;
+  x_load32_disp rax rsp 8; x_store_disp r14 rim_off_gpu_out rax;
+  x_store_disp r14 rim_off_gpu_pid r12;
+  x_mov_imm64 rax 0;
+  x_add_ri rsp 48; x_pop r13; x_pop r12; x_pop rbx; x_ret;
+
+  x_label "_geh_fail_p2";
+  x_load32_disp rdi rsp 8; x_mov_imm64 rax nr_close; x_syscall;
+  x_load32_disp rdi rsp 12; x_mov_imm64 rax nr_close; x_syscall;
+  x_label "_geh_fail_p1";
+  x_load32_disp rdi rsp 0; x_mov_imm64 rax nr_close; x_syscall;
+  x_load32_disp rdi rsp 4; x_mov_imm64 rax nr_close; x_syscall;
+  x_label "_geh_fail";
+  x_mov_imm64 rax (-1);
+  x_add_ri rsp 48; x_pop r13; x_pop r12; x_pop rbx; x_ret;
+
+  -- _gpu_flush_out(r14 = rim*) -> rax = 0 ok / -1 err
+  x_label "_gpu_flush_out";
+  x_load_disp rdx r14 rim_off_gpu_wlen;
+  x_test_rr rdx rdx; x_jz "_gfo_ok";
+  x_mov_imm64 rax 0; x_store_disp r14 rim_off_gpu_wlen rax;
+  x_load_disp rdi r14 rim_off_gpu_in;
+  x_load_disp rsi r14 rim_off_gpu_wbuf;
+  x_jmp "_gpu_write_exact";
+  x_label "_gfo_ok";
+  x_mov_imm64 rax 0; x_ret;
+
+  -- _gpu_buf_write(r14 = rim*, rsi = src, rdx = len) -> rax = 0 ok / -1 err
+  x_label "_gpu_buf_write";
+  x_test_rr rdx rdx; x_jz "_gbw_zero";
+  x_push r12; x_push r13;
+  x_mov_rr r12 rsi; x_mov_rr r13 rdx;
+  x_load_disp rax r14 rim_off_gpu_wlen;
+  x_mov_rr rcx rax; x_add_rr rcx r13;
+  x_mov_imm64 rdx 65536; x_cmp_rr rcx rdx; x_jle "_gbw_copy";
+  x_call "_gpu_flush_out";
+  x_cmp_ri rax 0; x_jl "_gbw_err";
+  x_mov_imm64 rdx 65536; x_cmp_rr r13 rdx; x_jle "_gbw_copy";
+  x_load_disp rdi r14 rim_off_gpu_in;
+  x_mov_rr rsi r12; x_mov_rr rdx r13;
+  x_call "_gpu_write_exact";
+  x_pop r13; x_pop r12; x_ret;
+  x_label "_gbw_copy";
+  x_load_disp rax r14 rim_off_gpu_wlen;
+  x_load_disp rdi r14 rim_off_gpu_wbuf; x_add_rr rdi rax;
+  x_add_rr rax r13; x_store_disp r14 rim_off_gpu_wlen rax;
+  x_mov_rr rsi r12; x_mov_rr rdx r13;
+  x_call "_memcpy_bytes";
+  x_mov_imm64 rax 0; x_pop r13; x_pop r12; x_ret;
+  x_label "_gbw_err";
+  x_mov_imm64 rax (-1); x_pop r13; x_pop r12; x_ret;
+  x_label "_gbw_zero";
+  x_mov_imm64 rax 0; x_ret;
+
+  -- _gpu_write_tree(r14 = rim*, r15 = vm*, rsi = h, rdx = depth) -> rax = 0 ok / -1 err
+  x_label "_gpu_write_tree";
+  x_push rbx; x_push r12; x_push r13;
+  x_sub_ri rsp 16;
+  x_mov_rr r12 rsi; x_mov_rr r13 rdx;
+  x_cmp_ri r13 2048; x_jg "_gwt_err";
+
+  x_load_disp r8 r15 vm_off_nodes;
+  x_load_sib8 rax r8 r12;                 -- w
+  x_mov_rr r12 rax;                       -- save w in r12
+  x_add_ri r13 1;                         -- depth + 1
+  x_mov_rr rcx r12; x_and_ri rcx 3;       -- tag
+  x_test_rr rcx rcx; x_jnz "_gwt_not_leaf";
+  x_mov_imm64 rax 0; x_store_u8_disp rsp 0 rax;
+  x_mov_rr rsi rsp; x_mov_imm64 rdx 1;
+  x_call "_gpu_buf_write";
+  x_jmp "_gwt_done";
+
+  x_label "_gwt_not_leaf";
+  x_cmp_ri rcx 1; x_jnz "_gwt_not_stem";
+  x_mov_imm64 rax 1; x_store_u8_disp rsp 0 rax;
+  x_mov_rr rsi rsp; x_mov_imm64 rdx 1;
+  x_call "_gpu_buf_write";
+  x_cmp_ri rax 0; x_jl "_gwt_err";
+  x_mov_rr rsi r12; x_shr_ri rsi 2; x_and_ri rsi mask30;
+  x_mov_rr rdx r13;
+  x_call "_gpu_write_tree";
+  x_jmp "_gwt_done";
+
+  x_label "_gwt_not_stem";
+  x_cmp_ri rcx 2; x_jnz "_gwt_ext";
+  x_mov_imm64 rax 2; x_store_u8_disp rsp 0 rax;
+  x_mov_rr rsi rsp; x_mov_imm64 rdx 1;
+  x_call "_gpu_buf_write";
+  x_cmp_ri rax 0; x_jl "_gwt_err";
+  x_mov_rr rsi r12; x_shr_ri rsi 2; x_and_ri rsi mask30;
+  x_mov_rr rdx r13;
+  x_call "_gpu_write_tree";
+  x_cmp_ri rax 0; x_jl "_gwt_err";
+  x_mov_rr rsi r12; x_shr_ri rsi 32; x_and_ri rsi mask30;
+  x_mov_rr rdx r13;
+  x_call "_gpu_write_tree";
+  x_jmp "_gwt_done";
+
+  x_label "_gwt_ext";
+  x_mov_rr rcx r12; x_shr_ri rcx 2; x_and_ri rcx 7;
+  x_mov_rr r12 r12; x_shr_ri r12 5;       -- payload
+  x_cmp_ri rcx 1; x_jnz "_gwt_chk_bytes";
+  x_load_disp r8 r15 vm_off_ints;
+  x_load_sib8 rax r8 r12;
+  x_mov_imm64 rcx 3; x_store_u8_disp rsp 0 rcx;
+  x_store_disp rsp 1 rax;
+  x_mov_rr rsi rsp; x_mov_imm64 rdx 9;
+  x_call "_gpu_buf_write";
+  x_jmp "_gwt_done";
+
+  x_label "_gwt_chk_bytes";
+  x_cmp_ri rcx 2; x_jnz "_gwt_err";
+  x_load_disp r8 r15 vm_off_b_off; x_load_sib8 r9 r8 r12;
+  x_load_disp r8 r15 vm_off_b_len; x_load_sib8 r13 r8 r12;  -- len
+  x_load_disp r8 r15 vm_off_b_buf; x_add_rr r9 r8;
+  x_mov_rr r12 r9;                        -- ptr
+  x_mov_imm64 rax 4; x_store_u8_disp rsp 0 rax;
+  x_store32_disp rsp 1 r13;
+  x_mov_rr rsi rsp; x_mov_imm64 rdx 5;
+  x_call "_gpu_buf_write";
+  x_cmp_ri rax 0; x_jl "_gwt_err";
+  x_test_rr r13 r13; x_jz "_gwt_ok";
+  x_mov_rr rsi r12; x_mov_rr rdx r13;
+  x_call "_gpu_buf_write";
+  x_jmp "_gwt_done";
+
+  x_label "_gwt_ok";
+  x_mov_imm64 rax 0;
+  x_label "_gwt_done";
+  x_add_ri rsp 16; x_pop r13; x_pop r12; x_pop rbx; x_ret;
+  x_label "_gwt_err";
+  x_mov_imm64 rax (-1);
+  x_add_ri rsp 16; x_pop r13; x_pop r12; x_pop rbx; x_ret;
+
+  -- _rh_gpu_rpc(r14 = rim*, r15 = vm*, r12 = arg_h, rax = op_id)
+  x_label "_rh_gpu_rpc";
+  x_push rbx; x_push r12; x_push r13;
+  x_sub_ri rsp 80;
+  -- [0]=op_id, [8..15]=hdr(6B), [16..79]=scratch
+  x_store_u8_disp rsp 0 rax;
+  x_mov_rr rdi r14; x_call "_gpu_ensure_helper";
+  x_cmp_ri rax 0; x_jl "_rgr_spawn_err";
+
+  -- Buffer [u8 op_id] + [WT1 arg_h]
+  x_mov_rr rsi rsp; x_mov_imm64 rdx 1;
+  x_call "_gpu_buf_write";
+  x_cmp_ri rax 0; x_jl "_rgr_crash";
+
+  x_mov_rr rsi r12; x_mov_imm64 rdx 0;
+  x_call "_gpu_write_tree";
+  x_cmp_ri rax 0; x_jl "_rgr_crash";
+
+  -- Async fire-and-forget pipelining for gpu.launch (38) and gpu.gemm (39)
+  x_load_u8_disp rax rsp 0;
+  x_cmp_ri rax 38; x_jz "_rgr_async_ok";
+  x_cmp_ri rax 39; x_jz "_rgr_async_ok";
+
+  -- Sync op (19..24): flush entire queued pipeline then read response
+  x_call "_gpu_flush_out";
+  x_cmp_ri rax 0; x_jl "_rgr_crash";
+
+  -- Read 6-byte response header [status, kind, u32 len]
+  x_load_disp rdi r14 rim_off_gpu_out;
+  x_mov_rr rsi rsp; x_add_ri rsi 8; x_mov_imm64 rdx 6;
+  x_call "_gpu_read_exact";
+  x_cmp_ri rax 0; x_jl "_rgr_crash";
+
+  x_load32_disp rbx rsp 10;               -- payload len
+  x_mov_imm64 rcx 268435456;              -- 256 MiB max
+  x_cmp_rr rbx rcx; x_jg "_rgr_proto";
+
+  x_load_u8_disp rax rsp 8;               -- status
+  x_cmp_ri rax 1; x_jz "_rgr_resp_err";
+  x_test_rr rax rax; x_jnz "_rgr_proto";
+
+  x_load_u8_disp rax rsp 9;               -- kind
+  x_test_rr rax rax; x_jnz "_rgr_not_leaf";
+  x_test_rr rbx rbx; x_jnz "_rgr_proto";
+  x_label "_rgr_async_ok";
+  x_mov_imm64 rdx 0; x_mov_imm64 rax rim_out_ok;
+  x_add_ri rsp 80; x_pop r13; x_pop r12; x_pop rbx; x_ret;
+
+  x_label "_rgr_not_leaf";
+  x_cmp_ri rax 1; x_jnz "_rgr_chk_bytes";
+  x_cmp_ri rbx 8; x_jnz "_rgr_proto";
+  x_load_disp rdi r14 rim_off_gpu_out;
+  x_mov_rr rsi rsp; x_add_ri rsi 16; x_mov_imm64 rdx 8;
+  x_call "_gpu_read_exact";
+  x_cmp_ri rax 0; x_jl "_rgr_crash";
+  x_load_disp rdi rsp 16;
+  x_call "_vm_alloc_int";
+  x_mov_rr rdx rax; x_mov_imm64 rax rim_out_ok;
+  x_add_ri rsp 80; x_pop r13; x_pop r12; x_pop rbx; x_ret;
+
+  x_label "_rgr_chk_bytes";
+  x_cmp_ri rax 2; x_jnz "_rgr_proto";
+  x_test_rr rbx rbx; x_jnz "_rgr_read_bytes";
+  x_mov_rr rdi rsp; x_mov_imm64 rsi 0;
+  x_call "_vm_alloc_bytes_copy";
+  x_mov_rr rdx rax; x_mov_imm64 rax rim_out_ok;
+  x_add_ri rsp 80; x_pop r13; x_pop r12; x_pop rbx; x_ret;
+
+  x_label "_rgr_read_bytes";
+  x_mov_rr r12 rbx; x_add_ri r12 4095; x_shr_ri r12 12; x_shl_ri r12 12;
+  x_mov_rr rdi r12; x_call "_mmap_anon";
+  x_mov_rr r13 rax;                       -- temp buf
+  x_load_disp rdi r14 rim_off_gpu_out;
+  x_mov_rr rsi r13; x_mov_rr rdx rbx;
+  x_call "_gpu_read_exact";
+  x_cmp_ri rax 0; x_jge "_rgr_rb_ok";
+  x_mov_rr rdi r13; x_mov_rr rsi r12; x_call "_munmap_anon";
+  x_jmp "_rgr_crash";
+  x_label "_rgr_rb_ok";
+  x_mov_rr rdi r13; x_mov_rr rsi rbx;
+  x_call "_vm_alloc_bytes_copy";
+  x_push rax;
+  x_mov_rr rdi r13; x_mov_rr rsi r12; x_call "_munmap_anon";
+  x_pop rdx;
+  x_mov_imm64 rax rim_out_ok;
+  x_add_ri rsp 80; x_pop r13; x_pop r12; x_pop rbx; x_ret;
+
+  x_label "_rgr_resp_err";
+  -- Read up to 159B into rim_off_err_buf, drain any remainder
+  x_mov_rr r12 rbx;
+  x_cmp_ri r12 159; x_jle "_rgr_re_cap";
+  x_mov_imm64 r12 159;
+  x_label "_rgr_re_cap";
+  x_test_rr r12 r12; x_jz "_rgr_re_drain";
+  x_load_disp rdi r14 rim_off_gpu_out;
+  x_mov_rr rsi r14; x_add_ri rsi rim_off_err_buf;
+  x_mov_rr rdx r12;
+  x_call "_gpu_read_exact";
+  x_cmp_ri rax 0; x_jl "_rgr_crash";
+  x_label "_rgr_re_drain";
+  x_mov_rr r13 rbx; x_sub_rr r13 r12;
+  x_label "_rgr_re_dloop";
+  x_test_rr r13 r13; x_jz "_rgr_re_done";
+  x_mov_rr rdx r13;
+  x_cmp_ri rdx 64; x_jle "_rgr_re_d1";
+  x_mov_imm64 rdx 64;
+  x_label "_rgr_re_d1";
+  x_push rdx;
+  x_load_disp rdi r14 rim_off_gpu_out;
+  x_mov_rr rsi rsp; x_add_ri rsi 24;     -- 16 + 8 (pushed rdx)
+  x_call "_gpu_read_exact";
+  x_pop rdx;
+  x_cmp_ri rax 0; x_jl "_rgr_crash";
+  x_sub_rr r13 rdx;
+  x_jmp "_rgr_re_dloop";
+  x_label "_rgr_re_done";
+  x_mov_rr rdx r14; x_add_ri rdx rim_off_err_buf;
+  x_mov_rr r8 r12;
+  x_mov_imm64 rax rim_out_err;
+  x_add_ri rsp 80; x_pop r13; x_pop r12; x_pop rbx; x_ret;
+
+  x_label "_rgr_spawn_err";
+  x_add_ri rsp 80; x_pop r13; x_pop r12; x_pop rbx;
+  x_mov_abs64 rdi "_err_gpu_spawn"; x_mov_imm64 rsi 36; x_jmp "_rim_set_err_static";
+
+  x_label "_rgr_crash";
+  x_mov_rr rdi r14; x_call "_gpu_reset_helper";
+  x_add_ri rsp 80; x_pop r13; x_pop r12; x_pop rbx;
+  x_mov_abs64 rdi "_err_gpu_crash"; x_mov_imm64 rsi 34; x_jmp "_rim_set_err_static";
+
+  x_label "_rgr_proto";
+  x_mov_rr rdi r14; x_call "_gpu_reset_helper";
+  x_add_ri rsp 80; x_pop r13; x_pop r12; x_pop rbx;
+  x_mov_abs64 rdi "_err_gpu_proto"; x_mov_imm64 rsi 30; x_jmp "_rim_set_err_static"
+]
+
 export def tcvm_host_code =
   list_concat [
     host_init_code;
     host_op_id_code;
     host_sys_handlers_code;
     host_http_code;
-    host_compile_dispatch_code
+    host_compile_dispatch_code;
+    host_gpu_code
   ]
 
 export def tcvm_host_rodata = host_rodata
