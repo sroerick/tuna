@@ -184,6 +184,38 @@ static int read_exact(int fd, void *buf, size_t n) {
   return 0;
 }
 
+/* Buffered stdin reader: WT1 request trees are parsed tag-by-tag; reading
+ * one byte per read(2) syscall made parsing dominate GPU inference time.
+ * Keep a 64 KiB pipe buffer and parse directly from it. File reads still use
+ * read_exact() above. */
+#define WT1_IN_BUF_SIZE 65536u
+static uint8_t wt1_in_buf[WT1_IN_BUF_SIZE];
+static size_t wt1_in_pos = 0;
+static size_t wt1_in_len = 0;
+
+static int wt1_read_exact(void *buf, size_t n) {
+  uint8_t *p = (uint8_t *)buf;
+  while (n > 0) {
+    if (wt1_in_pos >= wt1_in_len) {
+      ssize_t r;
+      do {
+        r = read(0, wt1_in_buf, WT1_IN_BUF_SIZE);
+      } while (r < 0 && errno == EINTR);
+      if (r <= 0)
+        return -1;
+      wt1_in_pos = 0;
+      wt1_in_len = (size_t)r;
+    }
+    size_t avail = wt1_in_len - wt1_in_pos;
+    size_t take = avail < n ? avail : n;
+    memcpy(p, wt1_in_buf + wt1_in_pos, take);
+    p += take;
+    wt1_in_pos += take;
+    n -= take;
+  }
+  return 0;
+}
+
 static int write_exact(int fd, const void *buf, size_t n) {
   const uint8_t *p = buf;
   size_t sent = 0;
@@ -231,25 +263,82 @@ typedef struct Node {
   uint32_t n;
 } Node;
 
+/* Per-request node arena + payload tracker. The host sends one WT1 tree per
+ * primitive; parsing used to calloc/free every tree node individually. Reset
+ * the arena after each request instead, and free only byte payloads. */
+typedef struct PayloadAlloc {
+  void *ptr;
+  struct PayloadAlloc *next;
+} PayloadAlloc;
+
+#define NODE_CHUNK_SIZE 4096u
+typedef struct NodeChunk {
+  Node nodes[NODE_CHUNK_SIZE];
+  struct NodeChunk *next;
+} NodeChunk;
+
+static NodeChunk *node_chunks = NULL;
+static NodeChunk *node_cur = NULL;
+static size_t node_cur_used = NODE_CHUNK_SIZE;
+static PayloadAlloc *payload_list = NULL;
+
 static Node *node_new(uint8_t tag) {
-  Node *n = (Node *)calloc(1, sizeof(Node));
-  if (n)
-    n->tag = tag;
+  if (!node_cur || node_cur_used >= NODE_CHUNK_SIZE) {
+    if (node_cur && node_cur->next) {
+      node_cur = node_cur->next;
+    } else {
+      NodeChunk *chunk = (NodeChunk *)calloc(1, sizeof(NodeChunk));
+      if (!chunk)
+        return NULL;
+      if (!node_chunks) {
+        node_chunks = chunk;
+      } else {
+        NodeChunk *tail = node_chunks;
+        while (tail->next)
+          tail = tail->next;
+        tail->next = chunk;
+      }
+      node_cur = chunk;
+    }
+    node_cur_used = 0;
+  }
+  Node *n = &node_cur->nodes[node_cur_used++];
+  memset(n, 0, sizeof(*n));
+  n->tag = tag;
   return n;
 }
 
-static void node_free(Node *n) {
-  if (!n)
+static void track_payload(void *ptr) {
+  if (!ptr)
     return;
-  node_free(n->l);
-  node_free(n->r);
-  free(n->b);
-  free(n);
+  PayloadAlloc *p = (PayloadAlloc *)malloc(sizeof(PayloadAlloc));
+  if (!p) {
+    fprintf(stderr, "tcvm-gpu-helper: payload tracker oom\n");
+    exit(1);
+  }
+  p->ptr = ptr;
+  p->next = payload_list;
+  payload_list = p;
 }
 
-static Node *parse_node(int fd) {
+static void request_reset(void) {
+  while (payload_list) {
+    PayloadAlloc *p = payload_list;
+    payload_list = p->next;
+    free(p->ptr);
+    free(p);
+  }
+  node_cur = node_chunks;
+  node_cur_used = 0;
+}
+
+static void node_free(Node *n) {
+  (void)n;
+}
+
+static Node *parse_node(void) {
   uint8_t tag;
-  if (read_exact(fd, &tag, 1) < 0)
+  if (wt1_read_exact(&tag, 1) < 0)
     return NULL;
   Node *n = node_new(tag);
   if (!n)
@@ -258,7 +347,7 @@ static Node *parse_node(int fd) {
     return n;
   }
   if (tag == 1) {
-    n->l = parse_node(fd);
+    n->l = parse_node();
     if (!n->l) {
       node_free(n);
       return NULL;
@@ -266,8 +355,8 @@ static Node *parse_node(int fd) {
     return n;
   }
   if (tag == 2) {
-    n->l = parse_node(fd);
-    n->r = parse_node(fd);
+    n->l = parse_node();
+    n->r = parse_node();
     if (!n->l || !n->r) {
       node_free(n);
       return NULL;
@@ -276,7 +365,7 @@ static Node *parse_node(int fd) {
   }
   if (tag == 3) {
     uint8_t b[8];
-    if (read_exact(fd, b, 8) < 0) {
+    if (wt1_read_exact(b, 8) < 0) {
       node_free(n);
       return NULL;
     }
@@ -285,7 +374,7 @@ static Node *parse_node(int fd) {
   }
   if (tag == 4) {
     uint8_t lb[4];
-    if (read_exact(fd, lb, 4) < 0) {
+    if (wt1_read_exact(lb, 4) < 0) {
       node_free(n);
       return NULL;
     }
@@ -300,7 +389,8 @@ static Node *parse_node(int fd) {
       node_free(n);
       return NULL;
     }
-    if (len && read_exact(fd, n->b, len) < 0) {
+    track_payload(n->b);
+    if (len && wt1_read_exact(n->b, len) < 0) {
       node_free(n);
       return NULL;
     }
@@ -452,6 +542,7 @@ static int expect_bytes(Node *n, uint8_t **p, uint32_t *len) {
   }
   n->b = buf;
   n->n = count;
+  track_payload(buf);
   *p = buf;
   *len = count;
   return 0;
@@ -952,9 +1043,9 @@ int main(void) {
     fprintf(stderr, "tcvm-gpu-helper: WT1 persistent mode\n");
   for (;;) {
     uint8_t op;
-    if (read_exact(0, &op, 1) < 0)
+    if (wt1_read_exact(&op, 1) < 0)
       break;
-    Node *arg = parse_node(0);
+    Node *arg = parse_node();
     if (!arg) {
       fprintf(stderr, "tcvm-gpu-helper: malformed WT1 tree for op %u\n",
               (unsigned)op);
@@ -985,6 +1076,7 @@ int main(void) {
       return 2;
     }
     node_free(arg);
+    request_reset();
   }
   return 0;
 }
