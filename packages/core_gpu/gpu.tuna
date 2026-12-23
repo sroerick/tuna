@@ -1,0 +1,168 @@
+-- core/gpu: Pure-Tuna GPU Memory, PTX Launch, and cuBLAS GEMM API (caps [gpu]).
+-- Wraps the closed gpu.* mechanism family without putting any tensor or model
+-- policy inside the OxCaml rim.
+
+import "core/std" [bytes_len, bytes_join, list_rev]
+import "core/bytes" [u32_le, read_u32_le]
+import "core/ptx" [ptx_vec_add_f32]
+
+spec gpu_smoke_test
+  "Pure-Tuna GPU VRAM, PTX launch, and cuBLAS GEMM wrappers + IEEE-754 f32 bit packers (caps [gpu])."
+  status implemented
+  caps [gpu]
+  accept "f32_pack_bits and f32_unpack_bits round-trip IEEE-754 words" =
+    let xs = [ 1065353216; 1073741824; 1077936128; 1082130432 ] in
+    let bs = f32_pack_bits xs in
+    bytes_len bs == 16 && f32_unpack_bits bs == <"ok" | xs>
+  accept "gpu_dtype constants match rim ABI" =
+    gpu_dtype_f32 == 0 && gpu_dtype_f16 == 1 && gpu_dtype_bf16 == 2
+
+export def gpu_dtype_f32 = 0
+export def gpu_dtype_f16 = 1
+export def gpu_dtype_bf16 = 2
+export def gpu_op_n = 0
+export def gpu_op_t = 1
+
+export def gpu_alloc nbytes = prim("gpu.alloc", nbytes)
+export def gpu_free buf = prim("gpu.free", buf)
+export def gpu_upload buf off data = prim("gpu.upload", buf, off, data)
+export def gpu_upload_file buf dst_off path src_off len =
+  prim("gpu.upload_file", buf, dst_off, path, src_off, len)
+export def gpu_download buf off len = prim("gpu.download", buf, off, len)
+export def gpu_load_ptx ptx_src = prim("gpu.load_ptx", ptx_src)
+
+export def gpu_launch mod_id fn_name grid block smem args =
+  prim("gpu.launch", mod_id, fn_name, grid, block, smem, args)
+
+export def gpu_launch_1d mod_id fn_name nthreads bdim args =
+  let gx = (nthreads + bdim - 1) / bdim in
+  gpu_launch mod_id fn_name (<gx, <1, 1>>) (<bdim, <1, 1>>) 0 args
+
+export def gpu_launch_2d mod_id fn_name gx gy bx args =
+  gpu_launch mod_id fn_name (<gx, <gy, 1>>) (<bx, <1, 1>>) 0 args
+
+export def gpu_read_file_bytes path off len =
+  match len <= 0 with
+  | true -> ""
+  | false ->
+      let buf = gpu_alloc len in
+      let _ = gpu_upload_file buf 0 path off len in
+      let out = gpu_download buf 0 len in
+      let _ = gpu_free buf in
+      out
+
+export def gpu_gemm_raw cfg dims a_desc b_desc c_desc batch_desc =
+  prim("gpu.gemm", cfg, dims, a_desc, b_desc, c_desc, batch_desc)
+
+-- Row-major C[M, N] = alpha * A[M, K] @ B[K, N] + beta * C[M, N]
+-- Mapped onto column-major cuBLAS via C^T[N, M] = B^T[N, K] @ A^T[K, M].
+export def gpu_gemm_nn_off dtype m n k alpha_bits a_buf a_off b_buf b_off beta_bits c_buf c_off =
+  let cfg = <dtype, <gpu_op_n, gpu_op_n>> in
+  let dims = <n, <m, k>> in
+  let a_desc = <b_buf, <b_off, n>> in
+  let b_desc = <a_buf, <a_off, k>> in
+  let c_desc = <c_buf, <c_off, <n, <alpha_bits, beta_bits>>>> in
+  let batch = <1, <0, <0, 0>>> in
+  gpu_gemm_raw cfg dims a_desc b_desc c_desc batch
+
+export def gpu_gemm_rowmajor dtype m n k alpha_bits a_buf b_buf beta_bits c_buf =
+  gpu_gemm_nn_off dtype m n k alpha_bits a_buf 0 b_buf 0 beta_bits c_buf 0
+
+export def gpu_gemm_nn dtype m n k alpha_bits a_buf b_buf beta_bits c_buf =
+  gpu_gemm_nn_off dtype m n k alpha_bits a_buf 0 b_buf 0 beta_bits c_buf 0
+
+-- Row-major C[M, N] = alpha * A[M, K] @ B[N, K]^T + beta * C[M, N]
+export def gpu_gemm_nt_off dtype m n k alpha_bits a_buf a_off b_buf b_off beta_bits c_buf c_off =
+  let cfg = <dtype, <gpu_op_t, gpu_op_n>> in
+  let dims = <n, <m, k>> in
+  let a_desc = <b_buf, <b_off, k>> in
+  let b_desc = <a_buf, <a_off, k>> in
+  let c_desc = <c_buf, <c_off, <n, <alpha_bits, beta_bits>>>> in
+  let batch = <1, <0, <0, 0>>> in
+  gpu_gemm_raw cfg dims a_desc b_desc c_desc batch
+
+export def gpu_gemm_nt dtype m n k alpha_bits a_buf b_buf beta_bits c_buf =
+  gpu_gemm_nt_off dtype m n k alpha_bits a_buf 0 b_buf 0 beta_bits c_buf 0
+
+-- Row-major C[M, N] = alpha * A[K, M]^T @ B[K, N] + beta * C[M, N]
+export def gpu_gemm_tn_off dtype m n k alpha_bits a_buf a_off b_buf b_off beta_bits c_buf c_off =
+  let cfg = <dtype, <gpu_op_n, gpu_op_t>> in
+  let dims = <n, <m, k>> in
+  let a_desc = <b_buf, <b_off, n>> in
+  let b_desc = <a_buf, <a_off, m>> in
+  let c_desc = <c_buf, <c_off, <n, <alpha_bits, beta_bits>>>> in
+  let batch = <1, <0, <0, 0>>> in
+  gpu_gemm_raw cfg dims a_desc b_desc c_desc batch
+
+export def gpu_gemm_tn dtype m n k alpha_bits a_buf b_buf beta_bits c_buf =
+  gpu_gemm_tn_off dtype m n k alpha_bits a_buf 0 b_buf 0 beta_bits c_buf 0
+
+export def f32_pack_bits words =
+  let rec go acc rest =
+    match rest with
+    | [] -> bytes_join "" (list_rev acc)
+    | w :: t -> go (u32_le w :: acc) t
+  in
+  go [] words
+
+export def f32_unpack_bits bs =
+  let n = bytes_len bs in
+  let rec go off acc =
+    match off >= n with
+    | true -> <"ok" | list_rev acc>
+    | false ->
+        let? w = read_u32_le bs off in
+        go (off + 4) (w :: acc)
+  in
+  go 0 []
+
+export def i32_pack_le words = f32_pack_bits words
+
+export def i32_unpack_le bs = f32_unpack_bits bs
+
+def check_vec_add mod_id buf_a buf_b buf_c =
+  let _ = gpu_launch_1d mod_id "vec_add_f32" 4 32 [
+    <"buf" | buf_a>;
+    <"buf" | buf_b>;
+    <"buf" | buf_c>;
+    <"i32" | 4>
+  ] in
+  let out_bytes = gpu_download buf_c 0 16 in
+  let want = [ 1093664768; 1102053376; 1107558400; 1110441984 ] in
+  match f32_unpack_bits out_bytes == <"ok" | want> with
+  | true -> <"ok" | "vec_add_ok">
+  | false -> <"err" | "vec_add_mismatch">
+
+def check_gemm buf_a buf_b buf_c =
+  let one_f32 = 1065353216 in
+  let zero_f32 = 0 in
+  let _ = gpu_gemm_rowmajor gpu_dtype_f32 2 2 2 one_f32 buf_a buf_b zero_f32 buf_c in
+  let out_bytes = gpu_download buf_c 0 16 in
+  let want = [ 1116471296; 1120403456; 1125515264; 1130102784 ] in
+  match f32_unpack_bits out_bytes == <"ok" | want> with
+  | true -> <"ok" | "gemm_ok">
+  | false -> <"err" | "gemm_mismatch">
+
+export def gpu_smoke_test _ =
+  let buf_a = gpu_alloc 16 in
+  let buf_b = gpu_alloc 16 in
+  let buf_c = gpu_alloc 16 in
+  let _ = gpu_upload buf_a 0 (f32_pack_bits [ 1065353216; 1073741824; 1077936128; 1082130432 ]) in
+  let _ = gpu_upload buf_b 0 (f32_pack_bits [ 1092616192; 1101004800; 1106247680; 1109393408 ]) in
+  let mod_id = gpu_load_ptx (ptx_vec_add_f32 "sm_75") in
+  let r1 = check_vec_add mod_id buf_a buf_b buf_c in
+  let r2 = check_gemm buf_a buf_b buf_c in
+  let _ = gpu_free buf_a in
+  let _ = gpu_free buf_b in
+  let _ = gpu_free buf_c in
+  match <r1, r2> with
+  | << "ok" | _>, <"ok" | _>> -> <"ok" | "gpu_smoke_passed">
+  | << "err" | e>, _> -> <"err" | e>
+  | <_, <"err" | e>> -> <"err" | e>
+  | _ -> <"err" | "gpu_smoke_failed">
+
+export def gpu_smoke_text x =
+  match gpu_smoke_test x with
+  | <"ok" | msg> -> "ok: " ++ msg
+  | <"err" | msg> -> "err: " ++ msg
+  | _ -> "err: gpu_smoke_failed"

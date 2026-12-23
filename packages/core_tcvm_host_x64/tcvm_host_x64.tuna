@@ -11,7 +11,7 @@ import "core/asm" [
   x_mov_imm64, x_mov_abs64, x_mov_rr, x_add_rr, x_sub_rr, x_imul_rr,
   x_cmp_rr, x_cmp_ri, x_test_rr, x_test_ri, x_add_ri, x_sub_ri, x_div_r,
   x_shl_ri, x_shr_ri, x_and_ri, x_and_rr, x_or_rr, x_xor_rr, x_or_ri, x_imul_ri,
-  x_shl_cl, x_shr_cl,
+  x_shl_cl, x_shr_cl, x_neg_r,
   x_push, x_pop, x_load_disp, x_store_disp, x_load_sib8, x_store_sib8,
   x_load32_disp, x_store32_disp,
   x_load_u8_sib1, x_store_u8_sib1, x_load_u8_disp, x_store_u8_disp,
@@ -22,12 +22,17 @@ import "core/linux_sys" [
   nr_read, nr_write, nr_close, nr_lseek, nr_mprotect, nr_dup2, nr_getpid,
   nr_socket, nr_connect, nr_accept, nr_bind, nr_listen, nr_getsockname,
   nr_setsockopt, nr_fork, nr_execve, nr_wait4, nr_fcntl, nr_clock_gettime,
-  nr_openat, nr_unlinkat, nr_pipe2, nr_getrandom,
-  at_fdcwd, o_rdonly, o_wronly_creat_trunc, af_unix, af_inet, sock_stream,
+  nr_openat, nr_unlinkat, nr_pipe2, nr_getrandom, nr_exit,
+  nr_pread64, nr_pwrite64, nr_fstat, nr_fsync, nr_ftruncate, nr_getdents64,
+  nr_newfstatat, nr_mkdirat, nr_renameat2, nr_openat2,
+  at_fdcwd, at_symlink_nofollow, at_removedir, o_rdonly, o_wronly_creat_trunc,
+  o_directory, o_nofollow, o_cloexec, o_path, resolve_default_sandbox,
+  af_unix, af_inet, sock_stream,
   f_getfl, f_setfl, o_nonblock, eagain, clock_realtime
 ]
 import "core/tcvm_heap_x64" [
   vm_off_b_off, vm_off_b_len, vm_off_b_buf, vm_off_res_h,
+  vm_off_nodes, vm_off_ints, mask30,
   status_normal
 ]
 
@@ -48,8 +53,21 @@ export def rim_off_err_len       = 80
 export def rim_off_err_buf       = 96    -- 160B formatted error scratch (up to 255)
 export def rim_off_fd_table      = 256   -- 256 * 8 = 2048B (OS fd or -1)
 export def rim_off_fd_write_off  = 2304  -- 256 * 8 = 2048B partial tcp.write cursor (total 4352 <= 8192)
+export def rim_off_file_table    = 4352  -- 256 * 8 = 2048B dedicated fs handles (OS fd or -1)
+export def rim_off_fs_root_fd    = 6400  -- -1 = no sandbox, -2 = configured but unusable
+-- GPU fields follow the fs layout reservation.
+export def rim_off_gpu_in        = 6416  -- parent write fd to persistent helper stdin (-1 if not running)
+export def rim_off_gpu_out       = 6424  -- parent read fd from persistent helper stdout (-1 if not running)
+export def rim_off_gpu_pid       = 6432  -- persistent helper pid (0 if not running)
+export def rim_off_gpu_wlen      = 6440  -- buffered bytes queued in rim_off_gpu_wbuf
+export def rim_off_gpu_wbuf      = 6448  -- 65536B mmap write buffer for pipelined WT1 RPCs
 
 export def rim_fd_cap            = 256
+export def rim_file_cap          = 256
+
+-- Linux syscall bits used by the GPU helper child setup.
+def nr_rt_sigaction = 13
+def sigpipe_num     = 13
 
 export def cap_mask_store        = 15       -- bits 0..3
 export def cap_mask_tcp          = 1008     -- bits 4..9
@@ -57,12 +75,14 @@ export def cap_mask_http         = 3072     -- bits 10..11
 export def cap_mask_host         = 126976   -- bits 12..16
 export def cap_mask_compile      = 131072   -- bit 17
 export def cap_mask_jit          = 262144   -- bit 18
+export def cap_mask_fs           = 4294443008 -- bits 19..31 (all fs.* primitives)
+export def cap_mask_gpu          = 1095216660480 -- bits 32..39 (0xff << 32)
 
 export def cap_mask_public       = 1008     -- tcp
 export def cap_mask_data         = 140287   -- tcp | store | host.random_bytes | compile
-export def cap_mask_admin        = 258063   -- store | compile | host
+export def cap_mask_admin        = 4294701071 -- store | compile | host | fs
 export def cap_mask_worker       = 134159   -- store | http | compile
-export def cap_mask_all          = 524287   -- all 19 host prims
+export def cap_mask_all          = 1099511627775 -- all 40 host prims (bits 0..39)
 
 export def rim_out_ok            = 0
 export def rim_out_wait_read     = 1
@@ -173,7 +193,71 @@ def host_rodata = asm_pack_items [
   x_label "_err_no_comp";      x_bytes "tuna.compile: compiler pair not loaded";
   x_label "_err_comp_fail";    x_bytes "tuna.compile: compiler VM failed";
   x_label "_err_http_exec";    x_bytes "http.fetch: curl exec failed";
-  x_label "_err_tcp_fail";     x_bytes "tcp: socket syscall failed"
+  x_label "_err_tcp_fail";     x_bytes "tcp: socket syscall failed";
+  x_label "_gpu_env_pfx";      x_bytes "TCVM_GPU_HELPER=";
+  x_label "_gpu_def_path";     x_bytes "./tcvm-gpu-helper\x00";
+  x_label "_err_gpu_spawn";    x_bytes "gpu: failed to spawn tcvm-gpu-helper";
+  x_label "_err_gpu_crash";    x_bytes "gpu: helper crashed; context reset";
+  x_label "_err_gpu_proto";    x_bytes "gpu: malformed helper response";
+
+  -- fs.* operation ids and static vocabulary
+  x_label "_op_fs_open";       x_bytes "fs.open";
+  x_label "_op_fs_close";      x_bytes "fs.close";
+  x_label "_op_fs_read";       x_bytes "fs.read";
+  x_label "_op_fs_write";      x_bytes "fs.write";
+  x_label "_op_fs_stat";       x_bytes "fs.stat";
+  x_label "_op_fs_fstat";      x_bytes "fs.fstat";
+  x_label "_op_fs_list";       x_bytes "fs.list";
+  x_label "_op_fs_mkdir";      x_bytes "fs.mkdir";
+  x_label "_op_fs_rmdir";      x_bytes "fs.rmdir";
+  x_label "_op_fs_unlink";     x_bytes "fs.unlink";
+  x_label "_op_fs_rename";     x_bytes "fs.rename";
+  x_label "_op_fs_truncate";   x_bytes "fs.truncate";
+  x_label "_op_fs_sync";       x_bytes "fs.sync";
+  x_label "_op_gpu_alloc";     x_bytes "gpu.alloc";
+  x_label "_op_gpu_free";      x_bytes "gpu.free";
+  x_label "_op_gpu_upload";    x_bytes "gpu.upload";
+  x_label "_op_gpu_upfile";    x_bytes "gpu.upload_file";
+  x_label "_op_gpu_download";  x_bytes "gpu.download";
+  x_label "_op_gpu_load_ptx";  x_bytes "gpu.load_ptx";
+  x_label "_op_gpu_launch";    x_bytes "gpu.launch";
+  x_label "_op_gpu_gemm";      x_bytes "gpu.gemm";
+  x_label "_op_gpu_pfx";       x_bytes "gpu.";
+  x_label "_cap_kw_fs";        x_bytes "fs";
+  x_label "_cap_kw_gpu";       x_bytes "gpu";
+  x_label "_s_ok";             x_bytes "ok";
+  x_label "_s_err";            x_bytes "err";
+  x_label "_s_file";           x_bytes "file";
+  x_label "_s_dir";            x_bytes "dir";
+  x_label "_s_symlink";        x_bytes "symlink";
+  x_label "_s_other";          x_bytes "other";
+  x_label "_fs_dot";           x_bytes ".\x00";
+  x_label "_env_fs_root";      x_bytes "TCVM_FS_ROOT";
+  x_label "_e_eperm";          x_bytes "eperm";
+  x_label "_e_enoent";         x_bytes "enoent";
+  x_label "_e_eio";            x_bytes "eio";
+  x_label "_e_ebadf";          x_bytes "ebadf";
+  x_label "_e_eagain";         x_bytes "eagain";
+  x_label "_e_enomem";         x_bytes "enomem";
+  x_label "_e_eacces";         x_bytes "eacces";
+  x_label "_e_efault";         x_bytes "efault";
+  x_label "_e_ebusy";          x_bytes "ebusy";
+  x_label "_e_eexist";         x_bytes "eexist";
+  x_label "_e_exdev";          x_bytes "exdev";
+  x_label "_e_enodev";         x_bytes "enodev";
+  x_label "_e_enotdir";        x_bytes "enotdir";
+  x_label "_e_eisdir";         x_bytes "eisdir";
+  x_label "_e_einval";         x_bytes "einval";
+  x_label "_e_enfile";         x_bytes "enfile";
+  x_label "_e_emfile";         x_bytes "emfile";
+  x_label "_e_efbig";          x_bytes "efbig";
+  x_label "_e_enospc";         x_bytes "enospc";
+  x_label "_e_erofs";          x_bytes "erofs";
+  x_label "_e_enametoolong";   x_bytes "enametoolong";
+  x_label "_e_enotempty";      x_bytes "enotempty";
+  x_label "_e_eloop";          x_bytes "eloop";
+  x_label "_e_eoverflow";      x_bytes "eoverflow";
+  x_label "_e_notsup";         x_bytes "not_supported"
 ]
 
 -- ── Rim Lifecycle, Capabilities, Authority & Vault Setup ────────────────────
@@ -240,6 +324,36 @@ def host_init_code = asm_pack_items [
   x_store_sib8 r8 rcx rdx;
   x_add_ri rcx 1; x_jmp "_rc_fd_init";
   x_label "_rc_fd_done";
+  -- Dedicated fs file-handle table (separate from TCP fds).
+  x_mov_imm64 rcx 0; x_mov_imm64 rdx (-1);
+  x_mov_rr r8 rbx; x_add_ri r8 rim_off_file_table;
+  x_label "_rc_ft_init";
+  x_cmp_ri rcx rim_file_cap; x_jge "_rc_ft_done";
+  x_store_sib8 r8 rcx rdx;
+  x_add_ri rcx 1; x_jmp "_rc_ft_init";
+  x_label "_rc_ft_done";
+  x_mov_imm64 rax (-1); x_store_disp rbx rim_off_fs_root_fd rax;
+  x_mov_rr rdi rbx; x_call "_rim_fs_init_root";
+  x_mov_imm64 rax (-1);
+  x_store_disp rbx rim_off_gpu_in rax;
+  x_store_disp rbx rim_off_gpu_out rax;
+  x_mov_imm64 rax 0;
+  x_store_disp rbx rim_off_gpu_pid rax;
+  x_store_disp rbx rim_off_gpu_wlen rax;
+  x_mov_imm64 rdi 65536; x_call "_mmap_anon";
+  x_store_disp rbx rim_off_gpu_wbuf rax;
+  -- Ignore SIGPIPE so persistent helper crashes yield EPIPE instead of killing tcvm-native.
+  x_sub_ri rsp 32;
+  x_mov_imm64 rax 1; x_store_disp rsp 0 rax;
+  x_mov_imm64 rax 0;
+  x_store_disp rsp 8 rax; x_store_disp rsp 16 rax; x_store_disp rsp 24 rax;
+  x_mov_imm64 rax nr_rt_sigaction;
+  x_mov_imm64 rdi sigpipe_num;
+  x_mov_rr rsi rsp;
+  x_mov_imm64 rdx 0;
+  x_mov_imm64 r10 8;
+  x_syscall;
+  x_add_ri rsp 32;
   -- Reserve vault entries array (up to 64 entries * 32B = 2048B)
   x_mov_imm64 rdi 4096; x_call "_mmap_anon";
   x_store_disp rbx rim_off_vault_entries rax;
@@ -330,6 +444,11 @@ def host_init_code = asm_pack_items [
   x_label "_rim_cap_mask_one";
   x_push rbx; x_push r12;
   x_mov_rr rbx rdi; x_mov_rr r12 rsi;
+  x_cmp_ri r12 2; x_jnz "_rcm_n2";
+  x_mov_rr rdi rbx; x_mov_abs64 rsi "_cap_kw_fs"; x_mov_imm64 rdx 2; x_call "_memeq_bytes";
+  x_test_rr rax rax; x_jz "_rcm_exact";
+  x_mov_imm64 rax cap_mask_fs; x_pop r12; x_pop rbx; x_ret;
+  x_label "_rcm_n2";
   x_cmp_ri r12 3; x_jnz "_rcm_n3";
   x_mov_rr rdi rbx; x_mov_abs64 rsi "_cap_kw_all"; x_mov_imm64 rdx 3; x_call "_memeq_bytes";
   x_test_rr rax rax; x_jz "_rcm_t3b";
@@ -340,8 +459,12 @@ def host_init_code = asm_pack_items [
   x_mov_imm64 rax cap_mask_tcp; x_pop r12; x_pop rbx; x_ret;
   x_label "_rcm_t3c";
   x_mov_rr rdi rbx; x_mov_abs64 rsi "_cap_kw_jit"; x_mov_imm64 rdx 3; x_call "_memeq_bytes";
-  x_test_rr rax rax; x_jz "_rcm_exact";
+  x_test_rr rax rax; x_jz "_rcm_t3d";
   x_mov_imm64 rax cap_mask_jit; x_pop r12; x_pop rbx; x_ret;
+  x_label "_rcm_t3d";
+  x_mov_rr rdi rbx; x_mov_abs64 rsi "_cap_kw_gpu"; x_mov_imm64 rdx 3; x_call "_memeq_bytes";
+  x_test_rr rax rax; x_jz "_rcm_exact";
+  x_mov_imm64 rax cap_mask_gpu; x_pop r12; x_pop rbx; x_ret;
   x_label "_rcm_n3";
   x_cmp_ri r12 4; x_jnz "_rcm_n4";
   x_mov_rr rdi rbx; x_mov_abs64 rsi "_cap_kw_http"; x_mov_imm64 rdx 4; x_call "_memeq_bytes";
@@ -402,18 +525,85 @@ def host_init_code = asm_pack_items [
 -- Even simpler and position-free: let _rim_op_id compare with x_mov_abs64 directly instead of mutable pointers in rodata!
 -- (No writable rodata needed!)
 def host_op_id_code = asm_pack_items [
-  -- _rim_op_id_pure(rdi = op_ptr, rsi = op_len) -> rax = 0..18 | -1
+  -- _rim_op_id_fn(rdi = op_ptr, rsi = op_len) -> rax = 0..31 | -1
   x_label "_rim_op_id_fn";
   x_push rbx; x_push r12;
   x_mov_rr rbx rdi; x_mov_rr r12 rsi;
 
-  -- length 8: tcp.read (7), jit.exec (18)
+  -- gpu.* operation ids (32..39)
+  x_mov_rr rdi rbx; x_mov_abs64 rsi "_op_gpu_pfx"; x_mov_imm64 rdx 4; x_call "_memeq_bytes";
+  x_test_rr rax rax; x_jz "_ro_not_gpu";
+  x_cmp_ri r12 8; x_jnz "_ro_gpu_9";
+  x_mov_rr rdi rbx; x_mov_abs64 rsi "_op_gpu_free"; x_mov_imm64 rdx 8; x_call "_memeq_bytes";
+  x_test_rr rax rax; x_jz "_ro_gpu_8b"; x_mov_imm64 rax 33; x_pop r12; x_pop rbx; x_ret;
+  x_label "_ro_gpu_8b";
+  x_mov_rr rdi rbx; x_mov_abs64 rsi "_op_gpu_gemm"; x_mov_imm64 rdx 8; x_call "_memeq_bytes";
+  x_test_rr rax rax; x_jz "_ro_miss"; x_mov_imm64 rax 39; x_pop r12; x_pop rbx; x_ret;
+  x_label "_ro_gpu_9";
+  x_cmp_ri r12 9; x_jnz "_ro_gpu_10";
+  x_mov_rr rdi rbx; x_mov_abs64 rsi "_op_gpu_alloc"; x_mov_imm64 rdx 9; x_call "_memeq_bytes";
+  x_test_rr rax rax; x_jz "_ro_miss"; x_mov_imm64 rax 32; x_pop r12; x_pop rbx; x_ret;
+  x_label "_ro_gpu_10";
+  x_cmp_ri r12 10; x_jnz "_ro_gpu_12";
+  x_mov_rr rdi rbx; x_mov_abs64 rsi "_op_gpu_upload"; x_mov_imm64 rdx 10; x_call "_memeq_bytes";
+  x_test_rr rax rax; x_jz "_ro_gpu_10b"; x_mov_imm64 rax 34; x_pop r12; x_pop rbx; x_ret;
+  x_label "_ro_gpu_10b";
+  x_mov_rr rdi rbx; x_mov_abs64 rsi "_op_gpu_launch"; x_mov_imm64 rdx 10; x_call "_memeq_bytes";
+  x_test_rr rax rax; x_jz "_ro_miss"; x_mov_imm64 rax 38; x_pop r12; x_pop rbx; x_ret;
+  x_label "_ro_gpu_12";
+  x_cmp_ri r12 12; x_jnz "_ro_gpu_15";
+  x_mov_rr rdi rbx; x_mov_abs64 rsi "_op_gpu_download"; x_mov_imm64 rdx 12; x_call "_memeq_bytes";
+  x_test_rr rax rax; x_jz "_ro_gpu_12b"; x_mov_imm64 rax 36; x_pop r12; x_pop rbx; x_ret;
+  x_label "_ro_gpu_12b";
+  x_mov_rr rdi rbx; x_mov_abs64 rsi "_op_gpu_load_ptx"; x_mov_imm64 rdx 12; x_call "_memeq_bytes";
+  x_test_rr rax rax; x_jz "_ro_miss"; x_mov_imm64 rax 37; x_pop r12; x_pop rbx; x_ret;
+  x_label "_ro_gpu_15";
+  x_cmp_ri r12 15; x_jnz "_ro_miss";
+  x_mov_rr rdi rbx; x_mov_abs64 rsi "_op_gpu_upfile"; x_mov_imm64 rdx 15; x_call "_memeq_bytes";
+  x_test_rr rax rax; x_jz "_ro_miss"; x_mov_imm64 rax 35; x_pop r12; x_pop rbx; x_ret;
+  x_label "_ro_not_gpu";
+
+  -- length 7: fs.open (19), fs.read (21), fs.stat (23), fs.list (25), fs.sync (31)
+  x_cmp_ri r12 7; x_jnz "_ro_n7";
+  x_mov_rr rdi rbx; x_mov_abs64 rsi "_op_fs_open"; x_mov_imm64 rdx 7; x_call "_memeq_bytes";
+  x_test_rr rax rax; x_jz "_ro_t7a"; x_mov_imm64 rax 19; x_pop r12; x_pop rbx; x_ret;
+  x_label "_ro_t7a";
+  x_mov_rr rdi rbx; x_mov_abs64 rsi "_op_fs_read"; x_mov_imm64 rdx 7; x_call "_memeq_bytes";
+  x_test_rr rax rax; x_jz "_ro_t7b"; x_mov_imm64 rax 21; x_pop r12; x_pop rbx; x_ret;
+  x_label "_ro_t7b";
+  x_mov_rr rdi rbx; x_mov_abs64 rsi "_op_fs_stat"; x_mov_imm64 rdx 7; x_call "_memeq_bytes";
+  x_test_rr rax rax; x_jz "_ro_t7c"; x_mov_imm64 rax 23; x_pop r12; x_pop rbx; x_ret;
+  x_label "_ro_t7c";
+  x_mov_rr rdi rbx; x_mov_abs64 rsi "_op_fs_list"; x_mov_imm64 rdx 7; x_call "_memeq_bytes";
+  x_test_rr rax rax; x_jz "_ro_t7d"; x_mov_imm64 rax 25; x_pop r12; x_pop rbx; x_ret;
+  x_label "_ro_t7d";
+  x_mov_rr rdi rbx; x_mov_abs64 rsi "_op_fs_sync"; x_mov_imm64 rdx 7; x_call "_memeq_bytes";
+  x_test_rr rax rax; x_jz "_ro_miss"; x_mov_imm64 rax 31; x_pop r12; x_pop rbx; x_ret;
+
+  -- length 8: tcp.read (7), jit.exec (18), fs.close (20), fs.write (22),
+  --           fs.fstat (24), fs.mkdir (26), fs.rmdir (27)
+  x_label "_ro_n7";
   x_cmp_ri r12 8; x_jnz "_ro_n8";
   x_mov_rr rdi rbx; x_mov_abs64 rsi "_op_tcp_read"; x_mov_imm64 rdx 8; x_call "_memeq_bytes";
   x_test_rr rax rax; x_jz "_ro_t8b"; x_mov_imm64 rax 7; x_pop r12; x_pop rbx; x_ret;
   x_label "_ro_t8b";
   x_mov_rr rdi rbx; x_mov_abs64 rsi "_op_jit_exec"; x_mov_imm64 rdx 8; x_call "_memeq_bytes";
-  x_test_rr rax rax; x_jz "_ro_miss"; x_mov_imm64 rax 18; x_pop r12; x_pop rbx; x_ret;
+  x_test_rr rax rax; x_jz "_ro_t8c"; x_mov_imm64 rax 18; x_pop r12; x_pop rbx; x_ret;
+  x_label "_ro_t8c";
+  x_mov_rr rdi rbx; x_mov_abs64 rsi "_op_fs_close"; x_mov_imm64 rdx 8; x_call "_memeq_bytes";
+  x_test_rr rax rax; x_jz "_ro_t8d"; x_mov_imm64 rax 20; x_pop r12; x_pop rbx; x_ret;
+  x_label "_ro_t8d";
+  x_mov_rr rdi rbx; x_mov_abs64 rsi "_op_fs_write"; x_mov_imm64 rdx 8; x_call "_memeq_bytes";
+  x_test_rr rax rax; x_jz "_ro_t8e"; x_mov_imm64 rax 22; x_pop r12; x_pop rbx; x_ret;
+  x_label "_ro_t8e";
+  x_mov_rr rdi rbx; x_mov_abs64 rsi "_op_fs_fstat"; x_mov_imm64 rdx 8; x_call "_memeq_bytes";
+  x_test_rr rax rax; x_jz "_ro_t8f"; x_mov_imm64 rax 24; x_pop r12; x_pop rbx; x_ret;
+  x_label "_ro_t8f";
+  x_mov_rr rdi rbx; x_mov_abs64 rsi "_op_fs_mkdir"; x_mov_imm64 rdx 8; x_call "_memeq_bytes";
+  x_test_rr rax rax; x_jz "_ro_t8g"; x_mov_imm64 rax 26; x_pop r12; x_pop rbx; x_ret;
+  x_label "_ro_t8g";
+  x_mov_rr rdi rbx; x_mov_abs64 rsi "_op_fs_rmdir"; x_mov_imm64 rdx 8; x_call "_memeq_bytes";
+  x_test_rr rax rax; x_jz "_ro_miss"; x_mov_imm64 rax 27; x_pop r12; x_pop rbx; x_ret;
 
   -- length 9: store.get (0), store.put (1), tcp.write (8), tcp.close (9)
   x_label "_ro_n8";
@@ -428,7 +618,13 @@ def host_op_id_code = asm_pack_items [
   x_test_rr rax rax; x_jz "_ro_t9d"; x_mov_imm64 rax 8; x_pop r12; x_pop rbx; x_ret;
   x_label "_ro_t9d";
   x_mov_rr rdi rbx; x_mov_abs64 rsi "_op_tcp_close"; x_mov_imm64 rdx 9; x_call "_memeq_bytes";
-  x_test_rr rax rax; x_jz "_ro_miss"; x_mov_imm64 rax 9; x_pop r12; x_pop rbx; x_ret;
+  x_test_rr rax rax; x_jz "_ro_t9e"; x_mov_imm64 rax 9; x_pop r12; x_pop rbx; x_ret;
+  x_label "_ro_t9e";
+  x_mov_rr rdi rbx; x_mov_abs64 rsi "_op_fs_unlink"; x_mov_imm64 rdx 9; x_call "_memeq_bytes";
+  x_test_rr rax rax; x_jz "_ro_t9f"; x_mov_imm64 rax 28; x_pop r12; x_pop rbx; x_ret;
+  x_label "_ro_t9f";
+  x_mov_rr rdi rbx; x_mov_abs64 rsi "_op_fs_rename"; x_mov_imm64 rdx 9; x_call "_memeq_bytes";
+  x_test_rr rax rax; x_jz "_ro_miss"; x_mov_imm64 rax 29; x_pop r12; x_pop rbx; x_ret;
 
   -- length 10: tcp.listen (4), tcp.accept (5), http.fetch (10)
   x_label "_ro_n9";
@@ -449,7 +645,10 @@ def host_op_id_code = asm_pack_items [
   x_test_rr rax rax; x_jz "_ro_t11b"; x_mov_imm64 rax 6; x_pop r12; x_pop rbx; x_ret;
   x_label "_ro_t11b";
   x_mov_rr rdi rbx; x_mov_abs64 rsi "_op_host_now"; x_mov_imm64 rdx 11; x_call "_memeq_bytes";
-  x_test_rr rax rax; x_jz "_ro_miss"; x_mov_imm64 rax 12; x_pop r12; x_pop rbx; x_ret;
+  x_test_rr rax rax; x_jz "_ro_t11c"; x_mov_imm64 rax 12; x_pop r12; x_pop rbx; x_ret;
+  x_label "_ro_t11c";
+  x_mov_rr rdi rbx; x_mov_abs64 rsi "_op_fs_truncate"; x_mov_imm64 rdx 11; x_call "_memeq_bytes";
+  x_test_rr rax rax; x_jz "_ro_miss"; x_mov_imm64 rax 30; x_pop r12; x_pop rbx; x_ret;
 
   -- length 12: host.env_get (15), tuna.compile (17)
   x_label "_ro_n11";
@@ -1131,6 +1330,844 @@ def host_sys_handlers_code = asm_pack_items [
 ]
 
 -- ── Law-2 Vaulted HTTP (http.fetch / http.fetch_stream) ───────────────────────
+
+
+-- ── Filesystem Primitives (fs.*, cap bit 19..31) ──────────────────────────────
+
+def host_fs_code = asm_pack_items [
+  -- _rim_fs_init_root(rdi = rim*) : optional TCVM_FS_ROOT sandbox root
+  x_label "_rim_fs_init_root";
+  x_push rbx; x_push r12; x_push r13; x_push r14;
+  x_mov_rr rbx rdi;
+  x_mov_imm64 rax (-1); x_store_disp rbx rim_off_fs_root_fd rax;
+  x_load_disp r12 rbx rim_off_envp; x_test_rr r12 r12; x_jz "_rfir_done";
+  x_mov_abs64 r8 "_env_fs_root";
+  x_mov_imm64 r13 0;
+  x_label "_rfir_loop";
+  x_load_sib8 r14 r12 r13; x_test_rr r14 r14; x_jz "_rfir_done";
+  x_mov_imm64 rcx 0;
+  x_label "_rfir_cmp";
+  x_cmp_ri rcx 12; x_jge "_rfir_eq";
+  x_load_u8_sib1 rax r14 rcx; x_test_rr rax rax; x_jz "_rfir_next";
+  x_load_u8_sib1 rdx r8 rcx;
+  x_cmp_rr rax rdx; x_jnz "_rfir_next";
+  x_add_ri rcx 1; x_jmp "_rfir_cmp";
+  x_label "_rfir_eq";
+  x_load_u8_disp rax r14 12; x_cmp_ri rax 61; x_jnz "_rfir_next";
+  x_mov_rr rsi r14; x_add_ri rsi 13;
+  x_mov_imm64 rax nr_openat; x_mov_imm64 rdi at_fdcwd;
+  x_mov_imm64 rdx 2686976; x_mov_imm64 r10 0;
+  x_syscall;
+  x_cmp_ri rax 0; x_jl "_rfir_fail";
+  x_store_disp rbx rim_off_fs_root_fd rax;
+  x_jmp "_rfir_done";
+  x_label "_rfir_fail";
+  x_mov_imm64 rax (-2); x_store_disp rbx rim_off_fs_root_fd rax;
+  x_jmp "_rfir_done";
+  x_label "_rfir_next";
+  x_add_ri r13 1; x_jmp "_rfir_loop";
+  x_label "_rfir_done";
+  x_pop r14; x_pop r13; x_pop r12; x_pop rbx; x_ret;
+
+  -- _rim_bytes_tree(rdi = ptr, rsi = len) -> rax = canonical Tuna bytes tree handle
+  x_label "_rim_bytes_tree";
+  x_push rbx; x_push r12; x_push r13;
+  x_mov_rr r12 rdi; x_mov_rr r13 rsi;
+  x_mov_imm64 rax 0;
+  x_label "_rbt_loop";
+  x_test_rr r13 r13; x_jz "_rbt_done";
+  x_sub_ri r13 1;
+  x_push rax;
+  x_load_u8_sib1 rdi r12 r13;
+  x_call "_vm_encode_uint64_bits";
+  x_mov_rr rdi rax; x_pop rsi;
+  x_call "_vm_alloc_fork";
+  x_jmp "_rbt_loop";
+  x_label "_rbt_done";
+  x_pop r13; x_pop r12; x_pop rbx; x_ret;
+
+  -- _rim_rose1(rdi = tag_ptr, rsi = tag_len, rdx = child_h) -> rax = Fork(tag, Fork(child, Leaf))
+  x_label "_rim_rose1";
+  x_push rbx; x_push r12;
+  x_mov_rr r12 rdx;
+  x_call "_rim_bytes_tree";
+  x_mov_rr rbx rax;
+  x_mov_rr rdi r12; x_mov_imm64 rsi 0; x_call "_vm_alloc_fork";
+  x_mov_rr rsi rax; x_mov_rr rdi rbx; x_call "_vm_alloc_fork";
+  x_pop r12; x_pop rbx; x_ret;
+
+  -- _rim_ok_rose(rdi = val_h) -> rax = <"ok" | val>
+  x_label "_rim_ok_rose";
+  x_push rbx;
+  x_mov_rr rbx rdi;
+  x_mov_abs64 rdi "_s_ok"; x_mov_imm64 rsi 2; x_mov_rr rdx rbx;
+  x_call "_rim_rose1";
+  x_pop rbx; x_ret;
+
+  -- _rim_errno_str(rdi = positive errno) -> rax = code_ptr, rdx = code_len
+  x_label "_rim_errno_str";
+  x_cmp_ri rdi 1; x_jnz "_res_2";  x_mov_abs64 rax "_e_eperm"; x_mov_imm64 rdx 5; x_ret;
+  x_label "_res_2";  x_cmp_ri rdi 2;  x_jnz "_res_5";  x_mov_abs64 rax "_e_enoent"; x_mov_imm64 rdx 6; x_ret;
+  x_label "_res_5";  x_cmp_ri rdi 5;  x_jnz "_res_9";  x_mov_abs64 rax "_e_eio"; x_mov_imm64 rdx 3; x_ret;
+  x_label "_res_9";  x_cmp_ri rdi 9;  x_jnz "_res_11"; x_mov_abs64 rax "_e_ebadf"; x_mov_imm64 rdx 5; x_ret;
+  x_label "_res_11"; x_cmp_ri rdi 11; x_jnz "_res_12"; x_mov_abs64 rax "_e_eagain"; x_mov_imm64 rdx 6; x_ret;
+  x_label "_res_12"; x_cmp_ri rdi 12; x_jnz "_res_13"; x_mov_abs64 rax "_e_enomem"; x_mov_imm64 rdx 6; x_ret;
+  x_label "_res_13"; x_cmp_ri rdi 13; x_jnz "_res_14"; x_mov_abs64 rax "_e_eacces"; x_mov_imm64 rdx 6; x_ret;
+  x_label "_res_14"; x_cmp_ri rdi 14; x_jnz "_res_16"; x_mov_abs64 rax "_e_efault"; x_mov_imm64 rdx 6; x_ret;
+  x_label "_res_16"; x_cmp_ri rdi 16; x_jnz "_res_17"; x_mov_abs64 rax "_e_ebusy"; x_mov_imm64 rdx 5; x_ret;
+  x_label "_res_17"; x_cmp_ri rdi 17; x_jnz "_res_18"; x_mov_abs64 rax "_e_eexist"; x_mov_imm64 rdx 6; x_ret;
+  x_label "_res_18"; x_cmp_ri rdi 18; x_jnz "_res_19"; x_mov_abs64 rax "_e_exdev"; x_mov_imm64 rdx 5; x_ret;
+  x_label "_res_19"; x_cmp_ri rdi 19; x_jnz "_res_20"; x_mov_abs64 rax "_e_enodev"; x_mov_imm64 rdx 6; x_ret;
+  x_label "_res_20"; x_cmp_ri rdi 20; x_jnz "_res_21"; x_mov_abs64 rax "_e_enotdir"; x_mov_imm64 rdx 7; x_ret;
+  x_label "_res_21"; x_cmp_ri rdi 21; x_jnz "_res_22"; x_mov_abs64 rax "_e_eisdir"; x_mov_imm64 rdx 6; x_ret;
+  x_label "_res_22"; x_cmp_ri rdi 22; x_jnz "_res_23"; x_mov_abs64 rax "_e_einval"; x_mov_imm64 rdx 6; x_ret;
+  x_label "_res_23"; x_cmp_ri rdi 23; x_jnz "_res_24"; x_mov_abs64 rax "_e_enfile"; x_mov_imm64 rdx 6; x_ret;
+  x_label "_res_24"; x_cmp_ri rdi 24; x_jnz "_res_27"; x_mov_abs64 rax "_e_emfile"; x_mov_imm64 rdx 6; x_ret;
+  x_label "_res_27"; x_cmp_ri rdi 27; x_jnz "_res_28"; x_mov_abs64 rax "_e_efbig"; x_mov_imm64 rdx 5; x_ret;
+  x_label "_res_28"; x_cmp_ri rdi 28; x_jnz "_res_30"; x_mov_abs64 rax "_e_enospc"; x_mov_imm64 rdx 6; x_ret;
+  x_label "_res_30"; x_cmp_ri rdi 30; x_jnz "_res_36"; x_mov_abs64 rax "_e_erofs"; x_mov_imm64 rdx 5; x_ret;
+  x_label "_res_36"; x_cmp_ri rdi 36; x_jnz "_res_38"; x_mov_abs64 rax "_e_enametoolong"; x_mov_imm64 rdx 12; x_ret;
+  x_label "_res_38"; x_cmp_ri rdi 38; x_jnz "_res_39"; x_mov_abs64 rax "_e_notsup"; x_mov_imm64 rdx 13; x_ret;
+  x_label "_res_39"; x_cmp_ri rdi 39; x_jnz "_res_40"; x_mov_abs64 rax "_e_enotempty"; x_mov_imm64 rdx 9; x_ret;
+  x_label "_res_40"; x_cmp_ri rdi 40; x_jnz "_res_75"; x_mov_abs64 rax "_e_eloop"; x_mov_imm64 rdx 5; x_ret;
+  x_label "_res_75"; x_cmp_ri rdi 75; x_jnz "_res_95"; x_mov_abs64 rax "_e_eoverflow"; x_mov_imm64 rdx 9; x_ret;
+  x_label "_res_95"; x_cmp_ri rdi 95; x_jnz "_res_fb"; x_mov_abs64 rax "_e_notsup"; x_mov_imm64 rdx 13; x_ret;
+  x_label "_res_fb"; x_mov_abs64 rax "_e_eio"; x_mov_imm64 rdx 3; x_ret;
+
+  -- _rim_err_rose(rdi = positive errno) -> rax = <"err" | code>
+  x_label "_rim_err_rose";
+  x_push rbx;
+  x_call "_rim_errno_str";
+  x_mov_rr rdi rax; x_mov_rr rsi rdx; x_call "_rim_bytes_tree";
+  x_mov_rr rbx rax;
+  x_mov_abs64 rdi "_s_err"; x_mov_imm64 rsi 3; x_mov_rr rdx rbx;
+  x_call "_rim_rose1";
+  x_pop rbx; x_ret;
+
+  -- file handle table helpers (r14 = rim*)
+  x_label "_rim_alloc_file_handle";
+  x_mov_rr r8 r14; x_add_ri r8 rim_off_file_table;
+  x_mov_imm64 rcx 0;
+  x_label "_rafh_l";
+  x_cmp_ri rcx rim_file_cap; x_jge "_rafh_full";
+  x_load_sib8 rdx r8 rcx;
+  x_cmp_ri rdx 0; x_jl "_rafh_put";
+  x_add_ri rcx 1; x_jmp "_rafh_l";
+  x_label "_rafh_put"; x_store_sib8 r8 rcx rdi; x_mov_rr rax rcx; x_ret;
+  x_label "_rafh_full"; x_mov_imm64 rax (-1); x_ret;
+
+  x_label "_rim_get_file_handle";
+  x_cmp_ri rdi 0; x_jl "_rgfh_bad";
+  x_cmp_ri rdi rim_file_cap; x_jge "_rgfh_bad";
+  x_mov_rr r8 r14; x_add_ri r8 rim_off_file_table;
+  x_load_sib8 rax r8 rdi; x_ret;
+  x_label "_rgfh_bad"; x_mov_imm64 rax (-1); x_ret;
+
+  x_label "_rim_take_file_handle";
+  x_cmp_ri rdi 0; x_jl "_rtfh_bad";
+  x_cmp_ri rdi rim_file_cap; x_jge "_rtfh_bad";
+  x_mov_rr r8 r14; x_add_ri r8 rim_off_file_table;
+  x_load_sib8 rax r8 rdi;
+  x_cmp_ri rax 0; x_jl "_rtfh_bad";
+  x_mov_imm64 rdx (-1); x_store_sib8 r8 rdi rdx;
+  x_ret;
+  x_label "_rtfh_bad"; x_mov_imm64 rax (-1); x_ret;
+
+  -- _fs_path_copy(rdi=src, rsi=len, rdx=dst[4096]) -> rax=0 or -errno
+  x_label "_fs_path_copy";
+  x_push rbx; x_push r12; x_push r13;
+  x_mov_rr rbx rdi; x_mov_rr r12 rsi; x_mov_rr r13 rdx;
+  x_test_rr r12 r12; x_jz "_fpc_einval";
+  x_cmp_ri r12 4096; x_jge "_fpc_toolong";
+  x_mov_imm64 rcx 0;
+  x_label "_fpc_scan";
+  x_cmp_rr rcx r12; x_jge "_fpc_copy";
+  x_load_u8_sib1 rax rbx rcx;
+  x_test_rr rax rax; x_jz "_fpc_einval";
+  x_add_ri rcx 1; x_jmp "_fpc_scan";
+  x_label "_fpc_copy";
+  x_mov_rr rdi r13; x_mov_rr rsi rbx; x_mov_rr rdx r12; x_call "_memcpy_bytes";
+  x_mov_imm64 rax 0; x_store_u8_sib1 r13 r12 rax;
+  x_mov_imm64 rax 0; x_jmp "_fpc_ret";
+  x_label "_fpc_einval"; x_mov_imm64 rax (-22); x_jmp "_fpc_ret";
+  x_label "_fpc_toolong"; x_mov_imm64 rax (-36);
+  x_label "_fpc_ret";
+  x_pop r13; x_pop r12; x_pop rbx; x_ret;
+
+  -- _fs_open_resolved(rdi=path_ptr, rsi=len, rdx=flags, rcx=mode) -> rax=os_fd | -errno
+  x_label "_fs_open_resolved";
+  x_push rbx; x_push r12; x_push r13;
+  x_sub_ri rsp 4128;
+  x_mov_rr rbx rdx; x_mov_rr r12 rcx;
+  x_mov_rr rdx rsp; x_call "_fs_path_copy";
+  x_test_rr rax rax; x_jl "_for_ret";
+  x_mov_imm64 rax o_cloexec; x_or_rr rbx rax;
+  x_load_disp rax r14 rim_off_fs_root_fd;
+  x_cmp_ri rax (-1); x_jz "_for_nosand";
+  x_cmp_ri rax 0; x_jl "_for_fail";
+  x_store_disp rsp 4096 rbx;
+  x_mov_rr rdx r12; x_store_disp rsp 4104 rdx;
+  x_mov_imm64 rdx resolve_default_sandbox; x_store_disp rsp 4112 rdx;
+  x_mov_rr rdi rax; x_mov_rr rsi rsp;
+  x_mov_rr rdx rsp; x_add_ri rdx 4096;
+  x_mov_imm64 r10 24; x_mov_imm64 rax nr_openat2; x_syscall;
+  x_jmp "_for_ret";
+  x_label "_for_nosand";
+  x_mov_imm64 rax nr_openat; x_mov_imm64 rdi at_fdcwd;
+  x_mov_rr rsi rsp; x_mov_rr rdx rbx; x_mov_rr r10 r12; x_syscall;
+  x_jmp "_for_ret";
+  x_label "_for_fail"; x_mov_imm64 rax (-5);
+  x_label "_for_ret";
+  x_add_ri rsp 4128; x_pop r13; x_pop r12; x_pop rbx; x_ret;
+
+  -- _fs_prepare_parent(rdi = NUL-terminated mutable path buf) -> rax=parent_fd|-errno, rdx=base_ptr
+  x_label "_fs_prepare_parent";
+  x_push rbx; x_push r12; x_push r13;
+  x_mov_rr rbx rdi;
+  x_load_disp rax r14 rim_off_fs_root_fd;
+  x_cmp_ri rax (-1); x_jz "_fpp_nosand";
+  x_cmp_ri rax 0; x_jl "_fpp_eio";
+  x_mov_rr rdi rbx; x_call "_cstr_len";
+  x_mov_rr r12 rax;
+  x_test_rr r12 r12; x_jz "_fpp_einval";
+  x_label "_fpp_strip";
+  x_cmp_ri r12 1; x_jle "_fpp_stripped";
+  x_mov_rr rax r12; x_sub_ri rax 1;
+  x_load_u8_sib1 rcx rbx rax;
+  x_cmp_ri rcx 47; x_jnz "_fpp_stripped";
+  x_mov_imm64 rdx 0; x_store_u8_sib1 rbx rax rdx;
+  x_sub_ri r12 1; x_jmp "_fpp_strip";
+  x_label "_fpp_stripped";
+  x_mov_rr r13 r12;
+  x_label "_fpp_scan";
+  x_test_rr r13 r13; x_jz "_fpp_noslash";
+  x_sub_ri r13 1;
+  x_load_u8_sib1 rcx rbx r13;
+  x_cmp_ri rcx 47; x_jnz "_fpp_scan";
+  x_test_rr r13 r13; x_jz "_fpp_rootslash";
+  x_mov_imm64 rdx 0; x_store_u8_sib1 rbx r13 rdx;
+  x_mov_rr r12 rbx; x_add_rr r12 r13; x_add_ri r12 1;
+  x_mov_rr r13 rbx;
+  x_jmp "_fpp_chkbase";
+  x_label "_fpp_rootslash";
+  x_mov_rr r12 rbx; x_add_ri r12 1;
+  x_mov_abs64 r13 "_fs_dot";
+  x_jmp "_fpp_chkbase";
+  x_label "_fpp_noslash";
+  x_mov_rr r12 rbx;
+  x_mov_abs64 r13 "_fs_dot";
+  x_label "_fpp_chkbase";
+  x_load_u8_disp rax r12 0;
+  x_test_rr rax rax; x_jz "_fpp_einval";
+  x_cmp_ri rax 46; x_jnz "_fpp_okbase";
+  x_mov_imm64 rcx 1; x_load_u8_sib1 rax r12 rcx;
+  x_test_rr rax rax; x_jz "_fpp_einval";
+  x_cmp_ri rax 46; x_jnz "_fpp_okbase";
+  x_mov_imm64 rcx 2; x_load_u8_sib1 rax r12 rcx;
+  x_test_rr rax rax; x_jz "_fpp_einval";
+  x_label "_fpp_okbase";
+  x_sub_ri rsp 24;
+  x_mov_imm64 rax 2686976; x_store_disp rsp 0 rax;
+  x_mov_imm64 rax 0; x_store_disp rsp 8 rax;
+  x_mov_imm64 rax resolve_default_sandbox; x_store_disp rsp 16 rax;
+  x_load_disp rdi r14 rim_off_fs_root_fd;
+  x_mov_rr rsi r13;
+  x_mov_rr rdx rsp;
+  x_mov_imm64 r10 24; x_mov_imm64 rax nr_openat2; x_syscall;
+  x_add_ri rsp 24;
+  x_mov_rr rdx r12;
+  x_jmp "_fpp_ret";
+  x_label "_fpp_nosand";
+  x_mov_imm64 rax (-100); x_mov_rr rdx rbx; x_jmp "_fpp_ret";
+  x_label "_fpp_eio"; x_mov_imm64 rax (-5); x_mov_rr rdx rbx; x_jmp "_fpp_ret";
+  x_label "_fpp_einval"; x_mov_imm64 rax (-22); x_mov_rr rdx rbx;
+  x_label "_fpp_ret";
+  x_pop r13; x_pop r12; x_pop rbx; x_ret;
+
+  -- _fs_parent_setup(rdi=src_ptr,rsi=len,rdx=buf[4096]) -> rax=parent_fd|-errno, rdx=base_ptr
+  x_label "_fs_parent_setup";
+  x_push rbx;
+  x_mov_rr rbx rdx;
+  x_mov_rr rdx rbx; x_call "_fs_path_copy";
+  x_test_rr rax rax; x_jl "_fps_ret";
+  x_mov_rr rdi rbx; x_call "_fs_prepare_parent";
+  x_label "_fps_ret";
+  x_pop rbx; x_ret;
+
+  -- kind helpers -> rax=ptr, rdx=len
+  x_label "_fs_kind_from_mode";
+  x_mov_rr rax rdi; x_and_ri rax 61440;
+  x_cmp_ri rax 32768; x_jnz "_kfm_1"; x_mov_abs64 rax "_s_file"; x_mov_imm64 rdx 4; x_ret;
+  x_label "_kfm_1"; x_cmp_ri rax 16384; x_jnz "_kfm_2"; x_mov_abs64 rax "_s_dir"; x_mov_imm64 rdx 3; x_ret;
+  x_label "_kfm_2"; x_cmp_ri rax 40960; x_jnz "_kfm_3"; x_mov_abs64 rax "_s_symlink"; x_mov_imm64 rdx 7; x_ret;
+  x_label "_kfm_3"; x_mov_abs64 rax "_s_other"; x_mov_imm64 rdx 5; x_ret;
+
+  x_label "_fs_kind_from_dtype";
+  x_cmp_ri rdi 8; x_jnz "_kfd_1"; x_mov_abs64 rax "_s_file"; x_mov_imm64 rdx 4; x_ret;
+  x_label "_kfd_1"; x_cmp_ri rdi 4; x_jnz "_kfd_2"; x_mov_abs64 rax "_s_dir"; x_mov_imm64 rdx 3; x_ret;
+  x_label "_kfd_2"; x_cmp_ri rdi 10; x_jnz "_kfd_3"; x_mov_abs64 rax "_s_symlink"; x_mov_imm64 rdx 7; x_ret;
+  x_label "_kfd_3"; x_mov_abs64 rax "_s_other"; x_mov_imm64 rdx 5; x_ret;
+
+  -- _fs_make_stat_tree(rdi = statbuf) -> rax = list [kind; size; mode; mtime_ns]
+  x_label "_fs_make_stat_tree";
+  x_push rbx; x_push r12; x_push r13;
+  x_sub_ri rsp 32;
+  x_mov_rr r12 rdi;
+  x_load32_disp rdi r12 24; x_call "_fs_kind_from_mode";
+  x_mov_rr rdi rax; x_mov_rr rsi rdx; x_call "_rim_bytes_tree";
+  x_store_disp rsp 0 rax;
+  x_load_disp rdi r12 48; x_call "_vm_alloc_int"; x_store_disp rsp 8 rax;
+  x_load32_disp rdi r12 24; x_call "_vm_alloc_int"; x_store_disp rsp 16 rax;
+  x_load_disp rbx r12 88;
+  x_mov_imm64 rax 1000000000; x_imul_rr rbx rax;
+  x_load_disp rax r12 96; x_add_rr rbx rax;
+  x_mov_rr rdi rbx; x_call "_vm_alloc_int"; x_store_disp rsp 24 rax;
+  x_mov_imm64 r13 0;
+  x_load_disp rdi rsp 24; x_mov_rr rsi r13; x_call "_vm_alloc_fork"; x_mov_rr r13 rax;
+  x_load_disp rdi rsp 16; x_mov_rr rsi r13; x_call "_vm_alloc_fork"; x_mov_rr r13 rax;
+  x_load_disp rdi rsp 8;  x_mov_rr rsi r13; x_call "_vm_alloc_fork"; x_mov_rr r13 rax;
+  x_load_disp rdi rsp 0;  x_mov_rr rsi r13; x_call "_vm_alloc_fork"; x_mov_rr r13 rax;
+  x_mov_rr rax r13;
+  x_add_ri rsp 32; x_pop r13; x_pop r12; x_pop rbx; x_ret;
+
+  -- _fs_stat_path(rdi=path_ptr, rsi=len, rdx=follow, rcx=statbuf) -> rax=0 | -errno
+  x_label "_fs_stat_path";
+  x_push rbx; x_push r12; x_push r13;
+  x_sub_ri rsp 4128;
+  x_mov_rr r12 rcx; x_mov_rr r13 rdx;
+  x_mov_rr rdx rsp; x_call "_fs_path_copy";
+  x_test_rr rax rax; x_jl "_fsp_ret";
+  x_load_disp rax r14 rim_off_fs_root_fd;
+  x_cmp_ri rax (-1); x_jz "_fsp_nosand";
+  x_cmp_ri rax 0; x_jl "_fsp_eio";
+  x_mov_imm64 rdx 2621440;
+  x_test_rr r13 r13; x_jnz "_fsp_nf_ok";
+  x_mov_imm64 rax o_nofollow; x_or_rr rdx rax;
+  x_label "_fsp_nf_ok";
+  x_store_disp rsp 4096 rdx;
+  x_mov_imm64 rdx 0; x_store_disp rsp 4104 rdx;
+  x_mov_imm64 rdx resolve_default_sandbox; x_store_disp rsp 4112 rdx;
+  x_load_disp rdi r14 rim_off_fs_root_fd;
+  x_mov_rr rsi rsp; x_mov_rr rdx rsp; x_add_ri rdx 4096;
+  x_mov_imm64 r10 24; x_mov_imm64 rax nr_openat2; x_syscall;
+  x_cmp_ri rax 0; x_jl "_fsp_ret";
+  x_mov_rr rbx rax;
+  x_mov_imm64 rax nr_fstat; x_mov_rr rdi rbx; x_mov_rr rsi r12; x_syscall;
+  x_store_disp rsp 4120 rax;
+  x_mov_imm64 rax nr_close; x_mov_rr rdi rbx; x_syscall;
+  x_load_disp rax rsp 4120;
+  x_jmp "_fsp_ret";
+  x_label "_fsp_nosand";
+  x_mov_imm64 r10 0;
+  x_test_rr r13 r13; x_jnz "_fsp_nf_flags";
+  x_mov_imm64 r10 at_symlink_nofollow;
+  x_label "_fsp_nf_flags";
+  x_mov_imm64 rax nr_newfstatat; x_mov_imm64 rdi at_fdcwd;
+  x_mov_rr rsi rsp; x_mov_rr rdx r12; x_syscall;
+  x_jmp "_fsp_ret";
+  x_label "_fsp_eio"; x_mov_imm64 rax (-5);
+  x_label "_fsp_ret";
+  x_add_ri rsp 4128; x_pop r13; x_pop r12; x_pop rbx; x_ret;
+
+  -- _rim_list_rev(rdi = list_h) -> rax = reversed list_h
+  x_label "_rim_list_rev";
+  x_push rbx; x_push r12; x_push r13;
+  x_mov_rr rbx rdi; x_mov_imm64 r12 0;
+  x_label "_rlr_loop";
+  x_test_rr rbx rbx; x_jz "_rlr_done";
+  x_mov_rr rdi rbx; x_call "_vm_unpack_pair";
+  x_mov_rr r13 rdx;
+  x_mov_rr rdi rax; x_mov_rr rsi r12; x_call "_vm_alloc_fork";
+  x_mov_rr r12 rax; x_mov_rr rbx r13; x_jmp "_rlr_loop";
+  x_label "_rlr_done";
+  x_mov_rr rax r12;
+  x_pop r13; x_pop r12; x_pop rbx; x_ret;
+
+  -- ── fs.open(path, flags, mode) -> <"ok" | handle> | <"err" | code>
+  x_label "_rh_fs_open";
+  x_sub_ri rsp 32;
+  x_mov_rr rdi r12; x_call "_vm_unpack_pair";
+  x_test_rr rcx rcx; x_jz "_fso_badarg";
+  x_mov_rr r13 rax;
+  x_mov_rr rdi rdx; x_call "_vm_unpack_pair";
+  x_test_rr rcx rcx; x_jz "_fso_badarg";
+  x_mov_rr rbx rdx;
+  x_mov_rr rdi rax; x_call "_vm_coerce_int64";
+  x_test_rr rdx rdx; x_jz "_fso_badarg";
+  x_store_disp rsp 0 rax;
+  x_mov_rr rdi rbx; x_call "_vm_coerce_int64";
+  x_test_rr rdx rdx; x_jz "_fso_badarg";
+  x_store_disp rsp 8 rax;
+  x_mov_rr rdi r13; x_call "_rim_bytes_ptr_len";
+  x_test_rr rcx rcx; x_jz "_fso_badarg";
+  x_mov_rr rdi rax; x_mov_rr rsi rdx;
+  x_load_disp rdx rsp 0; x_load_disp rcx rsp 8;
+  x_call "_fs_open_resolved";
+  x_cmp_ri rax 0; x_jl "_fso_sys_err";
+  x_mov_rr rbx rax;
+  x_mov_rr rdi rbx; x_call "_rim_alloc_file_handle";
+  x_cmp_ri rax 0; x_jl "_fso_full";
+  x_mov_rr rdi rax; x_call "_vm_alloc_int";
+  x_mov_rr rdi rax; x_call "_rim_ok_rose";
+  x_mov_rr rdx rax; x_mov_imm64 rax rim_out_ok;
+  x_add_ri rsp 32; x_ret;
+  x_label "_fso_full";
+  x_mov_imm64 rax nr_close; x_mov_rr rdi rbx; x_syscall;
+  x_mov_imm64 rdi 24; x_call "_rim_err_rose";
+  x_mov_rr rdx rax; x_mov_imm64 rax rim_out_ok;
+  x_add_ri rsp 32; x_ret;
+  x_label "_fso_sys_err";
+  x_neg_r rax; x_mov_rr rdi rax; x_call "_rim_err_rose";
+  x_mov_rr rdx rax; x_mov_imm64 rax rim_out_ok;
+  x_add_ri rsp 32; x_ret;
+  x_label "_fso_badarg";
+  x_add_ri rsp 32; x_jmp "_rh_bad_arg";
+
+  -- fs.close(handle) -> <"ok" | true> | <"err" | code>
+  x_label "_rh_fs_close";
+  x_mov_rr rdi r12; x_call "_vm_coerce_int64";
+  x_test_rr rdx rdx; x_jz "_fsc_badarg";
+  x_mov_rr rdi rax; x_call "_rim_take_file_handle";
+  x_cmp_ri rax 0; x_jl "_fsc_ebadf";
+  x_mov_rr rbx rax;
+  x_mov_imm64 rax nr_close; x_mov_rr rdi rbx; x_syscall;
+  x_cmp_ri rax 0; x_jl "_fsc_sys_err";
+  x_mov_imm64 rdi 1; x_call "_rim_ok_rose";
+  x_mov_rr rdx rax; x_mov_imm64 rax rim_out_ok; x_ret;
+  x_label "_fsc_ebadf";
+  x_mov_imm64 rdi 9; x_call "_rim_err_rose";
+  x_mov_rr rdx rax; x_mov_imm64 rax rim_out_ok; x_ret;
+  x_label "_fsc_sys_err";
+  x_neg_r rax; x_mov_rr rdi rax; x_call "_rim_err_rose";
+  x_mov_rr rdx rax; x_mov_imm64 rax rim_out_ok; x_ret;
+  x_label "_fsc_badarg"; x_jmp "_rh_bad_arg";
+
+  -- fs.read(handle, off, len) -> <"ok" | bytes> | <"err" | code>
+  x_label "_rh_fs_read";
+  x_sub_ri rsp 48;
+  x_mov_rr rdi r12; x_call "_vm_unpack_pair";
+  x_test_rr rcx rcx; x_jz "_fsr_badarg";
+  x_mov_rr rbx rax;
+  x_mov_rr rdi rdx; x_call "_vm_unpack_pair";
+  x_test_rr rcx rcx; x_jz "_fsr_badarg";
+  x_mov_rr r12 rax; x_mov_rr r13 rdx;
+  x_mov_rr rdi r12; x_call "_vm_coerce_int64";
+  x_test_rr rdx rdx; x_jz "_fsr_badarg";
+  x_store_disp rsp 0 rax;
+  x_mov_rr rdi r13; x_call "_vm_coerce_int64";
+  x_test_rr rdx rdx; x_jz "_fsr_badarg";
+  x_store_disp rsp 8 rax;
+  x_mov_rr rdi rbx; x_call "_vm_coerce_int64";
+  x_test_rr rdx rdx; x_jz "_fsr_badarg";
+  x_mov_rr rdi rax; x_call "_rim_get_file_handle";
+  x_cmp_ri rax 0; x_jl "_fsr_ebadf";
+  x_store_disp rsp 16 rax;
+  x_load_disp rax rsp 0; x_cmp_ri rax 0; x_jl "_fsr_einval";
+  x_load_disp rax rsp 8; x_cmp_ri rax 0; x_jl "_fsr_einval";
+  x_mov_imm64 rcx 67108864; x_cmp_rr rax rcx; x_jg "_fsr_einval";
+  x_test_rr rax rax; x_jz "_fsr_empty";
+  x_mov_rr rdi rax; x_call "_mmap_anon"; x_mov_rr rbx rax;
+  x_mov_imm64 rax nr_pread64;
+  x_load_disp rdi rsp 16; x_mov_rr rsi rbx;
+  x_load_disp rdx rsp 8; x_load_disp r10 rsp 0; x_syscall;
+  x_cmp_ri rax 0; x_jge "_fsr_got";
+  x_mov_rr r13 rax;
+  x_mov_rr rdi rbx; x_load_disp rsi rsp 8; x_call "_munmap_anon";
+  x_neg_r r13; x_mov_rr rdi r13; x_jmp "_fsr_err";
+  x_label "_fsr_got";
+  x_mov_rr r13 rax;
+  x_mov_rr rdi rbx; x_mov_rr rsi r13; x_call "_vm_alloc_bytes_copy";
+  x_mov_rr r12 rax;
+  x_mov_rr rdi rbx; x_load_disp rsi rsp 8; x_call "_munmap_anon";
+  x_mov_rr rdi r12; x_jmp "_fsr_ok";
+  x_label "_fsr_empty";
+  x_mov_imm64 rdi 0; x_jmp "_fsr_ok";
+  x_label "_fsr_ebadf"; x_mov_imm64 rdi 9; x_jmp "_fsr_err";
+  x_label "_fsr_einval"; x_mov_imm64 rdi 22;
+  x_label "_fsr_err";
+  x_call "_rim_err_rose";
+  x_mov_rr rdx rax; x_mov_imm64 rax rim_out_ok;
+  x_add_ri rsp 48; x_ret;
+  x_label "_fsr_ok";
+  x_call "_rim_ok_rose";
+  x_mov_rr rdx rax; x_mov_imm64 rax rim_out_ok;
+  x_add_ri rsp 48; x_ret;
+  x_label "_fsr_badarg";
+  x_add_ri rsp 48; x_jmp "_rh_bad_arg";
+
+  -- fs.write(handle, off, data) -> <"ok" | written> | <"err" | code>
+  x_label "_rh_fs_write";
+  x_sub_ri rsp 48;
+  x_mov_rr rdi r12; x_call "_vm_unpack_pair";
+  x_test_rr rcx rcx; x_jz "_fsw_badarg";
+  x_mov_rr rbx rax;
+  x_mov_rr rdi rdx; x_call "_vm_unpack_pair";
+  x_test_rr rcx rcx; x_jz "_fsw_badarg";
+  x_mov_rr r12 rax; x_mov_rr r13 rdx;
+  x_mov_rr rdi r12; x_call "_vm_coerce_int64";
+  x_test_rr rdx rdx; x_jz "_fsw_badarg";
+  x_store_disp rsp 0 rax;
+  x_mov_rr rdi rbx; x_call "_vm_coerce_int64";
+  x_test_rr rdx rdx; x_jz "_fsw_badarg";
+  x_mov_rr rdi rax; x_call "_rim_get_file_handle";
+  x_cmp_ri rax 0; x_jl "_fsw_ebadf";
+  x_store_disp rsp 16 rax;
+  x_load_disp rax rsp 0; x_cmp_ri rax 0; x_jl "_fsw_einval";
+  x_mov_rr rdi r13; x_call "_rim_bytes_ptr_len";
+  x_test_rr rcx rcx; x_jz "_fsw_badarg";
+  x_store_disp rsp 8 rax;
+  x_mov_imm64 rcx 67108864; x_cmp_rr rdx rcx; x_jg "_fsw_einval";
+  x_store_disp rsp 24 rdx;
+  x_mov_imm64 rax nr_pwrite64;
+  x_load_disp rdi rsp 16; x_load_disp rsi rsp 8;
+  x_load_disp rdx rsp 24; x_load_disp r10 rsp 0; x_syscall;
+  x_cmp_ri rax 0; x_jl "_fsw_sys_err";
+  x_mov_rr rdi rax; x_call "_vm_alloc_int";
+  x_mov_rr rdi rax; x_call "_rim_ok_rose";
+  x_mov_rr rdx rax; x_mov_imm64 rax rim_out_ok;
+  x_add_ri rsp 48; x_ret;
+  x_label "_fsw_ebadf"; x_mov_imm64 rdi 9; x_jmp "_fsw_err";
+  x_label "_fsw_einval"; x_mov_imm64 rdi 22; x_jmp "_fsw_err";
+  x_label "_fsw_sys_err"; x_neg_r rax; x_mov_rr rdi rax;
+  x_label "_fsw_err";
+  x_call "_rim_err_rose";
+  x_mov_rr rdx rax; x_mov_imm64 rax rim_out_ok;
+  x_add_ri rsp 48; x_ret;
+  x_label "_fsw_badarg";
+  x_add_ri rsp 48; x_jmp "_rh_bad_arg";
+
+  -- fs.stat(path, follow) -> <"ok" | [kind; size; mode; mtime_ns]> | <"err" | code>
+  x_label "_rh_fs_stat";
+  x_sub_ri rsp 160;
+  x_mov_rr rdi r12; x_call "_vm_unpack_pair";
+  x_test_rr rcx rcx; x_jz "_fsst_badarg";
+  x_mov_rr rbx rax;
+  x_mov_rr rdi rdx; x_call "_vm_coerce_int64";
+  x_test_rr rdx rdx; x_jz "_fsst_badarg";
+  x_mov_rr r13 rax;
+  x_mov_rr rdi rbx; x_call "_rim_bytes_ptr_len";
+  x_test_rr rcx rcx; x_jz "_fsst_badarg";
+  x_mov_rr rdi rax; x_mov_rr rsi rdx; x_mov_rr rdx r13; x_mov_rr rcx rsp;
+  x_call "_fs_stat_path";
+  x_cmp_ri rax 0; x_jl "_fsst_sys_err";
+  x_mov_rr rdi rsp; x_call "_fs_make_stat_tree";
+  x_mov_rr rdi rax; x_call "_rim_ok_rose";
+  x_mov_rr rdx rax; x_mov_imm64 rax rim_out_ok;
+  x_add_ri rsp 160; x_ret;
+  x_label "_fsst_sys_err"; x_neg_r rax; x_mov_rr rdi rax;
+  x_call "_rim_err_rose";
+  x_mov_rr rdx rax; x_mov_imm64 rax rim_out_ok;
+  x_add_ri rsp 160; x_ret;
+  x_label "_fsst_badarg";
+  x_add_ri rsp 160; x_jmp "_rh_bad_arg";
+
+  -- fs.fstat(handle) -> <"ok" | [kind; size; mode; mtime_ns]> | <"err" | code>
+  x_label "_rh_fs_fstat";
+  x_sub_ri rsp 160;
+  x_mov_rr rdi r12; x_call "_vm_coerce_int64";
+  x_test_rr rdx rdx; x_jz "_fsfst_badarg";
+  x_mov_rr rdi rax; x_call "_rim_get_file_handle";
+  x_cmp_ri rax 0; x_jl "_fsfst_ebadf";
+  x_mov_rr rbx rax;
+  x_mov_imm64 rax nr_fstat; x_mov_rr rdi rbx; x_mov_rr rsi rsp; x_syscall;
+  x_cmp_ri rax 0; x_jl "_fsfst_sys_err";
+  x_mov_rr rdi rsp; x_call "_fs_make_stat_tree";
+  x_mov_rr rdi rax; x_call "_rim_ok_rose";
+  x_mov_rr rdx rax; x_mov_imm64 rax rim_out_ok;
+  x_add_ri rsp 160; x_ret;
+  x_label "_fsfst_ebadf"; x_mov_imm64 rdi 9; x_jmp "_fsfst_err";
+  x_label "_fsfst_sys_err"; x_neg_r rax; x_mov_rr rdi rax;
+  x_label "_fsfst_err";
+  x_call "_rim_err_rose";
+  x_mov_rr rdx rax; x_mov_imm64 rax rim_out_ok;
+  x_add_ri rsp 160; x_ret;
+  x_label "_fsfst_badarg";
+  x_add_ri rsp 160; x_jmp "_rh_bad_arg";
+
+  -- fs.list(path) -> <"ok" | [[name; kind]; ...]> | <"err" | code>
+  x_label "_rh_fs_list";
+  x_sub_ri rsp 256;
+  x_mov_rr rdi r12; x_call "_rim_bytes_ptr_len";
+  x_test_rr rcx rcx; x_jz "_fsl_badarg";
+  x_mov_rr rdi rax; x_mov_rr rsi rdx;
+  x_mov_imm64 rdx 65536; x_mov_imm64 rcx 0;
+  x_call "_fs_open_resolved";
+  x_cmp_ri rax 0; x_jl "_fsl_open_err";
+  x_store_disp rsp 0 rax;
+  x_mov_imm64 rdi 32768; x_call "_mmap_anon"; x_store_disp rsp 8 rax;
+  x_mov_imm64 rax 0; x_store_disp rsp 16 rax;
+  x_label "_fsl_getdents";
+  x_mov_imm64 rax nr_getdents64;
+  x_load_disp rdi rsp 0; x_load_disp rsi rsp 8; x_mov_imm64 rdx 32768; x_syscall;
+  x_cmp_ri rax 0; x_jl "_fsl_sys_err";
+  x_store_disp rsp 24 rax;
+  x_test_rr rax rax; x_jz "_fsl_done";
+  x_mov_imm64 rax 0; x_store_disp rsp 32 rax;
+  x_label "_fsl_entry";
+  x_load_disp rax rsp 32; x_load_disp rcx rsp 24; x_cmp_rr rax rcx; x_jge "_fsl_getdents";
+  x_load_disp rax rsp 8; x_load_disp rcx rsp 32; x_add_rr rax rcx; x_store_disp rsp 240 rax;
+  x_mov_rr rdi rax; x_load32_disp rdx rdi 16; x_and_ri rdx 65535; x_store_disp rsp 40 rdx;
+  x_load_u8_disp rdx rdi 18; x_store_disp rsp 232 rdx;
+  x_add_ri rdi 19; x_store_disp rsp 48 rdi;
+  x_load_disp rcx rsp 40; x_sub_ri rcx 19;
+  x_mov_imm64 r8 0;
+  x_label "_fsl_scan";
+  x_cmp_rr r8 rcx; x_jge "_fsl_scan_done";
+  x_load_u8_sib1 rax rdi r8; x_test_rr rax rax; x_jz "_fsl_scan_done";
+  x_add_ri r8 1; x_jmp "_fsl_scan";
+  x_label "_fsl_scan_done";
+  x_store_disp rsp 56 r8;
+  x_cmp_ri r8 1; x_jnz "_fsl_chk_dotdot";
+  x_load_u8_disp rax rdi 0; x_cmp_ri rax 46; x_jz "_fsl_adv";
+  x_label "_fsl_chk_dotdot";
+  x_cmp_ri r8 2; x_jnz "_fsl_not_skip";
+  x_load_u8_disp rax rdi 0; x_cmp_ri rax 46; x_jnz "_fsl_not_skip";
+  x_mov_imm64 rcx 1; x_load_u8_sib1 rax rdi rcx; x_cmp_ri rax 46; x_jz "_fsl_adv";
+  x_label "_fsl_not_skip";
+  x_load_disp rax rsp 232;
+  x_test_rr rax rax; x_jz "_fsl_dtype_unknown";
+  x_mov_rr rdi rax; x_call "_fs_kind_from_dtype"; x_jmp "_fsl_kind_ready";
+  x_label "_fsl_dtype_unknown";
+  x_mov_imm64 rax nr_newfstatat;
+  x_load_disp rdi rsp 0; x_load_disp rsi rsp 48;
+  x_mov_rr rdx rsp; x_add_ri rdx 88; x_mov_imm64 r10 at_symlink_nofollow; x_syscall;
+  x_cmp_ri rax 0; x_jnz "_fsl_kind_other";
+  x_load32_disp rdi rsp 112; x_call "_fs_kind_from_mode"; x_jmp "_fsl_kind_ready";
+  x_label "_fsl_kind_other";
+  x_mov_abs64 rax "_s_other"; x_mov_imm64 rdx 5;
+  x_label "_fsl_kind_ready";
+  x_store_disp rsp 64 rax; x_store_disp rsp 72 rdx;
+  x_load_disp rdi rsp 48; x_load_disp rsi rsp 56; x_call "_rim_bytes_tree";
+  x_store_disp rsp 80 rax;
+  x_load_disp rdi rsp 64; x_load_disp rsi rsp 72; x_call "_rim_bytes_tree";
+  x_store_disp rsp 64 rax;
+  x_load_disp rdi rsp 64; x_mov_imm64 rsi 0; x_call "_vm_alloc_fork";
+  x_store_disp rsp 248 rax;
+  x_load_disp rdi rsp 80; x_load_disp rsi rsp 248; x_call "_vm_alloc_fork";
+  x_store_disp rsp 248 rax;
+  x_load_disp rdi rsp 248; x_load_disp rsi rsp 16; x_call "_vm_alloc_fork";
+  x_store_disp rsp 16 rax;
+  x_label "_fsl_adv";
+  x_load_disp rax rsp 32; x_load_disp rcx rsp 40; x_add_rr rax rcx; x_store_disp rsp 32 rax;
+  x_jmp "_fsl_entry";
+  x_label "_fsl_done";
+  x_mov_imm64 rax nr_close; x_load_disp rdi rsp 0; x_syscall;
+  x_load_disp rdi rsp 8; x_mov_imm64 rsi 32768; x_call "_munmap_anon";
+  x_load_disp rdi rsp 16; x_call "_rim_list_rev";
+  x_mov_rr rdi rax; x_call "_rim_ok_rose";
+  x_mov_rr rdx rax; x_mov_imm64 rax rim_out_ok;
+  x_add_ri rsp 256; x_ret;
+  x_label "_fsl_sys_err";
+  x_mov_rr r13 rax;
+  x_mov_imm64 rax nr_close; x_load_disp rdi rsp 0; x_syscall;
+  x_load_disp rdi rsp 8; x_mov_imm64 rsi 32768; x_call "_munmap_anon";
+  x_neg_r r13; x_mov_rr rdi r13; x_call "_rim_err_rose";
+  x_mov_rr rdx rax; x_mov_imm64 rax rim_out_ok;
+  x_add_ri rsp 256; x_ret;
+  x_label "_fsl_open_err";
+  x_neg_r rax; x_mov_rr rdi rax; x_call "_rim_err_rose";
+  x_mov_rr rdx rax; x_mov_imm64 rax rim_out_ok;
+  x_add_ri rsp 256; x_ret;
+  x_label "_fsl_badarg";
+  x_add_ri rsp 256; x_jmp "_rh_bad_arg";
+
+  -- fs.mkdir(path, mode) -> <"ok" | true> | <"err" | code>
+  x_label "_rh_fs_mkdir";
+  x_sub_ri rsp 4112;
+  x_mov_rr rdi r12; x_call "_vm_unpack_pair";
+  x_test_rr rcx rcx; x_jz "_fsmk_badarg";
+  x_mov_rr rbx rax;
+  x_mov_rr rdi rdx; x_call "_vm_coerce_int64";
+  x_test_rr rdx rdx; x_jz "_fsmk_badarg";
+  x_store_disp rsp 4096 rax;
+  x_mov_rr rdi rbx; x_call "_rim_bytes_ptr_len";
+  x_test_rr rcx rcx; x_jz "_fsmk_badarg";
+  x_mov_rr rdi rax; x_mov_rr rsi rdx; x_mov_rr rdx rsp;
+  x_call "_fs_parent_setup";
+  x_cmp_ri rax (-100); x_jz "_fsmk_fdok";
+  x_cmp_ri rax 0; x_jl "_fsmk_err";
+  x_label "_fsmk_fdok";
+  x_mov_rr rbx rax;
+  x_mov_rr rsi rdx; x_mov_rr rdi rbx;
+  x_load_disp rdx rsp 4096;
+  x_mov_imm64 rax nr_mkdirat; x_syscall;
+  x_mov_rr r13 rax;
+  x_cmp_ri rbx 0; x_jl "_fsmk_noclose";
+  x_mov_imm64 rax nr_close; x_mov_rr rdi rbx; x_syscall;
+  x_label "_fsmk_noclose";
+  x_mov_rr rax r13;
+  x_cmp_ri rax 0; x_jl "_fsmk_syserr";
+  x_mov_imm64 rdi 1; x_call "_rim_ok_rose";
+  x_mov_rr rdx rax; x_mov_imm64 rax rim_out_ok;
+  x_add_ri rsp 4112; x_ret;
+  x_label "_fsmk_syserr"; x_neg_r rax; x_mov_rr rdi rax; x_jmp "_fsmk_err_do";
+  x_label "_fsmk_err"; x_mov_rr rdi rax;
+  x_label "_fsmk_err_do";
+  x_call "_rim_err_rose";
+  x_mov_rr rdx rax; x_mov_imm64 rax rim_out_ok;
+  x_add_ri rsp 4112; x_ret;
+  x_label "_fsmk_badarg"; x_add_ri rsp 4112; x_jmp "_rh_bad_arg";
+
+  -- fs.rmdir(path) -> <"ok" | true> | <"err" | code>
+  x_label "_rh_fs_rmdir";
+  x_sub_ri rsp 4112;
+  x_mov_rr rdi r12; x_call "_rim_bytes_ptr_len";
+  x_test_rr rcx rcx; x_jz "_fsrm_badarg";
+  x_mov_rr rdi rax; x_mov_rr rsi rdx; x_mov_rr rdx rsp;
+  x_call "_fs_parent_setup";
+  x_cmp_ri rax (-100); x_jz "_fsrm_fdok";
+  x_cmp_ri rax 0; x_jl "_fsrm_err";
+  x_label "_fsrm_fdok";
+  x_mov_rr rbx rax;
+  x_mov_rr rsi rdx; x_mov_rr rdi rbx;
+  x_mov_imm64 rdx at_removedir;
+  x_mov_imm64 rax nr_unlinkat; x_syscall;
+  x_mov_rr r13 rax;
+  x_cmp_ri rbx 0; x_jl "_fsrm_noclose";
+  x_mov_imm64 rax nr_close; x_mov_rr rdi rbx; x_syscall;
+  x_label "_fsrm_noclose";
+  x_mov_rr rax r13;
+  x_cmp_ri rax 0; x_jl "_fsrm_syserr";
+  x_mov_imm64 rdi 1; x_call "_rim_ok_rose";
+  x_mov_rr rdx rax; x_mov_imm64 rax rim_out_ok;
+  x_add_ri rsp 4112; x_ret;
+  x_label "_fsrm_syserr"; x_neg_r rax; x_mov_rr rdi rax; x_jmp "_fsrm_err_do";
+  x_label "_fsrm_err"; x_mov_rr rdi rax;
+  x_label "_fsrm_err_do";
+  x_call "_rim_err_rose";
+  x_mov_rr rdx rax; x_mov_imm64 rax rim_out_ok;
+  x_add_ri rsp 4112; x_ret;
+  x_label "_fsrm_badarg"; x_add_ri rsp 4112; x_jmp "_rh_bad_arg";
+
+  -- fs.unlink(path) -> <"ok" | true> | <"err" | code>
+  x_label "_rh_fs_unlink";
+  x_sub_ri rsp 4112;
+  x_mov_rr rdi r12; x_call "_rim_bytes_ptr_len";
+  x_test_rr rcx rcx; x_jz "_fsul_badarg";
+  x_mov_rr rdi rax; x_mov_rr rsi rdx; x_mov_rr rdx rsp;
+  x_call "_fs_parent_setup";
+  x_cmp_ri rax (-100); x_jz "_fsul_fdok";
+  x_cmp_ri rax 0; x_jl "_fsul_err";
+  x_label "_fsul_fdok";
+  x_mov_rr rbx rax;
+  x_mov_rr rsi rdx; x_mov_rr rdi rbx;
+  x_mov_imm64 rdx 0;
+  x_mov_imm64 rax nr_unlinkat; x_syscall;
+  x_mov_rr r13 rax;
+  x_cmp_ri rbx 0; x_jl "_fsul_noclose";
+  x_mov_imm64 rax nr_close; x_mov_rr rdi rbx; x_syscall;
+  x_label "_fsul_noclose";
+  x_mov_rr rax r13;
+  x_cmp_ri rax 0; x_jl "_fsul_syserr";
+  x_mov_imm64 rdi 1; x_call "_rim_ok_rose";
+  x_mov_rr rdx rax; x_mov_imm64 rax rim_out_ok;
+  x_add_ri rsp 4112; x_ret;
+  x_label "_fsul_syserr"; x_neg_r rax; x_mov_rr rdi rax; x_jmp "_fsul_err_do";
+  x_label "_fsul_err"; x_mov_rr rdi rax;
+  x_label "_fsul_err_do";
+  x_call "_rim_err_rose";
+  x_mov_rr rdx rax; x_mov_imm64 rax rim_out_ok;
+  x_add_ri rsp 4112; x_ret;
+  x_label "_fsul_badarg"; x_add_ri rsp 4112; x_jmp "_rh_bad_arg";
+
+  -- fs.rename(old, new) -> <"ok" | true> | <"err" | code>
+  x_label "_rh_fs_rename";
+  x_sub_ri rsp 8240;
+  x_mov_rr rdi r12; x_call "_vm_unpack_pair";
+  x_test_rr rcx rcx; x_jz "_fsrn_badarg";
+  x_mov_rr rbx rax; x_mov_rr r13 rdx;
+  x_mov_rr rdi rbx; x_call "_rim_bytes_ptr_len";
+  x_test_rr rcx rcx; x_jz "_fsrn_badarg";
+  x_mov_rr rdi rax; x_mov_rr rsi rdx; x_mov_rr rdx rsp;
+  x_call "_fs_parent_setup";
+  x_cmp_ri rax (-100); x_jz "_fsrn_ofdok";
+  x_cmp_ri rax 0; x_jl "_fsrn_err_none";
+  x_label "_fsrn_ofdok";
+  x_store_disp rsp 8192 rax; x_store_disp rsp 8200 rdx;
+  x_mov_rr rdi r13; x_call "_rim_bytes_ptr_len";
+  x_test_rr rcx rcx; x_jz "_fsrn_badarg_closeold";
+  x_mov_rr rdi rax; x_mov_rr rsi rdx; x_mov_rr rdx rsp; x_add_ri rdx 4096;
+  x_call "_fs_parent_setup";
+  x_cmp_ri rax (-100); x_jz "_fsrn_nfdok";
+  x_cmp_ri rax 0; x_jl "_fsrn_err_closeold";
+  x_label "_fsrn_nfdok";
+  x_store_disp rsp 8208 rax; x_store_disp rsp 8216 rdx;
+  x_load_disp rdi rsp 8192; x_load_disp rsi rsp 8200;
+  x_load_disp rdx rsp 8208; x_load_disp r10 rsp 8216;
+  x_mov_imm64 r8 0; x_mov_imm64 rax nr_renameat2; x_syscall;
+  x_mov_rr r13 rax;
+  x_load_disp rdi rsp 8192; x_cmp_ri rdi 0; x_jl "_fsrn_s1";
+  x_mov_imm64 rax nr_close; x_syscall;
+  x_label "_fsrn_s1";
+  x_load_disp rdi rsp 8208; x_cmp_ri rdi 0; x_jl "_fsrn_s2";
+  x_mov_imm64 rax nr_close; x_syscall;
+  x_label "_fsrn_s2";
+  x_mov_rr rax r13; x_cmp_ri rax 0; x_jl "_fsrn_syserr";
+  x_mov_imm64 rdi 1; x_call "_rim_ok_rose";
+  x_mov_rr rdx rax; x_mov_imm64 rax rim_out_ok;
+  x_add_ri rsp 8240; x_ret;
+  x_label "_fsrn_syserr"; x_neg_r rax; x_mov_rr rdi rax; x_jmp "_fsrn_err_do";
+  x_label "_fsrn_err_closeold";
+  x_mov_rr r13 rax;
+  x_load_disp rdi rsp 8192; x_cmp_ri rdi 0; x_jl "_fsrn_s3";
+  x_mov_imm64 rax nr_close; x_syscall;
+  x_label "_fsrn_s3";
+  x_neg_r r13; x_mov_rr rdi r13; x_jmp "_fsrn_err_do";
+  x_label "_fsrn_err_none"; x_neg_r rax; x_mov_rr rdi rax;
+  x_label "_fsrn_err_do";
+  x_call "_rim_err_rose";
+  x_mov_rr rdx rax; x_mov_imm64 rax rim_out_ok;
+  x_add_ri rsp 8240; x_ret;
+  x_label "_fsrn_badarg_closeold";
+  x_load_disp rdi rsp 8192; x_cmp_ri rdi 0; x_jl "_fsrn_badarg";
+  x_mov_imm64 rax nr_close; x_syscall;
+  x_label "_fsrn_badarg";
+  x_add_ri rsp 8240; x_jmp "_rh_bad_arg";
+
+  -- fs.truncate(handle, len) -> <"ok" | true> | <"err" | code>
+  x_label "_rh_fs_truncate";
+  x_mov_rr rdi r12; x_call "_vm_unpack_pair";
+  x_test_rr rcx rcx; x_jz "_fst_badarg";
+  x_mov_rr rbx rax; x_mov_rr r13 rdx;
+  x_mov_rr rdi rbx; x_call "_vm_coerce_int64";
+  x_test_rr rdx rdx; x_jz "_fst_badarg";
+  x_mov_rr rdi rax; x_call "_rim_get_file_handle";
+  x_cmp_ri rax 0; x_jl "_fst_ebadf";
+  x_mov_rr rbx rax;
+  x_mov_rr rdi r13; x_call "_vm_coerce_int64";
+  x_test_rr rdx rdx; x_jz "_fst_badarg";
+  x_cmp_ri rax 0; x_jl "_fst_einval";
+  x_mov_rr rsi rax; x_mov_rr rdi rbx;
+  x_mov_imm64 rax nr_ftruncate; x_syscall;
+  x_cmp_ri rax 0; x_jl "_fst_syserr";
+  x_mov_imm64 rdi 1; x_call "_rim_ok_rose";
+  x_mov_rr rdx rax; x_mov_imm64 rax rim_out_ok; x_ret;
+  x_label "_fst_ebadf"; x_mov_imm64 rdi 9; x_jmp "_fst_err";
+  x_label "_fst_einval"; x_mov_imm64 rdi 22; x_jmp "_fst_err";
+  x_label "_fst_syserr"; x_neg_r rax; x_mov_rr rdi rax;
+  x_label "_fst_err";
+  x_call "_rim_err_rose";
+  x_mov_rr rdx rax; x_mov_imm64 rax rim_out_ok; x_ret;
+  x_label "_fst_badarg"; x_jmp "_rh_bad_arg";
+
+  -- fs.sync(handle) -> <"ok" | true> | <"err" | code>
+  x_label "_rh_fs_sync";
+  x_mov_rr rdi r12; x_call "_vm_coerce_int64";
+  x_test_rr rdx rdx; x_jz "_fss_badarg";
+  x_mov_rr rdi rax; x_call "_rim_get_file_handle";
+  x_cmp_ri rax 0; x_jl "_fss_ebadf";
+  x_mov_rr rbx rax;
+  x_mov_imm64 rax nr_fsync; x_mov_rr rdi rbx; x_syscall;
+  x_cmp_ri rax 0; x_jl "_fss_syserr";
+  x_mov_imm64 rdi 1; x_call "_rim_ok_rose";
+  x_mov_rr rdx rax; x_mov_imm64 rax rim_out_ok; x_ret;
+  x_label "_fss_ebadf"; x_mov_imm64 rdi 9; x_jmp "_fss_err";
+  x_label "_fss_syserr"; x_neg_r rax; x_mov_rr rdi rax;
+  x_label "_fss_err";
+  x_call "_rim_err_rose";
+  x_mov_rr rdx rax; x_mov_imm64 rax rim_out_ok; x_ret;
+  x_label "_fss_badarg"; x_jmp "_rh_bad_arg"
+]
 
 def host_http_code = asm_pack_items [
   -- _lookup_vault(r14 = rim*, rdi = k_ptr, rsi = k_len) -> rax = v_ptr | 0, rdx = v_len
@@ -1900,6 +2937,14 @@ def host_compile_dispatch_code = asm_pack_items [
   x_mov_abs64 rdi "_op_host_vkeys";   x_mov_imm64 rsi 15; x_call "_bpl_add_named";
   x_mov_abs64 rdi "_op_tuna_compile"; x_mov_imm64 rsi 12; x_call "_bpl_add_named";
   x_mov_abs64 rdi "_op_jit_exec";     x_mov_imm64 rsi 8;  x_call "_bpl_add_named";
+  x_mov_abs64 rdi "_op_gpu_alloc";    x_mov_imm64 rsi 9;  x_call "_bpl_add_named";
+  x_mov_abs64 rdi "_op_gpu_free";     x_mov_imm64 rsi 8;  x_call "_bpl_add_named";
+  x_mov_abs64 rdi "_op_gpu_upload";   x_mov_imm64 rsi 10; x_call "_bpl_add_named";
+  x_mov_abs64 rdi "_op_gpu_upfile";   x_mov_imm64 rsi 15; x_call "_bpl_add_named";
+  x_mov_abs64 rdi "_op_gpu_download"; x_mov_imm64 rsi 12; x_call "_bpl_add_named";
+  x_mov_abs64 rdi "_op_gpu_load_ptx"; x_mov_imm64 rsi 12; x_call "_bpl_add_named";
+  x_mov_abs64 rdi "_op_gpu_launch";   x_mov_imm64 rsi 10; x_call "_bpl_add_named";
+  x_mov_abs64 rdi "_op_gpu_gemm";     x_mov_imm64 rsi 8;  x_call "_bpl_add_named";
   x_mov_rr rax rbx;
   x_pop r12; x_pop rbx; x_ret;
 
@@ -2085,7 +3130,37 @@ def host_compile_dispatch_code = asm_pack_items [
   x_label "_rd_n16";
   x_cmp_ri rax 17; x_jnz "_rd_n17"; x_call "_rh_tuna_compile";   x_jmp "_rd_ret";
   x_label "_rd_n17";
-  x_call "_rh_jit_exec";
+  x_cmp_ri rax 18; x_jnz "_rd_n18"; x_call "_rh_jit_exec";       x_jmp "_rd_ret";
+  x_label "_rd_n18";
+  x_cmp_ri rax 19; x_jnz "_rd_n19"; x_call "_rh_fs_open";        x_jmp "_rd_ret";
+  x_label "_rd_n19";
+  x_cmp_ri rax 20; x_jnz "_rd_n20"; x_call "_rh_fs_close";       x_jmp "_rd_ret";
+  x_label "_rd_n20";
+  x_cmp_ri rax 21; x_jnz "_rd_n21"; x_call "_rh_fs_read";        x_jmp "_rd_ret";
+  x_label "_rd_n21";
+  x_cmp_ri rax 22; x_jnz "_rd_n22"; x_call "_rh_fs_write";       x_jmp "_rd_ret";
+  x_label "_rd_n22";
+  x_cmp_ri rax 23; x_jnz "_rd_n23"; x_call "_rh_fs_stat";        x_jmp "_rd_ret";
+  x_label "_rd_n23";
+  x_cmp_ri rax 24; x_jnz "_rd_n24"; x_call "_rh_fs_fstat";       x_jmp "_rd_ret";
+  x_label "_rd_n24";
+  x_cmp_ri rax 25; x_jnz "_rd_n25"; x_call "_rh_fs_list";        x_jmp "_rd_ret";
+  x_label "_rd_n25";
+  x_cmp_ri rax 26; x_jnz "_rd_n26"; x_call "_rh_fs_mkdir";       x_jmp "_rd_ret";
+  x_label "_rd_n26";
+  x_cmp_ri rax 27; x_jnz "_rd_n27"; x_call "_rh_fs_rmdir";       x_jmp "_rd_ret";
+  x_label "_rd_n27";
+  x_cmp_ri rax 28; x_jnz "_rd_n28"; x_call "_rh_fs_unlink";      x_jmp "_rd_ret";
+  x_label "_rd_n28";
+  x_cmp_ri rax 29; x_jnz "_rd_n29"; x_call "_rh_fs_rename";      x_jmp "_rd_ret";
+  x_label "_rd_n29";
+  x_cmp_ri rax 30; x_jnz "_rd_n30"; x_call "_rh_fs_truncate";    x_jmp "_rd_ret";
+  x_label "_rd_n30";
+  x_cmp_ri rax 31; x_jnz "_rd_gpu"; x_call "_rh_fs_sync";   x_jmp "_rd_ret";
+  x_label "_rd_gpu";
+  x_cmp_ri rax 32; x_jl "_rd_unknown";
+  x_cmp_ri rax 39; x_jg "_rd_unknown";
+  x_call "_rh_gpu_rpc";
   x_label "_rd_ret";
   x_pop r14; x_pop r13; x_pop r12; x_pop rbx; x_ret;
 
@@ -2102,13 +3177,413 @@ def host_compile_dispatch_code = asm_pack_items [
   x_jmp "_rd_ret"
 ]
 
+def host_gpu_code = asm_pack_items [
+  -- _gpu_write_exact(rdi = fd, rsi = ptr, rdx = len) -> rax = 0 ok / -1 err
+  x_label "_gpu_write_exact";
+  x_push rbx; x_push r12; x_push r13;
+  x_mov_rr rbx rdi; x_mov_rr r12 rsi; x_mov_rr r13 rdx;
+  x_label "_gwe_l";
+  x_test_rr r13 r13; x_jz "_gwe_ok";
+  x_mov_imm64 rax nr_write;
+  x_mov_rr rdi rbx; x_mov_rr rsi r12; x_mov_rr rdx r13;
+  x_syscall;
+  x_cmp_ri rax (-4); x_jz "_gwe_l";       -- EINTR
+  x_cmp_ri rax 0; x_jle "_gwe_err";
+  x_add_rr r12 rax; x_sub_rr r13 rax;
+  x_jmp "_gwe_l";
+  x_label "_gwe_ok"; x_mov_imm64 rax 0; x_pop r13; x_pop r12; x_pop rbx; x_ret;
+  x_label "_gwe_err"; x_mov_imm64 rax (-1); x_pop r13; x_pop r12; x_pop rbx; x_ret;
+
+  -- _gpu_read_exact(rdi = fd, rsi = ptr, rdx = len) -> rax = 0 ok / -1 err
+  x_label "_gpu_read_exact";
+  x_push rbx; x_push r12; x_push r13;
+  x_mov_rr rbx rdi; x_mov_rr r12 rsi; x_mov_rr r13 rdx;
+  x_label "_gre_l";
+  x_test_rr r13 r13; x_jz "_gre_ok";
+  x_mov_imm64 rax nr_read;
+  x_mov_rr rdi rbx; x_mov_rr rsi r12; x_mov_rr rdx r13;
+  x_syscall;
+  x_cmp_ri rax (-4); x_jz "_gre_l";       -- EINTR
+  x_cmp_ri rax 0; x_jle "_gre_err";
+  x_add_rr r12 rax; x_sub_rr r13 rax;
+  x_jmp "_gre_l";
+  x_label "_gre_ok"; x_mov_imm64 rax 0; x_pop r13; x_pop r12; x_pop rbx; x_ret;
+  x_label "_gre_err"; x_mov_imm64 rax (-1); x_pop r13; x_pop r12; x_pop rbx; x_ret;
+
+  -- _gpu_find_helper_path(r14 = rim*) -> rax = NUL-terminated path cstr
+  x_label "_gpu_find_helper_path";
+  x_push rbx; x_push r12;
+  x_load_disp rbx r14 rim_off_envp;
+  x_test_rr rbx rbx; x_jz "_gfhp_def";
+  x_mov_imm64 r12 0;
+  x_label "_gfhp_loop";
+  x_load_sib8 rdi rbx r12;
+  x_test_rr rdi rdi; x_jz "_gfhp_def";
+  x_push rdi;
+  x_call "_cstr_len";
+  x_pop rdi;
+  x_cmp_ri rax 17; x_jl "_gfhp_next";     -- need >= "TCVM_GPU_HELPER=x"
+  x_push rdi;
+  x_mov_abs64 rsi "_gpu_env_pfx"; x_mov_imm64 rdx 16;
+  x_call "_memeq_bytes";
+  x_pop rdi;
+  x_test_rr rax rax; x_jz "_gfhp_next";
+  x_mov_rr rax rdi; x_add_ri rax 16;
+  x_pop r12; x_pop rbx; x_ret;
+  x_label "_gfhp_next";
+  x_add_ri r12 1; x_jmp "_gfhp_loop";
+  x_label "_gfhp_def";
+  x_mov_abs64 rax "_gpu_def_path";
+  x_pop r12; x_pop rbx; x_ret;
+
+  -- _gpu_reset_helper(r14 = rim*) -> closes fds, reaps child pid, resets fields
+  x_label "_gpu_reset_helper";
+  x_load_disp rdi r14 rim_off_gpu_in;
+  x_cmp_ri rdi 0; x_jl "_grh_no_in";
+  x_mov_imm64 rax nr_close; x_syscall;
+  x_label "_grh_no_in";
+  x_load_disp rdi r14 rim_off_gpu_out;
+  x_cmp_ri rdi 0; x_jl "_grh_no_out";
+  x_mov_imm64 rax nr_close; x_syscall;
+  x_label "_grh_no_out";
+  x_load_disp rdi r14 rim_off_gpu_pid;
+  x_cmp_ri rdi 0; x_jle "_grh_no_pid";
+  x_sub_ri rsp 16;
+  x_mov_imm64 rax nr_wait4; x_mov_rr rsi rsp; x_mov_imm64 rdx 0; x_mov_imm64 r10 0;
+  x_syscall;
+  x_add_ri rsp 16;
+  x_label "_grh_no_pid";
+  x_mov_imm64 rax (-1);
+  x_store_disp r14 rim_off_gpu_in rax;
+  x_store_disp r14 rim_off_gpu_out rax;
+  x_mov_imm64 rax 0;
+  x_store_disp r14 rim_off_gpu_pid rax;
+  x_store_disp r14 rim_off_gpu_wlen rax;
+  x_ret;
+
+  -- _gpu_ensure_helper(r14 = rim*) -> rax = 0 ok / -1 err
+  x_label "_gpu_ensure_helper";
+  x_load_disp rax r14 rim_off_gpu_in;
+  x_cmp_ri rax 0; x_jl "_geh_spawn";
+  x_mov_imm64 rax 0; x_ret;
+  x_label "_geh_spawn";
+  x_push rbx; x_push r12; x_push r13;
+  x_sub_ri rsp 48;
+  -- [0..7]=pipe_in (2xi32), [8..15]=pipe_out (2xi32), [16..31]=argv[2], [32]=null_env, [40]=path
+  x_call "_gpu_find_helper_path";
+  x_store_disp rsp 40 rax;
+  x_mov_imm64 rax nr_pipe2; x_mov_rr rdi rsp; x_mov_imm64 rsi 0; x_syscall;
+  x_test_rr rax rax; x_jnz "_geh_fail";
+  x_mov_imm64 rax nr_pipe2; x_mov_rr rdi rsp; x_add_ri rdi 8; x_mov_imm64 rsi 0; x_syscall;
+  x_test_rr rax rax; x_jnz "_geh_fail_p1";
+
+  x_mov_imm64 rax nr_fork; x_syscall;
+  x_cmp_ri rax 0; x_jl "_geh_fail_p2";
+  x_test_rr rax rax; x_jnz "_geh_parent";
+
+  -- Child process: dup2(in[0], 0), dup2(out[1], 1), close pipe fds, execve
+  x_load32_disp rdi rsp 0; x_mov_imm64 rsi 0; x_mov_imm64 rax nr_dup2; x_syscall;
+  x_load32_disp rdi rsp 12; x_mov_imm64 rsi 1; x_mov_imm64 rax nr_dup2; x_syscall;
+  x_load32_disp rdi rsp 0; x_cmp_ri rdi 1; x_jle "_geh_c1"; x_mov_imm64 rax nr_close; x_syscall; x_label "_geh_c1";
+  x_load32_disp rdi rsp 4; x_cmp_ri rdi 1; x_jle "_geh_c2"; x_mov_imm64 rax nr_close; x_syscall; x_label "_geh_c2";
+  x_load32_disp rdi rsp 8; x_cmp_ri rdi 1; x_jle "_geh_c3"; x_mov_imm64 rax nr_close; x_syscall; x_label "_geh_c3";
+  x_load32_disp rdi rsp 12; x_cmp_ri rdi 1; x_jle "_geh_c4"; x_mov_imm64 rax nr_close; x_syscall; x_label "_geh_c4";
+  x_load_disp rdi rsp 40;
+  x_store_disp rsp 16 rdi;
+  x_mov_imm64 rax 0; x_store_disp rsp 24 rax; x_store_disp rsp 32 rax;
+  x_mov_rr rsi rsp; x_add_ri rsi 16;
+  x_load_disp rdx r14 rim_off_envp;
+  x_test_rr rdx rdx; x_jnz "_geh_has_env";
+  x_mov_rr rdx rsp; x_add_ri rdx 32;
+  x_label "_geh_has_env";
+  x_mov_imm64 rax nr_execve;
+  x_syscall;
+  x_mov_imm64 rax nr_exit; x_mov_imm64 rdi 127; x_syscall;
+
+  -- Parent process
+  x_label "_geh_parent";
+  x_mov_rr r12 rax;                       -- child_pid
+  x_load32_disp rdi rsp 0; x_mov_imm64 rax nr_close; x_syscall;
+  x_load32_disp rdi rsp 12; x_mov_imm64 rax nr_close; x_syscall;
+  x_load32_disp rax rsp 4; x_store_disp r14 rim_off_gpu_in rax;
+  x_load32_disp rax rsp 8; x_store_disp r14 rim_off_gpu_out rax;
+  x_store_disp r14 rim_off_gpu_pid r12;
+  x_mov_imm64 rax 0;
+  x_add_ri rsp 48; x_pop r13; x_pop r12; x_pop rbx; x_ret;
+
+  x_label "_geh_fail_p2";
+  x_load32_disp rdi rsp 8; x_mov_imm64 rax nr_close; x_syscall;
+  x_load32_disp rdi rsp 12; x_mov_imm64 rax nr_close; x_syscall;
+  x_label "_geh_fail_p1";
+  x_load32_disp rdi rsp 0; x_mov_imm64 rax nr_close; x_syscall;
+  x_load32_disp rdi rsp 4; x_mov_imm64 rax nr_close; x_syscall;
+  x_label "_geh_fail";
+  x_mov_imm64 rax (-1);
+  x_add_ri rsp 48; x_pop r13; x_pop r12; x_pop rbx; x_ret;
+
+  -- _gpu_flush_out(r14 = rim*) -> rax = 0 ok / -1 err
+  x_label "_gpu_flush_out";
+  x_load_disp rdx r14 rim_off_gpu_wlen;
+  x_test_rr rdx rdx; x_jz "_gfo_ok";
+  x_mov_imm64 rax 0; x_store_disp r14 rim_off_gpu_wlen rax;
+  x_load_disp rdi r14 rim_off_gpu_in;
+  x_load_disp rsi r14 rim_off_gpu_wbuf;
+  x_jmp "_gpu_write_exact";
+  x_label "_gfo_ok";
+  x_mov_imm64 rax 0; x_ret;
+
+  -- _gpu_buf_write(r14 = rim*, rsi = src, rdx = len) -> rax = 0 ok / -1 err
+  x_label "_gpu_buf_write";
+  x_test_rr rdx rdx; x_jz "_gbw_zero";
+  x_push r12; x_push r13;
+  x_mov_rr r12 rsi; x_mov_rr r13 rdx;
+  x_load_disp rax r14 rim_off_gpu_wlen;
+  x_mov_rr rcx rax; x_add_rr rcx r13;
+  x_mov_imm64 rdx 65536; x_cmp_rr rcx rdx; x_jle "_gbw_copy";
+  x_call "_gpu_flush_out";
+  x_cmp_ri rax 0; x_jl "_gbw_err";
+  x_mov_imm64 rdx 65536; x_cmp_rr r13 rdx; x_jle "_gbw_copy";
+  x_load_disp rdi r14 rim_off_gpu_in;
+  x_mov_rr rsi r12; x_mov_rr rdx r13;
+  x_call "_gpu_write_exact";
+  x_pop r13; x_pop r12; x_ret;
+  x_label "_gbw_copy";
+  x_load_disp rax r14 rim_off_gpu_wlen;
+  x_load_disp rdi r14 rim_off_gpu_wbuf; x_add_rr rdi rax;
+  x_add_rr rax r13; x_store_disp r14 rim_off_gpu_wlen rax;
+  x_mov_rr rsi r12; x_mov_rr rdx r13;
+  x_call "_memcpy_bytes";
+  x_mov_imm64 rax 0; x_pop r13; x_pop r12; x_ret;
+  x_label "_gbw_err";
+  x_mov_imm64 rax (-1); x_pop r13; x_pop r12; x_ret;
+  x_label "_gbw_zero";
+  x_mov_imm64 rax 0; x_ret;
+
+  -- _gpu_write_tree(r14 = rim*, r15 = vm*, rsi = h, rdx = depth) -> rax = 0 ok / -1 err
+  x_label "_gpu_write_tree";
+  x_push rbx; x_push r12; x_push r13;
+  x_sub_ri rsp 16;
+  x_mov_rr r12 rsi; x_mov_rr r13 rdx;
+  x_cmp_ri r13 2048; x_jg "_gwt_err";
+
+  x_load_disp r8 r15 vm_off_nodes;
+  x_load_sib8 rax r8 r12;                 -- w
+  x_mov_rr r12 rax;                       -- save w in r12
+  x_add_ri r13 1;                         -- depth + 1
+  x_mov_rr rcx r12; x_and_ri rcx 3;       -- tag
+  x_test_rr rcx rcx; x_jnz "_gwt_not_leaf";
+  x_mov_imm64 rax 0; x_store_u8_disp rsp 0 rax;
+  x_mov_rr rsi rsp; x_mov_imm64 rdx 1;
+  x_call "_gpu_buf_write";
+  x_jmp "_gwt_done";
+
+  x_label "_gwt_not_leaf";
+  x_cmp_ri rcx 1; x_jnz "_gwt_not_stem";
+  x_mov_imm64 rax 1; x_store_u8_disp rsp 0 rax;
+  x_mov_rr rsi rsp; x_mov_imm64 rdx 1;
+  x_call "_gpu_buf_write";
+  x_cmp_ri rax 0; x_jl "_gwt_err";
+  x_mov_rr rsi r12; x_shr_ri rsi 2; x_and_ri rsi mask30;
+  x_mov_rr rdx r13;
+  x_call "_gpu_write_tree";
+  x_jmp "_gwt_done";
+
+  x_label "_gwt_not_stem";
+  x_cmp_ri rcx 2; x_jnz "_gwt_ext";
+  x_mov_imm64 rax 2; x_store_u8_disp rsp 0 rax;
+  x_mov_rr rsi rsp; x_mov_imm64 rdx 1;
+  x_call "_gpu_buf_write";
+  x_cmp_ri rax 0; x_jl "_gwt_err";
+  x_mov_rr rsi r12; x_shr_ri rsi 2; x_and_ri rsi mask30;
+  x_mov_rr rdx r13;
+  x_call "_gpu_write_tree";
+  x_cmp_ri rax 0; x_jl "_gwt_err";
+  x_mov_rr rsi r12; x_shr_ri rsi 32; x_and_ri rsi mask30;
+  x_mov_rr rdx r13;
+  x_call "_gpu_write_tree";
+  x_jmp "_gwt_done";
+
+  x_label "_gwt_ext";
+  x_mov_rr rcx r12; x_shr_ri rcx 2; x_and_ri rcx 7;
+  x_mov_rr r12 r12; x_shr_ri r12 5;       -- payload
+  x_cmp_ri rcx 1; x_jnz "_gwt_chk_bytes";
+  x_load_disp r8 r15 vm_off_ints;
+  x_load_sib8 rax r8 r12;
+  x_mov_imm64 rcx 3; x_store_u8_disp rsp 0 rcx;
+  x_store_disp rsp 1 rax;
+  x_mov_rr rsi rsp; x_mov_imm64 rdx 9;
+  x_call "_gpu_buf_write";
+  x_jmp "_gwt_done";
+
+  x_label "_gwt_chk_bytes";
+  x_cmp_ri rcx 2; x_jnz "_gwt_err";
+  x_load_disp r8 r15 vm_off_b_off; x_load_sib8 r9 r8 r12;
+  x_load_disp r8 r15 vm_off_b_len; x_load_sib8 r13 r8 r12;  -- len
+  x_load_disp r8 r15 vm_off_b_buf; x_add_rr r9 r8;
+  x_mov_rr r12 r9;                        -- ptr
+  x_mov_imm64 rax 4; x_store_u8_disp rsp 0 rax;
+  x_store32_disp rsp 1 r13;
+  x_mov_rr rsi rsp; x_mov_imm64 rdx 5;
+  x_call "_gpu_buf_write";
+  x_cmp_ri rax 0; x_jl "_gwt_err";
+  x_test_rr r13 r13; x_jz "_gwt_ok";
+  x_mov_rr rsi r12; x_mov_rr rdx r13;
+  x_call "_gpu_buf_write";
+  x_jmp "_gwt_done";
+
+  x_label "_gwt_ok";
+  x_mov_imm64 rax 0;
+  x_label "_gwt_done";
+  x_add_ri rsp 16; x_pop r13; x_pop r12; x_pop rbx; x_ret;
+  x_label "_gwt_err";
+  x_mov_imm64 rax (-1);
+  x_add_ri rsp 16; x_pop r13; x_pop r12; x_pop rbx; x_ret;
+
+  -- _rh_gpu_rpc(r14 = rim*, r15 = vm*, r12 = arg_h, rax = op_id)
+  x_label "_rh_gpu_rpc";
+  x_push rbx; x_push r12; x_push r13;
+  x_sub_ri rsp 80;
+  -- [0]=op_id, [8..15]=hdr(6B), [16..79]=scratch
+  x_store_u8_disp rsp 0 rax;
+  x_mov_rr rdi r14; x_call "_gpu_ensure_helper";
+  x_cmp_ri rax 0; x_jl "_rgr_spawn_err";
+
+  -- Buffer [u8 op_id] + [WT1 arg_h]
+  x_mov_rr rsi rsp; x_mov_imm64 rdx 1;
+  x_call "_gpu_buf_write";
+  x_cmp_ri rax 0; x_jl "_rgr_crash";
+
+  x_mov_rr rsi r12; x_mov_imm64 rdx 0;
+  x_call "_gpu_write_tree";
+  x_cmp_ri rax 0; x_jl "_rgr_crash";
+
+  -- Async fire-and-forget pipelining for gpu.launch (38) and gpu.gemm (39)
+  x_load_u8_disp rax rsp 0;
+  x_cmp_ri rax 38; x_jz "_rgr_async_ok";
+  x_cmp_ri rax 39; x_jz "_rgr_async_ok";
+
+  -- Sync op (19..24): flush entire queued pipeline then read response
+  x_call "_gpu_flush_out";
+  x_cmp_ri rax 0; x_jl "_rgr_crash";
+
+  -- Read 6-byte response header [status, kind, u32 len]
+  x_load_disp rdi r14 rim_off_gpu_out;
+  x_mov_rr rsi rsp; x_add_ri rsi 8; x_mov_imm64 rdx 6;
+  x_call "_gpu_read_exact";
+  x_cmp_ri rax 0; x_jl "_rgr_crash";
+
+  x_load32_disp rbx rsp 10;               -- payload len
+  x_mov_imm64 rcx 268435456;              -- 256 MiB max
+  x_cmp_rr rbx rcx; x_jg "_rgr_proto";
+
+  x_load_u8_disp rax rsp 8;               -- status
+  x_cmp_ri rax 1; x_jz "_rgr_resp_err";
+  x_test_rr rax rax; x_jnz "_rgr_proto";
+
+  x_load_u8_disp rax rsp 9;               -- kind
+  x_test_rr rax rax; x_jnz "_rgr_not_leaf";
+  x_test_rr rbx rbx; x_jnz "_rgr_proto";
+  x_label "_rgr_async_ok";
+  x_mov_imm64 rdx 0; x_mov_imm64 rax rim_out_ok;
+  x_add_ri rsp 80; x_pop r13; x_pop r12; x_pop rbx; x_ret;
+
+  x_label "_rgr_not_leaf";
+  x_cmp_ri rax 1; x_jnz "_rgr_chk_bytes";
+  x_cmp_ri rbx 8; x_jnz "_rgr_proto";
+  x_load_disp rdi r14 rim_off_gpu_out;
+  x_mov_rr rsi rsp; x_add_ri rsi 16; x_mov_imm64 rdx 8;
+  x_call "_gpu_read_exact";
+  x_cmp_ri rax 0; x_jl "_rgr_crash";
+  x_load_disp rdi rsp 16;
+  x_call "_vm_alloc_int";
+  x_mov_rr rdx rax; x_mov_imm64 rax rim_out_ok;
+  x_add_ri rsp 80; x_pop r13; x_pop r12; x_pop rbx; x_ret;
+
+  x_label "_rgr_chk_bytes";
+  x_cmp_ri rax 2; x_jnz "_rgr_proto";
+  x_test_rr rbx rbx; x_jnz "_rgr_read_bytes";
+  x_mov_rr rdi rsp; x_mov_imm64 rsi 0;
+  x_call "_vm_alloc_bytes_copy";
+  x_mov_rr rdx rax; x_mov_imm64 rax rim_out_ok;
+  x_add_ri rsp 80; x_pop r13; x_pop r12; x_pop rbx; x_ret;
+
+  x_label "_rgr_read_bytes";
+  x_mov_rr r12 rbx; x_add_ri r12 4095; x_shr_ri r12 12; x_shl_ri r12 12;
+  x_mov_rr rdi r12; x_call "_mmap_anon";
+  x_mov_rr r13 rax;                       -- temp buf
+  x_load_disp rdi r14 rim_off_gpu_out;
+  x_mov_rr rsi r13; x_mov_rr rdx rbx;
+  x_call "_gpu_read_exact";
+  x_cmp_ri rax 0; x_jge "_rgr_rb_ok";
+  x_mov_rr rdi r13; x_mov_rr rsi r12; x_call "_munmap_anon";
+  x_jmp "_rgr_crash";
+  x_label "_rgr_rb_ok";
+  x_mov_rr rdi r13; x_mov_rr rsi rbx;
+  x_call "_vm_alloc_bytes_copy";
+  x_push rax;
+  x_mov_rr rdi r13; x_mov_rr rsi r12; x_call "_munmap_anon";
+  x_pop rdx;
+  x_mov_imm64 rax rim_out_ok;
+  x_add_ri rsp 80; x_pop r13; x_pop r12; x_pop rbx; x_ret;
+
+  x_label "_rgr_resp_err";
+  -- Read up to 159B into rim_off_err_buf, drain any remainder
+  x_mov_rr r12 rbx;
+  x_cmp_ri r12 159; x_jle "_rgr_re_cap";
+  x_mov_imm64 r12 159;
+  x_label "_rgr_re_cap";
+  x_test_rr r12 r12; x_jz "_rgr_re_drain";
+  x_load_disp rdi r14 rim_off_gpu_out;
+  x_mov_rr rsi r14; x_add_ri rsi rim_off_err_buf;
+  x_mov_rr rdx r12;
+  x_call "_gpu_read_exact";
+  x_cmp_ri rax 0; x_jl "_rgr_crash";
+  x_label "_rgr_re_drain";
+  x_mov_rr r13 rbx; x_sub_rr r13 r12;
+  x_label "_rgr_re_dloop";
+  x_test_rr r13 r13; x_jz "_rgr_re_done";
+  x_mov_rr rdx r13;
+  x_cmp_ri rdx 64; x_jle "_rgr_re_d1";
+  x_mov_imm64 rdx 64;
+  x_label "_rgr_re_d1";
+  x_push rdx;
+  x_load_disp rdi r14 rim_off_gpu_out;
+  x_mov_rr rsi rsp; x_add_ri rsi 24;     -- 16 + 8 (pushed rdx)
+  x_call "_gpu_read_exact";
+  x_pop rdx;
+  x_cmp_ri rax 0; x_jl "_rgr_crash";
+  x_sub_rr r13 rdx;
+  x_jmp "_rgr_re_dloop";
+  x_label "_rgr_re_done";
+  x_mov_rr rdx r14; x_add_ri rdx rim_off_err_buf;
+  x_mov_rr r8 r12;
+  x_mov_imm64 rax rim_out_err;
+  x_add_ri rsp 80; x_pop r13; x_pop r12; x_pop rbx; x_ret;
+
+  x_label "_rgr_spawn_err";
+  x_add_ri rsp 80; x_pop r13; x_pop r12; x_pop rbx;
+  x_mov_abs64 rdi "_err_gpu_spawn"; x_mov_imm64 rsi 36; x_jmp "_rim_set_err_static";
+
+  x_label "_rgr_crash";
+  x_mov_rr rdi r14; x_call "_gpu_reset_helper";
+  x_add_ri rsp 80; x_pop r13; x_pop r12; x_pop rbx;
+  x_mov_abs64 rdi "_err_gpu_crash"; x_mov_imm64 rsi 34; x_jmp "_rim_set_err_static";
+
+  x_label "_rgr_proto";
+  x_mov_rr rdi r14; x_call "_gpu_reset_helper";
+  x_add_ri rsp 80; x_pop r13; x_pop r12; x_pop rbx;
+  x_mov_abs64 rdi "_err_gpu_proto"; x_mov_imm64 rsi 30; x_jmp "_rim_set_err_static"
+]
+
 export def tcvm_host_code =
   list_concat [
     host_init_code;
     host_op_id_code;
     host_sys_handlers_code;
+    host_fs_code;
     host_http_code;
-    host_compile_dispatch_code
+    host_compile_dispatch_code;
+    host_gpu_code
   ]
 
 export def tcvm_host_rodata = host_rodata
