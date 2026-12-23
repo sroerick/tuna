@@ -11,13 +11,24 @@ bin/tuna build examples/hello.tuna "$tmp/hello"
 bin/tuna build examples/check.tuna "$tmp/check"
 [[ $("$tmp/check" "$(cat examples/core_laws.tpf)") == verified ]]
 [[ $("$tmp/check" '(theorem wrong (forall (x y) (= x y)) (reduce))') == rejected ]]
+# tcvm boot: argc >= 6 without --branch must keep the positional tpack index
+bin/tcvm boot "$tmp/boot1" "$tmp/hello.tpack" libraries/core_std.tpack libraries/core_json.tpack libraries/core_sexp.tpack >/dev/null
+bin/tcvm boot "$tmp/boot2" --branch main "$tmp/hello.tpack" libraries/core_std.tpack >/dev/null
+bin/tcvm verify libraries/core_ui.tpack >/dev/null
+bin/tcvm verify libraries/core_tui.tpack >/dev/null
+./test-diagnostics
 echo 'Native builds, typing and proof checks passed'
 ./test-verify
 ./test-gc
 ./test-prove
+./test-aot-proofs
+./test-typing-proofs
+./test-memory-proofs
+./test-numeric-proofs
 ./test-check
 ./test-inspect
 ./test-perf
 ./test-aot
 ./test-aot-slices
 ./test-dual-syntax
+./test-fs

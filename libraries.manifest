@@ -5,7 +5,11 @@ core/typing_infer_return 0.1.0 packages/core_typing_infer_return/typing.tuna cor
 core/typing_infer 0.1.0 packages/core_typing_infer/typing.tuna        core/typing_kernel,core/typing_infer_eval,core/typing_infer_return
 core/typing       0.1.0 packages/core_typing/typing.tuna             core/typing_kernel,core/typing_infer
 core/utf8         0.1.0 packages/core_utf8/utf8.tuna                 -
+core/ptx         0.1.0 packages/core_ptx/ptx.tuna                 core/std
+core/path         0.1.0 packages/core_path/path.tuna                 core/std
+core/fs           0.1.0 packages/core_fs/fs.tuna                     core/std,core/path,core/utf8
 core/bytes        0.1.0 packages/core_bytes/bytes.tuna               core/std
+core/gpu         0.1.0 packages/core_gpu/gpu.tuna                 core/std,core/bytes,core/ptx
 core/sexp         0.1.0 packages/core_sexp/sexp.tuna                 core/std
 core/proof_kernel 0.1.0 packages/core_proof_kernel/proof_kernel.tuna -
 core/prover       0.1.0 packages/core_prover/prover.tuna             core/proof_kernel
@@ -15,3 +19,5 @@ core/clay         0.1.0 packages/core_clay/clay.tuna                 core/std
 core/http         0.1.0 packages/core_http/http.tuna                 core/std,core/json
 core/llm          0.1.0 packages/core_llm/llm.tuna                   core/std,core/json
 core/repl         0.1.0 packages/core_repl/repl.tuna                 -
+core/ui           0.1.0 packages/core_ui/ui.tuna          core/std
+core/tui          0.1.0 packages/core_tui/tui.tuna        core/std,core/ui,core/utf8
