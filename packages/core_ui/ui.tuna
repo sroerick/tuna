@@ -1,0 +1,300 @@
+-- core/ui: abstract, renderer-independent UI IR over tagged shell values.
+-- Pure Tuna, caps []. No HTML tags, no ANSI escapes, no layout pixels.
+--
+-- Node: <"node" | role, props, kids>   (props = KV record, kids = list of nodes)
+--
+-- Tagged value vocabulary (the registry ty strings are the tags):
+--   <"i" | int>  <"s" | bytes>  <"y" | raw_bytes>  <"b" | bool>
+--   <"a" | [value, ...]>        <"o" | [<key, value>, ...]>
+--   <"t" | raw_tree>            <"view" | node>    <"err" | tag, value>
+--
+-- Tuna values carry no runtime type tag (PackInt/PackBytes materialize as
+-- indistinguishable bit-list trees), so the IR mapping is defined over the
+-- explicitly tagged value vocabulary above.
+
+import "core/std" [
+  list_map, list_filter, list_len, list_all, list_any, list_nth, list_take,
+  list_drop, list_fold, list_rev, list_mem, kv_get, kv_set, kv_keys,
+  option_unwrap_or, bytes_len, bytes_slice, bytes_at, bytes_join,
+  bytes_split, int_to_bytes, sort_bytes, min_int
+]
+
+def tones = [ "default"; "muted"; "strong"; "error"; "warn"; "ok" ]
+def roles = [
+  "box"; "text"; "heading"; "table"; "tree"; "keyvalue"; "list"; "tabs";
+  "button"; "input"; "textarea"; "status"; "lineedit"; "spacer"
+]
+def aligns = [ "left"; "right"; "center" ]
+
+spec ui_ir
+  "Abstract renderer-independent UI IR: tagged value mapping, validation, and constructors."
+  status implemented
+  caps []
+  accept "constructors build nodes that validate" =
+    let n =
+      ui_box "col" { gap = 1; pad = 1 } [
+        ui_text "hi" "default";
+        ui_heading "Title" 2;
+        ui_button "Run" (ui_act "run_job" { job = "x" } "#out")
+      ]
+    in
+    (match ui_validate n with
+     | <"ok" | n2> -> n2 == n
+     | _ -> false)
+  accept "validate rejects unknown role, bad tone, bad cursor, bad node" =
+    (match ui_validate (ui_node "bogus" {} []) with
+     | <"err" | "bad_role", "bogus"> -> true
+     | _ -> false)
+    && (match ui_validate (ui_node "text" { text = "x"; tone = "loud" } []) with
+        | <"err" | "bad_tone", "loud"> -> true
+        | _ -> false)
+    && (match ui_validate (ui_lineedit "> " "ab" 9 []) with
+        | <"err" | "bad_prop", "cursor"> -> true
+        | _ -> false)
+    && (match ui_validate (<"nope">) with
+        | <"err" | "bad_node", _> -> true
+        | _ -> false)
+  accept "tagged table value maps to table node with sorted columns" =
+    let v =
+      <"a" | [
+        (<"o" | [ <"slug", <"s" | "a">>; <"loc", <"i" | 10>> ]>);
+        (<"o" | [ <"loc", <"i" | 20>>; <"slug", <"s" | "b">> ]>)
+      ]>
+    in
+    (match ui_from_value v with
+     | <"node" | "table", props, _> ->
+         let cols = option_unwrap_or [] (kv_get "columns" props) in
+         list_map (fn c -> option_unwrap_or "" (kv_get "key" c)) cols == [ "loc"; "slug" ]
+         && list_len (option_unwrap_or [] (kv_get "rows" props)) == 2
+     | _ -> false)
+  accept "record, error, view, empty, scalar, bytes map deterministically" =
+    (match ui_from_value <"o" | [ <"a", <"i" | 1> >]> with
+     | <"node" | "keyvalue", _, _> -> true
+     | _ -> false)
+    && (match ui_from_value <"err" | "enoent", <"s" | "x">> with
+        | <"node" | "status", p, _> ->
+            option_unwrap_or "" (kv_get "tone" p) == "error"
+            && option_unwrap_or "" (kv_get "text" p) == "enoent: x"
+        | _ -> false)
+    && (let node = ui_text "raw" "default" in
+        ui_from_value <"view" | node> == node)
+    && (match ui_from_value <"a" | []> with
+        | <"node" | "text", p, _> -> option_unwrap_or "" (kv_get "text" p) == "(empty)"
+        | _ -> false)
+    && (match ui_from_value <"i" | -42> with
+        | <"node" | "text", p, _> -> option_unwrap_or "" (kv_get "text" p) == "-42"
+        | _ -> false)
+    && (match ui_from_value <"y" | "\x00\xff"> with
+        | <"node" | "text", p, _> -> option_unwrap_or "" (kv_get "text" p) == "0x00ff"
+        | _ -> false)
+  accept "list maps to list node and bounded tables set max_rows" =
+    (match ui_from_value <"a" | [ <"i" | 1>; <"s" | "x"> ]> with
+     | <"node" | "list", _, kids> -> list_len kids == 2
+     | _ -> false)
+    && (let v = <"a" | [ <"o" | [ <"k", <"i" | 1> >] >]> in
+        match ui_from_value_bounded v 1 with
+        | <"node" | "table", p, _> -> option_unwrap_or 0 (kv_get "max_rows" p) == 1
+        | _ -> false)
+  accept "value text renders scalar tags" =
+    ui_value_text <"i" | 7> == "7"
+    && ui_value_text <"b" | true> == "true"
+    && ui_value_text <"s" | "hi"> == "hi"
+    && ui_value_text <"y" | "\x01\x02"> == "0x0102"
+
+-- --- Constructors ---
+
+export def ui_node role props kids = <"node" | role, props, kids>
+
+export def ui_text s tone =
+  <"node" | "text", { text = s; tone = tone; wrap = false }, []>
+
+export def ui_heading text level =
+  <"node" | "heading", { text = text; level = level }, []>
+
+export def ui_box layout props kids =
+  <"node" | "box", kv_set "layout" layout props, kids>
+
+export def ui_table columns rows =
+  <"node" | "table", { columns = columns; rows = rows; scroll = 0; max_rows = 0 }, []>
+
+export def ui_tree value expand_depth =
+  <"node" | "tree", { value = value; expand_depth = expand_depth }, []>
+
+export def ui_keyvalue value = <"node" | "keyvalue", { value = value }, []>
+
+export def ui_list items ordered = <"node" | "list", { ordered = ordered }, items>
+
+export def ui_tabs active items = <"node" | "tabs", { active = active; items = items }, []>
+
+export def ui_act name args target = <"act" | name, args, target>
+
+export def ui_make_act name args target = ui_act name args target
+
+export def ui_button label act =
+  <"node" | "button", { label = label; action = act }, []>
+
+export def ui_input name value placeholder masked =
+  <"node" | "input", { name = name; value = value; placeholder = placeholder; masked = masked }, []>
+
+export def ui_textarea name value rows =
+  <"node" | "textarea", { name = name; value = value; rows = rows }, []>
+
+export def ui_status tone text = <"node" | "status", { tone = tone; text = text }, []>
+
+export def ui_lineedit prompt src cursor badge =
+  <"node" | "lineedit", { prompt = prompt; src = src; cursor = cursor; badge = badge }, []>
+
+export def ui_spacer grow = <"node" | "spacer", { grow = grow }, []>
+
+export def ui_is_view v =
+  match v with
+  | <"view" | _> -> true
+  | _ -> false
+
+-- --- Tagged value -> text ---
+
+def hex_digit b = bytes_slice "0123456789abcdef" b 1
+
+def rec hex_go s i stop acc =
+  if i >= stop then acc
+  else
+    let b = bytes_at s i in
+    hex_go s (i + 1) stop (acc ++ hex_digit (b / 16) ++ hex_digit (b % 16))
+
+def bytes_preview s =
+  let n = bytes_len s in
+  let take = min_int n 32 in
+  let head = "0x" ++ hex_go s 0 take "" in
+  if n > 32 then head ++ "…" else head
+
+export def rec ui_value_text v =
+  match v with
+  | <"i" | n> -> int_to_bytes n
+  | <"b" | true> -> "true"
+  | <"b" | false> -> "false"
+  | <"s" | s> -> s
+  | <"y" | s> -> bytes_preview s
+  | <"a" | xs> -> "[" ++ int_to_bytes (list_len xs) ++ " items]"
+  | <"o" | kvs> -> "{" ++ int_to_bytes (list_len kvs) ++ " fields}"
+  | <"t" | _> -> "<tree>"
+  | <"view" | _> -> "<view>"
+  | <"err" | tag, detail> -> tag ++ ": " ++ ui_value_text detail
+  | _ -> "<value>"
+
+-- --- Table detection over tagged records ---
+
+def kv_pair_key p =
+  match p with
+  | <k, _> -> k
+  | _ -> ""
+
+def record_keys kvs = list_map kv_pair_key kvs
+
+def all_same_keys keys rows =
+  let rec go rs =
+    match rs with
+    | [] -> true
+    | (<"o" | kvs>) :: t -> sort_bytes (record_keys kvs) == keys && go t
+    | _ -> false
+  in
+  go rows
+
+def rows_table_ok rows =
+  match rows with
+  | (<"o" | kvs>) :: rest ->
+      let keys = sort_bytes (record_keys kvs) in
+      list_len keys > 0 && all_same_keys keys rest
+  | _ -> false
+
+def column_of key = { key = key; label = key; align = "left"; width = 0 }
+
+def columns_of_rows rows =
+  match rows with
+  | (<"o" | kvs>) :: _ -> list_map column_of (sort_bytes (record_keys kvs))
+  | _ -> []
+
+-- --- Tagged value -> IR node ---
+
+def rec map_value v =
+  match v with
+  | <"view" | node> -> node
+  | <"err" | tag, detail> -> ui_status "error" (tag ++ ": " ++ ui_value_text detail)
+  | <"a" | []> -> ui_text "(empty)" "muted"
+  | <"a" | rows> when rows_table_ok rows -> ui_table (columns_of_rows rows) rows
+  | <"a" | rows> -> ui_list (list_map map_value rows) false
+  | <"o" | _> -> ui_keyvalue v
+  | <"i" | n> -> ui_text (int_to_bytes n) "default"
+  | <"b" | true> -> ui_text "true" "default"
+  | <"b" | false> -> ui_text "false" "default"
+  | <"s" | s> -> ui_text s "default"
+  | <"y" | s> -> ui_text (bytes_preview s) "muted"
+  | <"t" | _> -> ui_tree v 2
+  | _ -> ui_tree v 2
+
+export def ui_from_value v = map_value v
+
+def set_max_rows node n =
+  match node with
+  | <"node" | "table", props, kids> -> <"node" | "table", kv_set "max_rows" n props, kids>
+  | _ -> node
+
+export def ui_from_value_bounded v max_rows = set_max_rows (ui_from_value v) max_rows
+
+-- --- Validation ---
+
+def validate_column c =
+  match kv_get "key" c with
+  | <"some" | _> ->
+      (match kv_get "label" c with
+       | <"some" | _> ->
+           (match kv_get "align" c with
+            | <"some" | a> -> list_mem a aligns
+            | _ -> false)
+       | _ -> false)
+  | _ -> false
+
+def validate_props role props =
+  match role with
+  | "heading" ->
+      (match kv_get "level" props with
+       | <"some" | l> ->
+           if l >= 1 && l <= 3 then <"ok" | props> else <"err" | "bad_prop", "level">
+       | _ -> <"ok" | props>)
+  | "lineedit" ->
+      let src = option_unwrap_or "" (kv_get "src" props) in
+      (match kv_get "cursor" props with
+       | <"some" | c> ->
+           if c >= 0 && c <= bytes_len src then <"ok" | props> else <"err" | "bad_prop", "cursor">
+       | _ -> <"ok" | props>)
+  | "table" ->
+      (match kv_get "columns" props with
+       | <"some" | cols> ->
+           if list_all validate_column cols then <"ok" | props> else <"err" | "bad_prop", "columns">
+       | _ -> <"ok" | props>)
+  | _ -> <"ok" | props>
+
+def rec validate_node node =
+  match node with
+  | <"node" | role, props, kids> ->
+      if not (list_mem role roles) then <"err" | "bad_role", role>
+      else
+        let tone_check =
+          match kv_get "tone" props with
+          | <"some" | t> ->
+              if list_mem t tones then <"ok" | "tone"> else <"err" | "bad_tone", t>
+          | _ -> <"ok" | "tone">
+        in
+        let prop_check = validate_props role props in
+        let kids_ok =
+          list_all (fn k -> match validate_node k with | <"ok" | _> -> true | _ -> false) kids
+        in
+        (match tone_check with
+         | <"err" | tag, detail> -> <"err" | tag, detail>
+         | _ ->
+             (match prop_check with
+              | <"err" | tag, detail> -> <"err" | tag, detail>
+              | _ ->
+                  if kids_ok then <"ok" | node> else <"err" | "bad_kids", role>))
+  | _ -> <"err" | "bad_node", "not a node">
+
+export def ui_validate node = validate_node node

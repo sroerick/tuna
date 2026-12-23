@@ -1,0 +1,924 @@
+-- core/tui: ANSI emitter for the core/ui IR.
+-- Pure Tuna caps []: caller passes (width, height, opts); no TERM, ioctl,
+-- stdout, or clock. Frames are lists of serialized lines, each exactly `width`
+-- visible columns wide and `height` lines tall.
+--
+-- opts = { color = "truecolor"|"ansi256"|"ansi16"|"mono"; unicode = bool;
+--          theme = { error = <color>; warn = <color>; ok = <color>; ... } }
+-- color = "default" | <"ansi16"|i> | <"ansi256"|i> | <"rgb"|r,g,b>
+-- style = <"style" | fg, bg, bold>
+-- seg   = <"seg" | text, style>
+
+import "core/std" [
+  list_map, list_filter, list_len, list_all, list_any, list_nth, list_take,
+  list_drop, list_append, list_rev, list_mem, list_fold, kv_get, kv_set,
+  option_unwrap_or, bytes_len, bytes_slice, bytes_at, bytes_join, bytes_split, bytes_contains,
+  int_to_bytes, min_int, max_int, clamp, sort_bytes, bytes_cmp
+]
+import "core/utf8" [utf8_next]
+import "core/ui" [ui_value_text, ui_text, ui_box, ui_table, ui_node]
+
+def tones = [ "default"; "muted"; "strong"; "error"; "warn"; "ok" ]
+
+def blank_style = <"style" | "default", "default", false>
+
+spec tui_core
+  "Pure caps [] ANSI TUI emitter: sanitization, width, wrap, table, layout, color, frames."
+  status implemented
+  caps []
+  accept "sanitize strips C0/DEL/C1 and replaces invalid bytes" =
+    tui_sanitize "a\x1b[31mb\x07c\x7fd" == "a[31mbcd"
+    && tui_sanitize "x\xc2\x9by" == "xy"
+    && tui_sanitize "a\tb" == "a b"
+    && tui_sanitize "q\xffz" == "q?z"
+  accept "visible width ignores SGR and counts wide glyphs as 2" =
+    tui_visible_width "abc" == 3
+    && tui_visible_width "\x1b[31mabc\x1b[0m" == 3
+    && tui_visible_width "東" == 2
+    && tui_visible_width "e\xcc\x81" == 1
+    && tui_char_width 26481 == 2
+  accept "truncate respects width and ellipsis" =
+    tui_truncate "hello" 3 true == "he…"
+    && tui_truncate "hello" 3 false == "he~"
+    && tui_truncate "hi" 5 true == "hi"
+    && tui_truncate "東東" 3 true == "東…"
+    && tui_truncate "abc" 0 true == ""
+  accept "wrap fits words and hard-splits long words" =
+    tui_wrap "aaa bbb ccc" 7 true == [ "aaa bbb"; "ccc" ]
+    && tui_wrap "abcdefgh" 3 true == [ "abc"; "def"; "gh" ]
+    && tui_wrap "" 5 true == []
+    && list_all (fn l -> tui_visible_width l <= 5) (tui_wrap "the quick brown fox jumps" 5 true)
+  accept "color degradation is deterministic and distinct" =
+    tui_color_degrade <"rgb" | 255, 0, 0> "mono" == "default"
+    && tui_color_degrade <"rgb" | 255, 0, 0> "truecolor" == <"rgb" | 255, 0, 0>
+    && (match tui_color_degrade <"rgb" | 255, 0, 0> "ansi256" with
+        | <"ansi256" | i> -> i >= 16 && i < 256
+        | _ -> false)
+    && (match tui_color_degrade <"rgb" | 255, 0, 0> "ansi16" with
+        | <"ansi16" | a> ->
+            (match tui_color_degrade <"rgb" | 0, 200, 0> "ansi16" with
+             | <"ansi16" | b> -> a != b
+             | _ -> false)
+        | _ -> false)
+  accept "sgr emits only when styled and never in mono" =
+    tui_emit_sgr blank_style "truecolor" == ""
+    && tui_emit_sgr (tui_resolve_tone "error" { error = <"rgb" | 255, 0, 0> } "truecolor") "truecolor"
+       == "\x1b[38;2;255;0;0m"
+    && tui_emit_sgr (tui_resolve_tone "error" { error = <"rgb" | 255, 0, 0> } "mono") "mono" == ""
+    && tui_resolve_tone "strong" [] "mono" == <"style" | "default", "default", true>
+  accept "render text and bordered box to exact frames" =
+    let opts = { color = "mono"; unicode = false; theme = [] } in
+    let f1 = tui_render (ui_text "hi" "default") 5 1 opts in
+    let f2 =
+      tui_render (ui_box "col" { border = true; pad = 0; gap = 0 } [ ui_text "hi" "default" ]) 6 3 opts
+    in
+    tui_lines f1 == [ "hi   " ]
+    && tui_lines f2 == [ "+----+"; "|hi  |"; "+----+" ]
+    && not (bytes_contains (bytes_join "\n" (tui_lines f2)) "\x1b")
+  accept "table fits total width, header and rows" =
+    let cols = [
+      { key = "slug"; label = "slug"; align = "left"; width = 0 };
+      { key = "n"; label = "n"; align = "right"; width = 0 }
+    ] in
+    let rows = [
+      (<"o" | [ <"slug", <"s" | "a">>; <"n", <"i" | 1>> ]>);
+      (<"o" | [ <"slug", <"s" | "bb">>; <"n", <"i" | 22>> ]>)
+    ] in
+    let t = ui_table cols rows in
+    let opts = { color = "mono"; unicode = true; theme = [] } in
+    let lines = tui_lines (tui_render t 12 8 opts) in
+    list_len (list_take 4 lines) == 4
+    && list_all (fn l -> tui_visible_width l == 12) lines
+    && (match list_nth 0 lines with
+        | <"some" | h> -> bytes_contains h "slug" && bytes_contains h "n"
+        | _ -> false)
+    && (match list_nth 1 lines with
+        | <"some" | r> -> bytes_contains r "a" && bytes_contains r "1"
+        | _ -> false)
+  accept "table windows rows with max_rows and scroll" =
+    let cols = [
+      { key = "slug"; label = "slug"; align = "left"; width = 0 };
+      { key = "n"; label = "n"; align = "right"; width = 0 }
+    ] in
+    let rows = [
+      (<"o" | [ <"slug", <"s" | "a">>; <"n", <"i" | 1>> ]>);
+      (<"o" | [ <"slug", <"s" | "bb">>; <"n", <"i" | 22>> ]>);
+      (<"o" | [ <"slug", <"s" | "ccc">>; <"n", <"i" | 333>> ]>);
+      (<"o" | [ <"slug", <"s" | "dddd">>; <"n", <"i" | 4444>> ]>);
+      (<"o" | [ <"slug", <"s" | "eeeee">>; <"n", <"i" | 55555>> ]>)
+    ] in
+    let t = ui_table cols rows in
+    let opts = { color = "mono"; unicode = true; theme = [] } in
+    let t_win = <"node" | "table", kv_set "max_rows" 3 (kv_set "scroll" 0 (kv_get_props t)), []> in
+    let lines3 = tui_lines (tui_render t_win 12 8 opts) in
+    bytes_contains (bytes_join "\n" lines3) "+2 more"
+  accept "table scroll window drops the more row and shows later rows" =
+    let cols = [
+      { key = "slug"; label = "slug"; align = "left"; width = 0 };
+      { key = "n"; label = "n"; align = "right"; width = 0 }
+    ] in
+    let rows = [
+      (<"o" | [ <"slug", <"s" | "a">>; <"n", <"i" | 1>> ]>);
+      (<"o" | [ <"slug", <"s" | "bb">>; <"n", <"i" | 22>> ]>);
+      (<"o" | [ <"slug", <"s" | "ccc">>; <"n", <"i" | 333>> ]>);
+      (<"o" | [ <"slug", <"s" | "dddd">>; <"n", <"i" | 4444>> ]>);
+      (<"o" | [ <"slug", <"s" | "eeeee">>; <"n", <"i" | 55555>> ]>)
+    ] in
+    let t = ui_table cols rows in
+    let opts = { color = "mono"; unicode = true; theme = [] } in
+    let t_scroll = <"node" | "table", kv_set "scroll" 2 (kv_set "max_rows" 3 (kv_get_props t)), []> in
+    let lines2 = tui_lines (tui_render t_scroll 12 8 opts) in
+    not (bytes_contains (bytes_join "\n" lines2) "more")
+    && (match list_nth 1 lines2 with
+        | <"some" | l> -> bytes_contains l "ccc"
+        | _ -> false)
+  accept "table zero rows renders header plus empty marker" =
+    let cols = [
+      { key = "slug"; label = "slug"; align = "left"; width = 0 };
+      { key = "n"; label = "n"; align = "right"; width = 0 }
+    ] in
+    let t = ui_table cols [] in
+    let opts = { color = "mono"; unicode = true; theme = [] } in
+    let lines = tui_lines (tui_render t 12 8 opts) in
+    bytes_contains (bytes_join "\n" lines) "slug"
+    && bytes_contains (bytes_join "\n" lines) "(empty)"
+
+-- --- Options & value helpers ---
+
+def opt_color opts = option_unwrap_or "truecolor" (kv_get "color" opts)
+def opt_unicode opts = option_unwrap_or true (kv_get "unicode" opts)
+def opt_theme opts = option_unwrap_or [] (kv_get "theme" opts)
+
+def prop_int name props d = option_unwrap_or d (kv_get name props)
+def prop_str name props = option_unwrap_or "" (kv_get name props)
+def prop_bool name props = option_unwrap_or false (kv_get name props)
+
+def kv_get_props node =
+  match node with
+  | <"node" | _, props, _> -> props
+  | _ -> []
+
+-- --- UTF-8 sanitize ---
+
+export def tui_sanitize s =
+  let n = bytes_len s in
+  let rec go i acc =
+    if i >= n then acc
+    else
+      match utf8_next s i with
+      | <"ok" | cp, next> ->
+          if cp == 9 then go next (acc ++ " ")
+          else if cp < 32 then go next acc
+          else if cp == 127 then go next acc
+          else if cp >= 128 && cp <= 159 then go next acc
+          else go next (acc ++ bytes_slice s i (next - i))
+      | <"end" |> -> acc
+      | _ -> go (i + 1) (acc ++ "?")
+  in
+  go 0 ""
+
+-- --- Width ---
+
+export def tui_char_width cp =
+  if cp >= 768 && cp <= 879 then 0
+  else if (cp >= 4352 && cp <= 4447)
+       || (cp >= 11904 && cp <= 42191)
+       || (cp >= 44032 && cp <= 55203)
+       || (cp >= 63744 && cp <= 64255)
+       || (cp >= 65072 && cp <= 65103)
+       || (cp >= 65280 && cp <= 65376)
+       || (cp >= 65504 && cp <= 65510)
+       || (cp >= 131072 && cp <= 262141) then 2
+  else 1
+
+export def tui_visible_width s =
+  let n = bytes_len s in
+  let rec go i acc =
+    if i >= n then acc
+    else
+      let b = bytes_at s i in
+      if b == 27 && i + 1 < n && bytes_at s (i + 1) == 91 then
+        let rec skip j =
+          if j >= n then n
+          else
+            let c = bytes_at s j in
+            if c >= 64 && c <= 126 then j + 1 else skip (j + 1)
+        in
+        go (skip (i + 2)) acc
+      else
+        (match utf8_next s i with
+         | <"ok" | cp, next> -> go next (acc + tui_char_width cp)
+         | <"end" |> -> acc
+         | _ -> go (i + 1) acc)
+  in
+  go 0 0
+
+-- --- Truncate & wrap ---
+
+def prefix_by_width s limit =
+  let n = bytes_len s in
+  let rec go i acc =
+    if i >= n then i
+    else
+      match utf8_next s i with
+      | <"ok" | cp, next> ->
+          let w = tui_char_width cp in
+          if acc + w > limit then i else go next (acc + w)
+      | <"end" |> -> i
+      | _ -> go (i + 1) acc
+  in
+  bytes_slice s 0 (go 0 0)
+
+export def tui_truncate text width unicode =
+  if width <= 0 then ""
+  else if tui_visible_width text <= width then text
+  else
+    let ell = if unicode then "…" else "~" in
+    prefix_by_width text (width - 1) ++ ell
+
+export def tui_wrap text width unicode =
+  if width <= 0 then []
+  else if bytes_len text == 0 then []
+  else
+    let words = list_filter (fn w -> w != "") (bytes_split " " text) in
+    let rec place ws cur curw acc =
+      match ws with
+      | [] -> list_rev (if cur == "" then acc else cur :: acc)
+      | w :: rest ->
+          let ww = tui_visible_width w in
+          if ww > width then
+            let acc1 = if cur == "" then acc else cur :: acc in
+            let rec split_word word a2 =
+              let rw = tui_visible_width word in
+              if rw <= width then place rest word rw a2
+              else
+                let head = prefix_by_width word width in
+                let head2 = if head == "" then bytes_slice word 0 1 else head in
+                let hl = bytes_len head2 in
+                let tail = bytes_slice word hl (bytes_len word - hl) in
+                split_word tail (head2 :: a2)
+            in
+            split_word w acc1
+          else if cur == "" then place rest w ww acc
+          else if curw + 1 + ww <= width then place rest (cur ++ " " ++ w) (curw + 1 + ww) acc
+          else place rest w ww (cur :: acc)
+    in
+    place words "" 0 []
+
+-- --- Color degradation ---
+
+def pal16 = [
+  <0, 0, 0>; <128, 0, 0>; <0, 128, 0>; <128, 128, 0>;
+  <0, 0, 128>; <128, 0, 128>; <0, 128, 128>; <192, 192, 192>;
+  <128, 128, 128>; <255, 0, 0>; <0, 255, 0>; <255, 255, 0>;
+  <0, 0, 255>; <255, 0, 255>; <0, 255, 255>; <255, 255, 255>
+]
+
+def pal16_at i = option_unwrap_or (<0, 0, 0>) (list_nth i pal16)
+
+def cube_level i =
+  match i with
+  | 0 -> 0
+  | 1 -> 95
+  | 2 -> 135
+  | 3 -> 175
+  | 4 -> 215
+  | _ -> 255
+
+def screen_i i = match i with | _ when i < 0 -> 0 | _ when i > 255 -> 255 | _ -> i
+
+def rgb_of_ansi256 i0 =
+  let i = screen_i i0 in
+  if i < 16 then pal16_at i
+  else if i < 232 then
+    let n = i - 16 in
+    <cube_level (n / 36), cube_level ((n / 6) % 6), cube_level (n % 6)>
+  else
+    let g = 8 + 10 * (i - 232) in
+    <g, g, g>
+
+def color_dist2 r g b p =
+  let <pr, pg, pb> = p in
+  let dr = r - pr in
+  let dg = g - pg in
+  let db = b - pb in
+  dr * dr + dg * dg + db * db
+
+def nearest16 r g b =
+  let rec go i bi bd =
+    if i >= 16 then bi
+    else
+      let d = color_dist2 r g b (pal16_at i) in
+      if d < bd then go (i + 1) i d else go (i + 1) bi bd
+  in
+  go 0 0 1000000000
+
+def nearest_level v =
+  let rec go i bi bd =
+    if i >= 6 then bi
+    else
+      let lv = cube_level i in
+      let d = (v - lv) * (v - lv) in
+      if d < bd then go (i + 1) i d else go (i + 1) bi bd
+  in
+  go 0 0 1000000000
+
+def ansi256_of_rgb r g b =
+  let ri = nearest_level r in
+  let gi = nearest_level g in
+  let bi = nearest_level b in
+  let cube_idx = 16 + 36 * ri + 6 * gi + bi in
+  let <cr, cg, cb> = rgb_of_ansi256 cube_idx in
+  let dc = color_dist2 r g b (<cr, cg, cb>) in
+  let avg = (r + g + b) / 3 in
+  let gray_k = clamp 0 23 ((avg - 8 + 5) / 10) in
+  let gray_idx = 232 + gray_k in
+  let gv = 8 + 10 * gray_k in
+  let dg = color_dist2 r g b (<gv, gv, gv>) in
+  if dc <= dg then cube_idx else gray_idx
+
+export def tui_color_degrade color mode =
+  match mode with
+  | "mono" -> "default"
+  | "truecolor" -> color
+  | "ansi256" ->
+      (match color with
+       | "default" -> "default"
+       | <"rgb" | r, g, b> -> <"ansi256" | ansi256_of_rgb r g b>
+       | <"ansi256" | _> -> color
+       | <"ansi16" | _> -> color)
+  | "ansi16" ->
+      (match color with
+       | "default" -> "default"
+       | <"rgb" | r, g, b> -> <"ansi16" | nearest16 r g b>
+       | <"ansi256" | i> ->
+           let <r, g, b> = rgb_of_ansi256 i in
+           <"ansi16" | nearest16 r g b>
+       | <"ansi16" | _> -> color)
+  | _ -> color
+
+def fg_code color =
+  match color with
+  | "default" -> ""
+  | <"ansi16" | i> -> if i < 8 then int_to_bytes (30 + i) else int_to_bytes (90 + i - 8)
+  | <"ansi256" | i> -> "38;5;" ++ int_to_bytes i
+  | <"rgb" | r, g, b> ->
+      "38;2;" ++ int_to_bytes r ++ ";" ++ int_to_bytes g ++ ";" ++ int_to_bytes b
+  | _ -> ""
+
+def bg_code color =
+  match color with
+  | "default" -> ""
+  | <"ansi16" | i> -> if i < 8 then int_to_bytes (40 + i) else int_to_bytes (100 + i - 8)
+  | <"ansi256" | i> -> "48;5;" ++ int_to_bytes i
+  | <"rgb" | r, g, b> ->
+      "48;2;" ++ int_to_bytes r ++ ";" ++ int_to_bytes g ++ ";" ++ int_to_bytes b
+  | _ -> ""
+
+def join_nonempty xs = list_filter (fn s -> s != "") xs |> bytes_join ";"
+
+export def tui_emit_sgr style mode =
+  if mode == "mono" then ""
+  else
+    match style with
+    | <"style" | fg, bg, bold> ->
+        let bold_part = if bold then "1" else "" in
+        let codes =
+          join_nonempty [
+            bold_part;
+            fg_code (tui_color_degrade fg mode);
+            bg_code (tui_color_degrade bg mode)
+          ]
+        in
+        if codes == "" then "" else "\x1b[" ++ codes ++ "m"
+    | _ -> ""
+
+export def tui_resolve_tone tone theme mode =
+  if tone == "strong" then <"style" | "default", "default", true>
+  else if tone == "default" then <"style" | "default", "default", false>
+  else
+    let fg = option_unwrap_or "default" (kv_get tone theme) in
+    <"style" | tui_color_degrade fg mode, "default", false>
+
+-- --- Segments ---
+
+def seg_of text style = <"seg" | text, style>
+
+def spaces n =
+  let rec go k acc =
+    if k <= 0 then acc else go (k - 1) (acc ++ " ")
+  in
+  go n ""
+
+def line_width segs =
+  list_fold
+    (fn acc s ->
+      match s with
+      | <"seg" | t, _> -> acc + tui_visible_width t
+      | _ -> acc)
+    0 segs
+
+def pad_line segs width =
+  let w = line_width segs in
+  if w >= width then segs else list_append segs [ seg_of (spaces (width - w)) blank_style ]
+
+def text_line text tone opts width =
+  let style = tui_resolve_tone tone (opt_theme opts) (opt_color opts) in
+  let t = tui_sanitize (tui_truncate text width (opt_unicode opts)) in
+  let tw = tui_visible_width t in
+  let capped = if tw > width then "" else t in
+  pad_line [ seg_of capped style ] width
+
+def blank_line width = pad_line [] width
+
+def blank_lines n width =
+  let rec go k acc = if k <= 0 then acc else go (k - 1) (blank_line width :: acc) in
+  go n []
+
+def clip_height opts lines width height =
+  if height <= 0 then []
+  else if list_len lines <= height then lines
+  else
+    let kept = list_take (height - 1) lines in
+    list_append kept [ text_line "…" "muted" opts width ]
+
+-- --- Table ---
+
+def columns_of props = option_unwrap_or [] (kv_get "columns" props)
+def rows_of props = option_unwrap_or [] (kv_get "rows" props)
+def col_key c = option_unwrap_or "" (kv_get "key" c)
+def col_label c = option_unwrap_or "" (kv_get "label" c)
+def col_align c = option_unwrap_or "left" (kv_get "align" c)
+def col_width c = option_unwrap_or 0 (kv_get "width" c)
+
+def cell_text_of row key =
+  match row with
+  | <"o" | kvs> ->
+      (match kv_get key kvs with
+       | <"some" | v> -> ui_value_text v
+       | _ -> "")
+  | _ -> ""
+
+def intrinsic_w cols rows i =
+  let c = option_unwrap_or [] (list_nth i cols) in
+  let label = col_label c in
+  let given = col_width c in
+  let w0 = max_int 3 (tui_visible_width label) in
+  let rec go rs acc =
+    match rs with
+    | [] -> acc
+    | r :: t -> go t (max_int acc (tui_visible_width (cell_text_of r (col_key c))))
+  in
+  let base = go rows w0 in
+  if given > 0 then given else min_int 40 base
+
+def replace_at xs idx v =
+  let rec go i l =
+    match l with
+    | [] -> []
+    | h :: t -> if i == idx then v :: t else h :: go (i + 1) t
+  in
+  go 0 xs
+
+def fit_widths cols rows width =
+  let n = list_len cols in
+  let rec init i acc =
+    if i >= n then list_rev acc
+    else init (i + 1) (intrinsic_w cols rows i :: acc)
+  in
+  let ws0 = init 0 [] in
+  let rec fit ws =
+    let sum = list_fold (fn a b -> a + b) 0 ws in
+    let total = sum + 3 * (n - 1) in
+    if total <= width then ws
+    else
+      let rec maxidx i bi bv =
+        match list_nth i ws with
+        | <"some" | w> -> if w > bv then maxidx (i + 1) i w else maxidx (i + 1) bi bv
+        | _ -> bi
+      in
+      let mi = maxidx 0 0 0 in
+      let mw = option_unwrap_or 0 (list_nth mi ws) in
+      if mw <= 3 then ws else fit (replace_at ws mi (mw - 1))
+  in
+  let ws1 = fit ws0 in
+  let sum1 = list_fold (fn a b -> a + b) 0 ws1 in
+  let total1 = sum1 + 3 * (n - 1) in
+  let leftover = width - total1 in
+  if leftover > 0 then
+    replace_at ws1 (n - 1) (option_unwrap_or 0 (list_nth (n - 1) ws1) + leftover)
+  else ws1
+
+def pad_cell text w align unicode =
+  let t = tui_truncate text w unicode in
+  let pad = max_int 0 (w - tui_visible_width t) in
+  if align == "right" then spaces pad ++ t
+  else if align == "center" then spaces (pad / 2) ++ t ++ spaces (pad - pad / 2)
+  else t ++ spaces pad
+
+def join_cells cells =
+  let rec go cs acc =
+    match cs with
+    | [] -> acc
+    | c :: t -> go t (if acc == "" then c else acc ++ " | " ++ c)
+  in
+  go cells ""
+
+def header_string cols widths unicode =
+  let rec go cs ws acc =
+    match <cs, ws> with
+    | <[], _> -> acc
+    | <_, []> -> acc
+    | <(c :: ct), (w :: wt)> ->
+        go ct wt (list_append acc [ pad_cell (col_label c) w (col_align c) unicode ])
+  in
+  go cols widths [] |> join_cells
+
+def row_string cols widths row unicode =
+  let rec go cs ws acc =
+    match <cs, ws> with
+    | <[], _> -> acc
+    | <_, []> -> acc
+    | <(c :: ct), (w :: wt)> ->
+        go ct wt (list_append acc [ pad_cell (cell_text_of row (col_key c)) w (col_align c) unicode ])
+  in
+  go cols widths [] |> join_cells
+
+export def tui_render_table node width height opts =
+  match node with
+  | <"node" | "table", props, _> ->
+      let cols = columns_of props in
+      let rows = rows_of props in
+      let n = list_len cols in
+      let unicode = opt_unicode opts in
+      if n == 0 then [ text_line "(no columns)" "muted" opts width ]
+      else
+        let widths = fit_widths cols rows width in
+        let header = text_line (header_string cols widths unicode) "strong" opts width in
+        let total = list_len rows in
+        if total == 0 then [ header; text_line "(empty)" "muted" opts width ]
+        else
+          let scroll = max_int 0 (prop_int "scroll" props 0) in
+          let max_rows = max_int 0 (prop_int "max_rows" props 0) in
+          let visible0 = if max_rows > 0 then max_rows else max_int 0 (height - 2) in
+          let page = list_take visible0 (list_drop scroll rows) in
+          let remaining = total - (scroll + list_len page) in
+          let row_lines =
+            list_map
+              (fn r -> text_line (row_string cols widths r unicode) "default" opts width)
+              page
+          in
+          let more_lines =
+            if remaining > 0 then
+              [ text_line ("+" ++ int_to_bytes remaining ++ " more") "muted" opts width ]
+            else []
+          in
+          header :: list_append row_lines more_lines
+  | _ -> []
+
+-- --- Layout ---
+
+def blank_row_line width = blank_line width
+def blank_row_lines n width = blank_lines n width
+
+def stack_col render kids width height opts gap =
+  let rec go ks first acc =
+    match ks with
+    | [] -> acc
+    | k :: kt ->
+        let block = render k width height opts in
+        let sep = if first then [] else blank_lines gap width in
+        go kt false (list_append (list_append acc sep) block)
+  in
+  let all = go kids true [] in
+  clip_height opts all width height
+
+def zip_pairs xs ys =
+  let rec go a b acc =
+    match <a, b> with
+    | <[], _> -> list_rev acc
+    | <_, []> -> list_rev acc
+    | <(x :: xt), (y :: yt)> -> go xt yt (<x, y> :: acc)
+  in
+  go xs ys []
+
+def is_grow_node node =
+  match node with
+  | <"node" | "spacer", p, _> -> prop_bool "grow" p
+  | <"node" | "box", p, _> -> prop_bool "grow" p
+  | _ -> false
+
+def node_intrinsic_width node =
+  match node with
+  | <"node" | "text", p, _> -> tui_visible_width (prop_str "text" p)
+  | <"node" | "heading", p, _> -> tui_visible_width (prop_str "text" p)
+  | <"node" | "status", p, _> -> tui_visible_width (prop_str "text" p)
+  | <"node" | "lineedit", p, _> -> tui_visible_width (prop_str "src" p) + tui_visible_width (prop_str "prompt" p)
+  | _ -> 0
+
+def render_row render kids width height opts =
+  let n = list_len kids in
+  if n == 0 then blank_lines height width
+  else
+    let rec base i ws =
+      if i >= n then list_rev ws
+      else
+        let k = option_unwrap_or [] (list_nth i kids) in
+        let w = if is_grow_node k then -1 else node_intrinsic_width k in
+        base (i + 1) (w :: ws)
+    in
+    let wsraw = base 0 [] in
+    let nongrow_sum = list_fold (fn a b -> if b < 0 then a else a + b) 0 wsraw in
+    let grow_count = list_len (list_filter (fn w -> w < 0) wsraw) in
+    let remaining = max_int 0 (width - nongrow_sum) in
+    let share = if grow_count > 0 then remaining / grow_count else 0 in
+    let extra = if grow_count > 0 then remaining - share * grow_count else 0 in
+    let rec assign ws gi acc =
+      match ws with
+      | [] -> list_rev acc
+      | w :: wt ->
+          if w < 0 then
+            let add = if gi < extra then 1 else 0 in
+            assign wt (gi + 1) ((share + add) :: acc)
+          else assign wt gi (w :: acc)
+    in
+    let widths = assign wsraw 0 [] in
+    let pairs = zip_pairs kids widths in
+    let parts = list_map (fn item -> match item with | <k, w> -> render k w height opts) pairs in
+    let rec row_i i acc =
+      if i >= height then list_rev acc
+      else
+        let rec combine ps ws segs =
+          match <ps, ws> with
+          | <[], _> -> segs
+          | <_, []> -> segs
+          | <(p :: pt), (w :: wt)> ->
+              let line =
+                match list_nth i p with
+                | <"some" | ls> -> ls
+                | _ -> blank_line w
+              in
+              combine pt wt (list_append segs line)
+        in
+        row_i (i + 1) (pad_line (combine parts widths []) width :: acc)
+    in
+    row_i 0 []
+
+def hpad_line line pad =
+  if pad <= 0 then line
+  else list_append (list_append [ seg_of (spaces pad) blank_style ] line) [ seg_of (spaces pad) blank_style ]
+
+def vpad_block lines w pad =
+  let top = blank_lines pad w in
+  let bottom = blank_lines pad w in
+  list_append (list_append top lines) bottom
+
+def pad_block lines inner_w inner_h pad opts =
+  let fitted = list_take inner_h lines in
+  let missing = inner_h - list_len fitted in
+  let full = list_append fitted (blank_lines missing inner_w) in
+  let hp = list_map (fn l -> hpad_line l pad) full in
+  let fullw = inner_w + 2 * pad in
+  vpad_block hp fullw pad
+
+def repeat_str s n =
+  let rec go k acc = if k <= 0 then acc else go (k - 1) (acc ++ s) in
+  go n ""
+
+def border_block lines inner_w inner_h title opts =
+  let unicode = opt_unicode opts in
+  let tl = if unicode then "┌" else "+" in
+  let tr = if unicode then "┐" else "+" in
+  let bl = if unicode then "└" else "+" in
+  let br = if unicode then "┘" else "+" in
+  let hz = if unicode then "─" else "-" in
+  let vt = if unicode then "│" else "|" in
+  let ttl = tui_truncate (tui_sanitize title) (max_int 0 (inner_w - 2)) unicode in
+  let tt_l = tui_visible_width ttl in
+  let top =
+    if title == "" then
+      text_line (tl ++ repeat_str hz inner_w ++ tr) "default" opts (inner_w + 2)
+    else
+      text_line
+        (tl ++ hz ++ " " ++ ttl ++ " " ++ repeat_str hz (max_int 0 (inner_w - tt_l - 2)) ++ tr)
+        "default" opts (inner_w + 2)
+  in
+  let bottom = text_line (bl ++ repeat_str hz inner_w ++ br) "default" opts (inner_w + 2) in
+  let mid =
+    list_map
+      (fn l -> pad_line (list_append (list_append [ seg_of vt blank_style ] l) [ seg_of vt blank_style ]) (inner_w + 2))
+      lines
+  in
+  list_append (list_append [ top ] mid) [ bottom ]
+
+def render_box render node width height opts =
+  match node with
+  | <"node" | "box", props, kids> ->
+      let layout = prop_str "layout" props in
+      let gap = max_int 0 (prop_int "gap" props 0) in
+      let pad = max_int 0 (prop_int "pad" props 0) in
+      let border = prop_bool "border" props in
+      let bw = if border then 1 else 0 in
+      let inner_w = max_int 0 (width - 2 * bw - 2 * pad) in
+      let inner_h = max_int 0 (height - 2 * bw - 2 * pad) in
+      let content =
+        if layout == "row" then render_row render kids inner_w inner_h opts
+        else stack_col render kids inner_w inner_h opts gap
+      in
+      let padded = pad_block content inner_w inner_h pad opts in
+      let padded_w = inner_w + 2 * pad in
+      let padded_h = inner_h + 2 * pad in
+      let boxed =
+        if border then border_block padded padded_w padded_h (prop_str "title" props) opts
+        else padded
+      in
+      let fitted = list_take height boxed in
+      let missing = height - list_len fitted in
+      list_append fitted (blank_lines missing width)
+  | _ -> blank_lines height width
+
+-- --- Node rendering ---
+
+def prefixed render prefix kid width height opts =
+  let block = render kid (max_int 0 (width - tui_visible_width prefix)) height opts in
+  let rec go bs first acc =
+    match bs with
+    | [] -> list_rev acc
+    | l :: t ->
+        if first then
+          go t false (pad_line (list_append [ seg_of prefix blank_style ] l) width :: acc)
+        else go t false (pad_line (list_append [ seg_of (spaces (tui_visible_width prefix)) blank_style ] l) width :: acc)
+  in
+  go block true []
+
+def render_list render node width height opts =
+  match node with
+  | <"node" | "list", props, kids> ->
+      let ordered = prop_bool "ordered" props in
+      let rec go ks i acc =
+        match ks with
+        | [] -> acc
+        | k :: kt ->
+            let prefix = if ordered then int_to_bytes (i + 1) ++ ". " else "- " in
+            let block = prefixed render prefix k width height opts in
+            go kt (i + 1) (list_append acc block)
+      in
+      let lines = go kids 1 [] in
+      clip_height opts lines width height
+  | _ -> []
+
+def record_entries v =
+  match v with
+  | <"o" | kvs> -> kvs
+  | _ -> []
+
+def kv_line entry =
+  match entry with
+  | <k, v> -> k ++ ": " ++ ui_value_text v
+  | _ -> ""
+
+def render_tabs node width opts =
+  match node with
+  | <"node" | "tabs", props, _> ->
+      let active = prop_str "active" props in
+      let items = option_unwrap_or [] (kv_get "items" props) in
+      let label_of it =
+        let id = prop_str "id" it in
+        let label = prop_str "label" it in
+        if id == active then "[" ++ label ++ "]" else " " ++ label ++ " "
+      in
+      text_line (bytes_join " " (list_map label_of items)) "default" opts width
+  | _ -> blank_line width
+
+def render_node_simple role props kids opts width =
+  match role with
+  | "text" ->
+      let text = prop_str "text" props in
+      let tone = prop_str "tone" props in
+      let tone2 = if tone == "" then "default" else tone in
+      let wrap = prop_bool "wrap" props in
+      let unicode = opt_unicode opts in
+      let lines =
+        if wrap then
+          list_map (fn l -> text_line l tone2 opts width) (tui_wrap text width unicode)
+        else [ text_line text tone2 opts width ]
+      in
+      if lines == [] then [ blank_line width ] else lines
+  | "heading" ->
+      [ text_line (prop_str "text" props) "strong" opts width ]
+  | "status" ->
+      let tone = prop_str "tone" props in
+      let tone2 = if tone == "" then "default" else tone in
+      [ text_line (prop_str "text" props) tone2 opts width ]
+  | "button" ->
+      [ text_line ("[ " ++ prop_str "label" props ++ " ]") "strong" opts width ]
+  | "input" ->
+      let name = prop_str "name" props in
+      let value = prop_str "value" props in
+      let masked = prop_bool "masked" props in
+      let shown = if masked then repeat_str "*" (bytes_len value) else value in
+      [ text_line (name ++ ": " ++ shown) "default" opts width ]
+  | "textarea" ->
+      let value = prop_str "value" props in
+      let ls = bytes_split "\n" value in
+      list_map (fn l -> text_line l "default" opts width) ls
+  | "lineedit" ->
+      let prompt = prop_str "prompt" props in
+      let src = prop_str "src" props in
+      let badge = option_unwrap_or [] (kv_get "badge" props) in
+      let badge_s = bytes_join " " badge in
+      let suffix = if badge_s == "" then "" else "  [" ++ badge_s ++ "]" in
+      [ text_line (prompt ++ src ++ suffix) "default" opts width ]
+  | "tabs" ->
+      let tabs_node = <"node" | role, props, kids> in
+      [ render_tabs tabs_node width opts ]
+  | "spacer" -> [ blank_line width ]
+  | "tree" -> [ text_line "(tree)" "muted" opts width ]
+  | "keyvalue" ->
+      let entries = record_entries (option_unwrap_or <> (kv_get "value" props)) in
+      let lines = list_map (fn e -> text_line (kv_line e) "default" opts width) entries in
+      if lines == [] then [ text_line "{}" "muted" opts width ] else lines
+  | _ -> [ text_line ("(" ++ role ++ ")") "muted" opts width ]
+
+def rec render_lines node width height opts =
+  let w = max_int 0 width in
+  let h = max_int 0 height in
+  match node with
+  | <"node" | "box", props, kids> ->
+      clip_height opts (render_box render_lines node w h opts) w h
+  | <"node" | "table", props, _> ->
+      clip_height opts (tui_render_table node w h opts) w h
+  | <"node" | "list", props, kids> ->
+      render_list render_lines node w h opts
+  | <"node" | role, props, kids> ->
+      clip_height opts (render_node_simple role props kids opts w) w h
+  | _ -> blank_lines h w
+
+-- --- Serialization ---
+
+def segment_bytes text style mode =
+  tui_emit_sgr style mode ++ text
+
+def plain_text segs =
+  let rec go ss acc =
+    match ss with
+    | [] -> acc
+    | s :: st ->
+        (match s with
+         | <"seg" | text, _> -> go st (acc ++ text)
+         | _ -> go st acc)
+  in
+  go segs ""
+
+def styled_text segs mode =
+  let rec go ss cur acc =
+    match ss with
+    | [] ->
+        if cur == blank_style then acc else acc ++ "\x1b[0m"
+    | s :: st ->
+        (match s with
+         | <"seg" | text, style> ->
+             if style == cur then go st cur (acc ++ text)
+             else
+               let reset = if cur == blank_style then "" else "\x1b[0m" in
+               let sgr = tui_emit_sgr style mode in
+               go st style (acc ++ reset ++ sgr ++ text)
+         | _ -> go st cur acc)
+  in
+  go segs blank_style ""
+
+def serialize_line segs mode =
+  if mode == "mono" then plain_text segs else styled_text segs mode
+
+export def tui_serialize lines mode =
+  let mode2 = match mode with | "mono" -> "mono" | "ansi16" -> "ansi16" | "ansi256" -> "ansi256" | _ -> "truecolor" in
+  let out = list_map (fn l -> serialize_line l mode2) lines in
+  let w = list_fold (fn a l -> max_int a (tui_visible_width l)) 0 out in
+  <"frame" | w, list_len out, out>
+
+export def tui_lines frame =
+  match frame with
+  | <"frame" | _, _, lines> -> lines
+  | _ -> []
+
+export def tui_pad_lines frame =
+  match frame with
+  | <"frame" | w, h, lines> ->
+      let padded = list_map (fn l -> l ++ spaces (max_int 0 (w - tui_visible_width l))) lines in
+      <"frame" | w, h, padded>
+  | _ -> frame
+
+export def tui_layout node width height =
+  let opts = { color = "mono"; unicode = true; theme = [] } in
+  let lines = render_lines node width height opts in
+  <"laid" | width, height, lines>
+
+export def tui_render node width height opts =
+  let w = max_int 0 width in
+  let h = max_int 0 height in
+  let lines = render_lines node w h opts in
+  let fitted = clip_height opts (list_take h lines) w h in
+  let missing = h - list_len fitted in
+  let full = list_append fitted (blank_lines missing w) in
+  let padded = list_map (fn l -> pad_line l w) full in
+  tui_serialize padded (opt_color opts)
