@@ -177,6 +177,9 @@ def rim_rodata = asm_pack_items [
   x_label "_accept_eval";   x_bytes "FAIL (";
   x_label "_accept_close";  x_bytes ") ";
   x_label "_pack_eval";     x_bytes "pack evaluation failed: ";
+  x_label "_trap_detail_sep"; x_bytes ": ";
+  x_label "_trap_prim_open";  x_bytes " (prim ";
+  x_label "_trap_prim_close"; x_bytes ")";
   x_label "_env_verify_fuel"; x_bytes "TCVM_VERIFY_FUEL";
   x_label "_env_gc_mode";    x_bytes "TCVM_GC_MODE";
   x_label "_env_gc_stats";   x_bytes "TCVM_GC_STATS";
@@ -213,6 +216,7 @@ def rim_rodata = asm_pack_items [
   x_label "_env_home";     x_bytes "HOME";
   x_label "_env_compiler"; x_bytes "TCVM_COMPILER";
   x_label "_env_fuel";     x_bytes "TCVM_SELFHOST_FUEL";
+  x_label "_fr_seed";      x_bytes "seed\x00";
   x_label "_fr_toolchain"; x_bytes "toolchain\x00";
   x_label "_fr_btoolchain"; x_bytes "_build/toolchain\x00";
   x_label "_fr_tc_man";    x_bytes "toolchain.manifest\x00";
@@ -375,12 +379,36 @@ def rim_boot_pkg_code = asm_pack_items [
   x_label "_est_pending";
   x_mov_abs64 rsi "_eval_pending"; x_mov_imm64 rdx 22; x_ret;
 
+  -- _write_eval_fail(rdi = status, rsi = err_ptr, rdx = err_len, rcx = pending_op)
+  -- Writes "<status text>[: <detail>][ (prim <name>)]" to stderr, no newline.
+  x_label "_write_eval_fail";
+  x_push rbx; x_push r12; x_push r13; x_push r14;
+  x_mov_rr rbx rdi;
+  x_mov_rr r12 rsi;
+  x_mov_rr r13 rdx;
+  x_mov_rr r14 rcx;
+  x_call "_eval_status_text";
+  x_mov_imm64 rdi 2; x_call "_write_fd_str";
+  x_cmp_ri rbx status_trapped; x_jnz "_wef_done";
+  x_test_rr r13 r13; x_jz "_wef_prim";
+  x_mov_imm64 rdi 2; x_mov_abs64 rsi "_trap_detail_sep"; x_mov_imm64 rdx 2; x_call "_write_fd_str";
+  x_mov_imm64 rdi 2; x_mov_rr rsi r12; x_mov_rr rdx r13; x_call "_write_fd_str";
+  x_label "_wef_prim";
+  x_cmp_ri r14 0; x_jl "_wef_done";
+  x_cmp_ri r14 26; x_jge "_wef_done";
+  x_mov_imm64 rdi 2; x_mov_abs64 rsi "_trap_prim_open"; x_mov_imm64 rdx 7; x_call "_write_fd_str";
+  x_mov_rr rdi r14; x_call "_vm_prim_name";
+  x_mov_rr rsi rax; x_mov_imm64 rdi 2; x_call "_write_fd_str";
+  x_mov_imm64 rdi 2; x_mov_abs64 rsi "_trap_prim_close"; x_mov_imm64 rdx 1; x_call "_write_fd_str";
+  x_label "_wef_done";
+  x_pop r14; x_pop r13; x_pop r12; x_pop rbx; x_ret;
+
   -- _pkg_verify_specs(r15 = vm*, rdi = spec_h, rsi = fuel per case)
   -- Returns 1 for success, 0 for a failed case, -1 for malformed specs.
   -- Case reports go to stderr. Keep the machine-readable summary on stdout.
   x_label "_pkg_verify_specs";
   x_push rbx; x_push r12; x_push r13; x_push r14;
-  x_sub_ri rsp 32;                    -- failed flag, label handle, VM status, fuel
+  x_sub_ri rsp 64;                    -- failed flag, label, status, fuel, trap detail
   x_store_disp rsp 24 rsi;
   x_mov_imm64 rax 0; x_store_disp rsp 0 rax;
   x_test_rr rdi rdi; x_jz "_pvs_done";
@@ -438,14 +466,24 @@ def rim_boot_pkg_code = asm_pack_items [
   x_mov_rr r15 r14;
   x_mov_rr rdi r14; x_mov_rr rsi rax; x_mov_imm64 rdx 0; x_load_disp rcx rsp 40;
   x_call "_vm_start";
-  x_push rax;
+  x_store_disp rsp 32 rax;
+  x_mov_imm64 rcx 0;
+  x_store_disp rsp 48 rcx;
+  x_store_disp rsp 56 rcx;
+  x_store_disp rsp 64 rcx;
+  x_cmp_ri rax status_trapped; x_jnz "_pvs_notrap";
+  x_load_disp rcx r14 vm_off_err_ptr; x_store_disp rsp 48 rcx;
+  x_load_disp rcx r14 vm_off_err_len; x_store_disp rsp 56 rcx;
+  x_load_disp rcx r14 vm_off_pending_op; x_store_disp rsp 64 rcx;
+  x_label "_pvs_notrap";
   x_load_disp rdi r14 vm_off_res_h;
   x_mov_imm64 rsi 1;
   x_call "_vm_tree_eq";
   x_push rax;
   x_mov_rr rdi r14; x_call "_vm_destroy";
-  x_pop rcx; x_pop rax;
+  x_pop rcx;
   x_pop r13; x_pop r15;
+  x_load_disp rax rsp 16;
   x_cmp_ri rax status_normal; x_jnz "_pvs_eval_fail";
   x_test_rr rcx rcx; x_jz "_pvs_assert_fail";
   x_mov_abs64 rsi "_accept_pass"; x_mov_imm64 rdx 5; x_jmp "_pvs_report";
@@ -455,11 +493,13 @@ def rim_boot_pkg_code = asm_pack_items [
   x_mov_imm64 rax 1; x_store_disp rsp 0 rax;
   x_mov_abs64 rsi "_accept_false"; x_mov_imm64 rdx 17; x_jmp "_pvs_report";
   x_label "_pvs_eval_fail";
-  x_store_disp rsp 16 rax;
   x_mov_imm64 rax 1; x_store_disp rsp 0 rax;
   x_mov_imm64 rdi 2; x_mov_abs64 rsi "_accept_eval"; x_mov_imm64 rdx 6; x_call "_write_fd_str";
-  x_load_disp rdi rsp 16; x_call "_eval_status_text";
-  x_mov_imm64 rdi 2; x_call "_write_fd_str";
+  x_load_disp rdi rsp 16;
+  x_load_disp rsi rsp 32;
+  x_load_disp rdx rsp 40;
+  x_load_disp rcx rsp 48;
+  x_call "_write_eval_fail";
   x_mov_abs64 rsi "_accept_close"; x_mov_imm64 rdx 2;
   x_label "_pvs_report";
   x_mov_imm64 rdi 2; x_call "_write_fd_str";
@@ -472,7 +512,7 @@ def rim_boot_pkg_code = asm_pack_items [
   x_label "_pvs_bad";
   x_mov_imm64 rax (-1);
   x_label "_pvs_return";
-  x_add_ri rsp 32; x_pop r14; x_pop r13; x_pop r12; x_pop rbx; x_ret;
+  x_add_ri rsp 64; x_pop r14; x_pop r13; x_pop r12; x_pop rbx; x_ret;
 
   -- _boot_load_image(rdi = store*, rsi = branch_ptr, rdx = branch_len, rcx = rim*) -> rax = img* | 0
   -- img* (mmap 4096B):
@@ -1160,10 +1200,13 @@ def rim_cli_code = asm_pack_items [
   x_push r8;
   x_load_disp rdi r13 24; x_mov_abs64 rsi "_flg_branch"; x_call "_cstr_eq";
   x_pop r8;
-  x_test_rr rax rax; x_jz "_cb_open";
+  x_test_rr rax rax; x_jz "_cb_idx3";  -- _cstr_eq clobbered rax; restore idx
   x_load_disp rbp r13 32;
   x_mov_rr rdi rbp; x_call "_cstr_len"; x_mov_rr r8 rax;
   x_mov_imm64 rax 5;
+  x_jmp "_cb_open";
+  x_label "_cb_idx3";
+  x_mov_imm64 rax 3;
   x_label "_cb_open";
   x_sub_ri rsp 2560;
   -- Frame: [0]=branch_ptr, [8]=branch_len, [16]=argc, [24]=argv, [32]=arg_idx,
@@ -2499,6 +2542,17 @@ def rim_pack_cli_code = asm_pack_items [
   x_syscall;
   x_cmp_ri rax 0; x_jle "_pk_no_toolchain";
   x_label "_pk_tc_cwd";
+  -- Prefer an ancestor seed/ directory: a source checkout's own toolchain
+  -- should win over a stale per-user install.
+  x_load_disp rdi rsp 608;
+  x_load_disp rsi rsp 624;
+  x_call "_pstr_copy";
+  x_mov_rr rsi rax; x_load_disp rdi rsp 608;
+  x_mov_abs64 rdx "_fr_seed"; x_call "_pstr_cat";
+  x_load_disp rdi rsp 608;
+  x_load_disp rsi rsp 616; x_load_disp rdx rsp 600;
+  x_call "_pk_try_tc";
+  x_test_rr rax rax; x_jnz "_pk_tc_found";
   x_load_disp rdi rsp 608;
   x_load_disp rsi rsp 624;
   x_call "_pstr_copy";
@@ -2912,6 +2966,7 @@ def rim_pack_cli_code = asm_pack_items [
   x_test_rr rax rax; x_jnz "_cli_err_io";
   -- manifest phase in a fresh VM: pack_manifest(pkg_tree, byte_count)
   x_call "_vm_create"; x_mov_rr r15 rax;
+  x_store_disp rsp 632 rax;
   x_load_disp rdi rsp 712;
   x_load_disp rsi rsp 720;
   x_mov_imm64 rdx 0;
@@ -2967,8 +3022,12 @@ def rim_pack_cli_code = asm_pack_items [
   x_label "_pk_err_eval";
   x_push rax;
   x_mov_imm64 rdi 2; x_mov_abs64 rsi "_pack_eval"; x_mov_imm64 rdx 24; x_call "_write_fd_str";
-  x_pop rdi; x_call "_eval_status_text";
-  x_mov_imm64 rdi 2; x_call "_write_fd_str";
+  x_pop rdi;
+  x_load_disp r15 rsp 632;
+  x_load_disp rsi r15 vm_off_err_ptr;
+  x_load_disp rdx r15 vm_off_err_len;
+  x_load_disp rcx r15 vm_off_pending_op;
+  x_call "_write_eval_fail";
   x_mov_imm64 rdi 2; x_mov_abs64 rsi "_str_nl"; x_mov_imm64 rdx 1; x_call "_write_fd_str";
   x_mov_imm64 rdi 1; x_jmp "_exit_code";
 ]

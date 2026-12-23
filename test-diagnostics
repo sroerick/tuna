@@ -1,0 +1,35 @@
+#!/bin/bash
+set -euo pipefail
+cd "$(dirname "$0")"
+vm=${1:-"$PWD/bin/tcvm"}
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+
+pack_err() {
+  printf '%s\n' "$2" > "$work/$1.tuna"
+  env -i "$vm" pack --no-stdlib --toolchain "$PWD/seed" "test/$1" 0.1.0 \
+    "$work/$1.tuna" "$work/$1.tpack" 2>&1 || true
+}
+
+out=$(pack_err closer 'export def x = <"a" | 1, 2]')
+[[ $out == *"syntax error at 1:27: expected ',' or '>', found ]"* ]]
+
+out=$(pack_err comma $'export def f a b = <"t" | a, b\n  (b a)>')
+[[ $out == *$'syntax error at 2:3: expected \',\' or \'>\''* ]]
+
+out=$(pack_err keyword 'export def f def = 1')
+[[ $out == *"in definition f: syntax error at 1:14: cannot use reserved word 'def' as a parameter name"* ]]
+
+out=$(pack_err unbound 'export def f a = nope')
+[[ $out == *"in definition f: compile error: unbound variable: nope"* ]]
+
+out=$(pack_err lex 'export def x = 1 @ 2')
+[[ $out == *"syntax error at 1:18: unexpected character '@'"* ]]
+
+out=$(pack_err string 'export def x = "abc')
+[[ $out == *"syntax error at 1:17: unterminated string literal"* ]]
+
+for bad in "$out"; do
+  [[ $bad != *"VM trap"* ]]
+done
+echo 'Compiler diagnostics passed'

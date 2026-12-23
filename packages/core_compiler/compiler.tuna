@@ -1455,19 +1455,54 @@ def next_token source index c =
   | 35 -> keyword_token source (index + 1)
   | _ -> punctuation source index
 
+def as_bytes value = prim("bytes.concat", "", value)
+
+def tok value line col nl = <"tok" | value, line, col, nl>
+
+def line_col_at source index =
+  let rec go i line line_start =
+    match i >= index with
+    | true -> <line, index - line_start + 1>
+    | false ->
+        (match byte source i == 10 with
+         | true -> go (i + 1) (line + 1) (i + 1)
+         | false -> go (i + 1) line line_start)
+  in
+  go 0 1 0
+
+def lex_error_at source index message =
+  match line_col_at source index with
+  | <line, col> -> <false, <"syntax" | line, col, message>>
+
+def lex_fail_err source index err =
+  match err with
+  | <"unexpected_byte" | at, single> ->
+      lex_error_at source at ("unexpected character '" ++ as_bytes single ++ "'")
+  | <"unclosed_string" | at> ->
+      lex_error_at source at "unterminated string literal"
+  | <"integer_out_of_range" | at> ->
+      lex_error_at source at "integer literal out of range"
+  | <"invalid_keyword" | at> ->
+      lex_error_at source at "invalid keyword literal"
+  | msg -> lex_error_at source index (as_bytes msg)
+
 def lex_bytes source =
-  let rec go i acc =
+  let rec go i line line_start nl acc =
     match byte source i with
     | -1 -> <true, reverse acc>
-    | c when c == 32 || c == 9 || c == 10 || c == 13 -> go (i + 1) acc
+    | c when c == 32 || c == 9 || c == 13 -> go (i + 1) line line_start nl acc
+    | c when c == 10 -> go (i + 1) (line + 1) (i + 1) 1 acc
     | 45 when byte source (i + 1) == 45 ->
-        go (scan_bytes source before_newline (i + 2)) acc
+        go (scan_bytes source before_newline (i + 2)) line line_start nl acc
     | c ->
+        let col = i - line_start + 1 in
         (match next_token source i c with
-         | <"token" | value, next> -> go next (<value, acc>)
-         | err -> err)
+         | <"token" | value, next> ->
+             go next line line_start 0 (<tok value line col nl, acc>)
+         | <false, err> -> lex_fail_err source i err
+         | _ -> lex_error_at source i "lexer failure")
   in
-  go 0 (<>)
+  go 0 1 0 0 <>
 
 def lex_ml source = lex_bytes (prim("bytes.concat", "", source))
 
@@ -1477,38 +1512,112 @@ export def lex source =
   | true ->
       (match sexp_ml_source text with
        | <true, ml> -> lex_bytes ml
-       | err -> err)
+       | <false, msg> -> <false, <"syntax" | 1, 1, as_bytes msg>>
+       | _ -> <false, <"syntax" | 1, 1, "invalid S-expression source">>)
   | false -> lex_bytes text
 
+-- ── Positioned tokens & parse errors ───────────────────────────────────────
+-- Every token is <"tok" | value, line, col, newline_before>.
+
+def tok_v t =
+  match t with
+  | <"tok" | value, _, _, _> -> value
+  | _ -> ""
+
+export def tok_line t =
+  match t with
+  | <"tok" | _, line, _, _> -> line
+  | _ -> 0
+
+export def tok_col t =
+  match t with
+  | <"tok" | _, _, col, _> -> col
+  | _ -> 0
+
+def tok_nl t =
+  match t with
+  | <"tok" | _, _, _, nl> -> nl
+  | _ -> 0
+
+export def tok_is_lit t lit =
+  match t with
+  | <"tok" | value, _, _, _> -> value == lit
+  | _ -> false
+
+def int_text n = prim("int.to_bytes", n)
+
+export def tok_desc t =
+  match t with
+  | <"tok" | <"id" | name>, _, _, _> -> name
+  | <"tok" | <"number" | n>, _, _, _> -> int_text n
+  | <"tok" | <"bytes" | b>, _, _, _> -> "\"" ++ b ++ "\""
+  | <"tok" | <"keyword" | k>, _, _, _> -> "#" ++ k
+  | <"tok" | value, _, _, _> -> value
+  | _ -> "<end of input>"
+
+export def err_at line col message = <false, <"syntax" | line, col, message>>
+
+export def tok_error t message =
+  match t with
+  | <"tok" | _, line, col, _> -> err_at line col message
+  | _ -> err_at 0 0 message
+
+def parse_error message = err_at 0 0 message
+
+def is_reserved_word w =
+  prim("bytes.find",
+       " def rec export import let in fn match with when not prim spec accept true false if then else ",
+       " " ++ w ++ " ") >= 0
+
+export def reserved_token t =
+  match t with
+  | <"tok" | value, _, _, _> ->
+      (match value with
+       | <"id" | _> -> false
+       | <"number" | _> -> false
+       | <"bytes" | _> -> false
+       | <"keyword" | _> -> false
+       | w -> is_reserved_word w)
+  | _ -> false
+
 def parsed value rest = <"parsed" | value, rest>
-def parse_error message = <false, <"syntax" | message>>
 def ast_literal value = <"literal" | value>
 def ast_fork a b = <"fork" | a, b>
 def ast_apply f arg = <"app" | f, arg>
 
 def finish value closing tokens =
   match tokens with
-  | <symbol, rest> when symbol == closing -> parsed value rest
-  | _ -> parse_error <"expected" | closing>
+  | <t, rest> when tok_is_lit t closing -> parsed value rest
+  | <t, _> -> tok_error t ("expected '" ++ as_bytes closing
+                           ++ "', found " ++ tok_desc t)
+  | <> -> parse_error ("expected '" ++ as_bytes closing
+                       ++ "', found end of input")
 
 def parse_items parse mode separators tokens =
   match separators with
   | <separator, closing> ->
       let step go item token rest acc =
-        match token == separator with
+        match tok_is_lit token separator with
         | true -> go rest (<item, acc>)
         | false ->
-            (match token == closing with
+            (match tok_is_lit token closing with
              | true -> parsed (reverse (<item, acc>)) rest
-             | false -> parse_error "expected separator or closing token")
+             | false ->
+                 tok_error token ("expected '"
+                   ++ as_bytes separator ++ "' or '" ++ as_bytes closing
+                   ++ "', found " ++ tok_desc token))
       in
       let rec go input acc =
         match input with
-        | <token, rest> when token == closing -> parsed (reverse acc) rest
+        | <t, rest> when tok_is_lit t closing -> parsed (reverse acc) rest
+        | <> -> parse_error ("expected '" ++ as_bytes closing
+                             ++ "', found end of input")
         | _ ->
             (match parse mode 0 input with
              | <"parsed" | item, <token, rest>> -> step go item token rest acc
-             | <"parsed" | _, <>> -> parse_error "missing closing token"
+             | <"parsed" | _, <>> ->
+                 parse_error ("expected '" ++ as_bytes closing
+                              ++ "', found end of input")
              | err -> err)
       in
       go tokens (<>)
@@ -1532,18 +1641,25 @@ def rec ast_fork_right items =
 
 def rec tree_fork_tail parse mode acc input =
   match input with
-  | <">", rest> -> parsed (ast_fork_right (reverse acc)) rest
-  | <",", rest> ->
+  | << "tok" | ">", _, _, _ >, rest> ->
+      parsed (ast_fork_right (reverse acc)) rest
+  | << "tok" | ",", _, _, _ >, rest> ->
       (match parse mode 0 rest with
        | <"parsed" | item, tail> -> tree_fork_tail parse mode (<item, acc>) tail
        | err -> err)
-  | _ -> parse_error "expected ',' or '>' in tree"
+  | <t, _> -> tok_error t ("expected ',' or '>', found " ++ tok_desc t)
+  | <> -> parse_error "expected ',' or '>', found end of input"
 
 def tree_body parse mode first input =
   match input with
-  | <">", rest> -> parsed <"stem" | first> rest
-  | <",", rest> -> tree_fork_tail parse mode (<first, <>>) (<",", rest>)
-  | _ -> parse_error "expected ',' or '>' in tree"
+  | << "tok" | ">", _, _, _ >, rest> -> parsed <"stem" | first> rest
+  | << "tok" | ",", _, _, _ >, rest> ->
+      (match parse mode 0 rest with
+       | <"parsed" | item, tail> ->
+           tree_fork_tail parse mode (<item, <first, <>>>) tail
+       | err -> err)
+  | <t, _> -> tok_error t ("expected ',' or '>', found " ++ tok_desc t)
+  | <> -> parse_error "expected ',' or '>', found end of input"
 
 def tree_body_mode mode =
   match mode with
@@ -1559,8 +1675,9 @@ def tree_literal parse mode tokens =
   in
   let tagged tag tokens rest =
     match rest with
-    | <"|>", tail> -> parsed (ast_fork (ast_literal tag) (tree_leaf mode)) tail
-    | <"|", tail> ->
+    | << "tok" | "|>", _, _, _ >, tail> ->
+        parsed (ast_fork (ast_literal tag) (tree_leaf mode)) tail
+    | << "tok" | "|", _, _, _ >, tail> ->
         let leaf = tree_leaf mode in
         let body_mode = tree_body_mode mode in
         (match parse_items parse body_mode (<",", ">">) tail with
@@ -1570,8 +1687,8 @@ def tree_literal parse mode tokens =
     | _ -> general tokens
   in
   match tokens with
-  | <">", rest> -> parsed (tree_leaf mode) rest
-  | << "bytes" | tag >, rest> -> tagged tag tokens rest
+  | << "tok" | ">", _, _, _ >, rest> -> parsed (tree_leaf mode) rest
+  | << "tok" | <"bytes" | tag>, _, _, _ >, rest> -> tagged tag tokens rest
   | _ -> general tokens
 
 def rec prim_arg items =
@@ -1583,26 +1700,36 @@ def rec prim_arg items =
 def primitive_call parse mode tokens =
   let named name tail =
     match tail with
-    | <")", after> -> parsed <"prim" | name, ast_literal <>> after
-    | <",", after> ->
+    | << "tok" | ")", _, _, _ >, after> ->
+        parsed <"prim" | name, ast_literal <>> after
+    | << "tok" | ",", _, _, _ >, after> ->
         (match parse_items parse mode (<",", ")">) after with
          | <"parsed" | items, rest> -> parsed <"prim" | name, prim_arg items> rest
          | err -> err)
-    | _ -> parse_error "expected a primitive name and arguments"
+    | <t, _> -> tok_error t ("expected ',' or ')' in prim call, found " ++ tok_desc t)
+    | <> -> parse_error "expected ',' or ')' in prim call, found end of input"
   in
   match tokens with
-  | <"(", rest> ->
+  | << "tok" | "(", _, _, _ >, rest> ->
       (match rest with
-       | << "bytes" | name >, tail> -> named name tail
-       | _ -> parse_error "expected a primitive name and arguments")
-  | _ -> parse_error "expected a primitive name and arguments"
+       | << "tok" | <"bytes" | name>, _, _, _ >, tail> -> named name tail
+       | <t, _> -> tok_error t ("expected a primitive name string, found " ++ tok_desc t)
+       | <> -> parse_error "expected a primitive name and arguments")
+  | <t, _> -> tok_error t ("expected '(' for prim call, found " ++ tok_desc t)
+  | <> -> parse_error "expected a primitive name and arguments, found end of input"
 
 def parameters closing tokens =
   let rec go remaining acc =
     match remaining with
-    | <token, rest> when token == closing -> parsed (reverse acc) rest
-    | << "id" | name >, rest> -> go rest (<name, acc>)
-    | _ -> parse_error <"expected_parameter_or" | closing>
+    | <t, rest> when tok_is_lit t closing -> parsed (reverse acc) rest
+    | << "tok" | <"id" | name>, _, _, _ >, rest> -> go rest (<name, acc>)
+    | <t, _> when reserved_token t ->
+        tok_error t ("cannot use reserved word '" ++ tok_desc t
+                     ++ "' as a parameter name")
+    | <t, _> -> tok_error t ("expected parameter or '" ++ as_bytes closing
+                             ++ "', found " ++ tok_desc t)
+    | <> -> parse_error ("expected parameter or '" ++ as_bytes closing
+                         ++ "', found end of input")
   in
   go tokens (<>)
 
@@ -1632,11 +1759,12 @@ def binding_value flag name params body =
 
 def let_body parse mode binding value tokens =
   match tokens with
-  | <"in", rest> ->
+  | << "tok" | "in", _, _, _ >, rest> ->
       (match parse mode 0 rest with
        | <"parsed" | body, tail> -> parsed <"let" | binding, value, body> tail
        | err -> err)
-  | _ -> parse_error "expected 'in'"
+  | <t, _> -> tok_error t ("expected 'in', found " ++ tok_desc t)
+  | <> -> parse_error "expected 'in', found end of input"
 
 def let_binding_body parse mode flag name params tokens =
   match parse mode 0 tokens with
@@ -1647,7 +1775,7 @@ def let_binding_body parse mode flag name params tokens =
 
 def let_try_body parse mode pat value tokens =
   match tokens with
-  | <"in", rest> ->
+  | << "tok" | "in", _, _, _ >, rest> ->
       (match parse mode 0 rest with
        | <"parsed" | body, tail> ->
            let ok_pat = ast_fork (ast_literal "ok") (ast_fork pat (<"leaf" |>)) in
@@ -1655,57 +1783,70 @@ def let_try_body parse mode pat value tokens =
            let ok_arm = <"arm" | ok_pat, <>, body> in
            parsed <"match" | value, <ok_arm, <err_arm, <>>>> tail
        | err -> err)
-  | _ -> parse_error "expected 'in'"
+  | <t, _> -> tok_error t ("expected 'in', found " ++ tok_desc t)
+  | <> -> parse_error "expected 'in', found end of input"
 
 def let_try parse mode tokens =
   match parse #pattern 0 tokens with
-  | <"parsed" | pat, <"=", rest>> ->
-      (match parse mode 0 rest with
-       | <"parsed" | value, tail> -> let_try_body parse mode pat value tail
-       | err -> err)
-  | <"parsed" | _, _> -> parse_error "expected '=' after pattern in 'let?'"
+  | <"parsed" | pat, rest> ->
+      (match rest with
+       | << "tok" | "=", _, _, _ >, after_eq> ->
+           (match parse mode 0 after_eq with
+            | <"parsed" | value, tail> -> let_try_body parse mode pat value tail
+            | err -> err)
+       | <t, _> -> tok_error t ("expected '=' after pattern in 'let?', found " ++ tok_desc t)
+       | <> -> parse_error "expected '=' after pattern in 'let?'")
   | err -> err
 
 def let_pat_body parse mode pat value tokens =
   match tokens with
-  | <"in", rest> ->
+  | << "tok" | "in", _, _, _ >, rest> ->
       (match parse mode 0 rest with
        | <"parsed" | body, tail> ->
            let arm = <"arm" | pat, <>, body> in
            parsed <"match" | value, <arm, <>>> tail
        | err -> err)
-  | _ -> parse_error "expected 'in'"
+  | <t, _> -> tok_error t ("expected 'in', found " ++ tok_desc t)
+  | <> -> parse_error "expected 'in', found end of input"
 
 def let_pat parse mode tokens =
   match parse #pattern 0 tokens with
-  | <"parsed" | pat, <"=", rest>> ->
-      (match parse mode 0 rest with
-       | <"parsed" | value, tail> -> let_pat_body parse mode pat value tail
-       | err -> err)
-  | <"parsed" | _, _> -> parse_error "expected '=' after pattern in 'let'"
+  | <"parsed" | pat, rest> ->
+      (match rest with
+       | << "tok" | "=", _, _, _ >, after_eq> ->
+           (match parse mode 0 after_eq with
+            | <"parsed" | value, tail> -> let_pat_body parse mode pat value tail
+            | err -> err)
+       | <t, _> -> tok_error t ("expected '=' after pattern in 'let', found " ++ tok_desc t)
+       | <> -> parse_error "expected '=' after pattern in 'let'")
   | err -> err
 
 def let_binding parse mode flag tokens =
   match flag with
   | true ->
       (match tokens with
-       | << "id" | name >, rest> ->
+       | << "tok" | <"id" | name>, _, _, _ >, rest> ->
            (match parameters "=" rest with
-            | <"parsed" | params, tail> -> let_binding_body parse mode flag name params tail
+            | <"parsed" | params, tail> ->
+                let_binding_body parse mode true name params tail
             | err -> err)
-       | _ -> parse_error "expected binding name")
+       | <t, _> -> tok_error t ("expected binding name, found " ++ tok_desc t)
+       | <> -> parse_error "expected binding name, found end of input")
   | false ->
       (match tokens with
-       | << "id" | _ >, <"::", _>> -> let_pat parse mode tokens
-       | << "id" | name >, rest> ->
-           (match parameters "=" rest with
-            | <"parsed" | params, tail> -> let_binding_body parse mode flag name params tail
-            | err -> err)
+       | << "tok" | <"id" | name>, _, _, _ >, rest> ->
+           (match rest with
+            | << "tok" | "::", _, _, _ >, _> -> let_pat parse mode tokens
+            | _ ->
+                (match parameters "=" rest with
+                 | <"parsed" | params, tail> ->
+                     let_binding_body parse mode false name params tail
+                 | err -> err))
        | _ -> let_pat parse mode tokens)
 
 def match_guard parse mode tokens =
   match tokens with
-  | <"when", rest> ->
+  | << "tok" | "when", _, _, _ >, rest> ->
       (match parse mode 0 rest with
        | <"parsed" | guard, tail> -> parsed (<guard>) tail
        | err -> err)
@@ -1718,8 +1859,12 @@ def match_arm_body parse mode pat guard tokens =
 
 def match_arm parse mode pat tokens =
   match match_guard parse mode tokens with
-  | <"parsed" | guard, <"->", rest>> -> match_arm_body parse mode pat guard rest
-  | <"parsed" | _, _> -> parse_error "expected '->' in match arm"
+  | <"parsed" | guard, rest> ->
+      (match rest with
+       | << "tok" | "->", _, _, _ >, after> ->
+           match_arm_body parse mode pat guard after
+       | <t, _> -> tok_error t ("expected '->' in match arm, found " ++ tok_desc t)
+       | <> -> parse_error "expected '->' in match arm, found end of input")
   | err -> err
 
 def rec prepend_or_arms pats guard body acc =
@@ -1730,7 +1875,7 @@ def rec prepend_or_arms pats guard body acc =
 def parse_or_patterns parse pat1 tokens =
   let rec go rem acc =
     match rem with
-    | <"|", rest> ->
+    | << "tok" | "|", _, _, _ >, rest> ->
         (match parse #pattern 0 rest with
          | <"parsed" | p, tail> -> go tail (<p, acc>)
          | err -> err)
@@ -1741,16 +1886,19 @@ def parse_or_patterns parse pat1 tokens =
 def match_arms_source parse mode tokens =
   let step go pats tail acc =
     match match_guard parse mode tail with
-    | <"parsed" | guard, <"->", rest>> ->
-        (match parse mode 0 rest with
-         | <"parsed" | body, next> -> go next (prepend_or_arms pats guard body acc)
-         | err -> err)
-    | <"parsed" | _, _> -> parse_error "expected '->' in match arm"
+    | <"parsed" | guard, after_guard> ->
+        (match after_guard with
+         | << "tok" | "->", _, _, _ >, rest> ->
+             (match parse mode 0 rest with
+              | <"parsed" | body, next> -> go next (prepend_or_arms pats guard body acc)
+              | err -> err)
+         | <t, _> -> tok_error t ("expected '->' in match arm, found " ++ tok_desc t)
+         | <> -> parse_error "expected '->' in match arm, found end of input")
     | err -> err
   in
   let rec go remaining acc =
     match remaining with
-    | <"|", rest> ->
+    | << "tok" | "|", _, _, _ >, rest> ->
         (match parse #pattern 0 rest with
          | <"parsed" | pat, tail> ->
              (match parse_or_patterns parse pat tail with
@@ -1759,7 +1907,10 @@ def match_arms_source parse mode tokens =
          | err -> err)
     | _ ->
         (match acc with
-         | <> -> parse_error "expected a match arm"
+         | <> ->
+             (match remaining with
+              | <t, _> -> tok_error t ("expected a match arm, found " ++ tok_desc t)
+              | _ -> parse_error "expected a match arm")
          | _ -> parsed (reverse acc) remaining)
   in
   go tokens (<>)
@@ -1767,39 +1918,61 @@ def match_arms_source parse mode tokens =
 def parse_cond_arms parse mode tokens =
   let rec go remaining acc =
     match remaining with
-    | <"|", < <"id" | "_">, <"->", rest> >> ->
-        (match parse mode 0 rest with
-         | <"parsed" | body, tail> -> go tail (< <"arm" | <"wild" |>, <>, body>, acc >)
-         | err -> err)
-    | <"|", rest> ->
-        (match parse mode 0 rest with
-         | <"parsed" | guard, <"->", after_arrow>> ->
-             (match parse mode 0 after_arrow with
-              | <"parsed" | body, tail> -> go tail (< <"arm" | <"wild" |>, <guard>, body>, acc >)
-              | err -> err)
-         | <"parsed" | _, _> -> parse_error "expected '->' in cond arm"
-         | err -> err)
+    | << "tok" | "|", _, _, _ >, rest> ->
+        (match rest with
+         | << "tok" | <"id" | "_">, _, _, _ >, after_wild> ->
+             (match after_wild with
+              | << "tok" | "->", _, _, _ >, after_arrow> ->
+                  (match parse mode 0 after_arrow with
+                   | <"parsed" | body, tail> ->
+                       go tail (< <"arm" | <"wild" |>, <>, body>, acc >)
+                   | err -> err)
+              | <t, _> ->
+                  tok_error t ("expected '->' in cond arm, found " ++ tok_desc t)
+              | <> -> parse_error "expected '->' in cond arm")
+         | _ ->
+             (match parse mode 0 rest with
+              | <"parsed" | guard, after_guard> ->
+                  (match after_guard with
+                   | << "tok" | "->", _, _, _ >, after_arrow> ->
+                       (match parse mode 0 after_arrow with
+                        | <"parsed" | body, tail> ->
+                            go tail (< <"arm" | <"wild" |>, <guard>, body>, acc >)
+                        | err -> err)
+                   | <t, _> ->
+                       tok_error t ("expected '->' in cond arm, found " ++ tok_desc t)
+                   | <> -> parse_error "expected '->' in cond arm")
+              | err -> err))
     | _ ->
         (match acc with
-         | <> -> parse_error "expected a cond arm"
+         | <> ->
+             (match remaining with
+              | <t, _> -> tok_error t ("expected a cond arm, found " ++ tok_desc t)
+              | _ -> parse_error "expected a cond arm")
          | _ -> parsed <"match" | ast_literal <>, reverse acc> remaining)
   in
   go tokens (<>)
 
 def parse_if_expr parse mode tokens =
   match parse mode 0 tokens with
-  | <"parsed" | cond_e, <"then", r1>> ->
-      (match parse mode 0 r1 with
-       | <"parsed" | then_e, <"else", r2>> ->
-           (match parse mode 0 r2 with
-            | <"parsed" | else_e, tail> ->
-                let t_arm = <"arm" | <"stem" | <"leaf" |>>, <>, then_e> in
-                let f_arm = <"arm" | <"leaf" |>, <>, else_e> in
-                parsed <"match" | cond_e, <t_arm, <f_arm, <>>>> tail
+  | <"parsed" | cond_e, after_cond> ->
+      (match after_cond with
+       | << "tok" | "then", _, _, _ >, r1> ->
+           (match parse mode 0 r1 with
+            | <"parsed" | then_e, after_then> ->
+                (match after_then with
+                 | << "tok" | "else", _, _, _ >, r2> ->
+                     (match parse mode 0 r2 with
+                      | <"parsed" | else_e, tail> ->
+                          let t_arm = <"arm" | <"stem" | <"leaf" |>>, <>, then_e> in
+                          let f_arm = <"arm" | <"leaf" |>, <>, else_e> in
+                          parsed <"match" | cond_e, <t_arm, <f_arm, <>>>> tail
+                      | err -> err)
+                 | <t, _> -> tok_error t ("expected 'else' in if expression, found " ++ tok_desc t)
+                 | <> -> parse_error "expected 'else' in if expression")
             | err -> err)
-       | <"parsed" | _, _> -> parse_error "expected 'else' in if expression"
-       | err -> err)
-  | <"parsed" | _, _> -> parse_error "expected 'then' in if expression"
+       | <t, _> -> tok_error t ("expected 'then' in if expression, found " ++ tok_desc t)
+       | <> -> parse_error "expected 'then' in if expression")
   | err -> err
 
 def parse_match_arms parse mode scrut tokens =
@@ -1809,47 +1982,67 @@ def parse_match_arms parse mode scrut tokens =
 
 def parse_match_source parse mode tokens =
   match parse mode 0 tokens with
-  | <"parsed" | scrut, <"with", rest>> -> parse_match_arms parse mode scrut rest
-  | <"parsed" | _, _> -> parse_error "expected 'with'"
+  | <"parsed" | scrut, after_scrut> ->
+      (match after_scrut with
+       | << "tok" | "with", _, _, _ >, rest> -> parse_match_arms parse mode scrut rest
+       | <t, _> -> tok_error t ("expected 'with', found " ++ tok_desc t)
+       | <> -> parse_error "expected 'with', found end of input")
   | err -> err
 
 def parse_negative parse mode tokens =
   match tokens with
-  | << "number" | n >, rest> -> parsed <"int_lit" | 0 - n> rest
-  | _ when mode == #pattern -> parse_error "expected integer after '-'"
+  | << "tok" | <"number" | n>, _, _, _ >, rest> -> parsed <"int_lit" | 0 - n> rest
+  | <t, _> when mode == #pattern -> tok_error t "expected integer after '-'"
   | _ ->
       (match parse mode 9 tokens with
-       | <"parsed" | value, rest> -> parsed <"prim" | "int.sub", ast_fork (ast_literal 0) value> rest
+       | <"parsed" | value, rest> ->
+           parsed <"prim" | "int.sub", ast_fork (ast_literal 0) value> rest
        | err -> err)
 
 def parse_prefix_keyword parse mode tokens =
   match tokens with
-  | <"match", rest> -> parse_match_source parse mode rest
-  | <"if", rest> -> parse_if_expr parse mode rest
-  | <"let", <"?", rest>> -> let_try parse mode rest
-  | <"let", <"rec", rest>> -> let_binding parse mode true rest
-  | <"let", rest> -> let_binding parse mode false rest
-  | <"not", rest> ->
+  | << "tok" | "match", _, _, _ >, rest> -> parse_match_source parse mode rest
+  | << "tok" | "if", _, _, _ >, rest> -> parse_if_expr parse mode rest
+  | << "tok" | "let", _, _, _ >, rest> ->
+      (match rest with
+       | << "tok" | "?", _, _, _ >, after> -> let_try parse mode after
+       | << "tok" | "rec", _, _, _ >, after> -> let_binding parse mode true after
+       | _ -> let_binding parse mode false rest)
+  | << "tok" | "not", _, _, _ >, rest> ->
       (match parse mode 9 rest with
        | <"parsed" | expr, tail> -> parsed <"not" | expr> tail
        | err -> err)
-  | <"fn", rest> -> parse_function parse mode rest
-  | <"prim", rest> -> primitive_call parse mode rest
-  | _ -> parse_error "expected an expression"
+  | << "tok" | "fn", _, _, _ >, rest> -> parse_function parse mode rest
+  | << "tok" | "prim", _, _, _ >, rest> -> primitive_call parse mode rest
+  | <t, _> when reserved_token t ->
+      tok_error t ("unexpected keyword '" ++ tok_desc t ++ "'")
+  | <t, _> -> tok_error t ("expected an expression, found " ++ tok_desc t)
+  | <> -> parse_error "expected an expression, found end of input"
 
 def parse_record parse mode tokens =
   let rec go input acc =
     match input with
-    | <"}", rest> -> parsed (ast_list (reverse acc) (tree_leaf mode)) rest
-    | << "id" | key >, <"=", rest>> ->
-        (match parse mode 0 rest with
-         | <"parsed" | value, <";", tail>> ->
-             go tail (<ast_fork (ast_literal key) value, acc>)
-         | <"parsed" | value, <"}", tail>> ->
-             parsed (ast_list (reverse (<ast_fork (ast_literal key) value, acc>)) (tree_leaf mode)) tail
-         | <"parsed" | _, _> -> parse_error "expected ';' or '}' in record literal"
-         | err -> err)
-    | _ -> parse_error "expected field name and '=' in record literal"
+    | << "tok" | "}", _, _, _ >, rest> ->
+        parsed (ast_list (reverse acc) (tree_leaf mode)) rest
+    | << "tok" | <"id" | key>, _, _, _ >, rest> ->
+        (match rest with
+         | << "tok" | "=", _, _, _ >, after_eq> ->
+             (match parse mode 0 after_eq with
+              | <"parsed" | value, after_value> ->
+                  (match after_value with
+                   | << "tok" | ";", _, _, _ >, tail> ->
+                       go tail (<ast_fork (ast_literal key) value, acc>)
+                   | << "tok" | "}", _, _, _ >, tail> ->
+                       parsed (ast_list (reverse (<ast_fork (ast_literal key) value, acc>))
+                                         (tree_leaf mode)) tail
+                   | <t, _> ->
+                       tok_error t ("expected ';' or '}' in record literal, found " ++ tok_desc t)
+                   | <> -> parse_error "expected ';' or '}' in record literal")
+              | err -> err)
+         | <t, _> -> tok_error t ("expected '=' in record literal, found " ++ tok_desc t)
+         | <> -> parse_error "expected '=' in record literal")
+    | <t, _> -> tok_error t ("expected field name and '=' in record literal, found " ++ tok_desc t)
+    | <> -> parse_error "expected field name and '=' in record literal"
   in
   go tokens (<>)
 
@@ -1883,34 +2076,42 @@ def ast_ident name =
 
 def parse_prefix_compound parse mode tokens =
   match tokens with
-  | <"(", rest> ->
+  | << "tok" | "(", _, _, _ >, rest> ->
       (match parse mode 0 rest with
        | <"parsed" | expr, tail> -> finish expr ")" tail
        | err -> err)
-  | <"<", rest> -> tree_literal parse mode rest
-  | <"[", rest> ->
+  | << "tok" | "<", _, _, _ >, rest> -> tree_literal parse mode rest
+  | << "tok" | "[", _, _, _ >, rest> ->
       (match parse_items parse mode (<";", "]">) rest with
        | <"parsed" | items, tail> -> parsed (ast_list items (tree_leaf mode)) tail
        | err -> err)
-  | <"{", rest> when mode != #pattern -> parse_record parse mode rest
-  | <"-", rest> -> parse_negative parse mode rest
-  | <"false", rest> -> parsed (tree_leaf mode) rest
-  | _ when mode == #pattern -> parse_error "expected a pattern"
+  | << "tok" | "{", _, _, _ >, rest> when mode != #pattern ->
+      parse_record parse mode rest
+  | << "tok" | "-", _, _, _ >, rest> -> parse_negative parse mode rest
+  | << "tok" | "false", _, _, _ >, rest> -> parsed (tree_leaf mode) rest
+  | <t, _> when mode == #pattern ->
+      tok_error t ("expected a pattern, found " ++ tok_desc t)
+  | <> when mode == #pattern ->
+      parse_error "expected a pattern, found end of input"
   | _ -> parse_prefix_keyword parse mode tokens
 
 def parse_prefix parse mode tokens =
   match tokens with
-  | << "id" | "_" >, rest> when mode == #pattern -> parsed <"wild" |> rest
-  | << "id" | name >, rest> when mode == #pattern -> parsed <"var" | name> rest
-  | << "id" | "cond" >, <"|", _>> ->
-      (match tokens with
-       | <_, rest> -> parse_cond_arms parse mode rest)
-  | << "id" | name >, rest> -> parsed (ast_ident name) rest
-  | << "number" | n >, rest> -> parsed <"int_lit" | n> rest
-  | << "bytes" | s >, rest> -> parsed (ast_literal s) rest
-  | << "keyword" | s >, rest> -> parsed (ast_literal s) rest
-  | <"true", rest> when mode == #pattern -> parsed <"stem" | <"leaf" |>> rest
-  | <"true", rest> -> parsed (ast_literal true) rest
+  | << "tok" | <"id" | "_">, _, _, _ >, rest> when mode == #pattern ->
+      parsed <"wild" |> rest
+  | << "tok" | <"id" | name>, _, _, _ >, rest> when mode == #pattern ->
+      parsed <"var" | name> rest
+  | << "tok" | <"id" | "cond">, _, _, _ >, rest> ->
+      (match rest with
+       | << "tok" | "|", _, _, _ >, _> -> parse_cond_arms parse mode rest
+       | _ -> parsed (ast_ident "cond") rest)
+  | << "tok" | <"id" | name>, _, _, _ >, rest> -> parsed (ast_ident name) rest
+  | << "tok" | <"number" | n>, _, _, _ >, rest> -> parsed <"int_lit" | n> rest
+  | << "tok" | <"bytes" | s>, _, _, _ >, rest> -> parsed (ast_literal s) rest
+  | << "tok" | <"keyword" | s>, _, _, _ >, rest> -> parsed (ast_literal s) rest
+  | << "tok" | "true", _, _, _ >, rest> when mode == #pattern ->
+      parsed <"stem" | <"leaf" |>> rest
+  | << "tok" | "true", _, _, _ >, rest> -> parsed (ast_literal true) rest
   | _ -> parse_prefix_compound parse mode tokens
 
 def infix_priority mode symbol =
@@ -1960,30 +2161,52 @@ def ast_infix symbol a b =
 
 def application_start tokens =
   match tokens with
-  | << "id" | _ >, _> -> true
-  | << "number" | _ >, _> -> true
-  | << "bytes" | _ >, _> -> true
-  | << "keyword" | _ >, _> -> true
-  | <"true", _> -> true
-  | <"false", _> -> true
-  | <"(", _> -> true
-  | <"[", _> -> true
-  | <"{", _> -> true
-  | <"prim", _> -> true
-  | <"<", rest> ->
+  | << "tok" | <"id" | _>, _, _, _ >, _> -> true
+  | << "tok" | <"number" | _>, _, _, _ >, _> -> true
+  | << "tok" | <"bytes" | _>, _, _, _ >, _> -> true
+  | << "tok" | <"keyword" | _>, _, _, _ >, _> -> true
+  | << "tok" | "true", _, _, _ >, _> -> true
+  | << "tok" | "false", _, _, _ >, _> -> true
+  | << "tok" | "(", _, _, _ >, _> -> true
+  | << "tok" | "[", _, _, _ >, _> -> true
+  | << "tok" | "{", _, _, _ >, _> -> true
+  | << "tok" | "prim", _, _, _ >, _> -> true
+  | << "tok" | "<", _, _, _ >, rest> ->
       (match rest with
-       | <">", _> -> true
-       | << "bytes" | _ >, <bar, _>> -> bar == "|" || bar == "|>"
+       | << "tok" | ">", _, _, _ >, _> -> true
+       | << "tok" | <"bytes" | _>, _, _, _ >, after> ->
+           (match after with
+            | << "tok" | bar, _, _, _ >, _> ->
+                bar == "|" || bar == "|>" || bar == "," || bar == ">"
+            | _ -> false)
+       | << "tok" | <"number" | _>, _, _, _ >, after> ->
+           (match after with
+            | << "tok" | ",", _, _, _ >, _> -> true
+            | _ -> false)
+       | << "tok" | <"id" | _>, _, _, _ >, after> ->
+           (match after with
+            | << "tok" | ",", _, _, _ >, _> -> true
+            | _ -> false)
        | _ -> false)
   | _ -> false
 
-def parse_tail parse mode minimum input =
+def parse_tail parse mode minimum start_col input =
   let rec go lhs tokens =
     match tokens with
-    | <".", << "id" | field >, rest>> when mode != #pattern ->
-        go (ast_dotted_fields lhs field) rest
-    | <operator, rest> ->
-        (match mode != #pattern && minimum <= 9 && application_start tokens with
+    | << "tok" | ".", _, _, _ >, after_dot> when mode != #pattern ->
+        (match after_dot with
+         | << "tok" | <"id" | field>, _, _, _ >, rest> ->
+             go (ast_dotted_fields lhs field) rest
+         | <t, _> ->
+             tok_error t ("expected field name after '.', found " ++ tok_desc t)
+         | <> -> parse_error "expected field name after '.', found end of input")
+    | <op_tok, rest> ->
+        let operator = tok_v op_tok in
+        let continuation =
+          tok_nl op_tok == 1 && tok_col op_tok <= start_col
+        in
+        (match mode != #pattern && minimum <= 9 && application_start tokens
+               && not (mode == #angle && continuation) with
          | true ->
              (match parse mode 10 tokens with
               | <"parsed" | rhs, tail> -> go (ast_apply lhs rhs) tail
@@ -2002,7 +2225,13 @@ def parse_tail parse mode minimum input =
   | _ -> input
 
 export def rec parse_expression mode minimum tokens =
-  parse_tail parse_expression mode minimum (parse_prefix parse_expression mode tokens)
+  let start_col =
+    match tokens with
+    | <t, _> -> tok_col t
+    | _ -> 0
+  in
+  parse_tail parse_expression mode minimum start_col
+    (parse_prefix parse_expression mode tokens)
 
 def parse_definition_body flag name params tokens =
   match parse_expression #expr 0 tokens with
@@ -2012,19 +2241,37 @@ def parse_definition_body flag name params tokens =
 
 def parse_definition flag tokens =
   match tokens with
-  | << "id" | name >, rest> ->
+  | << "tok" | <"id" | name>, _, _, _ >, rest> ->
       (match parameters "=" rest with
-       | <"parsed" | params, tail> -> parse_definition_body flag name params tail
+       | <"parsed" | params, tail> ->
+           (match parse_definition_body flag name params tail with
+            | <"parsed" | defn, remaining> -> parsed defn remaining
+            | <false, inner> -> <false, <"definition" | name, inner>>
+            | err -> err)
+       | <false, inner> -> <false, <"definition" | name, inner>>
        | err -> err)
-  | _ -> parse_error "expected definition name"
+  | <t, _> when reserved_token t ->
+      tok_error t ("cannot use reserved word '" ++ tok_desc t
+                   ++ "' as a definition name")
+  | <t, _> -> tok_error t ("expected definition name, found " ++ tok_desc t)
+  | <> -> parse_error "expected definition name, found end of input"
 
 export def definition_tokens tokens =
   match tokens with
-  | <"def", <"rec", rest>> -> parse_definition true rest
-  | <"def", rest> -> parse_definition false rest
-  | <"export", <"def", <"rec", rest>>> -> parse_definition true rest
-  | <"export", <"def", rest>> -> parse_definition false rest
-  | _ -> parse_error "expected a definition"
+  | << "tok" | "def", _, _, _ >, rest> ->
+      (match rest with
+       | << "tok" | "rec", _, _, _ >, after> -> parse_definition true after
+       | _ -> parse_definition false rest)
+  | << "tok" | "export", _, _, _ >, rest> ->
+      (match rest with
+       | << "tok" | "def", _, _, _ >, after_def> ->
+           (match after_def with
+            | << "tok" | "rec", _, _, _ >, after> -> parse_definition true after
+            | _ -> parse_definition false after_def)
+       | <t, _> -> tok_error t ("expected 'def' after 'export', found " ++ tok_desc t)
+       | <> -> parse_error "expected 'def' after 'export'")
+  | <t, _> -> tok_error t ("expected a definition, found " ++ tok_desc t)
+  | <> -> parse_error "expected a definition, found end of input"
 
 def parse_module tokens =
   let rec go input acc =
@@ -2054,6 +2301,7 @@ export def compile_expr_source prims source =
   | <true, tokens> ->
       (match parse_expression #expr 0 tokens with
        | <"parsed" | expr, <>> -> compile_accept prims <> expr
-       | <"parsed" | _, _> -> <false, "unexpected trailing tokens">
+       | <"parsed" | _, <t, _>> ->
+           tok_error t ("unexpected trailing token " ++ tok_desc t)
        | err -> err)
   | err -> err

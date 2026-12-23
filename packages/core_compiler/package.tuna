@@ -1,6 +1,6 @@
 -- Parse and link Tuna packages against explicitly provided dependency trees.
 -- The host still serializes and verifies bundles through its ordinary gates.
-import "core/compiler" [lex, parse_expression, definition_tokens, compile_with_env, compile_accept]
+import "core/compiler" [lex, parse_expression, definition_tokens, compile_with_env, compile_accept, err_at, tok_error, tok_desc]
 
 def parsed item rest = <"parsed" | item, rest>
 def bad message = <false, message>
@@ -10,63 +10,84 @@ def comma_list parse tokens =
     match state with
     | <input, acc> ->
         (match parse input with
-         | <"parsed" | item, <",", rest>> -> go (<rest, <item, acc>>)
-         | <"parsed" | item, <"]", rest>> ->
-             let rec reverse items =
-               match items with
-               | <<>, out> -> out
-               | <<head, tail>, out> -> reverse (<tail, <head, out>>)
-             in
-             parsed (reverse (<<item, acc>, <>>)) rest
-         | <"parsed" | _, _> -> bad "expected ',' or ']'"
+         | <"parsed" | item, after_item> ->
+             (match after_item with
+              | << "tok" | ",", _, _, _ >, rest> -> go (<rest, <item, acc>>)
+              | << "tok" | "]", _, _, _ >, rest> ->
+                  let rec reverse items =
+                    match items with
+                    | <<>, out> -> out
+                    | <<head, tail>, out> -> reverse (<tail, <head, out>>)
+                  in
+                  parsed (reverse (<<item, acc>, <>>)) rest
+              | <t, _> -> tok_error t ("expected ',' or ']', found " ++ tok_desc t)
+              | <> -> err_at 0 0 "expected ',' or ']', found end of input")
          | err -> err)
   in
   go (<tokens, <>>)
 
 def symbol tokens =
   match tokens with
-  | <<"id" | name>, <<"id" | "as">, <<"id" | alias>, rest>>> ->
-      parsed (<name, alias>) rest
-  | <<"id" | name>, <<"id" | "as">, _>> -> bad "expected alias"
-  | <<"id" | name>, rest> -> parsed (<name, name>) rest
-  | _ -> bad "expected import symbol"
+  | << "tok" | <"id" | name>, _, _, _ >, rest> ->
+      (match rest with
+       | << "tok" | <"id" | "as">, _, _, _ >, after_as> ->
+           (match after_as with
+            | << "tok" | <"id" | alias>, _, _, _ >, tail> ->
+                parsed (<name, alias>) tail
+            | <t, _> -> tok_error t ("expected alias, found " ++ tok_desc t)
+            | <> -> err_at 0 0 "expected alias, found end of input")
+       | _ -> parsed (<name, name>) rest)
+  | <t, _> -> tok_error t ("expected import symbol, found " ++ tok_desc t)
+  | <> -> err_at 0 0 "expected import symbol, found end of input"
 
 def parse_import tokens =
   match tokens with
-  | <<"bytes" | name>, <"[", rest>> ->
-      (match comma_list symbol rest with
-       | <"parsed" | syms, tail> -> parsed <"import" | name, syms> tail
-       | err -> err)
-  | <<"bytes" | name>, rest> -> parsed <"import" | name, <>> rest
-  | _ -> bad "expected package name"
+  | << "tok" | <"bytes" | name>, _, _, _ >, rest> ->
+      (match rest with
+       | << "tok" | "[", _, _, _ >, after> ->
+           (match comma_list symbol after with
+            | <"parsed" | syms, tail> -> parsed <"import" | name, syms> tail
+            | err -> err)
+       | _ -> parsed <"import" | name, <>> rest)
+  | <t, _> -> tok_error t ("expected package name, found " ++ tok_desc t)
+  | <> -> err_at 0 0 "expected package name, found end of input"
 
 def cap_name tokens =
   match tokens with
-  | <<"id" | name>, rest> -> parsed name rest
-  | _ -> bad "expected capability name"
+  | << "tok" | <"id" | name>, _, _, _ >, rest> -> parsed name rest
+  | <t, _> -> tok_error t ("expected capability name, found " ++ tok_desc t)
+  | <> -> err_at 0 0 "expected capability name, found end of input"
 
 def capabilities tokens =
   match tokens with
-  | <"[", <"]", rest>> -> parsed <> rest
-  | <"[", rest> -> comma_list cap_name rest
-  | _ -> bad "expected '[' in capability list"
+  | << "tok" | "[", _, _, _ >, rest> ->
+      (match rest with
+       | << "tok" | "]", _, _, _ >, after> -> parsed <> after
+       | _ -> comma_list cap_name rest)
+  | <t, _> -> tok_error t ("expected '[' in capability list, found " ++ tok_desc t)
+  | <> -> err_at 0 0 "expected '[' in capability list, found end of input"
 
 def accept_caps tokens =
   match tokens with
-  | <"[", _> -> capabilities tokens
+  | << "tok" | "[", _, _, _ >, _> -> capabilities tokens
   | _ -> parsed <> tokens
 
 def accept_clause caps input =
   match input with
-  | <<"bytes" | label>, <"=", rest>> ->
-      (match parse_expression #expr 0 rest with
-       | <"parsed" | expr, tail> -> parsed <"accept" | label, caps, expr> tail
-       | err -> err)
-  | _ -> bad "expected acceptance label and '='"
+  | << "tok" | <"bytes" | label>, _, _, _ >, rest> ->
+      (match rest with
+       | << "tok" | "=", _, _, _ >, after_eq> ->
+           (match parse_expression #expr 0 after_eq with
+            | <"parsed" | expr, tail> -> parsed <"accept" | label, caps, expr> tail
+            | err -> err)
+       | <t, _> -> tok_error t ("expected '=' after acceptance label, found " ++ tok_desc t)
+       | <> -> err_at 0 0 "expected '=' after acceptance label, found end of input")
+  | <t, _> -> tok_error t ("expected acceptance label and '=', found " ++ tok_desc t)
+  | <> -> err_at 0 0 "expected acceptance label and '=', found end of input"
 
 def rec parse_accepts tokens =
   match tokens with
-  | <"accept", rest> ->
+  | << "tok" | "accept", _, _, _ >, rest> ->
       (match accept_caps rest with
        | <"parsed" | caps, tail> ->
            (match accept_clause caps tail with
@@ -80,13 +101,16 @@ def rec parse_accepts tokens =
 
 def parse_status tokens =
   match tokens with
-  | <<"id" | "status">, <<"id" | status>, rest>> -> parsed status rest
-  | <<"id" | "status">, _> -> bad "expected spec status"
+  | << "tok" | <"id" | "status">, _, _, _ >, rest> ->
+      (match rest with
+       | << "tok" | <"id" | status>, _, _, _ >, after> -> parsed status after
+       | <t, _> -> tok_error t ("expected spec status, found " ++ tok_desc t)
+       | <> -> err_at 0 0 "expected spec status, found end of input")
   | _ -> parsed "implemented" tokens
 
 def spec_caps tokens =
   match tokens with
-  | <<"id" | "caps">, rest> ->
+  | << "tok" | <"id" | "caps">, _, _, _ >, rest> ->
       (match capabilities rest with
        | <"parsed" | caps, tail> -> parsed (<caps>) tail
        | err -> err)
@@ -106,9 +130,14 @@ def spec_body target doc header =
 
 def parse_spec tokens =
   match tokens with
-  | <<"id" | target>, <<"bytes" | doc>, rest>> ->
-      spec_body target doc (parse_status rest)
-  | _ -> bad "expected spec target and documentation"
+  | << "tok" | <"id" | target>, _, _, _ >, rest> ->
+      (match rest with
+       | << "tok" | <"bytes" | doc>, _, _, _ >, after_doc> ->
+           spec_body target doc (parse_status after_doc)
+       | <t, _> -> tok_error t ("expected spec documentation string, found " ++ tok_desc t)
+       | <> -> err_at 0 0 "expected spec documentation string, found end of input")
+  | <t, _> -> tok_error t ("expected spec target and documentation, found " ++ tok_desc t)
+  | <> -> err_at 0 0 "expected spec target and documentation, found end of input"
 
 def parse_def exported tokens =
   match definition_tokens tokens with
@@ -117,9 +146,9 @@ def parse_def exported tokens =
 
 def parse_item tokens =
   match tokens with
-  | <"import", rest> -> parse_import rest
-  | <"spec", rest> -> parse_spec rest
-  | <"export", _> -> parse_def true tokens
+  | << "tok" | "import", _, _, _ >, rest> -> parse_import rest
+  | << "tok" | "spec", _, _, _ >, rest> -> parse_spec rest
+  | << "tok" | "export", _, _, _ >, _> -> parse_def true tokens
   | _ -> parse_def false tokens
 
 def rec parse_items tokens =
@@ -1080,7 +1109,23 @@ def apply_module name version infos module_tree results =
        | _ -> pack_error "dependency error")
   | _ -> pack_error "compiled module has the wrong shape"
 
-def error_text err =
+def err_int_text n = prim("int.to_bytes", n)
+
+def name_text n =
+  match n with
+  | <"user" | name> -> as_bytes name
+  | <"temporary" | role, depth> ->
+      "#" ++ as_bytes role ++ "#" ++ err_int_text depth
+  | text -> as_bytes text
+
+def syntax_text msg =
+  match msg with
+  | <"expected" | closing> -> "expected '" ++ as_bytes closing ++ "'"
+  | <"expected_parameter_or" | closing> ->
+      "expected parameter or '" ++ as_bytes closing ++ "'"
+  | text -> as_bytes text
+
+def rec error_text err =
   match err with
   | <"missing_import_package" | name> ->
       "import error: dependency package not provided: " ++ as_bytes name
@@ -1089,12 +1134,35 @@ def error_text err =
   | <"duplicate_import_binding" | name> ->
       "import error: duplicate binding: " ++ as_bytes name
   | <"unknown_primitive" | name> ->
-      "compile error: unknown primitive: " ++ as_bytes name
+      "compile error: unknown primitive: " ++ name_text name
   | <"unbound_variable" | name> ->
-      "compile error: unbound variable: " ++ as_bytes name
-  | <"accept_error" | label, _msg> ->
-      "compile error: accept failed to compile: " ++ as_bytes label
-  | _ -> as_bytes err
+      "compile error: unbound variable: " ++ name_text name
+  | <"accept_error" | label, msg> ->
+      "in accept \"" ++ as_bytes label ++ "\": " ++ error_text msg
+  | <"definition" | name, msg> ->
+      "in definition " ++ name_text name ++ ": " ++ error_text msg
+  | <"syntax" | line, col, message> ->
+      (match line == 0 with
+       | true -> "syntax error: " ++ as_bytes message
+       | false ->
+           "syntax error at " ++ err_int_text line ++ ":"
+           ++ err_int_text col ++ ": " ++ as_bytes message)
+  | <"syntax" | message> ->
+      "syntax error: " ++ syntax_text message
+  | <"unexpected_byte" | index, single> ->
+      "lex error at byte " ++ err_int_text index
+      ++ ": unexpected character '" ++ as_bytes single ++ "'"
+  | <"unclosed_string" | index> ->
+      "lex error at byte " ++ err_int_text index
+      ++ ": unterminated string literal"
+  | <"integer_out_of_range" | index> ->
+      "lex error at byte " ++ err_int_text index
+      ++ ": integer literal out of range"
+  | <"invalid_keyword" | index> ->
+      "lex error at byte " ++ err_int_text index
+      ++ ": invalid keyword literal"
+  | <"invalid_ast" | _node> -> "compile error: invalid AST node"
+  | text -> as_bytes text
 
 
 def resolve_infos dep_infos stdlib_infos order source =

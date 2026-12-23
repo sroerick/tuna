@@ -1508,6 +1508,9 @@ def vm_hot_loop_code = asm_pack_items [
   x_store_disp r15 vm_off_pending_op r8;
   x_store_disp r15 vm_off_pending_arg r8;
   x_mov_imm64 r8 0;
+  x_store_disp r15 vm_off_err_ptr r8;
+  x_store_disp r15 vm_off_err_len r8;
+  x_mov_imm64 r8 0;
   x_store_disp r15 vm_off_sp r8;
   x_store_disp r15 vm_off_steps r8;
   x_store_disp r15 vm_off_dirty r8;
