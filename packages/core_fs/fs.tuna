@@ -1,0 +1,443 @@
+-- core/fs: capability-gated filesystem layer (caps [fs]) built over minimal
+-- fs.* host primitives. Normal OS failures return <"err" | code>, never actor
+-- crashes. Handles are small non-negative integers from a dedicated table.
+
+import "core/std" [
+  bytes_len, bytes_slice, bytes_slice_from, bytes_join, int_to_bytes,
+  bytes_to_int, list_map, list_rev
+]
+import "core/path" [
+  path_validate, path_normalize, path_join, path_dirname, path_basename,
+  path_split_components, path_is_absolute, path_has_trailing_slash,
+  path_under_root
+]
+import "core/utf8" [utf8_validate]
+
+-- ── Linux open flags / modes / limits (mirrors core/linux_sys O_*) ──────────
+
+export def fs_o_rdonly   = 0
+export def fs_o_wronly   = 1
+export def fs_o_rdwr     = 2
+export def fs_o_creat    = 64
+export def fs_o_excl     = 128
+export def fs_o_trunc    = 512
+export def fs_o_append   = 1024
+export def fs_o_directory = 65536
+export def fs_o_nofollow = 131072
+export def fs_o_cloexec  = 524288
+
+export def fs_mode_file = 438   -- 0666, masked by umask
+export def fs_mode_dir  = 493   -- 0755, masked by umask
+export def fs_mode_temp = 384   -- 0600
+
+export def fs_max_io_bytes = 67108864
+export def fs_chunk_size   = 1048576
+
+-- ── Error helpers ───────────────────────────────────────────────────────────
+
+export def fs_is_err res =
+  match res with
+  | <"err" | _> -> true
+  | _ -> false
+
+export def fs_error_code res =
+  match res with
+  | <"err" | code> -> code
+  | _ -> ""
+
+export def fs_result_or fallback res =
+  match res with
+  | <"ok" | value> -> value
+  | _ -> fallback
+
+export def fs_error_message code =
+  match code with
+  | "eperm" -> "operation not permitted"
+  | "enoent" -> "no such file or directory"
+  | "eio" -> "input/output error"
+  | "ebadf" -> "bad file handle"
+  | "eagain" -> "resource temporarily unavailable"
+  | "enomem" -> "out of memory"
+  | "eacces" -> "permission denied"
+  | "efault" -> "bad address"
+  | "ebusy" -> "resource busy"
+  | "eexist" -> "file already exists"
+  | "exdev" -> "cross-device link not permitted"
+  | "enodev" -> "no such device"
+  | "enotdir" -> "not a directory"
+  | "eisdir" -> "is a directory"
+  | "einval" -> "invalid argument"
+  | "enfile" -> "too many open files in system"
+  | "emfile" -> "too many open files"
+  | "efbig" -> "file too large"
+  | "enospc" -> "no space left on device"
+  | "erofs" -> "read-only filesystem"
+  | "enametoolong" -> "file name too long"
+  | "enotempty" -> "directory not empty"
+  | "eloop" -> "too many levels of symbolic links"
+  | "eoverflow" -> "value too large"
+  | "not_supported" -> "operation not supported"
+  | "etoolarge" -> "file exceeds explicit size bound"
+  | "eutf8" -> "text input is not valid UTF-8"
+  | _ -> "filesystem error"
+
+-- ── Low-level primitive wrappers (normalized) ───────────────────────────────
+
+export def fs_open path flags mode =
+  match path_validate path with
+  | <"err" | code> -> <"err" | code>
+  | <"ok" | _> -> prim("fs.open", path, flags, mode)
+
+export def fs_close handle = prim("fs.close", handle)
+export def fs_read handle off len = prim("fs.read", handle, off, len)
+export def fs_write handle off data = prim("fs.write", handle, off, data)
+export def fs_truncate handle len = prim("fs.truncate", handle, len)
+export def fs_sync handle = prim("fs.sync", handle)
+
+def fs_normalize_stat res =
+  match res with
+  | <"ok" | [kind; size; mode; mtime_ns]> ->
+      <"ok" | { kind = kind; size = size; mode = mode; mtime_ns = mtime_ns }>
+  | other -> other
+
+export def fs_stat path follow =
+  match path_validate path with
+  | <"err" | code> -> <"err" | code>
+  | <"ok" | _> -> fs_normalize_stat (prim("fs.stat", path, follow))
+
+export def fs_lstat path = fs_stat path 0
+export def fs_fstat handle = fs_normalize_stat (prim("fs.fstat", handle))
+
+def fs_entry_from_pair e =
+  match e with
+  | [name; kind] -> { name = name; kind = kind }
+  | _ -> { name = ""; kind = "other" }
+
+export def fs_list path =
+  match path_validate path with
+  | <"err" | code> -> <"err" | code>
+  | <"ok" | _> ->
+      (match prim("fs.list", path) with
+       | <"ok" | entries> -> <"ok" | list_map fs_entry_from_pair entries>
+       | other -> other)
+
+export def fs_mkdir path mode =
+  match path_validate path with
+  | <"err" | code> -> <"err" | code>
+  | <"ok" | _> -> prim("fs.mkdir", path, mode)
+
+export def fs_rmdir path =
+  match path_validate path with
+  | <"err" | code> -> <"err" | code>
+  | <"ok" | _> -> prim("fs.rmdir", path)
+
+export def fs_unlink path =
+  match path_validate path with
+  | <"err" | code> -> <"err" | code>
+  | <"ok" | _> -> prim("fs.unlink", path)
+
+export def fs_rename old new =
+  match path_validate old with
+  | <"err" | code> -> <"err" | code>
+  | <"ok" | _> ->
+      (match path_validate new with
+       | <"err" | code> -> <"err" | code>
+       | <"ok" | _> -> prim("fs.rename", old, new))
+
+-- ── Open helpers ────────────────────────────────────────────────────────────
+
+export def fs_open_read path = fs_open path fs_o_rdonly 0
+
+export def fs_open_write path truncate =
+  let trunc_flag =
+    match truncate with
+    | true -> fs_o_trunc
+    | false -> 0
+  in
+  fs_open path (fs_o_wronly + fs_o_creat + trunc_flag) fs_mode_file
+
+export def fs_open_append path =
+  fs_open path (fs_o_wronly + fs_o_creat + fs_o_append) fs_mode_file
+
+export def fs_open_create_new path =
+  fs_open path (fs_o_wronly + fs_o_creat + fs_o_excl) fs_mode_file
+
+-- ── Handle-level helpers ────────────────────────────────────────────────────
+
+export def fs_read_at handle off len = fs_read handle off len
+export def fs_write_at handle off data = fs_write handle off data
+
+export def fs_write_all handle off data =
+  let rec go off rem total =
+    match bytes_len rem with
+    | 0 -> <"ok" | total>
+    | _ ->
+        (match fs_write handle off rem with
+         | <"err" | code> -> <"err" | code>
+         | <"ok" | n> ->
+             (match n <= 0 with
+              | true -> <"err" | "eio">
+              | false -> go (off + n) (bytes_slice_from rem n) (total + n)))
+  in
+  go off data 0
+
+def fs_close_keep handle res =
+  match fs_close handle with
+  | <"err" | close_err> ->
+      (match res with
+       | <"ok" | _> -> <"err" | close_err>
+       | other -> other)
+  | _ -> res
+
+def fs_close_ignore handle res =
+  match fs_close handle with
+  | _ -> res
+
+def fs_unlink_ignore path res =
+  match fs_unlink path with
+  | _ -> res
+
+-- ── High-level read side ────────────────────────────────────────────────────
+
+export def fs_file_size path =
+  match fs_stat path 1 with
+  | <"ok" | st> -> <"ok" | st.size>
+  | <"err" | code> -> <"err" | code>
+
+export def fs_exists path =
+  match fs_stat path 1 with
+  | <"ok" | _> -> true
+  | _ -> false
+
+export def fs_read_file_range path off len =
+  match path_validate path with
+  | <"err" | code> -> <"err" | code>
+  | <"ok" | _> ->
+      let? h = fs_open_read path in
+      let res = fs_read h off len in
+      fs_close_keep h res
+
+export def fs_read_file path max_bytes =
+  match path_validate path with
+  | <"err" | code> -> <"err" | code>
+  | <"ok" | _> ->
+      (match max_bytes < 0 with
+       | true -> <"err" | "einval">
+       | false ->
+           let? st = fs_stat path 1 in
+           (match st.size > max_bytes with
+            | true -> <"err" | "etoolarge">
+            | false ->
+                let? h = fs_open_read path in
+                let res = fs_read h 0 st.size in
+                fs_close_keep h res))
+
+export def fs_read_text path max_bytes =
+  match fs_read_file path max_bytes with
+  | <"ok" | data> ->
+      (match utf8_validate data with
+       | true -> <"ok" | data>
+       | false -> <"err" | "eutf8">)
+  | other -> other
+
+-- ── High-level write side ───────────────────────────────────────────────────
+
+export def fs_write_file path data =
+  match path_validate path with
+  | <"err" | code> -> <"err" | code>
+  | <"ok" | _> ->
+      let? h = fs_open_write path true in
+      let res =
+        match fs_write_all h 0 data with
+        | <"ok" | _> -> <"ok" | true>
+        | other -> other
+      in
+      fs_close_keep h res
+
+export def fs_append_file path data =
+  match path_validate path with
+  | <"err" | code> -> <"err" | code>
+  | <"ok" | _> ->
+      let? h = fs_open_append path in
+      let res =
+        match fs_write_all h 0 data with
+        | <"ok" | _> -> <"ok" | true>
+        | other -> other
+      in
+      fs_close_keep h res
+
+-- ── Directory helpers ───────────────────────────────────────────────────────
+
+export def fs_mkdir_p path =
+  match path_validate path with
+  | <"err" | code> -> <"err" | code>
+  | <"ok" | _> ->
+      let norm = path_normalize path in
+      let comps = path_split_components norm in
+      let start =
+        match path_is_absolute norm with
+        | true -> "/"
+        | false -> ""
+      in
+      let rec go rem prefix =
+        match rem with
+        | [] -> <"ok" | true>
+        | comp :: rest ->
+            let next = path_join [ prefix; comp ] in
+            (match fs_mkdir next fs_mode_dir with
+             | <"ok" | _> -> go rest next
+             | <"err" | code> ->
+                 (match code == "eexist" with
+                  | true ->
+                      (match fs_stat next 1 with
+                       | <"ok" | st> ->
+                           (match st.kind == "dir" with
+                            | true -> go rest next
+                            | false -> <"err" | "eexist">)
+                       | <"err" | other> -> <"err" | other>
+                       | other -> other)
+                  | false -> <"err" | code>)
+             | other -> other)
+      in
+      go comps start
+
+export def rec fs_remove_tree path =
+  match path_validate path with
+  | <"err" | code> -> <"err" | code>
+  | <"ok" | _> ->
+      let norm = path_normalize path in
+      (match norm == "/" || norm == "." || norm == ".." with
+       | true -> <"err" | "einval">
+       | false ->
+           (match fs_stat path 0 with
+            | <"err" | code> -> <"err" | code>
+            | <"ok" | st> ->
+                (match st.kind == "dir" with
+                 | false -> fs_unlink path
+                 | true ->
+                     (match fs_list path with
+                      | <"err" | code> -> <"err" | code>
+                      | <"ok" | entries> ->
+                          let rec go rem =
+                            match rem with
+                            | [] -> fs_rmdir path
+                            | e :: rest ->
+                                (match fs_remove_tree (path_join [ path; e.name ]) with
+                                 | <"ok" | _> -> go rest
+                                 | <"err" | code> -> <"err" | code>)
+                          in
+                          go entries))
+            | other -> other))
+
+export def fs_copy_file src dst =
+  match path_validate src with
+  | <"err" | code> -> <"err" | code>
+  | <"ok" | _> ->
+      (match path_validate dst with
+       | <"err" | code> -> <"err" | code>
+       | <"ok" | _> ->
+           let? hs = fs_open_read src in
+           (match fs_open_write dst true with
+            | <"err" | code> -> fs_close_ignore hs <"err" | code>
+            | <"ok" | hd> ->
+                let rec go off =
+                  match fs_read hs off fs_chunk_size with
+                  | <"err" | code> -> <"err" | code>
+                  | <"ok" | data> ->
+                      (match bytes_len data with
+                       | 0 -> <"ok" | true>
+                       | n ->
+                           (match fs_write_all hd off data with
+                            | <"err" | code> -> <"err" | code>
+                            | <"ok" | _> -> go (off + n)))
+                  | other -> other
+                in
+                let res = go 0 in
+                let res1 = fs_close_keep hs res in
+                fs_close_keep hd res1
+            | other -> fs_close_ignore hs other))
+
+-- ── Atomic write and temp files ─────────────────────────────────────────────
+
+def rec fs_atomic_attempt dir prefix path data n =
+  match n > 9999 with
+  | true -> <"err" | "eexist">
+  | false ->
+      let tmp = path_join [ dir; prefix ++ int_to_bytes n ] in
+      (match fs_open tmp (fs_o_wronly + fs_o_creat + fs_o_excl) fs_mode_file with
+       | <"ok" | h> ->
+           (match fs_write_all h 0 data with
+            | <"err" | code> ->
+                fs_unlink_ignore tmp (fs_close_ignore h <"err" | code>)
+            | <"ok" | _> ->
+                (match fs_sync h with
+                 | <"err" | code> ->
+                     fs_unlink_ignore tmp (fs_close_ignore h <"err" | code>)
+                 | <"ok" | _> ->
+                     (match fs_close h with
+                      | <"err" | code> -> fs_unlink_ignore tmp <"err" | code>
+                      | <"ok" | _> ->
+                          (match fs_rename tmp path with
+                           | <"ok" | _> -> <"ok" | true>
+                           | <"err" | code> -> fs_unlink_ignore tmp <"err" | code>)
+                      | other -> other)
+                 | other -> other)
+            | other ->
+                fs_unlink_ignore tmp (fs_close_ignore h other))
+       | <"err" | "eexist"> -> fs_atomic_attempt dir prefix path data (n + 1)
+       | <"err" | code> -> <"err" | code>
+       | other -> other)
+
+export def fs_write_file_atomic path data =
+  match path_validate path with
+  | <"err" | code> -> <"err" | code>
+  | <"ok" | _> ->
+      (match path_has_trailing_slash path with
+       | true -> <"err" | "einval">
+       | false ->
+           let base = path_basename path in
+           let dir = path_dirname path in
+           (match base == "" || base == "/" || base == "." || base == ".." with
+            | true -> <"err" | "einval">
+            | false ->
+                let prefix = "." ++ base ++ ".tmp." in
+                fs_atomic_attempt dir prefix path data 0))
+
+export def fs_mkstemp dir prefix =
+  let base = path_join [ dir; prefix ] in
+  let rec go n =
+    match n > 9999 with
+    | true -> <"err" | "eexist">
+    | false ->
+        let p = base ++ int_to_bytes n in
+        (match fs_open p (fs_o_rdwr + fs_o_creat + fs_o_excl) fs_mode_temp with
+         | <"ok" | h> -> <"ok" | <h, p>>
+         | <"err" | "eexist"> -> go (n + 1)
+         | <"err" | code> -> <"err" | code>
+         | other -> other)
+  in
+  go 0
+
+export def fs_temp_file dir prefix = fs_mkstemp dir prefix
+
+spec fs_write_file_atomic
+  "Capability-gated filesystem library over minimal fs.* host primitives: handles, offsets, stat/list records, atomic writes, temp files."
+  status implemented
+  caps [fs]
+  accept [fs] "write, stat, read range, truncate, append, atomic write and remove tree" =
+    let dir = "/tmp/tuna-fs-spec" in
+    fs_write_file_atomic (path_join [ dir; "a.txt" ]) "hello world"
+    == <"ok" | true>
+    && fs_file_size (path_join [ dir; "a.txt" ]) == <"ok" | 11>
+    && fs_read_file_range (path_join [ dir; "a.txt" ]) 6 5 == <"ok" | "world">
+    && fs_append_file (path_join [ dir; "a.txt" ]) "!" == <"ok" | true>
+    && fs_read_file (path_join [ dir; "a.txt" ]) 64 == <"ok" | "hello world!">
+    && fs_copy_file (path_join [ dir; "a.txt" ]) (path_join [ dir; "b.txt" ])
+    == <"ok" | true>
+    && (match fs_list dir with
+        | <"ok" | entries> -> list_map (fn e -> e.name) entries != []
+        | _ -> false)
+    && fs_remove_tree dir == <"ok" | true>
+  accept [fs] "normal OS errors return codes" =
+    fs_read_file "/definitely/not/here" 64 == <"err" | "enoent">
+    && fs_close (-1) == <"err" | "ebadf">

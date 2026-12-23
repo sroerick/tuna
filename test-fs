@@ -1,0 +1,164 @@
+#!/bin/bash
+set -euo pipefail
+cd "$(dirname "$0")"
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+
+# Pure core/path specs (executed by the verifier).
+bin/tuna verify libraries/core_path.tpack >/dev/null
+
+cat > "$work/fs_test.tuna" <<'TUNA'
+import "core/std" [bytes_join, list_map, list_rev, list_append]
+import "core/path" [path_join]
+import "core/fs" [
+  fs_mkdir_p, fs_mkdir, fs_write_file_atomic, fs_read_file, fs_read_file_range,
+  fs_file_size, fs_stat, fs_fstat, fs_open, fs_open_read, fs_open_write,
+  fs_open_create_new, fs_close, fs_read, fs_write, fs_write_all, fs_list,
+  fs_copy_file, fs_append_file, fs_truncate, fs_sync, fs_mkstemp, fs_rename,
+  fs_unlink, fs_rmdir, fs_remove_tree, fs_exists, fs_write_file,
+  fs_o_wronly
+]
+
+def ok_yes r = match r with | <"ok" | _> -> true | _ -> false
+def err_is r code = match r with | <"err" | c> -> c == code | _ -> false
+def ok_str r expected = match r with | <"ok" | v> -> v == expected | _ -> false
+def ok_int r expected = match r with | <"ok" | v> -> v == expected | _ -> false
+
+def check label cond =
+  match cond with
+  | true -> label ++ "=PASS"
+  | false -> label ++ "=FAIL"
+
+export def main base =
+  let sandbox = base == "/work" in
+  let d1 = fs_mkdir_p (path_join [base; "a/b"]) in
+  let f1 = path_join [base; "a/f1.txt"] in
+  let w1 = fs_write_file_atomic f1 "0123456789" in
+  let r1 = fs_read_file f1 100 in
+  let r2 = fs_read_file_range f1 3 4 in
+  let r3 = fs_read_file_range f1 8 10 in
+  let s1 = fs_stat f1 1 in
+  let ap = fs_append_file f1 "AB" in
+  let r4 = fs_read_file f1 100 in
+  let h_open = fs_open f1 fs_o_wronly 0 in
+  let wr_at = match h_open with
+    | <"ok" | h> ->
+        (match fs_write h 2 "XX" with
+         | <"ok" | 2> -> (match fs_close h with | <"ok" | _> -> true | _ -> false)
+         | _ -> false)
+    | _ -> false in
+  let r5 = fs_read_file f1 100 in
+  let f2 = path_join [base; "a/f2.txt"] in
+  let cp = fs_copy_file f1 f2 in
+  let r6 = fs_read_file f2 100 in
+  let ren = fs_rename f2 (path_join [base; "a/f3.txt"]) in
+  let lst_names = match fs_list (path_join [base; "a"]) with
+    | <"ok" | es> -> bytes_join "," (list_rev (list_map (fn e -> e.name) es))
+    | _ -> "" in
+  let temp_ok = match fs_mkstemp (path_join [base; "a"]) "t-" with
+    | <"ok" | <h, p>> ->
+        (match fs_write_all h 0 "tempdata" with
+         | <"ok" | _> ->
+             (match fs_close h with
+              | <"ok" | _> -> ok_str (fs_read_file p 100) "tempdata"
+              | _ -> false)
+         | _ -> false)
+    | _ -> false in
+  let trunc_file = path_join [base; "trunc.bin"] in
+  let trunc = match fs_open_write trunc_file true with
+    | <"ok" | h> ->
+        (match fs_write_all h 0 "abcdefghij" with
+         | <"ok" | _> ->
+             (match fs_sync h with
+              | <"ok" | _> ->
+                  (match fs_truncate h 4 with
+                   | <"ok" | _> ->
+                       (match fs_close h with
+                        | <"ok" | _> -> ok_str (fs_read_file trunc_file 100) "abcd"
+                        | _ -> false)
+                   | _ -> false)
+              | _ -> false)
+         | _ -> false)
+    | _ -> false in
+  let fstat_ok = match fs_open_read f1 with
+    | <"ok" | h> ->
+        (match fs_fstat h with
+         | <"ok" | st> ->
+             (match fs_close h with
+              | <"ok" | _> -> st.kind == "file" && st.size == 12
+              | _ -> false)
+         | _ -> false)
+    | _ -> false in
+  let closed_h = match fs_open_read f1 with
+    | <"ok" | h> -> (match fs_close h with | <"ok" | _> -> fs_close h | _ -> <"err" | "x">)
+    | _ -> <"err" | "x"> in
+  let escape = match fs_read_file "/etc/hostname" 4096 with
+    | <"err" | c> -> c == "enoent"
+    | _ -> false in
+  let dotdot = match fs_read_file "../etc/hostname" 4096 with
+    | <"err" | c> -> c == "enoent"
+    | _ -> false in
+  let einval_res = match fs_open_read f1 with
+    | <"ok" | h> ->
+        (match fs_read h (-1) 4 with
+         | r -> (match fs_close h with | _ -> r))
+    | _ -> <"err" | "x"> in
+  let out = [
+    check "mkdir_p" (ok_yes d1);
+    check "atomic_write" (ok_yes w1);
+    check "read" (ok_str r1 "0123456789");
+    check "range" (ok_str r2 "3456");
+    check "short_eof" (ok_str r3 "89");
+    check "stat" (match s1 with | <"ok" | st> -> st.kind == "file" && st.size == 10 && st.mtime_ns > 0 | _ -> false);
+    check "append" (ok_yes ap && ok_str r4 "0123456789AB");
+    check "write_at" (wr_at && ok_str r5 "01XX456789AB");
+    check "copy" (ok_yes cp && ok_str r6 "01XX456789AB");
+    check "rename" (ok_yes ren && not (fs_exists f2) && fs_exists (path_join [base; "a/f3.txt"]));
+    check "list" (lst_names == "b,f1.txt,f3.txt");
+    check "eexist_mkdir" (err_is (fs_mkdir (path_join [base; "a"]) 493) "eexist");
+    check "enotempty" (err_is (fs_rmdir (path_join [base; "a"])) "enotempty");
+    check "enotdir" (err_is (fs_read_file (path_join [f1; "x"]) 10) "enotdir");
+    check "enoent" (err_is (fs_read_file (path_join [base; "missing"]) 10) "enoent");
+    check "eisdir" (err_is (fs_write_file (path_join [base; "a"]) "x") "eisdir");
+    check "ebadf" (err_is (fs_read 99 0 1) "ebadf");
+    check "double_close" (err_is closed_h "ebadf");
+    check "open_excl" (err_is (fs_open_create_new f1) "eexist");
+    check "fstat" fstat_ok;
+    check "temp" temp_ok;
+    check "truncate" trunc;
+    check "einval_off" (err_is einval_res "einval");
+    check "empty_path" (err_is (fs_read_file "" 10) "einval");
+    check "nul_path" (err_is (fs_read_file "a\x00b" 10) "einval");
+    check "neg_max" (err_is (fs_read_file f1 (-1)) "einval");
+    check "toolarge" (err_is (fs_read_file f1 2) "etoolarge");
+    check "file_size" (ok_int (fs_file_size f1) 12)
+  ] in
+  let tail = match sandbox with
+    | true -> [ check "sandbox_absolute_escape" escape; check "sandbox_dotdot_escape" dotdot ]
+    | false -> [ check "cleanup" (ok_yes (fs_remove_tree base) && not (fs_exists base)) ] in
+  bytes_join "|" (list_append out tail)
+TUNA
+
+# This test binary is built with the library bundles from libraries/bundles.order.
+bin/tuna build "$work/fs_test.tuna" "$work/fs_test" >/dev/null
+
+normal_out=$("$work/fs_test" "$work/normal")
+if grep -q '=FAIL' <<<"$normal_out"; then
+  echo "$normal_out" | tr '|' '\n' | grep '=FAIL' >&2
+  exit 1
+fi
+grep -q 'cleanup=PASS' <<<"$normal_out"
+
+root="$work/root"
+mkdir -p "$root"
+sandbox_out=$(env -i TCVM_FS_ROOT="$root" "$work/fs_test" "/work")
+if grep -q '=FAIL' <<<"$sandbox_out"; then
+  echo "$sandbox_out" | tr '|' '\n' | grep '=FAIL' >&2
+  exit 1
+fi
+grep -q 'sandbox_absolute_escape=PASS' <<<"$sandbox_out"
+grep -q 'sandbox_dotdot_escape=PASS' <<<"$sandbox_out"
+[[ $(cat "$root/work/a/f1.txt") == "01XX456789AB" ]]
+[[ ! -e "$work/normal" ]]
+
+echo 'Filesystem path/fs stdlib checks passed'

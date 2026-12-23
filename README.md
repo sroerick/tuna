@@ -164,6 +164,24 @@ compiler.
 
 ## Manual
 
+## Filesystem stdlib
+
+`core/path` (`caps []`) provides pure POSIX path split/normalize/join,
+dirname/basename/extension, validation (NUL, overlong, trailing slash) and a
+lexical root-containment helper. `core/fs` (`caps [fs]`) wraps the minimal
+host primitive slice `fs.open`, `fs.close`, `fs.read`, `fs.write`, `fs.stat`,
+`fs.fstat`, `fs.list`, `fs.mkdir`, `fs.rmdir`, `fs.unlink`, `fs.rename`,
+`fs.truncate`, and `fs.sync`, plus high-level helpers such as
+`fs_read_file_range`, bounded `fs_read_file`, `fs_write_file_atomic`,
+`fs_mkdir_p`, `fs_remove_tree`, `fs_copy_file`, and `fs_mkstemp`.
+
+Filesystem effects use a dedicated handle table (separate from TCP fds),
+`pread64`/`pwrite64` offsets with a 64 MiB per-call cap, and return normal OS
+failures as `<"err" | code>` values (for example `<"err" | "enoent">`) rather
+than rim actor crashes. Setting `TCVM_FS_ROOT=/some/dir` confines path-based
+operations beneath that root with Linux `openat2` (`RESOLVE_IN_ROOT` +
+`RESOLVE_NO_MAGICLINKS`). Run `./test-fs` for the path/fs regression suite.
+
 ## Local byte slices in AOT builds
 
 `./bin/tuna build --aot source.tuna ./program` can compare a temporary

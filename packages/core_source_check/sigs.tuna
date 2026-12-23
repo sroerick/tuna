@@ -301,6 +301,85 @@ def http_sigs = [
   <"handle_conn", poly1 (fn1 ta ty_tree)>
 ]
 
+def path_sigs = [
+  <"path_max_len", mono ty_nat>;
+  <"path_is_absolute", mono (fn1 ty_string ty_bool)>;
+  <"path_has_trailing_slash", mono (fn1 ty_string ty_bool)>;
+  <"path_contains_nul", mono (fn1 ty_string ty_bool)>;
+  <"path_is_overlong", mono (fn1 ty_string ty_bool)>;
+  <"path_validate", mono (fn1 ty_string ty_tree)>;
+  <"path_is_valid", mono (fn1 ty_string ty_bool)>;
+  <"path_split_components", mono (fn1 ty_string (ty_list ty_string))>;
+  <"path_join", mono (fn1 (ty_list ty_string) ty_string)>;
+  <"path_join2", mono (fn2 ty_string ty_string ty_string)>;
+  <"path_normalize_with", mono (fn2 ty_string ty_bool ty_string)>;
+  <"path_normalize", mono (fn1 ty_string ty_string)>;
+  <"path_basename", mono (fn1 ty_string ty_string)>;
+  <"path_dirname", mono (fn1 ty_string ty_string)>;
+  <"path_split", mono (fn1 ty_string ty_tree)>;
+  <"path_extension", mono (fn1 ty_string ty_string)>;
+  <"path_extension_dotted", mono (fn1 ty_string ty_string)>;
+  <"path_stem", mono (fn1 ty_string ty_string)>;
+  <"path_under_root", mono (fn2 ty_string ty_string ty_bool)>;
+  <"path_is_clean", mono (fn1 ty_string ty_bool)>
+]
+
+def fs_sigs = [
+  <"fs_o_rdonly", mono ty_nat>;
+  <"fs_o_wronly", mono ty_nat>;
+  <"fs_o_rdwr", mono ty_nat>;
+  <"fs_o_creat", mono ty_nat>;
+  <"fs_o_excl", mono ty_nat>;
+  <"fs_o_trunc", mono ty_nat>;
+  <"fs_o_append", mono ty_nat>;
+  <"fs_o_directory", mono ty_nat>;
+  <"fs_o_nofollow", mono ty_nat>;
+  <"fs_o_cloexec", mono ty_nat>;
+  <"fs_mode_file", mono ty_nat>;
+  <"fs_mode_dir", mono ty_nat>;
+  <"fs_mode_temp", mono ty_nat>;
+  <"fs_max_io_bytes", mono ty_nat>;
+  <"fs_chunk_size", mono ty_nat>;
+  <"fs_is_err", mono (fn1 ty_tree ty_bool)>;
+  <"fs_error_code", mono (fn1 ty_tree ty_string)>;
+  <"fs_result_or", poly1 (fn2 ta ty_tree ta)>;
+  <"fs_error_message", mono (fn1 ty_string ty_string)>;
+  <"fs_open", mono (fn3 ty_string ty_nat ty_nat ty_tree)>;
+  <"fs_close", mono (fn1 ty_nat ty_tree)>;
+  <"fs_read", mono (fn3 ty_nat ty_nat ty_nat ty_tree)>;
+  <"fs_write", mono (fn3 ty_nat ty_nat ty_string ty_tree)>;
+  <"fs_truncate", mono (fn2 ty_nat ty_nat ty_tree)>;
+  <"fs_sync", mono (fn1 ty_nat ty_tree)>;
+  <"fs_stat", mono (fn2 ty_string ty_nat ty_tree)>;
+  <"fs_lstat", mono (fn1 ty_string ty_tree)>;
+  <"fs_fstat", mono (fn1 ty_nat ty_tree)>;
+  <"fs_list", mono (fn1 ty_string ty_tree)>;
+  <"fs_mkdir", mono (fn2 ty_string ty_nat ty_tree)>;
+  <"fs_rmdir", mono (fn1 ty_string ty_tree)>;
+  <"fs_unlink", mono (fn1 ty_string ty_tree)>;
+  <"fs_rename", mono (fn2 ty_string ty_string ty_tree)>;
+  <"fs_open_read", mono (fn1 ty_string ty_tree)>;
+  <"fs_open_write", mono (fn2 ty_string ty_bool ty_tree)>;
+  <"fs_open_append", mono (fn1 ty_string ty_tree)>;
+  <"fs_open_create_new", mono (fn1 ty_string ty_tree)>;
+  <"fs_read_at", mono (fn3 ty_nat ty_nat ty_nat ty_tree)>;
+  <"fs_write_at", mono (fn3 ty_nat ty_nat ty_string ty_tree)>;
+  <"fs_write_all", mono (fn3 ty_nat ty_nat ty_string ty_tree)>;
+  <"fs_file_size", mono (fn1 ty_string ty_tree)>;
+  <"fs_exists", mono (fn1 ty_string ty_bool)>;
+  <"fs_read_file_range", mono (fn3 ty_string ty_nat ty_nat ty_tree)>;
+  <"fs_read_file", mono (fn2 ty_string ty_nat ty_tree)>;
+  <"fs_read_text", mono (fn2 ty_string ty_nat ty_tree)>;
+  <"fs_write_file", mono (fn2 ty_string ty_string ty_tree)>;
+  <"fs_append_file", mono (fn2 ty_string ty_string ty_tree)>;
+  <"fs_mkdir_p", mono (fn1 ty_string ty_tree)>;
+  <"fs_remove_tree", mono (fn1 ty_string ty_tree)>;
+  <"fs_copy_file", mono (fn2 ty_string ty_string ty_tree)>;
+  <"fs_write_file_atomic", mono (fn2 ty_string ty_string ty_tree)>;
+  <"fs_mkstemp", mono (fn2 ty_string ty_string ty_tree)>;
+  <"fs_temp_file", mono (fn2 ty_string ty_string ty_tree)>
+]
+
 def rec append_all xs ys =
   match xs with
   | [] -> ys
@@ -314,6 +393,8 @@ export def core_pkg_sigs pkg =
   | "core/json" -> <"some" | json_sigs>
   | "core/bytes" -> <"some" | bytes_pkg_sigs>
   | "core/sexp" -> <"some" | sexp_sigs>
+  | "core/path" -> <"some" | path_sigs>
+  | "core/fs" -> <"some" | fs_sigs>
   | "core/http" -> <"some" | http_sigs>
   | "core/proof_kernel" -> <"some" | proof_sigs>
   | "core/prover" -> <"some" | proof_sigs>
@@ -375,6 +456,19 @@ export def prim_sig name =
   | "host.vault_keys" -> <"some" | 0, "__prim_1_any_list_str", ty_list ty_string>
   | "tuna.compile" -> <"some" | 2, "__prim_2_str_str_tree", ty_tree>
   | "jit.exec" -> <"some" | 1, "__prim_1_any_tree", ty_tree>
+  | "fs.open" -> <"some" | 3, "__prim_3_str_nat_nat_tree", ty_tree>
+  | "fs.close" -> <"some" | 1, "__prim_1_any_tree", ty_tree>
+  | "fs.read" -> <"some" | 3, "__prim_3_any_nat_nat_tree", ty_tree>
+  | "fs.write" -> <"some" | 3, "__prim_3_any_nat_str_tree", ty_tree>
+  | "fs.stat" -> <"some" | 2, "__prim_2_str_nat_tree", ty_tree>
+  | "fs.fstat" -> <"some" | 1, "__prim_1_any_tree", ty_tree>
+  | "fs.list" -> <"some" | 1, "__prim_1_str_tree", ty_tree>
+  | "fs.mkdir" -> <"some" | 2, "__prim_2_str_nat_tree", ty_tree>
+  | "fs.rmdir" -> <"some" | 1, "__prim_1_str_tree", ty_tree>
+  | "fs.unlink" -> <"some" | 1, "__prim_1_str_tree", ty_tree>
+  | "fs.rename" -> <"some" | 2, "__prim_2_str_str_tree", ty_tree>
+  | "fs.truncate" -> <"some" | 2, "__prim_2_any_nat_tree", ty_tree>
+  | "fs.sync" -> <"some" | 1, "__prim_1_any_tree", ty_tree>
   | _ -> <"none" |>
 
 -- Internal polymorphic combinators used by the checker to lower cons, patterns, and primitives.
@@ -406,7 +500,11 @@ export def checker_internal_env = [
   <"__prim_2_any_str_tree", poly1 (fn2 ta ty_string ty_tree)>;
   <"__prim_2_str_str_tree", mono (fn2 ty_string ty_string ty_tree)>;
   <"__prim_4_http", poly1 (fn4 ty_string ty_string ta ty_string ty_tree)>;
-  <"__prim_1_any_list_str", poly1 (fn1 ta (ty_list ty_string))>
+  <"__prim_1_any_list_str", poly1 (fn1 ta (ty_list ty_string))>;
+  <"__prim_3_str_nat_nat_tree", mono (fn3 ty_string ty_nat ty_nat ty_tree)>;
+  <"__prim_3_any_nat_nat_tree", poly1 (fn3 ta ty_nat ty_nat ty_tree)>;
+  <"__prim_3_any_nat_str_tree", poly1 (fn3 ta ty_nat ty_string ty_tree)>;
+  <"__prim_2_any_nat_tree", poly1 (fn2 ta ty_nat ty_tree)>
 ]
 
 spec core_pkg_sigs "Provides typed stdlib and primitive signatures for the native checker."

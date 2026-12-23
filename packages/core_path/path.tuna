@@ -1,0 +1,339 @@
+-- core/path: pure POSIX lexical path parsing, normalization, validation and
+-- root-containment helpers (caps []). No filesystem effects.
+
+import "core/std" [bytes_len, bytes_at, bytes_slice, bytes_join, list_rev]
+
+export def path_max_len = 4095
+
+def strip_trailing_end p n =
+  let rec go end =
+    match end > 1 with
+    | false -> end
+    | true ->
+        (match bytes_at p (end - 1) with
+         | 47 -> go (end - 1)
+         | _ -> end)
+  in
+  go n
+
+export def path_is_absolute p =
+  let n = bytes_len p in
+  n > 0 && bytes_at p 0 == 47
+
+export def path_has_trailing_slash p =
+  let n = bytes_len p in
+  n > 1 && bytes_at p (n - 1) == 47
+
+export def path_contains_nul p =
+  let n = bytes_len p in
+  let rec go i =
+    match i >= n with
+    | true -> false
+    | false ->
+        (match bytes_at p i with
+         | 0 -> true
+         | _ -> go (i + 1))
+  in
+  go 0
+
+export def path_is_overlong p = bytes_len p > path_max_len
+
+export def path_validate p =
+  let n = bytes_len p in
+  match n == 0 with
+  | true -> <"err" | "einval">
+  | false ->
+      (match path_is_overlong p with
+       | true -> <"err" | "enametoolong">
+       | false ->
+           (match path_contains_nul p with
+            | true -> <"err" | "einval">
+            | false -> <"ok" | p>))
+
+export def path_is_valid p =
+  match path_validate p with
+  | <"ok" | _> -> true
+  | _ -> false
+
+-- Split into raw non-empty components; '.' and '..' are preserved.
+export def path_split_components p =
+  let n = bytes_len p in
+  let rec go i start acc =
+    match i >= n with
+    | true ->
+        let acc =
+          match i > start with
+          | true -> bytes_slice p start (i - start) :: acc
+          | false -> acc
+        in
+        list_rev acc
+    | false ->
+        (match bytes_at p i with
+         | 47 ->
+             let acc =
+               match i > start with
+               | true -> bytes_slice p start (i - start) :: acc
+               | false -> acc
+             in
+             go (i + 1) (i + 1) acc
+         | _ -> go (i + 1) start acc)
+  in
+  go 0 0 []
+
+export def path_join parts =
+  let step acc part =
+    match part == "" with
+    | true -> acc
+    | false ->
+        (match path_is_absolute part with
+         | true -> part
+         | false ->
+             (match acc == "" with
+              | true -> part
+              | false ->
+                  (match bytes_at acc (bytes_len acc - 1) with
+                   | 47 -> acc ++ part
+                   | _ -> acc ++ "/" ++ part)))
+  in
+  let rec go rem acc =
+    match rem with
+    | [] -> acc
+    | part :: rest -> go rest (step acc part)
+  in
+  go parts ""
+
+export def path_join2 a b = path_join [ a; b ]
+
+export def path_normalize_with p keep_trailing =
+  let absolute = path_is_absolute p in
+  let step stack comp =
+    match comp == "." with
+    | true -> stack
+    | false ->
+        (match comp == ".." with
+         | true ->
+             (match stack with
+              | head :: tail ->
+                  (match head == ".." with
+                   | true ->
+                       (match absolute with
+                        | true -> stack
+                        | false -> ".." :: stack)
+                   | false -> tail)
+              | [] ->
+                  (match absolute with
+                   | true -> []
+                   | false -> [ ".." ]))
+         | false -> comp :: stack)
+  in
+  let stacked =
+    let rec go rem acc =
+      match rem with
+      | [] -> acc
+      | comp :: rest -> go rest (step acc comp)
+    in
+    go (path_split_components p) []
+  in
+  let joined = bytes_join "/" (list_rev stacked) in
+  let base =
+    match absolute with
+    | true ->
+        (match joined == "" with
+         | true -> "/"
+         | false -> "/" ++ joined)
+    | false ->
+        (match joined == "" with
+         | true -> "."
+         | false -> joined)
+  in
+  match keep_trailing && path_has_trailing_slash p && base != "/" with
+  | true -> base ++ "/"
+  | false -> base
+
+export def path_normalize p = path_normalize_with p false
+
+export def path_basename p =
+  let n = bytes_len p in
+  match n == 0 with
+  | true -> ""
+  | false ->
+      let end = strip_trailing_end p n in
+      match end == 1 && bytes_at p 0 == 47 with
+      | true -> "/"
+      | false ->
+          let rec find i =
+            match i < 0 with
+            | true -> -1
+            | false ->
+                (match bytes_at p i with
+                 | 47 -> i
+                 | _ -> find (i - 1))
+          in
+          let slash = find (end - 1) in
+          match slash < 0 with
+          | true -> bytes_slice p 0 end
+          | false -> bytes_slice p (slash + 1) (end - slash - 1)
+
+export def path_dirname p =
+  let n = bytes_len p in
+  match n == 0 with
+  | true -> "."
+  | false ->
+      let end = strip_trailing_end p n in
+      let rec find i =
+        match i < 0 with
+        | true -> -1
+        | false ->
+            (match bytes_at p i with
+             | 47 -> i
+             | _ -> find (i - 1))
+      in
+      let slash = find (end - 1) in
+      match slash < 0 with
+      | true -> "."
+      | false ->
+          (match slash == 0 with
+           | true -> "/"
+           | false ->
+               let cut = strip_trailing_end p slash in
+               match cut <= 0 with
+               | true -> "/"
+               | false -> bytes_slice p 0 cut)
+
+export def path_split p = <path_dirname p, path_basename p>
+
+-- Extension without the leading dot; '' when absent (leading-dot files have none).
+export def path_extension p =
+  let b = path_basename p in
+  let n = bytes_len b in
+  let rec find i =
+    match i <= 0 with
+    | true -> -1
+    | false ->
+        (match bytes_at b i with
+         | 46 -> i
+         | _ -> find (i - 1))
+  in
+  match n == 0 with
+  | true -> ""
+  | false ->
+      let dot = find (n - 1) in
+      match dot > 0 && dot < n - 1 with
+      | true -> bytes_slice b (dot + 1) (n - dot - 1)
+      | false -> ""
+
+export def path_extension_dotted p =
+  let ext = path_extension p in
+  match ext == "" with
+  | true -> ""
+  | false -> "." ++ ext
+
+export def path_stem p =
+  let b = path_basename p in
+  let ext = path_extension p in
+  match ext == "" with
+  | true -> p
+  | false ->
+      let stem = bytes_slice b 0 (bytes_len b - bytes_len ext - 1) in
+      let dir = path_dirname p in
+      match dir == "." with
+      | true -> stem
+      | false ->
+          (match dir == "/" with
+           | true -> "/" ++ stem
+           | false -> dir ++ "/" ++ stem)
+
+export def path_under_root root p =
+  let r = path_normalize root in
+  let q = path_normalize p in
+  match r == "" with
+  | true -> false
+  | false ->
+      (match r == q with
+       | true -> true
+       | false ->
+           (match r == "/" with
+            | true -> path_is_absolute q
+            | false ->
+                (match r == "." with
+                 | true ->
+                     not (path_is_absolute q)
+                     && q != ".."
+                     && not (bytes_len q >= 3 && bytes_slice q 0 3 == "../")
+                 | false ->
+                     let prefix = r ++ "/" in
+                     bytes_len q > bytes_len prefix
+                     && bytes_slice q 0 (bytes_len prefix) == prefix)))
+
+export def path_is_clean p =
+  match path_validate p with
+  | <"err" | _> -> false
+  | <"ok" | _> -> path_normalize p == p
+
+-- Deterministic overlong test path builder.
+def path_test_long n =
+  let rec go i acc =
+    match i <= 0 with
+    | true -> acc
+    | false -> go (i - 1) (acc ++ "/aaaaaaaaaa")
+  in
+  go n ""
+
+spec path_normalize
+  "Pure POSIX lexical path utilities: split, join, normalize, dirname, basename, extension, root containment."
+  status implemented
+  caps []
+  accept "normalization collapses slashes, dot and dotdot" =
+    path_normalize "/a//b/./c/../d" == "/a/b/d"
+    && path_normalize "a/b/../../c" == "c"
+    && path_normalize "../a/./b" == "../a/b"
+    && path_normalize "/../../" == "/"
+    && path_normalize "" == "."
+  accept "trailing slash intent is optional" =
+    path_normalize "a/b/" == "a/b"
+    && path_normalize_with "a/b/" true == "a/b/"
+    && path_normalize_with "/" true == "/"
+    && path_has_trailing_slash "a/" && not (path_has_trailing_slash "/")
+  accept "join and split" =
+    path_join [ "a"; "b"; "c" ] == "a/b/c"
+    && path_join [ "/"; "a"; "b" ] == "/a/b"
+    && path_join [ "a"; "/b" ] == "/b"
+    && path_join [ "a/"; "b" ] == "a/b"
+    && path_join2 "x" "y" == "x/y"
+    && path_split_components "/a//b/./../c" == [ "a"; "b"; "."; ".."; "c" ]
+  accept "dirname and basename" =
+    path_dirname "/a/b/c" == "/a/b"
+    && path_dirname "a/b" == "a"
+    && path_dirname "a" == "."
+    && path_dirname "/" == "/"
+    && path_dirname "/a/" == "/"
+    && path_basename "/a/b/c" == "c"
+    && path_basename "a/" == "a"
+    && path_basename "/" == "/"
+    && path_basename "" == ""
+    && path_basename "a/b.txt" == "b.txt"
+  accept "extension and stem" =
+    path_extension "a/b.tar.gz" == "gz"
+    && path_extension_dotted "a/b.tar.gz" == ".gz"
+    && path_extension "Makefile" == ""
+    && path_extension ".bashrc" == ""
+    && path_stem "a/b.tar.gz" == "a/b.tar"
+    && path_stem "/x/file.txt" == "/x/file"
+  accept "validation rejects NUL, overlong, empty" =
+    match path_validate "/ok" with
+    | <"ok" | "/ok"> -> true
+    | _ -> false
+    && (match path_validate "" with | <"err" | "einval"> -> true | _ -> false)
+    && (match path_validate "a\x00b" with | <"err" | "einval"> -> true | _ -> false)
+    && (match path_validate (path_test_long 600) with | <"err" | "enametoolong"> -> true | _ -> false)
+    && not (path_is_valid (path_test_long 600))
+    && path_is_valid "/ok"
+  accept "lexical root containment" =
+    path_under_root "/srv/root" "/srv/root/a/b"
+    && path_under_root "/srv/root" "/srv/root"
+    && not (path_under_root "/srv/root" "/srv/root2/a")
+    && not (path_under_root "/srv/root" "/srv/root/../etc")
+    && path_under_root "/" "/anything"
+    && not (path_under_root "/" "relative")
+    && path_is_clean "/a/b"
+    && not (path_is_clean "/a//b")
