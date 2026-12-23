@@ -109,9 +109,41 @@ Tuna has a proof engine built in. Statements about the compiler and memory
 management are formally provable. Proofs are just Tuna functions.
 
 Bundled examples prove the Tree Calculus core laws (`examples/core_laws.tpf`),
-the AOT lowering laws (`examples/aot_laws.tpf`), and free-list allocator
-invariants (`examples/allocator_laws.tpf`). Proof scripts use `.tpf` syntax and
-are checked into proof objects by the native kernel.
+the AOT lowering laws (`examples/aot_laws.tpf`), named AOT helper obligations
+(`examples/aot_obligations.tpf`), typing-kernel model obligations
+(`examples/typing_obligations.tpf`), memory/GC tree-model obligations
+(`examples/memory_obligations.tpf`), numeric/boolean/slice-preparation
+obligations (`examples/numeric_obligations.tpf`), and free-list allocator
+invariants (`examples/allocator_laws.tpf`). Proof scripts use `.tpf` syntax and are checked
+into proof objects by the native kernel. `examples/aot_obligations.tsv`,
+`examples/typing_obligations.tsv`,
+`examples/memory_obligations.tsv`, and
+`examples/numeric_obligations.tsv` map rules to theorem names and record
+still-open obligations; `tuna build --aot` verifies the AOT proof scripts before
+compiling.
+
+`.tpf` supports macro-style `(def name expr)`, function definitions
+`(defn name (params...) body)` / `(defn rec name (params...) body)`,
+structural `match` over `leaf` / `stem` / `fork` arms, and
+`(using (lemma ...) tactic)` to use previously proved theorem equations as
+kernel-checked rewrite rules during `reduce`. Definitions elaborate to named
+function symbols and match expressions; the proof kernel checks unfolding with
+explicit `delta`, `match_reduce`, `cong_match`, and binder-free `cong_match_branches` rules against the script's
+definition table, so recursive definitions reduce directly under structural
+induction without a trusted evaluator.
+
+For example, a recursive identity map such as
+`(defn rec map-id (x) (match x (leaf leaf) (stem a (stem (map-id a))) (fork l r (fork (map-id l) (map-id r)))))`
+can be proved equal to `x` by `(ind x (a l r) (reduce) (reduce) (reduce))`.
+Proved unfold lemmas and `(using ...)` remain available when a proof needs
+explicit rewrite equations. `(cases v (a l r) tactic)` and
+`(ind v (a l r) tactic)` repeat a single tactic across all three branches;
+the four-argument form supplies distinct leaf/stem/fork tactics. Kernel
+rejections include the failing rule or subgoal path and the rendered goal
+(for example `kernel_rejected_proof: cases: branch variables must be fresh`).
+Match-branch congruence is intentionally restricted to
+branches whose bound variables do not occur in their bodies, keeping the rule
+capture-safe.
 
 ## Memory
 
@@ -122,9 +154,19 @@ shared subtrees. The runtime selects an internal collection mode (space
 release, space reuse, or nursery) for its workload; these policies are not
 exposed as a user-facing memory API.
 
+The long-term design goal is an adaptive memory strategy: tracing GC remains
+the universal fallback, while escape/lifetime/sharing analyses can promote
+allocations to stack, region/arena, reference-counted, or unboxed
+representations when provably safe — without requiring a mandatory borrow
+checker or user-facing lifetime annotations. Dynamic policy changes operate
+only among proven-safe strategies with GC fallback. See
+[`MEMORY_SPEC.md`](MEMORY_SPEC.md) for the semantic contract, strategy taxonomy,
+current proof status, open obligations, and roadmap.
+
 Use `tuna perf --memory` for static allocation and copying analysis (see
 above). `examples/allocator_laws.tpf` proves free-list allocator invariants in
-the proof kernel.
+the proof kernel, while `examples/memory_obligations.tpf` records the current
+heap/GC model obligations and open refinements.
 
 For testing the collector, the runtime reads three environment variables:
 `TCVM_GC_MODE=0|1|2` selects release, space-reuse, or nursery mode for newly
@@ -212,9 +254,13 @@ and rebuilt by `./bootstrap`.
 ./bin/tuna prove examples/core_laws.tpf
 ./bin/tuna prove examples/aot_laws.tpf
 ./bin/tuna prove examples/allocator_laws.tpf
+./bin/tuna prove examples/aot_obligations.tpf
+./bin/tuna prove examples/typing_obligations.tpf
 ```
 
-Runs `core/tpf.verify_tpf` and `core/proof_kernel` natively (zero OCaml/Rocq), printing `QED <theorem>` for each proved theorem and failing with exit code 1 and the failing theorem/diagnostic on rejection.
+Runs `core/tpf.verify_tpf` and `core/proof_kernel` natively (zero OCaml/Rocq), printing `QED <theorem>` for each proved theorem and failing with exit code 1 and the failing theorem/diagnostic on rejection. Parse failures include a `line L, col C` location, and `normal_forms_differ` errors print both reduced normal forms for debugging.
+
+When changing the proof stack (`core/proof_kernel`, `core/prover`, or `core/tpf`), run `./bin/tuna repack-core` to rebuild those bundles in dependency order, refresh `libraries/bundles.order`, and drop stale proof-tool caches. Cached tools also rebuild automatically when any library bundle they depend on is newer.
 
 ## Check a source file or project
 

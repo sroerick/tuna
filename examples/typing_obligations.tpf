@@ -1,0 +1,106 @@
+;; examples/typing_obligations.tpf — Structural obligations for core/typing_kernel.
+;;
+;; Pre-alpha status: these are equational Tree Calculus obligations over a
+;; model of the typing kernel's tree encodings, not a refinement proof of the
+;; Tuna implementation. The model uses:
+;;   * association lists as right-nested forks: cons entry rest = (fork entry rest), empty = leaf
+;;   * entries as forks: (fork key value)
+;;   * option-like model: none = leaf, some v = (stem v)
+;; The implementation's tagged rose encodings (<"some" | v>, etc.) are related
+;; to this model by the conformance checks in test-typing-proofs.
+
+;; Head-hit path shared by typing_field_lookup, typing_env_lookup, and
+;; typing_subst_lookup: the first matching binding returns (some value).
+(defn lookup-head (bindings)
+  (match bindings
+    (leaf leaf)
+    (stem x leaf)
+    (fork entry rest
+      (match entry
+        (leaf leaf)
+        (stem x leaf)
+        (fork key value (stem value))))))
+
+(theorem typing-field-lookup-head-hit
+  (forall (name ty rest)
+    (= (lookup-head (fork (fork name ty) rest))
+       (stem ty)))
+  (ind ty (a l r) (reduce) (reduce) (reduce)))
+
+(theorem typing-env-lookup-head-hit
+  (forall (name scheme rest)
+    (= (lookup-head (fork (fork name scheme) rest))
+       (stem scheme)))
+  (ind scheme (a l r) (reduce) (reduce) (reduce)))
+
+(theorem typing-subst-lookup-head-hit
+  (forall (id ty rest)
+    (= (lookup-head (fork (fork id ty) rest))
+       (stem ty)))
+  (ind ty (a l r) (reduce) (reduce) (reduce)))
+
+;; Prepend/rebuild path used when a new binding shadows an existing head entry
+;; (or when a record/field list is rebuilt with a new head value).
+(defn replace-head (newval bindings)
+  (match bindings
+    (leaf leaf)
+    (stem x bindings)
+    (fork entry rest
+      (match entry
+        (leaf bindings)
+        (stem x bindings)
+        (fork key value (fork (fork key newval) rest))))))
+
+(theorem typing-binding-head-rebuilds
+  (forall (key oldval newval rest)
+    (= (replace-head newval (fork (fork key oldval) rest))
+       (fork (fork key newval) rest)))
+  (cases key (ka kl kr)
+    (cases newval (na nl nr)
+      (cases rest (ra rl rr) (reduce) (reduce) (reduce))
+      (cases rest (ra rl rr) (reduce) (reduce) (reduce))
+      (cases rest (ra rl rr) (reduce) (reduce) (reduce)))
+    (cases newval (na nl nr)
+      (cases rest (ra rl rr) (reduce) (reduce) (reduce))
+      (cases rest (ra rl rr) (reduce) (reduce) (reduce))
+      (cases rest (ra rl rr) (reduce) (reduce) (reduce)))
+    (cases newval (na nl nr)
+      (cases rest (ra rl rr) (reduce) (reduce) (reduce))
+      (cases rest (ra rl rr) (reduce) (reduce) (reduce))
+      (cases rest (ra rl rr) (reduce) (reduce) (reduce)))))
+
+;; --- Substitution application over the tree model ---
+;;
+;; Empty substitution is represented by leaf (0); a binding list is a
+;; right-nested fork of entries <key, value>, matching the lookup-head model.
+;; None is leaf and some v is (stem v). subst-lookup returns the first entry's
+;; value regardless of key (the model does not need key equality for the
+;; empty-substitution identity obligation); subst-apply walks the type tree.
+(defn rec subst-lookup (id subst)
+  (match subst
+    (leaf leaf)
+    (stem s leaf)
+    (fork entry rest
+      (match entry
+        (leaf (subst-lookup id rest))
+        (stem s (subst-lookup id rest))
+        (fork key val (stem val))))))
+
+(theorem typing-subst-lookup-empty-miss
+  (forall (id) (= (subst-lookup id 0) 0))
+  (ind id (a l r) (reduce) (reduce) (reduce)))
+
+(defn rec subst-apply (subst ty)
+  (match ty
+    (leaf leaf)
+    (stem id
+      (match (subst-lookup id subst)
+        (leaf (stem id))
+        (stem bound (subst-apply subst bound))
+        (fork t bound (subst-apply subst bound))))
+    (fork l r
+      (fork (subst-apply subst l) (subst-apply subst r)))))
+
+(theorem typing-subst-apply-empty-identity
+  (forall (ty) (= (subst-apply 0 ty) ty))
+  (ind ty (a l r) (reduce) (reduce) (reduce)))

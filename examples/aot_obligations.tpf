@@ -1,0 +1,85 @@
+;; examples/aot_obligations.tpf — Named AOT lowering / helper obligations.
+;;
+;; Pre-alpha status: this is an equational Tree Calculus obligation set, not a
+;; refinement proof of emitted x86-64 machine code. Each theorem names a rule
+;; or runtime helper in packages/core_aot_x64/aot_x64.tuna(). The rule-to-source
+;; mapping and still-open obligations live in examples/aot_obligations.tsv.
+
+;; ── Boxed boolean encoding / _aot_rt_coerce_bool ────────────────────────────
+;; Tuna's boxed booleans are false = Leaf (handle 0) and true = Stem(Leaf)
+;; (handle 1). The AOT helper accepts exactly those two shapes and rejects all
+;; other trees so native code can take its transparent fallback.
+
+(def false-tree 0)
+(def true-tree (stem 0))
+(def fail-tree (fork 0 (stem 0)))
+
+(def bool-coerce-model
+  (tri-node false-tree
+    (tri-node true-tree (k-node fail-tree) (k-node (k-node fail-tree)))
+    (k-node (k-node fail-tree))))
+
+(theorem aot-bool-coerce-false
+  (= (bool-coerce-model false-tree) false-tree)
+  (reduce))
+(theorem aot-bool-coerce-true
+  (= (bool-coerce-model true-tree) true-tree)
+  (reduce))
+(theorem aot-bool-coerce-rejects-nested-stem
+  (forall (a) (= (bool-coerce-model (stem (stem a))) fail-tree))
+  (reduce))
+(theorem aot-bool-coerce-rejects-stem-fork
+  (forall (u v) (= (bool-coerce-model (stem (fork u v))) fail-tree))
+  (reduce))
+(theorem aot-bool-coerce-rejects-fork
+  (forall (u v) (= (bool-coerce-model (fork u v)) fail-tree))
+  (reduce))
+
+;; ── Boolean negation after coercion / slice != inversion ────────────────────
+;; emit_slice_test flips the comparison result with `xor 1` for `!=`. This
+;; models negation on the accepted boxed booleans and its rejection behavior.
+
+(def bool-not-model
+  (tri-node true-tree
+    (tri-node false-tree (k-node fail-tree) (k-node (k-node fail-tree)))
+    (k-node (k-node fail-tree))))
+
+(theorem aot-bool-not-false
+  (= (bool-not-model false-tree) true-tree)
+  (reduce))
+(theorem aot-bool-not-true
+  (= (bool-not-model true-tree) false-tree)
+  (reduce))
+(theorem aot-bool-not-involutive-false
+  (= (bool-not-model (bool-not-model false-tree)) false-tree)
+  (reduce))
+(theorem aot-bool-not-involutive-true
+  (= (bool-not-model (bool-not-model true-tree)) true-tree)
+  (reduce))
+(theorem aot-bool-not-rejects-fork
+  (forall (u v) (= (bool-not-model (fork u v)) fail-tree))
+  (reduce))
+
+;; ── Record and list structural helpers ──────────────────────────────────────
+;; Records are right-nested <entry, tail> forks with entry = <key, value>.
+;; _aot_rt_field_get_lit returns the value when the head key matches;
+;; _aot_rt_kv_set_lit rebuilds the matched entry with the new value.
+;; Lists use the same fork/leaf spine; _aot_rt_list_take rebuilds the prefix.
+
+(def first (tri-node 0 (k-node 0) K))
+(def second (tri-node 0 (k-node 0) (k-node I)))
+
+(theorem aot-record-field-get-head-hit
+  (forall (k v tail)
+    (= (second (first (fork (fork k v) tail))) v))
+  (reduce))
+(theorem aot-record-kv-set-head-rebuilds
+  (forall (k v v2 tail)
+    (= (fork (fork (first (first (fork (fork k v) tail))) v2)
+             (second (fork (fork k v) tail)))
+       (fork (fork k v2) tail)))
+  (reduce))
+(theorem aot-list-take-one-head
+  (forall (x tail)
+    (= (fork (first (fork x tail)) 0) (fork x 0)))
+  (reduce))

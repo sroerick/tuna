@@ -1,0 +1,29 @@
+# Numeric/boolean/slice-prep proof obligations over the tree model (pre-alpha).
+# Columns: rule, source_ref, status, theorem, proof_file, claim
+numeric.bool.not-not	packages/core_aot_x64/aot_x64.tuna:_aot_rt_slice_eq_lit	proved	numeric-bool-not-not	examples/numeric_obligations.tpf	boolean negation is involutive on the model
+numeric.bool.and-true	packages/core_aot_x64/aot_x64.tuna:_aot_rt_slice_eq_lit	proved	numeric-bool-and-true	examples/numeric_obligations.tpf	true is left identity for boolean conjunction
+numeric.bool.and-false	packages/core_aot_x64/aot_x64.tuna:_aot_rt_slice_eq_lit	proved	numeric-bool-and-false	examples/numeric_obligations.tpf	false is left absorbing element for boolean conjunction
+numeric.bool.imp-true	packages/core_aot_x64/aot_x64.tuna:_aot_rt_slice_eq_lit	proved	numeric-bool-imp-true	examples/numeric_obligations.tpf	material implication with true antecedent returns consequent
+numeric.bool.imp-false	packages/core_aot_x64/aot_x64.tuna:_aot_rt_slice_eq_lit	proved	numeric-bool-imp-false	examples/numeric_obligations.tpf	material implication with false antecedent is true
+numeric.nat.add-zero-left	packages/core_aot_x64/aot_x64.tuna:_aot_rt_slice_eq_lit	proved	numeric-nat-add-zero-left	examples/numeric_obligations.tpf	Peano zero is left identity for addition
+numeric.nat.add-zero-right	packages/core_aot_x64/aot_x64.tuna:_aot_rt_slice_eq_lit	proved	numeric-nat-add-zero-right	examples/numeric_obligations.tpf	Peano zero is right identity for addition
+numeric.nat.add-succ-left	packages/core_aot_x64/aot_x64.tuna:_aot_rt_slice_eq_lit	proved	numeric-nat-add-succ-left	examples/numeric_obligations.tpf	Peano addition unfolds successor on its left argument
+numeric.nat.sub-zero-right	packages/core_aot_x64/aot_x64.tuna:_aot_rt_slice_eq_lit	proved	numeric-nat-sub-zero-right	examples/numeric_obligations.tpf	Peano truncated subtraction by zero is identity
+numeric.nat.sub-zero-left	packages/core_aot_x64/aot_x64.tuna:_aot_rt_slice_eq_lit	proved	numeric-nat-sub-zero-left	examples/numeric_obligations.tpf	Peano truncated zero minus n is zero
+numeric.nat.sub-succ	packages/core_aot_x64/aot_x64.tuna:_aot_rt_slice_eq_lit	proved	numeric-nat-sub-succ	examples/numeric_obligations.tpf	Peano truncated subtraction cancels one successor from both sides
+numeric.clamp.zero	packages/core_aot_x64/aot_x64.tuna:_aot_rt_slice_eq_lit	proved	numeric-clamp-zero	examples/numeric_obligations.tpf	signed offset clamp leaves zero unchanged
+numeric.clamp.positive	packages/core_aot_x64/aot_x64.tuna:_aot_rt_slice_eq_lit	proved	numeric-clamp-positive	examples/numeric_obligations.tpf	signed offset clamp leaves nonnegative/nonzero starts unchanged
+numeric.clamp.negative	packages/core_aot_x64/aot_x64.tuna:_aot_rt_slice_eq_lit	proved	numeric-clamp-negative	examples/numeric_obligations.tpf	signed offset clamp sends negative fork-encoded offsets to zero
+numeric.clamp.idempotent	packages/core_aot_x64/aot_x64.tuna:_aot_rt_slice_eq_lit	proved	numeric-clamp-idempotent	examples/numeric_obligations.tpf	the offset clamp is idempotent
+numeric.seq.take-zero	packages/core_aot_x64/aot_x64.tuna:_aot_rt_slice_eq_lit	proved	numeric-take-zero	examples/numeric_obligations.tpf	taking zero elements yields the empty sequence
+numeric.seq.drop-zero	packages/core_aot_x64/aot_x64.tuna:_aot_rt_slice_eq_lit	proved	numeric-drop-zero	examples/numeric_obligations.tpf	dropping zero elements leaves the sequence unchanged
+numeric.seq.take-one-fork	packages/core_aot_x64/aot_x64.tuna:_aot_rt_slice_eq_lit	proved	numeric-take-one-fork	examples/numeric_obligations.tpf	taking one element from a cons sequence yields a singleton head
+numeric.seq.drop-one-fork	packages/core_aot_x64/aot_x64.tuna:_aot_rt_slice_eq_lit	proved	numeric-drop-one-fork	examples/numeric_obligations.tpf	dropping one element from a cons sequence yields its tail
+numeric.slice.prefilter.zero-n	packages/core_aot_x64/aot_x64.tuna:_aot_rt_slice_eq_lit	proved	numeric-slice-prefilter-zero-n	examples/numeric_obligations.tpf	zero-length literal prefilter reduces to start <= length
+numeric.slice.prefilter.short-len	packages/core_aot_x64/aot_x64.tuna:_aot_rt_slice_eq_lit	proved	numeric-slice-prefilter-short-len	examples/numeric_obligations.tpf	nonempty literal with empty byte sequence fails the length prefilter
+numeric.slice.prefilter.zero-start	packages/core_aot_x64/aot_x64.tuna:_aot_rt_slice_eq_lit	proved	numeric-slice-prefilter-zero-start	examples/numeric_obligations.tpf	subtraction-style prefilter with start=0 equals n <= len
+numeric.slice.prefilter.zero-start-add	packages/core_aot_x64/aot_x64.tuna:_aot_rt_slice_eq_lit	proved	numeric-slice-prefilter-zero-start-add	examples/numeric_obligations.tpf	addition-style prefilter agrees with subtraction-style prefilter at start=0
+numeric.seq.take-drop-reassemble	packages/core_aot_x64/aot_x64.tuna:_aot_rt_slice_eq_lit	proved	numeric-take-drop-reassemble	examples/numeric_obligations.tpf	taking n elements and dropping n elements reassembles the original sequence
+numeric.seq.take-after-drop-zero	packages/core_aot_x64/aot_x64.tuna:_aot_rt_slice_eq_lit	proved	numeric-take-after-drop-zero	examples/numeric_obligations.tpf	taking n after dropping zero is the same as taking n directly
+numeric.slice.prefilter.add-zero-n	packages/core_aot_x64/aot_x64.tuna:_aot_rt_slice_eq_lit	proved	numeric-slice-prefilter-add-zero-n	examples/numeric_obligations.tpf	addition-first prefilter with zero literal length reduces to start <= length
+numeric.slice.raw-compare	packages/core_aot_x64/aot_x64.tuna:_aot_rt_slice_eq_lit	proved	numeric-slice-raw-compare	examples/numeric_obligations.tpf	direct byte-by-byte comparison of n bytes with a literal equals structural equality against take n

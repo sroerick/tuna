@@ -18,6 +18,58 @@ bin/tuna prove examples/allocator_laws.tpf > "$work/alloc"
 grep -Fx '  QED  free-restores-free-list' "$work/alloc"
 grep -Fx 'proved 5 theorem(s) in examples/allocator_laws.tpf' "$work/alloc"
 
+bin/tuna prove examples/aot_obligations.tpf > "$work/aot_obligations"
+grep -Fx '  QED  aot-bool-coerce-true' "$work/aot_obligations"
+grep -Fx '  QED  aot-record-field-get-head-hit' "$work/aot_obligations"
+grep -Fx 'proved 13 theorem(s) in examples/aot_obligations.tpf' "$work/aot_obligations"
+
+bin/tuna prove examples/typing_obligations.tpf > "$work/typing_obligations"
+grep -Fx '  QED  typing-field-lookup-head-hit' "$work/typing_obligations"
+grep -Fx '  QED  typing-binding-head-rebuilds' "$work/typing_obligations"
+grep -Fx 'proved 6 theorem(s) in examples/typing_obligations.tpf' "$work/typing_obligations"
+
+cat > "$work/defn.tpf" <<'TPF'
+(defn id-term (x) x)
+(theorem id-struct
+  (forall (x) (= (id-term x) x))
+  (ind x (a l r) (reduce) (reduce) (reduce)))
+(defn s (a) (stem a))
+(theorem defn-stem (forall (a) (= (s a) (stem a)))
+  (ind a (x l r) (reduce) (reduce) (reduce)))
+(defn rec add (x y)
+  (match x
+    (leaf y)
+    (stem a (stem (add a y)))
+    (fork l r (fork l r))))
+(theorem defn-rec-add (= (add (stem 0) 0) (stem 0)) (reduce))
+(theorem add-unfold-stem
+  (forall (a y) (= (add (stem a) y) (stem (add a y))))
+  (using (id-struct) (ind y (z l r) (reduce) (reduce) (reduce))))
+(theorem add-right-zero
+  (forall (x) (= (add x 0) x))
+  (using (id-struct add-unfold-stem)
+    (ind x (a l r) (reduce) (reduce) (reduce))))
+(defn rec map-id (x)
+  (match x
+    (leaf leaf)
+    (stem a (stem (map-id a)))
+    (fork l r (fork (map-id l) (map-id r)))))
+(theorem defn-rec-map-id
+  (forall (x) (= (map-id x) x))
+  (ind x (a l r) (reduce) (reduce) (reduce)))
+(theorem defn-cases-single (forall (x) (= (id-term x) x))
+  (cases x (a l r) (reduce)))
+(theorem defn-ind-single (forall (x) (= (id-term x) x))
+  (ind x (a l r) (reduce)))
+TPF
+bin/tuna prove "$work/defn.tpf" > "$work/defn_out"
+grep -Fx '  QED  defn-stem' "$work/defn_out"
+grep -Fx '  QED  defn-rec-add' "$work/defn_out"
+grep -Fx '  QED  add-right-zero' "$work/defn_out"
+grep -Fx '  QED  defn-rec-map-id' "$work/defn_out"
+grep -Fx '  QED  defn-cases-single' "$work/defn_out"
+grep -Fx '  QED  defn-ind-single' "$work/defn_out"
+
 cat > "$work/bad.tpf" <<'TPF'
 (theorem bogus (forall (x y) (= (K x y) y)) (reduce))
 TPF
@@ -26,7 +78,7 @@ if bin/tuna prove "$work/bad.tpf" > "$work/stdout" 2> "$work/stderr"; then
   exit 1
 fi
 [[ ! -s $work/stdout ]]
-grep -F 'prove FAILED (bogus):' "$work/stderr"
+grep -F 'prove FAILED (bogus): normal_forms_differ: lhs=x rhs=y' "$work/stderr"
 
 cat > "$work/unterminated.tpf" <<'TPF'
 (theorem broken (= 0 0)
@@ -36,7 +88,7 @@ if bin/tuna prove "$work/unterminated.tpf" > "$work/stdout" 2> "$work/stderr"; t
   exit 1
 fi
 [[ ! -s $work/stdout ]]
-grep -F 'prove FAILED (<parse>):' "$work/stderr"
+grep -F 'prove FAILED (<parse>): line 1, col 1: unterminated_list' "$work/stderr"
 
 cat > "$work/knv.tpf" <<'TPF'
 (theorem k-nonval-y (forall (f z x) (= ((k-node (f z)) x) (f z))) (beta-k))
@@ -45,7 +97,7 @@ if bin/tuna prove "$work/knv.tpf" > "$work/stdout" 2> "$work/stderr"; then
   echo 'Expected prove to reject non-value beta-k body' >&2
   exit 1
 fi
-grep -F 'prove FAILED (k-nonval-y): kernel_rejected_proof' "$work/stderr"
+grep -F 'prove FAILED (k-nonval-y): kernel_rejected_proof: leaf rule beta_k' "$work/stderr"
 
 cat > "$work/unbound.tpf" <<'TPF'
 (theorem misspelled-binder (forall (z) (= x x)) (refl))
@@ -63,6 +115,6 @@ if bin/tuna prove "$work/dup_case.tpf" > "$work/stdout" 2> "$work/stderr"; then
   echo 'Expected prove to reject duplicate branch variables in cases' >&2
   exit 1
 fi
-grep -F 'prove FAILED (dup-case): kernel_rejected_proof' "$work/stderr"
+grep -F 'prove FAILED (dup-case): kernel_rejected_proof: cases: branch variables must be fresh and distinct' "$work/stderr"
 
 echo 'Native prove checks passed'

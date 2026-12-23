@@ -1,0 +1,289 @@
+;; examples/numeric_obligations.tpf — Boolean, Peano, clamp, and sequence
+;; foundation for byte-slice/memory models (pre-alpha tree model).
+;;
+;; Encodings:
+;;   bool: false = leaf, true = (stem leaf)
+;;   nat:  leaf = 0, (stem n) = n + 1
+;;   signed offset model: leaf/stem chain = nonnegative, fork = negative
+;;   sequence: leaf = empty, fork = cons, stem handled structurally so laws
+;;             hold universally without a separate validity filter.
+
+;; --- Boolean algebra ---
+
+(defn tnot (b)
+  (match b
+    (leaf (stem leaf))
+    (stem u
+      (match u
+        (leaf leaf)
+        (stem v (stem u))
+        (fork x y (stem u))))
+    (fork x y (fork x y))))
+
+(defn tand (a b)
+  (match a
+    (leaf leaf)
+    (stem u b)
+    (fork x y leaf)))
+
+(defn timp (a b)
+  (match a
+    (leaf (stem leaf))
+    (stem u b)
+    (fork x y b)))
+
+(theorem numeric-bool-not-not
+  (forall (x) (= (tnot (tnot x)) x))
+  (ind x (a l r)
+    (reduce)
+    (cases a (aa al ar) (reduce) (reduce) (reduce))
+    (reduce)))
+
+(theorem numeric-bool-and-true
+  (forall (b) (= (tand (stem leaf) b) b))
+  (reduce))
+
+(theorem numeric-bool-and-false
+  (forall (b) (= (tand leaf b) leaf))
+  (reduce))
+
+(theorem numeric-bool-imp-true
+  (forall (b) (= (timp (stem leaf) b) b))
+  (reduce))
+
+(theorem numeric-bool-imp-false
+  (forall (b) (= (timp leaf b) (stem leaf)))
+  (reduce))
+
+;; --- Peano natural arithmetic ---
+
+(defn rec nadd (m n)
+  (match m
+    (leaf n)
+    (stem a (stem (nadd a n)))
+    (fork x y (fork x y))))
+
+(defn rec nsub (m n)
+  (match n
+    (leaf m)
+    (stem b
+      (match m
+        (leaf leaf)
+        (stem a (nsub a b))
+        (fork x y (fork x y))))
+    (fork x y m)))
+
+(theorem numeric-nat-add-zero-left
+  (forall (n) (= (nadd leaf n) n))
+  (reduce))
+
+(theorem numeric-nat-add-zero-right
+  (forall (m) (= (nadd m leaf) m))
+  (ind m (a l r) (reduce) (reduce) (reduce)))
+
+(theorem numeric-nat-add-succ-left
+  (forall (a b) (= (nadd (stem a) b) (stem (nadd a b))))
+  (reduce))
+
+(theorem numeric-nat-sub-zero-right
+  (forall (m) (= (nsub m leaf) m))
+  (reduce))
+
+(theorem numeric-nat-sub-zero-left
+  (forall (n) (= (nsub leaf n) leaf))
+  (ind n (a l r) (reduce) (reduce) (reduce)))
+
+(theorem numeric-nat-sub-succ
+  (forall (a b) (= (nsub (stem a) (stem b)) (nsub a b)))
+  (reduce))
+
+;; --- Signed offset clamp model ---
+
+(defn clamp-start (i)
+  (match i
+    (leaf leaf)
+    (stem a (stem a))
+    (fork x y leaf)))
+
+(theorem numeric-clamp-zero
+  (= (clamp-start leaf) leaf)
+  (reduce))
+
+(theorem numeric-clamp-positive
+  (forall (a) (= (clamp-start (stem a)) (stem a)))
+  (reduce))
+
+(theorem numeric-clamp-negative
+  (forall (l r) (= (clamp-start (fork l r)) leaf))
+  (reduce))
+
+(theorem numeric-clamp-idempotent
+  (forall (i) (= (clamp-start (clamp-start i)) (clamp-start i)))
+  (ind i (a l r) (reduce) (reduce) (reduce)))
+
+;; --- Sequence take/drop foundation ---
+
+(defn rec append (xs ys)
+  (match xs
+    (leaf ys)
+    (stem a (stem (append a ys)))
+    (fork h t (fork h (append t ys)))))
+
+(defn rec take (n xs)
+  (match n
+    (leaf leaf)
+    (stem np
+      (match xs
+        (leaf leaf)
+        (stem a leaf)
+        (fork h t (fork h (take np t)))))
+    (fork x y leaf)))
+
+(defn rec drop (n xs)
+  (match n
+    (leaf xs)
+    (stem np
+      (match xs
+        (leaf leaf)
+        (stem a xs)
+        (fork h t (drop np t))))
+    (fork x y xs)))
+
+(theorem numeric-take-zero
+  (forall (xs) (= (take leaf xs) leaf))
+  (reduce))
+
+(theorem numeric-drop-zero
+  (forall (xs) (= (drop leaf xs) xs))
+  (reduce))
+
+(theorem numeric-take-one-fork
+  (forall (h t)
+    (= (take (stem leaf) (fork h t)) (fork h leaf)))
+  (reduce))
+
+(theorem numeric-drop-one-fork
+  (forall (h t)
+    (= (drop (stem leaf) (fork h t)) t))
+  (reduce))
+
+(theorem numeric-take-drop-reassemble
+  (forall (n xs) (= (append (take n xs) (drop n xs)) xs))
+  (ind xs (xa xl xr)
+    (cases n (na nl nr) (reduce) (reduce) (reduce))
+    (cases n (na nl nr) (reduce) (reduce) (reduce))
+    (cases n (na nl nr) (reduce) (reduce) (reduce))))
+
+(theorem numeric-take-after-drop-zero
+  (forall (n xs) (= (take n (drop leaf xs)) (take n xs)))
+  (cases n (na nl nr) (reduce) (reduce) (reduce)))
+
+;; --- Slice length-prefilter model ---
+;;
+;; prefilter_asm mirrors the assembly order: subtract the literal length n
+;; from the byte-sequence length len, then compare start <= (len - n) signed.
+;; prefilter_add checks the equivalent start + n <= len by peeling start from
+;; len first. All quantities are Peano naturals produced by blen/clamp-start.
+
+(defn rec blen (xs)
+  (match xs
+    (leaf leaf)
+    (stem a (stem (blen a)))
+    (fork h t (stem (blen t)))))
+
+(defn rec nle (a b)
+  (match a
+    (leaf (stem leaf))
+    (stem ap
+      (match b
+        (leaf leaf)
+        (stem bp (nle ap bp))
+        (fork x y leaf)))
+    (fork x y leaf)))
+
+(defn rec prefilter_asm (s len n)
+  (match n
+    (leaf (nle s len))
+    (stem np
+      (match len
+        (leaf leaf)
+        (stem lp (prefilter_asm s lp np))
+        (fork x y leaf)))
+    (fork x y leaf)))
+
+(defn rec prefilter_add (s len n)
+  (match s
+    (leaf (nle n len))
+    (stem sp
+      (match len
+        (leaf leaf)
+        (stem lp (prefilter_add sp lp n))
+        (fork x y leaf)))
+    (fork x y leaf)))
+
+(theorem numeric-slice-prefilter-zero-n
+  (forall (s len) (= (prefilter_asm s len leaf) (nle s len)))
+  (reduce))
+
+(theorem numeric-slice-prefilter-short-len
+  (forall (s len) (= (prefilter_asm s leaf (stem len)) leaf))
+  (reduce))
+
+(theorem numeric-slice-prefilter-zero-start
+  (forall (len n) (= (prefilter_asm leaf len n) (nle n len)))
+  (ind len (a l r)
+    (cases n (na nl nr) (reduce) (reduce) (reduce))
+    (cases n (na nl nr) (reduce) (reduce) (reduce))
+    (cases n (na nl nr) (reduce) (reduce) (reduce))))
+
+(theorem numeric-slice-prefilter-zero-start-add
+  (forall (len n) (= (prefilter_asm leaf len n) (prefilter_add leaf len n)))
+  (using (numeric-slice-prefilter-zero-start) (reduce)))
+
+(theorem numeric-slice-prefilter-add-zero-n
+  (forall (s len) (= (prefilter_add s len leaf) (nle s len)))
+  (ind s (sp sl sr)
+    (reduce)
+    (cases len (la ll lr) (reduce) (reduce) (reduce))
+    (reduce)))
+
+;; --- Direct byte-compare vs take/equality model ---
+
+(defn rec teq (a b)
+  (match a
+    (leaf (match b (leaf (stem leaf)) (stem x leaf) (fork x y leaf)))
+    (stem a1
+      (match b (leaf leaf) (stem b1 (teq a1 b1)) (fork x y leaf)))
+    (fork a1 a2
+      (match b (leaf leaf) (stem x leaf) (fork b1 b2 (tand (teq a1 b1) (teq a2 b2)))))))
+
+(defn is-empty-bool (lit)
+  (match lit
+    (leaf (stem leaf))
+    (stem x leaf)
+    (fork x y leaf)))
+
+(defn rec raw-eq (n bytes lit)
+  (match n
+    (leaf (is-empty-bool lit))
+    (stem np
+      (match bytes
+        (leaf (is-empty-bool lit))
+        (stem b (is-empty-bool lit))
+        (fork bh bt
+          (match lit
+            (leaf leaf)
+            (stem lh leaf)
+            (fork lh lt (tand (teq bh lh) (raw-eq np bt lt)))))))
+    (fork x y (is-empty-bool lit))))
+
+(theorem numeric-slice-raw-compare
+  (forall (n bytes lit)
+    (= (raw-eq n bytes lit) (teq (take n bytes) lit)))
+  (ind n (np nl nr)
+    (reduce)
+    (cases bytes (ba bl br)
+      (cases lit (la ll lr) (reduce) (reduce) (reduce))
+      (cases lit (la ll lr) (reduce) (reduce) (reduce))
+      (cases lit (la ll lr) (reduce) (reduce) (reduce)))
+    (reduce)))

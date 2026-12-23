@@ -213,12 +213,21 @@ def sexp_sigs = [
 def proof_sigs = [
   <"is_val_expr", mono (fn1 ty_tree ty_bool)>;
   <"check_proof", mono (fn4 (ty_list ty_tree) ty_tree ty_tree ty_tree ty_bool)>;
+  <"check_proof_defs", mono (ty_fun (ty_list ty_tree) (fn4 (ty_list ty_tree) ty_tree ty_tree ty_tree ty_bool))>;
+  <"check_proof_diag", mono (ty_fun (ty_list ty_tree) (fn4 (ty_list ty_tree) ty_tree ty_tree ty_tree ty_tree))>;
+  <"has_var", mono (fn2 ty_string ty_tree ty_bool)>;
   <"subst_expr", mono (fn3 ty_string ty_tree ty_tree ty_tree)>;
+  <"subst_many", mono (fn3 (ty_list ty_tree) (ty_list ty_tree) ty_tree ty_tree)>;
   <"subst_ctx", mono (fn3 ty_string ty_tree (ty_list ty_tree) (ty_list ty_tree))>;
   <"prove_reduce", mono (fn4 ty_nat (ty_list ty_tree) ty_tree ty_tree ty_tree)>;
+  <"prove_reduce_defs", mono (ty_fun ty_nat (ty_fun (ty_list ty_tree) (fn3 (ty_list ty_tree) ty_tree ty_tree ty_tree)))>;
+  <"prove_reduce_rw", mono (ty_fun ty_nat (ty_fun (ty_list ty_tree) (ty_fun (ty_list ty_tree) (ty_fun ty_tree (ty_fun ty_tree ty_tree)))))>;
+  <"prove_reduce_rw_defs", mono (ty_fun ty_nat (ty_fun (ty_list ty_tree) (ty_fun (ty_list ty_tree) (fn3 (ty_list ty_tree) ty_tree ty_tree ty_tree))))>;
   <"verify_tpf", mono (fn1 ty_string ty_tree)>;
   <"parse_sexps", mono (fn1 ty_string ty_tree)>;
-  <"elab_expr", mono (fn2 (ty_list ty_tree) ty_tree ty_tree)>
+  <"elab_expr", mono (fn2 (ty_list ty_tree) ty_tree ty_tree)>;
+  <"fn_elab", mono (fn3 (ty_list ty_tree) (ty_list ty_tree) ty_tree ty_tree)>;
+  <"normalize_cbv_rw_defs", mono (ty_fun ty_nat (ty_fun (ty_list ty_tree) (ty_fun (ty_list ty_tree) (ty_fun (ty_list ty_tree) (ty_fun ty_tree ty_tree)))))>
 ]
 
 def typing_pkg_sigs = [

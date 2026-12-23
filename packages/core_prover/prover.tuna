@@ -100,9 +100,145 @@ def find_hyp target ctx =
         (match a == target with
          | true  -> <"some" | b, <"hyp" |>>
          | false -> go rest)
+    | <"pih" | _, a, b> :: rest ->
+        (match a == target with
+         | true  -> <"some" | b, <"hyp" |>>
+         | false -> go rest)
     | _ :: rest -> go rest
   in
   go ctx
+
+def rec find_bind name binds =
+  match binds with
+  | [] -> <"none" |>
+  | <"bind" | v, val> :: rest ->
+      (match v == name with
+       | true -> <"some" | val>
+       | false -> find_bind name rest)
+  | _ :: rest -> find_bind name rest
+
+def rec match_pat pat term binds =
+  match pat with
+  | <"const" | v> ->
+      (match term with
+       | <"const" | w> ->
+           (match v == w with
+            | true -> <"some" | binds>
+            | false -> <"none" |>)
+       | _ -> <"none" |>)
+  | <"fnref" | pname> ->
+      (match term with
+       | <"fnref" | tname> ->
+           (match pname == tname with
+            | true -> <"some" | binds>
+            | false -> <"none" |>)
+       | _ -> <"none" |>)
+  | <"var" | name> ->
+      (match is_val_expr term with
+       | false -> <"none" |>
+       | true ->
+           (match find_bind name binds with
+            | <"some" | old> ->
+                (match old == term with
+                 | true -> <"some" | binds>
+                 | false -> <"none" |>)
+            | _ -> <"some" | <"bind" | name, term> :: binds>))
+  | <"stem" | a> ->
+      (match term with
+       | <"stem" | b> -> match_pat a b binds
+       | _ -> <"none" |>)
+  | <"fork" | a, b> ->
+      (match term with
+       | <"fork" | c, d> ->
+           (match match_pat a c binds with
+            | <"some" | bs> -> match_pat b d bs
+            | _ -> <"none" |>)
+       | _ -> <"none" |>)
+  | <"app" | f, x> ->
+      (match term with
+       | <"app" | g, y> ->
+           (match match_pat f g binds with
+            | <"some" | bs> -> match_pat x y bs
+            | _ -> <"none" |>)
+       | _ -> <"none" |>)
+  | _ -> <"none" |>
+
+def rec str_mem_prover s xs =
+  match xs with
+  | [] -> false
+  | x :: rest -> s == x || str_mem_prover s rest
+
+def rec filter_protected protected binds acc =
+  match binds with
+  | [] -> <"some" | acc>
+  | <"bind" | v, val> :: rest ->
+      (match str_mem_prover v protected with
+       | false -> filter_protected protected rest (<"bind" | v, val> :: acc)
+       | true ->
+           (match val with
+            | <"var" | w> ->
+                (match w == v with
+                 | true  -> filter_protected protected rest acc
+                 | false -> <"none" |>)
+            | _ -> <"none" |>))
+  | _ -> <"none" |>
+
+def rec binds_collect_prover binds =
+  match binds with
+  | [] -> <[], []>
+  | <"bind" | v, val> :: rest ->
+      (match binds_collect_prover rest with
+       | <ps, as_> -> <v :: ps, val :: as_>)
+  | _ -> <[], []>
+
+def rec try_pih_ctx ctx target =
+  match ctx with
+  | [] -> <"none" |>
+  | <"pih" | protected, lhs0, rhs0> :: rest ->
+      (match match_pat lhs0 target [] with
+       | <"some" | binds> ->
+           (match filter_protected protected binds [] with
+            | <"some" | fbinds> ->
+                (match binds_collect_prover fbinds with
+                 | <ps, as_> ->
+                     let rhs = subst_many ps as_ rhs0 in
+                     let eq0 = <"eq" | lhs0, rhs0> in
+                     <"some" | rhs, <"hyp_inst" | fbinds, eq0>>)
+            | _ -> try_pih_ctx rest target)
+       | _ -> try_pih_ctx rest target)
+  | _ :: rest -> try_pih_ctx rest target
+
+def try_hyp_inst ctx target =
+  try_pih_ctx ctx target
+
+def rec has_pih_ctx ctx =
+  match ctx with
+  | [] -> false
+  | <"pih" | _, _, _> :: _ -> true
+  | _ :: rest -> has_pih_ctx rest
+
+def rec pih_deep fuel step_fn ctx target =
+  match try_hyp_inst ctx target with
+  | <"some" | rhs, p> -> <"some" | rhs, p>
+  | _ ->
+      (match fuel <= 0 with
+       | true -> <"none" |>
+       | false ->
+           (match target with
+            | <"app" | f, x> ->
+                (match step_fn x with
+                 | <"some" | x', px> ->
+                     (match x == x' with
+                      | true -> <"none" |>
+                      | false ->
+                          let target' = <"app" | f, x'> in
+                          let p1 = <"cong_app" | <"refl" |>, px> in
+                          (match pih_deep (fuel - 1) step_fn ctx target' with
+                           | <"some" | rhs, p2> ->
+                               <"some" | rhs, mk_trans target target' rhs p1 p2>
+                           | _ -> <"none" |>))
+                 | _ -> <"none" |>)
+            | _ -> <"none" |>))
 
 def unfold_const e =
   match e with
@@ -111,6 +247,64 @@ def unfold_const e =
   | _                  -> <"none" |>
 
 -- --- 3. Single-Step Symbolic CBV Reducer ---
+
+def find_def name defs =
+  let rec go xs =
+    match xs with
+    | [] -> <"none" |>
+    | <"def" | dname, params, body> :: rest ->
+        (match dname == name with
+         | true  -> <"some" | params, body>
+         | false -> go rest)
+    | _ :: rest -> go rest
+  in
+  go defs
+
+def rec spine e acc =
+  match e with
+  | <"app" | f, x> -> spine f (x :: acc)
+  | head -> <head, acc>
+
+def rec len_eq ps as_ =
+  match ps with
+  | [] ->
+      (match as_ with
+       | [] -> true
+       | _ -> false)
+  | _ :: prest ->
+      (match as_ with
+       | [] -> false
+       | _ :: arest -> len_eq prest arest)
+
+def rec all_val_list xs =
+  match xs with
+  | [] -> true
+  | x :: rest -> is_val_expr x && all_val_list rest
+
+def try_delta defs term =
+  match spine term [] with
+  | <head, args> ->
+      (match head with
+       | <"fnref" | name> ->
+           (match find_def name defs with
+            | <"some" | params, body> ->
+                (match len_eq params args with
+                 | true -> <"some" | subst_many params args body, <"delta" | name>>
+                 | false -> <"none" |>)
+            | _ -> <"none" |>)
+       | _ -> <"none" |>)
+
+def try_match term =
+  match term with
+  | <"match" | scrut, <"vars" | a, l, r>, bL, bS, bF> ->
+      (match scrut with
+       | <"const" | <>> -> <"some" | bL, <"match_reduce" |>>
+       | <"stem" | u> ->
+           <"some" | subst_expr a u bS, <"match_reduce" |>>
+       | <"fork" | u, v> ->
+           <"some" | subst_many [l; r] [u; v] bF, <"match_reduce" |>>
+       | _ -> <"none" |>)
+  | _ -> <"none" |>
 
 def step_app_beta f x =
   match f with
@@ -152,44 +346,86 @@ def step_app_beta f x =
        | <"some" | f', pf> -> <"some" | <"app" | f', x>, <"cong_app" | pf, <"refl" |>>>
        | _ -> <"none" |>)
 
-def step_cbv ctx e =
+def match_vars_absent vars bL bS bF =
+  match vars with
+  | <"vars" | a, l, r> ->
+      not (has_var a bL || has_var a bS || has_var a bF
+           || has_var l bL || has_var l bS || has_var l bF
+           || has_var r bL || has_var r bS || has_var r bF)
+  | _ -> false
+
+def step_match_branches go t scrut vars bL bS bF =
+  let rfl = <"refl" |> in
+  match match_vars_absent vars bL bS bF with
+  | false -> <"none" |>
+  | true ->
+      (match go bL with
+       | <"some" | bL', pL> ->
+           <"some" | <"match" | scrut, vars, bL', bS, bF>,
+            <"cong_match_branches" | pL, rfl, rfl>>
+       | _ ->
+           (match go bS with
+            | <"some" | bS', pS> ->
+                <"some" | <"match" | scrut, vars, bL, bS', bF>,
+                 <"cong_match_branches" | rfl, pS, rfl>>
+            | _ ->
+                (match go bF with
+                 | <"some" | bF', pF> ->
+                     <"some" | <"match" | scrut, vars, bL, bS, bF'>,
+                      <"cong_match_branches" | rfl, rfl, pF>>
+                 | _ -> <"none" |>)))
+
+def step_cbv_defs defs ctx e =
   let rec go t =
     match find_hyp t ctx with
     | <"some" | rhs, ph> -> <"some" | rhs, ph>
     | _ ->
-        (match t with
-         | <"stem" | a> ->
-             (match go a with
-              | <"some" | a', pa> -> <"some" | <"stem" | a'>, <"cong_stem" | pa>>
-              | _ -> <"none" |>)
-         | <"fork" | a, b> ->
-             (match go a with
-              | <"some" | a', pa> -> <"some" | <"fork" | a', b>, <"cong_fork" | pa, <"refl" |>>>
-              | _ ->
-                  (match go b with
-                   | <"some" | b', pb> -> <"some" | <"fork" | a, b'>, <"cong_fork" | <"refl" |>, pb>>
-                   | _ -> <"none" |>))
-         | <"app" | f, x> ->
-             (match go f with
-              | <"some" | f', pf> -> <"some" | <"app" | f', x>, <"cong_app" | pf, <"refl" |>>>
-              | _ ->
-                  (match go x with
-                   | <"some" | x', px> -> <"some" | <"app" | f, x'>, <"cong_app" | <"refl" |>, px>>
-                   | _ -> step_app_beta f x))
-         | _ -> <"none" |>)
+        (match try_hyp_inst ctx t with
+         | <"some" | rhs, ph> -> <"some" | rhs, ph>
+         | _ ->
+        (match try_delta defs t with
+         | <"some" | rhs, pr> -> <"some" | rhs, pr>
+         | _ ->
+             (match t with
+              | <"stem" | a> ->
+                  (match go a with
+                   | <"some" | a', pa> -> <"some" | <"stem" | a'>, <"cong_stem" | pa>>
+                   | _ -> <"none" |>)
+              | <"fork" | a, b> ->
+                  (match go a with
+                   | <"some" | a', pa> -> <"some" | <"fork" | a', b>, <"cong_fork" | pa, <"refl" |>>>
+                   | _ ->
+                       (match go b with
+                        | <"some" | b', pb> -> <"some" | <"fork" | a, b'>, <"cong_fork" | <"refl" |>, pb>>
+                        | _ -> <"none" |>))
+              | <"app" | f, x> ->
+                  (match go f with
+                   | <"some" | f', pf> -> <"some" | <"app" | f', x>, <"cong_app" | pf, <"refl" |>>>
+                   | _ ->
+                       (match go x with
+                        | <"some" | x', px> -> <"some" | <"app" | f, x'>, <"cong_app" | <"refl" |>, px>>
+                        | _ -> step_app_beta f x))
+              | <"match" | scrut, vars, bL, bS, bF> ->
+                  (match try_match t with
+                   | <"some" | rhs, pm> -> <"some" | rhs, pm>
+                   | _ ->
+                       (match go scrut with
+                        | <"some" | s2, ps> ->
+                            let m2 = <"match" | s2, vars, bL, bS, bF> in
+                            <"some" | m2, <"cong_match" | ps>>
+                        | _ -> step_match_branches go t scrut vars bL bS bF))
+              | _ -> <"none" |>)))
   in
   go e
 
--- --- 4. Multi-Step Normalizer & Tactics ---
-
-export def normalize_cbv fuel ctx e0 =
+export def normalize_cbv_defs fuel defs ctx e0 =
   let rec loop state =
     match state with
     | <"st" | n, cur, pf> ->
         (match n <= 0 with
          | true -> <"res" | cur, pf>
          | false ->
-             (match step_cbv ctx cur with
+             (match step_cbv_defs defs ctx cur with
               | <"some" | nxt, p_step> ->
                   loop <"st" | n - 1, nxt, mk_trans e0 cur nxt pf p_step>
               | _ -> <"res" | cur, pf>))
@@ -197,24 +433,52 @@ export def normalize_cbv fuel ctx e0 =
   in
   loop <"st" | fuel, e0, <"refl" |>>
 
-def norm_and_fold fuel ctx e =
-  match normalize_cbv fuel ctx e with
+export def normalize_cbv fuel ctx e0 =
+  normalize_cbv_defs fuel [] ctx e0
+
+def rec show_tree t =
+  match t with
+  | <> -> "<>"
+  | <a> -> "<" ++ show_tree a ++ ">"
+  | <a, b> -> "(" ++ show_tree a ++ ", " ++ show_tree b ++ ")"
+
+def rec show_expr e =
+  match e with
+  | <"const" | v> -> "const " ++ show_tree v
+  | <"var" | n> -> n
+  | <"fnref" | n> -> "@" ++ n
+  | <"stem" | a> -> "<" ++ show_expr a ++ ">"
+  | <"fork" | a, b> -> "(" ++ show_expr a ++ ", " ++ show_expr b ++ ")"
+  | <"app" | f, x> -> "(" ++ show_expr f ++ " " ++ show_expr x ++ ")"
+  | <"match" | scrut, <"vars" | a, l, r>, bL, bS, bF> ->
+      "(match " ++ show_expr scrut ++ " {" ++ a ++ "," ++ l ++ "," ++ r
+      ++ ": " ++ show_expr bL ++ " | " ++ show_expr bS ++ " | "
+      ++ show_expr bF ++ "})"
+  | _ -> "?"
+
+def norm_and_fold_defs fuel defs ctx e =
+  match normalize_cbv_defs fuel defs ctx e with
   | <"res" | nf, p1> ->
       (match fold_consts nf with
        | <"res" | nf2, p2> -> <"res" | nf2, mk_trans e nf nf2 p1 p2>
        | _ -> <"res" | nf, p1>)
   | _ -> <"res" | e, <"refl" |>>
 
-export def prove_reduce fuel ctx lhs rhs =
-  match norm_and_fold fuel ctx lhs with
+export def prove_reduce_defs fuel defs ctx lhs rhs =
+  match norm_and_fold_defs fuel defs ctx lhs with
   | <"res" | nl, pl> ->
-      (match norm_and_fold fuel ctx rhs with
+      (match norm_and_fold_defs fuel defs ctx rhs with
        | <"res" | nr, pr> ->
            (match nl == nr with
             | true  -> <"ok" | mk_trans lhs nl rhs pl <"sym" | pr>>
-            | false -> <"err" | "normal_forms_differ">)
+            | false ->
+                <"err" | "normal_forms_differ: lhs=" ++ show_expr nl
+                         ++ " rhs=" ++ show_expr nr ++ "">)
        | _ -> <"err" | "rhs_norm_failed">)
   | _ -> <"err" | "lhs_norm_failed">
+
+export def prove_reduce fuel ctx lhs rhs =
+  prove_reduce_defs fuel [] ctx lhs rhs
 
 export def prove_cases fuel ctx vars lhs rhs =
   match vars with
@@ -257,3 +521,134 @@ export def prove_ind fuel ctx vars lhs rhs =
             | _ -> <"err" | "ind_stem_failed">)
        | _ -> <"err" | "ind_leaf_failed">)
   | _ -> <"err" | "expected_vars_rose">
+
+-- --- 5. Reduction With Checked Rewrite Lemmas ---
+-- A rule is <"rw" | lhs, rhs, proof> where proof proves lhs = rhs (possibly
+-- with free <"var"|name> variables). Rewrites are instantiated through the
+-- kernel's subst rule, so every rewrite step is kernel-checked.
+
+def rec inst_rule binds cur_lhs cur_rhs pf =
+  match binds with
+  | [] -> <"rule-inst" | cur_lhs, cur_rhs, pf>
+  | <"bind" | v, val> :: rest ->
+      let l2 = subst_expr v val cur_lhs in
+      let r2 = subst_expr v val cur_rhs in
+      let pf2 = <"subst" | <"bind" | v, val>, <"eq" | cur_lhs, cur_rhs>, pf> in
+      inst_rule rest l2 r2 pf2
+
+def try_rule rule term =
+  match rule with
+  | <"rw" | lhs, rhs, pf0> ->
+      (match match_pat lhs term [] with
+       | <"some" | binds> ->
+           (match inst_rule binds lhs rhs pf0 with
+            | <"rule-inst" | t_lhs, t_rhs, pf> ->
+                (match t_lhs == term with
+                 | true -> <"some" | t_rhs, pf>
+                 | false -> <"none" |>))
+       | _ -> <"none" |>)
+  | _ -> <"none" |>
+
+def rec try_rules rules term =
+  match rules with
+  | [] -> <"none" |>
+  | rule :: rest ->
+      (match try_rule rule term with
+       | <"some" | rhs, p> -> <"some" | rhs, p>
+       | _ -> try_rules rest term)
+
+def rec step_cbv_rw_defs defs rules ctx e =
+  let rec go t =
+    match find_hyp t ctx with
+    | <"some" | rhs, ph> -> <"some" | rhs, ph>
+    | _ ->
+        (match try_hyp_inst ctx t with
+         | <"some" | rhs, ph> -> <"some" | rhs, ph>
+         | _ ->
+        (match (match has_pih_ctx ctx with
+                | true ->
+                    pih_deep 64
+                      (fn z -> step_cbv_rw_defs defs rules ctx z)
+                      ctx t
+                | false -> <"none" |>) with
+         | <"some" | rhs, ph> -> <"some" | rhs, ph>
+         | _ ->
+        (match try_rules rules t with
+         | <"some" | rhs, pr> -> <"some" | rhs, pr>
+         | _ ->
+             (match try_delta defs t with
+              | <"some" | rhs, pd> -> <"some" | rhs, pd>
+              | _ ->
+                  (match t with
+                   | <"stem" | a> ->
+                       (match go a with
+                        | <"some" | a', pa> -> <"some" | <"stem" | a'>, <"cong_stem" | pa>>
+                        | _ -> <"none" |>)
+                   | <"fork" | a, b> ->
+                       (match go a with
+                        | <"some" | a', pa> -> <"some" | <"fork" | a', b>, <"cong_fork" | pa, <"refl" |>>>
+                        | _ ->
+                            (match go b with
+                             | <"some" | b', pb> -> <"some" | <"fork" | a, b'>, <"cong_fork" | <"refl" |>, pb>>
+                             | _ -> <"none" |>))
+                   | <"app" | f, x> ->
+                       (match go f with
+                        | <"some" | f', pf> -> <"some" | <"app" | f', x>, <"cong_app" | pf, <"refl" |>>>
+                        | _ ->
+                            (match go x with
+                             | <"some" | x', px> -> <"some" | <"app" | f, x'>, <"cong_app" | <"refl" |>, px>>
+                             | _ -> step_app_beta f x))
+                   | <"match" | scrut, vars, bL, bS, bF> ->
+                       (match try_match t with
+                        | <"some" | rhs, pm> -> <"some" | rhs, pm>
+                        | _ ->
+                            (match go scrut with
+                             | <"some" | s2, ps> ->
+                                 let m2 = <"match" | s2, vars, bL, bS, bF> in
+                                 <"some" | m2, <"cong_match" | ps>>
+                             | _ -> step_match_branches go t scrut vars bL bS bF))
+                   | _ -> <"none" |>)))))
+  in
+  go e
+
+export def normalize_cbv_rw_defs fuel defs rules ctx e0 =
+  let rec loop state =
+    match state with
+    | <"st" | n, cur, pf> ->
+        (match n <= 0 with
+         | true -> <"res" | cur, pf>
+         | false ->
+             (match step_cbv_rw_defs defs rules ctx cur with
+              | <"some" | nxt, p_step> ->
+                  loop <"st" | n - 1, nxt, mk_trans e0 cur nxt pf p_step>
+              | _ -> <"res" | cur, pf>))
+    | _ -> <"res" | e0, <"refl" |>>
+  in
+  loop <"st" | fuel, e0, <"refl" |>>
+
+export def normalize_cbv_rw fuel rules ctx e0 =
+  normalize_cbv_rw_defs fuel [] rules ctx e0
+
+def norm_and_fold_rw_defs fuel defs rules ctx e =
+  match normalize_cbv_rw_defs fuel defs rules ctx e with
+  | <"res" | nf, p1> ->
+      (match fold_consts nf with
+       | <"res" | nf2, p2> -> <"res" | nf2, mk_trans e nf nf2 p1 p2>
+       | _ -> <"res" | nf, p1>)
+  | _ -> <"res" | e, <"refl" |>>
+
+export def prove_reduce_rw_defs fuel defs rules ctx lhs rhs =
+  match norm_and_fold_rw_defs fuel defs rules ctx lhs with
+  | <"res" | nl, pl> ->
+      (match norm_and_fold_rw_defs fuel defs rules ctx rhs with
+       | <"res" | nr, pr> ->
+           (match nl == nr with
+            | true  -> <"ok" | mk_trans lhs nl rhs pl <"sym" | pr>>
+            | false ->
+                <"err" | "normal_forms_differ: lhs=" ++ show_expr nl
+                         ++ " rhs=" ++ show_expr nr ++ "">)
+       | _ -> <"err" | "rhs_norm_failed">)
+  | _ -> <"err" | "lhs_norm_failed">
+
+export def prove_reduce_rw fuel rules ctx lhs rhs =
+  prove_reduce_rw_defs fuel [] rules ctx lhs rhs

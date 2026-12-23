@@ -3,21 +3,30 @@
 --
 -- Supported top-level forms:
 --   (def name expr)
+--   (defn name (params...) expr)
+--   (defn rec name (params...) expr)
 --   (theorem name (= lhs rhs) tactic)
 --   (theorem name (forall (x y ...) (= lhs rhs)) tactic)
+--
+-- defn bodies support application, stem/fork/k-node/s-node/b-node/tri-node,
+-- and structural (match e (leaf body) (stem a body) (fork l r body)).
+-- defn/defn rec elaborate to named function symbols plus match expressions;
+-- the proof kernel checks unfolding with explicit delta / match_reduce /
+-- cong_match rules against the script's definition table (no trusted evaluator).
 --
 -- Supported tactics:
 --   (refl) | (hyp) | (beta-k) | (beta-s) | (beta-leaf) | (beta-stem) | (beta-tri)
 --   (reduce) | (auto) | (sym t) | (trans mid t1 t2)
 --   (subst v val lhs0 rhs0 t)
---   (cases v (a l r) tL tS tF)
---   (ind   v (a l r) tL tS tF)
+--   (cases v (a l r) tL tS tF) | (cases v (a l r) t)
+--   (ind   v (a l r) tL tS tF) | (ind   v (a l r) t)
+--   (using (lemma ...) tactic) -- enable proved theorem equations as rewrites
 --
 -- Every synthesized proof tree is independently checked by core/proof_kernel's check_proof.
 
-import "core/std" [list_rev, list_mem, kv_get, kv_set]
-import "core/proof_kernel" [check_proof, subst_expr, subst_ctx]
-import "core/prover" [prove_reduce]
+import "core/std" [list_rev, list_mem, kv_get, kv_set, int_to_bytes]
+import "core/proof_kernel" [check_proof_defs, check_proof_diag, subst_expr, subst_ctx]
+import "core/prover" [prove_reduce_rw_defs]
 
 spec verify_tpf
   "Pure Tuna .tpf S-expr parser, tactic synthesizer, and kernel-certified theorem verifier (caps [])."
@@ -48,6 +57,19 @@ spec verify_tpf
     match verify_tpf script with
     | <"ok" | 1, _> -> true
     | _             -> false
+  accept "cases and ind repeat a single branch tactic" =
+    let sc =
+      "(theorem id-case1 (forall (x) (= (id x) x)) (cases x (a l r) (reduce)))\n"
+      ++ "(theorem id-ind1 (forall (x) (= (id x) x)) (ind x (a l r) (reduce)))\n"
+    in
+    match verify_tpf sc with
+    | <"ok" | 2, _> -> true
+    | _ -> false
+  accept "diagnoses kernel rejection with rule detail" =
+    let bad = "(theorem knv (forall (f z x) (= ((k-node (f z)) x) (f z))) (beta-k))" in
+    match verify_tpf bad with
+    | <"err" | "knv", msg> -> msg != "kernel_rejected_proof"
+    | _ -> false
   accept "proves and kernel-checks subst instantiation" =
     let script =
       "(theorem subst-id (= (id (fork (stem 0) 0)) (fork (stem 0) 0)) (subst x (fork (stem 0) 0) (id x) x (cases x (a l r) (reduce) (reduce) (reduce))))\n"
@@ -67,6 +89,11 @@ spec verify_tpf
     (match verify_tpf u with | <"err" | "unbound", _> -> true | _ -> false)
     && (match verify_tpf m with | <"err" | "misbound", _> -> true | _ -> false)
     && (match verify_tpf k with | <"err" | "knv", _> -> true | _ -> false)
+  accept "reports parse error line and column" =
+    match verify_tpf "(theorem broken (= 0 0)\n" with
+    | <"err" | "<parse>", msg> -> msg == "line 1, col 1: unterminated_list"
+    | _ -> false
+
 
 -- --- 1. S-Expr Parser over PackBytes (with ';' line comments) ---
 
@@ -107,6 +134,30 @@ def scan_atom s i0 =
   let j = go i0 in
   <"ok" | <"atom" | prim("bytes.slice", s, i0, j - i0)>, j>
 
+def tpf_line_col s pos0 =
+  let n = prim("bytes.len", s) in
+  let pos =
+    match pos0 < 0 with
+    | true -> 0
+    | false ->
+        (match pos0 > n with
+         | true -> n
+         | false -> pos0)
+  in
+  let rec go i line col =
+    match i >= pos with
+    | true -> <line, col>
+    | false ->
+        (match prim("bytes.at", s, i) == 10 with
+         | true -> go (i + 1) (line + 1) 1
+         | false -> go (i + 1) line (col + 1))
+  in
+  (match go 0 1 1 with
+   | <line, col> -> "line " ++ int_to_bytes line ++ ", col " ++ int_to_bytes col)
+
+def parse_err_at s pos msg =
+  tpf_line_col s pos ++ ": " ++ msg
+
 def parse_sexp_list parse_one s i0 =
   let n = prim("bytes.len", s) in
   let rec go st =
@@ -114,7 +165,7 @@ def parse_sexp_list parse_one s i0 =
     | <"l" | i, acc> ->
         let k = skip_ws_comments s i in
         (match k >= n with
-         | true -> <"err" | "unterminated_list">
+         | true -> <"err" | parse_err_at s (i0 - 1) "unterminated_list">
          | false ->
              (match prim("bytes.at", s, k) == 41 with
               | true  -> <"ok" | <"list" | list_rev acc>, k + 1>
@@ -131,14 +182,14 @@ export def parse_sexps s =
   let rec parse_one i0 =
     let i = skip_ws_comments s i0 in
     match i >= n with
-    | true -> <"err" | "unexpected_eof">
+    | true -> <"err" | parse_err_at s i "unexpected_eof">
     | false ->
         let b = prim("bytes.at", s, i) in
         (match b == 40 with
          | true  -> parse_sexp_list parse_one s (i + 1)
          | false ->
              (match b == 41 with
-              | true  -> <"err" | "unexpected_rparen">
+              | true  -> <"err" | parse_err_at s i "unexpected_rparen">
               | false -> scan_atom s i))
   in
   let rec parse_all st =
@@ -254,9 +305,510 @@ export def elab_expr env sexp =
   in
   go sexp
 
+-- --- internal lambda/term compiler (ported from core_compiler) ---
+def tc_pair a b = <a, b>
+def tc_wrap a = <a>
+def tc_constant value = tc_wrap value
+def tc_variable name = tc_pair <> name
+export def tc_apply_term f arg = tc_pair (tc_pair true true) (tc_pair f arg)
+def tc_leaf_term = tc_constant <>
+def tc_id_term = tc_constant (tc_pair (tc_pair <> <>) <>)
+def tc_k_leaf_term = tc_constant (tc_pair <> <>)
+def tc_stem_term term =
+  match term with
+  | <value> -> tc_constant (tc_wrap value)
+  | _ -> tc_pair true term
+def tc_fork_term left right =
+  match tc_pair left right with
+  | <<a>, <b>> -> tc_constant (tc_pair a b)
+  | _ -> tc_pair (tc_wrap true) (tc_pair left right)
+def tc_keep term =
+  match term with
+  | <value> -> tc_constant (tc_pair <> value)
+  | _ -> tc_pair (tc_wrap true) (tc_pair tc_leaf_term term)
+def tc_keep_stem term =
+  match term with
+  | <value> -> tc_constant (tc_pair <> (tc_wrap value))
+  | _ -> tc_pair (tc_wrap true) (tc_pair tc_leaf_term (tc_pair true term))
+def tc_stem_k_leaf_term = tc_stem_term tc_k_leaf_term
+def tc_abstract_stem term info =
+  match info with
+  | <false, <true, _>> -> tc_pair false (tc_pair true (tc_keep term))
+  | <free, <value, abs>> -> tc_pair free (tc_pair value (tc_fork_term tc_stem_k_leaf_term abs))
+def tc_abstract_fork_right free value right abs_left =
+  match right with
+  | <has_right, <right_value, abs_right>> ->
+      tc_pair (free || has_right) (tc_pair (value && right_value) (tc_fork_term (tc_stem_term abs_left) abs_right))
+def tc_abstract_fork left right term =
+  match left with
+  | <false, <true, _>> ->
+      (match right with
+       | <false, <true, _>> -> tc_pair false (tc_pair true (tc_keep term))
+       | _ ->
+           (match term with
+            | <<true>, <a, _>> -> tc_abstract_fork_right false true right (tc_keep_stem a)
+            | _ -> tc_pair false (tc_pair true (tc_keep term))))
+  | <free, <value, abs>> ->
+      tc_abstract_fork_right free value right (tc_fork_term tc_stem_k_leaf_term abs)
+def tc_abstract_app left right =
+  match tc_pair left right with
+  | <<has_f, <_, abs_f>>, <has_arg, <_, abs_arg>>> ->
+      tc_pair (has_f || has_arg) (tc_pair false (tc_fork_term (tc_stem_term abs_f) abs_arg))
+  | _ -> tc_pair false (tc_pair false <>)
+export def tc_abstract name term =
+  let rec go t =
+    match t with
+    | <value> -> tc_pair false (tc_pair true (tc_constant (tc_pair <> value)))
+    | <<>, x> when x == name -> tc_pair true (tc_pair true tc_id_term)
+    | <<>, _> -> tc_pair false (tc_pair true (tc_keep t))
+    | <true, a> -> tc_abstract_stem t (go a)
+    | <<true>, <a, b>> -> tc_abstract_fork (go a) (go b) t
+    | <<true, true>, <f, arg>> ->
+        let left = go f in
+        (match tc_pair left arg with
+         | <<false, <true, _>>, <<>, x>> when x == name -> tc_pair true (tc_pair false f)
+         | _ -> tc_abstract_app left (go arg))
+    | _ -> tc_pair true (tc_pair false t)
+  in
+  match go term with
+  | <_, <_, result>> -> result
+  | _ -> <false, "bad_abstract_result">
+def tc_eval_stem result =
+  match result with
+  | <true, value> -> tc_pair true (tc_wrap value)
+  | err -> err
+def tc_eval_binary eval combine left right =
+  match eval left with
+  | <true, a> ->
+      (match eval right with
+       | <true, b> -> combine a b
+       | err -> err)
+  | err -> err
+def tc_build_fork a b = tc_pair true (tc_pair a b)
+def tc_reduce_app f arg =
+  match prim("tree.step", 10000000, f, arg) with
+  | <true, result> -> tc_pair true result
+  | _ -> <false, "compile_time_reduction_failed">
+export def rec tc_eval_term term =
+  match term with
+  | <value> -> tc_pair true value
+  | <<>, name> -> <false, <"unbound_variable" | name>>
+  | <true, a> -> tc_eval_stem (tc_eval_term a)
+  | <<true>, <a, b>> -> tc_eval_binary tc_eval_term tc_build_fork a b
+  | <<true, true>, <f, arg>> -> tc_eval_binary tc_eval_term tc_reduce_app f arg
+  | _ -> <false, "invalid_compiler_term">
+
+export def tc_fixpoint _ =
+  let x = tc_variable "#fix_x" in
+  let call = tc_apply_term (tc_apply_term x x) (tc_variable "#fix_arg") in
+  let body = tc_apply_term (tc_variable "#fix_f") (tc_abstract "#fix_arg" call) in
+  let inner = tc_abstract "#fix_x" body in
+  tc_abstract "#fix_f" (tc_apply_term inner inner)
+
+-- Build the self-reference value R = λarg. (S S) arg with
+-- S = λx. F (λarg. (x x) arg). Storing R (rather than F R) keeps recursive
+-- calls inside the compiled body syntactically equal to the stored function
+-- constant, so induction hypotheses match without changing the kernel.
+export def tc_rec_term f_term =
+  let x = tc_variable "#rec_x" in
+  let arg = tc_variable "#rec_arg" in
+  let call = tc_apply_term (tc_apply_term x x) arg in
+  let s_term = tc_abstract "#rec_x" (tc_apply_term f_term (tc_abstract "#rec_arg" call)) in
+  let r_term = tc_abstract "#rec_arg" (tc_apply_term (tc_apply_term s_term s_term) arg) in
+  tc_eval_term r_term
+
+def rec tree_to_expr v =
+  match v with
+  | <> -> <"const" | <>>
+  | <a> -> <"stem" | tree_to_expr a>
+  | <a, b> -> <"fork" | tree_to_expr a, tree_to_expr b>
+  | _ -> <"const" | v>
+
+export def rec proof_to_internal e =
+  match e with
+  | <"const" | v> -> tc_constant v
+  | <"var" | name> -> tc_variable name
+  | <"stem" | a> -> tc_stem_term (proof_to_internal a)
+  | <"fork" | a, b> -> tc_fork_term (proof_to_internal a) (proof_to_internal b)
+  | <"app" | f, x> -> tc_apply_term (proof_to_internal f) (proof_to_internal x)
+  | _ -> tc_constant e
+
+def internal_atom env bound name =
+  match list_mem name bound with
+  | true -> <"ok" | tc_variable name>
+  | false ->
+      (match kv_get name env with
+       | <"some" | e> -> <"ok" | proof_to_internal e>
+       | _ ->
+           (match builtin_const name with
+            | <"some" | c> -> <"ok" | proof_to_internal c>
+            | _ -> <"ok" | tc_variable name>))
+
+def internal_map_ok result f =
+  match result with
+  | <"ok" | x> -> <"ok" | f x>
+  | err -> err
+
+def internal_arm_of go env bound kind arm =
+  match arm with
+  | <"list" | <"atom" | head> :: rest> ->
+      (match head == kind with
+       | false -> <"skip" |>
+       | true ->
+           (match kind with
+            | "leaf" ->
+                (match rest with
+                 | [ body ] -> internal_map_ok (go env bound body) (fn e -> e)
+                 | _ -> <"err" | "leaf_arm_arity">)
+            | "stem" ->
+                (match rest with
+                 | [ <"atom" | v>; body ] ->
+                     internal_map_ok (go env (v :: bound) body) (fn e -> tc_abstract v e)
+                 | _ -> <"err" | "stem_arm_arity">)
+            | "fork" ->
+                (match rest with
+                 | [ <"atom" | l>; <"atom" | r>; body ] ->
+                     internal_map_ok (go env (l :: r :: bound) body)
+                       (fn e -> tc_abstract l (tc_abstract r e))
+                 | _ -> <"err" | "fork_arm_arity">)
+            | _ -> <"err" | "unknown_arm_kind">))
+  | _ -> <"err" | "invalid_match_arm">
+
+def rec internal_find_arm go env bound kind arms =
+  match arms with
+  | [] -> <"err" | "missing_match_arm">
+  | arm :: rest ->
+      (match internal_arm_of go env bound kind arm with
+       | <"skip" |> -> internal_find_arm go env bound kind rest
+       | res -> res)
+
+def rec internal_fold_app go env bound acc args =
+  match args with
+  | [] -> <"ok" | acc>
+  | arg :: rest ->
+      (match go env bound arg with
+       | <"ok" | ea> -> internal_fold_app go env bound (tc_apply_term acc ea) rest
+       | err -> err)
+
+def internal_match_form go env bound args =
+  match args with
+  | [ scrut_sx; arm1; arm2; arm3 ] ->
+      (match go env bound scrut_sx with
+       | <"err" | msg> -> <"err" | msg>
+       | <"ok" | scrut> ->
+           let arms = [arm1; arm2; arm3] in
+           (match internal_find_arm go env bound "leaf" arms with
+            | <"err" | msg> -> <"err" | msg>
+            | <"ok" | eL> ->
+                (match internal_find_arm go env bound "stem" arms with
+                 | <"err" | msg> -> <"err" | msg>
+                 | <"ok" | eS> ->
+                     (match internal_find_arm go env bound "fork" arms with
+                      | <"err" | msg> -> <"err" | msg>
+                      | <"ok" | eF> ->
+                          let cases = tc_fork_term (tc_fork_term eL eS) eF in
+                          <"ok" | tc_apply_term cases scrut>))))
+  | _ -> <"err" | "match_arity">
+
+def internal_elab_form go env bound head args =
+  match head with
+  | "match" -> internal_match_form go env bound args
+  | "stem" ->
+      (match args with
+       | [ a ] -> internal_map_ok (go env bound a) tc_stem_term
+       | _ -> <"err" | "stem_arity">)
+  | "fork" ->
+      (match args with
+       | [ a; b ] ->
+           (match go env bound a with
+            | <"ok" | ea> ->
+                (match go env bound b with
+                 | <"ok" | eb> -> <"ok" | tc_fork_term ea eb>
+                 | err -> err)
+            | err -> err)
+       | _ -> <"err" | "fork_arity">)
+  | "k-node" ->
+      (match args with
+       | [ x ] ->
+           (match go env bound x with
+            | <"ok" | ex> -> <"ok" | tc_fork_term (tc_constant <>) ex>
+            | err -> err)
+       | _ -> <"err" | "k_node_arity">)
+  | "s-node" ->
+      (match args with
+       | [ a; b ] ->
+           (match go env bound a with
+            | <"ok" | ea> ->
+                (match go env bound b with
+                 | <"ok" | eb> -> <"ok" | tc_fork_term (tc_stem_term ea) eb>
+                 | err -> err)
+            | err -> err)
+       | _ -> <"err" | "s_node_arity">)
+  | "b-node" ->
+      (match args with
+       | [ f; g ] ->
+           (match go env bound f with
+            | <"ok" | ef> ->
+                (match go env bound g with
+                 | <"ok" | eg> ->
+                     <"ok" | tc_fork_term (tc_stem_term (tc_fork_term (tc_constant <>) ef)) eg>
+                 | err -> err)
+            | err -> err)
+       | _ -> <"err" | "b_node_arity">)
+  | "tri-node" ->
+      (match args with
+       | [ a; b; c ] ->
+           (match go env bound a with
+            | <"ok" | ea> ->
+                (match go env bound b with
+                 | <"ok" | eb> ->
+                     (match go env bound c with
+                      | <"ok" | ec> -> <"ok" | tc_fork_term (tc_fork_term ea eb) ec>
+                      | err -> err)
+                 | err -> err)
+            | err -> err)
+       | _ -> <"err" | "tri_node_arity">)
+  | _ ->
+      (match internal_atom env bound head with
+       | <"ok" | fe> -> internal_fold_app go env bound fe args
+       | err -> err)
+
+export def internal_elab env bound sx =
+  let rec go env bound sx =
+    match sx with
+    | <"atom" | name> -> internal_atom env bound name
+    | <"list" | <"atom" | head> :: args> -> internal_elab_form go env bound head args
+    | <"list" | f :: args> ->
+        (match go env bound f with
+         | <"ok" | fe> -> internal_fold_app go env bound fe args
+         | err -> err)
+    | _ -> <"err" | "invalid_expr">
+  in
+  go env bound sx
+
+
+-- --- 2b. Direct Definition Elaboration (named function symbols + match) ---
+
+def fn_atom env bound name =
+  match list_mem name bound with
+  | true -> <"ok" | <"var" | name>>
+  | false ->
+      (match kv_get name env with
+       | <"some" | e> -> <"ok" | e>
+       | _ ->
+           (match builtin_const name with
+            | <"some" | c> -> <"ok" | c>
+            | _ -> <"ok" | <"var" | name>>))
+
+def rec fn_fold_apps go bound fe args =
+  match args with
+  | [] -> <"ok" | fe>
+  | arg :: rest ->
+      (match go bound arg with
+       | <"ok" | ea> ->
+           let app = <"app" | fe, ea> in
+           fn_fold_apps go bound app rest
+       | err -> err)
+
+def rec fn_find_arm kind arms =
+  match arms with
+  | [] -> <"none" |>
+  | arm :: rest ->
+      (match arm with
+       | <"list" | <"atom" | h> :: _> ->
+           (match h == kind with
+            | true  -> <"some" | arm>
+            | false -> fn_find_arm kind rest)
+       | _ -> fn_find_arm kind rest)
+
+def fn_leaf_sx arm =
+  match arm with
+  | <"list" | [ <"atom" | _>; body ]> -> <"ok" | body>
+  | _ -> <"err" | "leaf_arm_arity">
+
+def fn_stem_sx arm =
+  match arm with
+  | <"list" | [ <"atom" | _>; <"atom" | v>; body ]> -> <"ok" | v, body>
+  | _ -> <"err" | "stem_arm_arity">
+
+def fn_fork_sx arm =
+  match arm with
+  | <"list" | [ <"atom" | _>; <"atom" | l>; <"atom" | r>; body ]> ->
+      <"ok" | l, r, body>
+  | _ -> <"err" | "fork_arm_arity">
+
+def fn_elab_match_fork go env bound scrut arms bL bS v =
+  match fn_find_arm "fork" arms with
+  | <"none" |> -> <"err" | "missing_fork_arm">
+  | <"some" | aF> ->
+      (match fn_fork_sx aF with
+       | <"err" | msg> -> <"err" | msg>
+       | <"ok" | l, r, body_sx> ->
+           (match go (l :: r :: bound) body_sx with
+            | <"err" | msg> -> <"err" | msg>
+            | <"ok" | bF> ->
+                let vars = <"vars" | v, l, r> in
+                let m = <"match" | scrut, vars, bL, bS, bF> in
+                <"ok" | m>))
+
+def fn_elab_match_stem go env bound scrut arms bL =
+  match fn_find_arm "stem" arms with
+  | <"none" |> -> <"err" | "missing_stem_arm">
+  | <"some" | aS> ->
+      (match fn_stem_sx aS with
+       | <"err" | msg> -> <"err" | msg>
+       | <"ok" | v, body_sx> ->
+           (match go (v :: bound) body_sx with
+            | <"err" | msg> -> <"err" | msg>
+            | <"ok" | bS> ->
+                fn_elab_match_fork go env bound scrut arms bL bS v))
+
+def fn_elab_match go env bound scrut_sx arm1 arm2 arm3 =
+  let arms = [arm1; arm2; arm3] in
+  (match go bound scrut_sx with
+   | <"err" | msg> -> <"err" | msg>
+   | <"ok" | scrut> ->
+       (match fn_find_arm "leaf" arms with
+        | <"none" |> -> <"err" | "missing_leaf_arm">
+        | <"some" | aL> ->
+            (match fn_leaf_sx aL with
+             | <"err" | msg> -> <"err" | msg>
+             | <"ok" | body_sx> ->
+                 (match go bound body_sx with
+                  | <"err" | msg> -> <"err" | msg>
+                  | <"ok" | bL> ->
+                      fn_elab_match_stem go env bound scrut arms bL))))
+
+def fn_elab_form go env bound head args =
+  match head with
+  | "match" ->
+      (match args with
+       | [ scrut_sx; arm1; arm2; arm3 ] ->
+           fn_elab_match go env bound scrut_sx arm1 arm2 arm3
+       | _ -> <"err" | "match_arity">)
+  | "stem" ->
+      (match args with
+       | [ a ] ->
+           (match go bound a with
+            | <"ok" | ea> -> <"ok" | <"stem" | ea>>
+            | err -> err)
+       | _ -> <"err" | "stem_arity">)
+  | "fork" ->
+      (match args with
+       | [ a; b ] ->
+           (match go bound a with
+            | <"ok" | ea> ->
+                (match go bound b with
+                 | <"ok" | eb> -> <"ok" | <"fork" | ea, eb>>
+                 | err -> err)
+            | err -> err)
+       | _ -> <"err" | "fork_arity">)
+  | "k-node" ->
+      (match args with
+       | [ x ] ->
+           (match go bound x with
+            | <"ok" | ex> -> <"ok" | <"fork" | <"const" | <>>, ex>>
+            | err -> err)
+       | _ -> <"err" | "k_node_arity">)
+  | "s-node" ->
+      (match args with
+       | [ a; b ] ->
+           (match go bound a with
+            | <"ok" | ea> ->
+                (match go bound b with
+                 | <"ok" | eb> -> <"ok" | <"fork" | <"stem" | ea>, eb>>
+                 | err -> err)
+            | err -> err)
+       | _ -> <"err" | "s_node_arity">)
+  | "b-node" ->
+      (match args with
+       | [ f; g ] ->
+           (match go bound f with
+            | <"ok" | ef> ->
+                (match go bound g with
+                 | <"ok" | eg> ->
+                     let h = <"stem" | <"fork" | <"const" | <>>, ef>> in
+                     <"ok" | <"fork" | h, eg>>
+                 | err -> err)
+            | err -> err)
+       | _ -> <"err" | "b_node_arity">)
+  | "tri-node" ->
+      (match args with
+       | [ a; b; c ] ->
+           (match go bound a with
+            | <"ok" | ea> ->
+                (match go bound b with
+                 | <"ok" | eb> ->
+                     (match go bound c with
+                      | <"ok" | ec> -> <"ok" | <"fork" | <"fork" | ea, eb>, ec>>
+                      | err -> err)
+                 | err -> err)
+            | err -> err)
+       | _ -> <"err" | "tri_node_arity">)
+  | _ ->
+      (match fn_atom env bound head with
+       | <"ok" | fe> -> fn_fold_apps go bound fe args
+       | err -> err)
+
+export def fn_elab env bound sx =
+  let rec go bnd t =
+    match t with
+    | <"atom" | name> ->
+        (match list_mem name bnd with
+         | true -> <"ok" | <"var" | name>>
+         | false ->
+             (match kv_get name env with
+              | <"some" | e> -> <"ok" | e>
+              | _ ->
+                  (match builtin_const name with
+                   | <"some" | c> -> <"ok" | c>
+                   | _ -> <"ok" | <"var" | name>>)))
+    | <"list" | <"atom" | head> :: args> ->
+        fn_elab_form go env bnd head args
+    | <"list" | f :: args> ->
+        (match go bnd f with
+         | <"ok" | fe> -> fn_fold_apps go bnd fe args
+         | err -> err)
+    | _ -> <"err" | "invalid_expr">
+  in
+  go bound sx
+
+def rec expr_vars_ok bound e =
+  match e with
+  | <"const" | _> -> true
+  | <"fnref" | _> -> true
+  | <"var" | w> -> list_mem w bound
+  | <"stem" | a> -> expr_vars_ok bound a
+  | <"fork" | a, b> -> expr_vars_ok bound a && expr_vars_ok bound b
+  | <"app" | f, x> -> expr_vars_ok bound f && expr_vars_ok bound x
+  | <"match" | scrut, <"vars" | a, l, r>, bL, bS, bF> ->
+      expr_vars_ok bound scrut && expr_vars_ok bound bL
+      && expr_vars_ok (a :: bound) bS
+      && expr_vars_ok (l :: r :: bound) bF
+  | _ -> false
+
 -- --- 3. Tactic Runner ---
 
-def run_cases_tac run_t goal vars branches =
+def rec tpf_str_mem s xs =
+  match xs with
+  | [] -> false
+  | x :: rest -> s == x || tpf_str_mem s rest
+
+def rec tpf_str_union xs ys =
+  match xs with
+  | [] -> ys
+  | x :: rest ->
+      (match tpf_str_mem x ys with
+       | true  -> tpf_str_union rest ys
+       | false -> tpf_str_union rest (x :: ys))
+
+def rec tpf_ctx_protected ctx =
+  match ctx with
+  | [] -> []
+  | <"pih" | p, _, _> :: rest -> tpf_str_union p (tpf_ctx_protected rest)
+  | _ :: rest -> tpf_ctx_protected rest
+
+def run_cases_tac run env defs thms rules goal vars branches =
   match goal with
   | <"goal" | ctx, lhs, rhs> ->
       (match vars with
@@ -269,11 +821,11 @@ def run_cases_tac run_t goal vars branches =
                 let gS = <"goal" | subst_ctx v repS ctx, subst_expr v repS lhs, subst_expr v repS rhs> in
                 let repF = <"fork" | <"var" | l>, <"var" | r>> in
                 let gF = <"goal" | subst_ctx v repF ctx, subst_expr v repF lhs, subst_expr v repF rhs> in
-                (match run_t (<gL, tL>) with
+                (match run env defs thms rules gL tL with
                  | <"ok" | pL> ->
-                     (match run_t (<gS, tS>) with
+                     (match run env defs thms rules gS tS with
                       | <"ok" | pS> ->
-                          (match run_t (<gF, tF>) with
+                          (match run env defs thms rules gF tF with
                            | <"ok" | pF> ->
                                <"ok" | <"cases" | vars, <"branches" | pL, pS, pF>>>
                            | err -> err)
@@ -283,7 +835,7 @@ def run_cases_tac run_t goal vars branches =
        | _ -> <"err" | "bad_vars">)
   | _ -> <"err" | "bad_goal">
 
-def run_ind_tac run_t goal vars branches =
+def run_ind_tac run env defs thms rules goal vars branches =
   match goal with
   | <"goal" | ctx, lhs, rhs> ->
       (match vars with
@@ -292,18 +844,20 @@ def run_ind_tac run_t goal vars branches =
             | <"branches" | tL, tS, tF> ->
                 let repL = <"const" | <>> in
                 let gL = <"goal" | ctx, subst_expr v repL lhs, subst_expr v repL rhs> in
-                let ihS = <"eq" | subst_expr v <"var" | a> lhs, subst_expr v <"var" | a> rhs> in
+                let protS = tpf_str_union [a] (tpf_ctx_protected ctx) in
+                let ihS = <"pih" | protS, subst_expr v <"var" | a> lhs, subst_expr v <"var" | a> rhs> in
                 let repS = <"stem" | <"var" | a>> in
                 let gS = <"goal" | ihS :: ctx, subst_expr v repS lhs, subst_expr v repS rhs> in
-                let ihL = <"eq" | subst_expr v <"var" | l> lhs, subst_expr v <"var" | l> rhs> in
-                let ihR = <"eq" | subst_expr v <"var" | r> lhs, subst_expr v <"var" | r> rhs> in
+                let protF = tpf_str_union [l; r] (tpf_ctx_protected ctx) in
+                let ihL = <"pih" | protF, subst_expr v <"var" | l> lhs, subst_expr v <"var" | l> rhs> in
+                let ihR = <"pih" | protF, subst_expr v <"var" | r> lhs, subst_expr v <"var" | r> rhs> in
                 let repF = <"fork" | <"var" | l>, <"var" | r>> in
                 let gF = <"goal" | ihL :: ihR :: ctx, subst_expr v repF lhs, subst_expr v repF rhs> in
-                (match run_t (<gL, tL>) with
+                (match run env defs thms rules gL tL with
                  | <"ok" | pL> ->
-                     (match run_t (<gS, tS>) with
+                     (match run env defs thms rules gS tS with
                       | <"ok" | pS> ->
-                          (match run_t (<gF, tF>) with
+                          (match run env defs thms rules gF tF with
                            | <"ok" | pF> ->
                                <"ok" | <"ind" | vars, <"branches" | pL, pS, pF>>>
                            | err -> err)
@@ -319,23 +873,38 @@ def parse_vars_list v vars_sx =
       <"ok" | <"vars" | v, a, l, r>>
   | _ -> <"err" | "expected (a l r) fresh var list">
 
-def dispatch_cases run_t goal args =
+def dispatch_cases run env defs thms rules goal args =
   match args with
   | [ <"atom" | v>; vars_sx; tL; tS; tF ] ->
       (match parse_vars_list v vars_sx with
-       | <"ok" | vars> -> run_cases_tac run_t goal vars (<"branches" | tL, tS, tF>)
+       | <"ok" | vars> -> run_cases_tac run env defs thms rules goal vars (<"branches" | tL, tS, tF>)
+       | err           -> err)
+  | [ <"atom" | v>; vars_sx; t ] ->
+      (match parse_vars_list v vars_sx with
+       | <"ok" | vars> -> run_cases_tac run env defs thms rules goal vars (<"branches" | t, t, t>)
        | err           -> err)
   | _ -> <"err" | "bad_cases_args">
 
-def dispatch_ind run_t goal args =
+def dispatch_ind run env defs thms rules goal args =
   match args with
   | [ <"atom" | v>; vars_sx; tL; tS; tF ] ->
       (match parse_vars_list v vars_sx with
-       | <"ok" | vars> -> run_ind_tac run_t goal vars (<"branches" | tL, tS, tF>)
+       | <"ok" | vars> -> run_ind_tac run env defs thms rules goal vars (<"branches" | tL, tS, tF>)
+       | err           -> err)
+  | [ <"atom" | v>; vars_sx; t ] ->
+      (match parse_vars_list v vars_sx with
+       | <"ok" | vars> -> run_ind_tac run env defs thms rules goal vars (<"branches" | t, t, t>)
        | err           -> err)
   | _ -> <"err" | "bad_ind_args">
 
-def dispatch_subst env run_t args =
+def proof_empty_ctx = []
+
+def mk_subst_proof v val_e lhs0 rhs0 p =
+  let bind = <"bind" | v, val_e> in
+  let eq0 = <"eq" | lhs0, rhs0> in
+  <"subst" | bind, eq0, p>
+
+def dispatch_subst env defs thms rules run args =
   match args with
   | [ <"atom" | v>; val_sx; l0_sx; r0_sx; sub ] ->
       (match elab_expr env val_sx with
@@ -344,36 +913,40 @@ def dispatch_subst env run_t args =
             | <"ok" | lhs0> ->
                 (match elab_expr env r0_sx with
                  | <"ok" | rhs0> ->
-                     (match run_t (<(<"goal" | [], lhs0, rhs0>), sub>) with
+                     let sub_goal = <"goal" | proof_empty_ctx, lhs0, rhs0> in
+                     (match run env defs thms rules sub_goal sub with
                       | <"ok" | p> ->
-                          <"ok" | <"subst" | <"bind" | v, val_e>, <"eq" | lhs0, rhs0>, p>>
+                          <"ok" | mk_subst_proof v val_e lhs0 rhs0 p>
                       | err -> err)
                  | err -> err)
             | err -> err)
        | err -> err)
   | _ -> <"err" | "bad_subst_args">
 
-def dispatch_sym run_t goal args =
+def dispatch_sym run env defs thms rules goal args =
   match args with
   | [ sub ] ->
       (match goal with
        | <"goal" | ctx, lhs, rhs> ->
-           (match run_t (<(<"goal" | ctx, rhs, lhs>), sub>) with
+           let sym_goal = <"goal" | ctx, rhs, lhs> in
+           (match run env defs thms rules sym_goal sub with
             | <"ok" | p> -> <"ok" | <"sym" | p>>
             | err        -> err)
        | _ -> <"err" | "bad_goal">)
   | _ -> <"err" | "bad_sym_args">
 
-def dispatch_trans env run_t goal args =
+def dispatch_trans env defs thms rules run goal args =
   match args with
   | [ mid_sx; t1; t2 ] ->
       (match goal with
        | <"goal" | ctx, lhs, rhs> ->
            (match elab_expr env mid_sx with
             | <"ok" | mid> ->
-                (match run_t (<(<"goal" | ctx, lhs, mid>), t1>) with
+                let g1 = <"goal" | ctx, lhs, mid> in
+                let g2 = <"goal" | ctx, mid, rhs> in
+                (match run env defs thms rules g1 t1 with
                  | <"ok" | p1> ->
-                     (match run_t (<(<"goal" | ctx, mid, rhs>), t2>) with
+                     (match run env defs thms rules g2 t2 with
                       | <"ok" | p2> -> <"ok" | <"trans" | mid, p1, p2>>
                       | err         -> err)
                  | err -> err)
@@ -381,10 +954,34 @@ def dispatch_trans env run_t goal args =
        | _ -> <"err" | "bad_goal">)
   | _ -> <"err" | "bad_trans_args">
 
-def dispatch_reduce goal =
+def dispatch_reduce defs rules goal =
   match goal with
-  | <"goal" | ctx, lhs, rhs> -> prove_reduce 64 ctx lhs rhs
+  | <"goal" | ctx, lhs, rhs> -> prove_reduce_rw_defs 4096 defs rules ctx lhs rhs
   | _ -> <"err" | "bad_goal">
+
+def rules_of_names names thms =
+  let rec go xs acc =
+    match xs with
+    | [] -> <"ok" | list_rev acc>
+    | <"atom" | name> :: rest ->
+        (match kv_get name thms with
+         | <"some" | entry> ->
+             (match entry with
+              | <"thm" | lhs, rhs, pf> ->
+                  go rest (<"rw" | lhs, rhs, pf> :: acc)
+              | _ -> <"err" | "bad_lemma">)
+         | _ -> <"err" | "unknown_lemma">)
+    | _ -> <"err" | "expected_lemma_atom">
+  in
+  go names []
+
+def dispatch_using env defs thms run goal args =
+  match args with
+  | [ <"list" | names>; sub_tac ] ->
+      (match rules_of_names names thms with
+       | <"ok" | rules> -> run env defs thms rules goal sub_tac
+       | err -> err)
+  | _ -> <"err" | "bad_using_args">
 
 def leaf_tactic_opt head =
   match head with
@@ -397,41 +994,36 @@ def leaf_tactic_opt head =
   | "beta-tri"  -> <"some" | <"beta_tri" |>>
   | _           -> <"none" |>
 
-def dispatch_tac_b st head =
-  match st with
-  | <"t" | env, run_t, goal, args> ->
-      (match head with
-       | "subst" -> dispatch_subst env run_t args
-       | "cases" -> dispatch_cases run_t goal args
-       | "ind"   -> dispatch_ind run_t goal args
-       | _       -> <"err" | "unknown_tactic">)
-  | _ -> <"err" | "bad_tac_state">
+def dispatch_tac_b run env defs thms rules goal head args =
+  match head with
+  | "subst" -> dispatch_subst env defs thms rules run args
+  | "cases" -> dispatch_cases run env defs thms rules goal args
+  | "ind"   -> dispatch_ind run env defs thms rules goal args
+  | _       -> <"err" | "unknown_tactic">
 
-def dispatch_tac_a st head =
-  match st with
-  | <"t" | env, run_t, goal, args> ->
-      (match head with
-       | "reduce" -> dispatch_reduce goal
-       | "auto"   -> dispatch_reduce goal
-       | "sym"    -> dispatch_sym run_t goal args
-       | "trans"  -> dispatch_trans env run_t goal args
-       | _        -> dispatch_tac_b st head)
-  | _ -> <"err" | "bad_tac_state">
+def dispatch_tac_a run env defs thms rules goal head args =
+  match head with
+  | "reduce" -> dispatch_reduce defs rules goal
+  | "auto"   -> dispatch_reduce defs rules goal
+  | "sym"    -> dispatch_sym run env defs thms rules goal args
+  | "trans"  -> dispatch_trans env defs thms rules run goal args
+  | "using"  -> dispatch_using env defs thms run goal args
+  | _        -> dispatch_tac_b run env defs thms rules goal head args
 
-def dispatch_tac ctx_r req =
-  match ctx_r with
-  | <env, run_t> ->
-      (match req with
-       | <goal, <"list" | <"atom" | head> :: args>> ->
-           (match leaf_tactic_opt head with
-            | <"some" | pf> -> <"ok" | pf>
-            | _             -> dispatch_tac_a (<"t" | env, run_t, goal, args>) head)
-       | _ -> <"err" | "expected_tactic_list">)
-  | _ -> <"err" | "bad_ctx">
+def dispatch_tac run env defs thms rules goal req =
+  match req with
+  | <"list" | <"atom" | head> :: args> ->
+      (match leaf_tactic_opt head with
+       | <"some" | pf> -> <"ok" | pf>
+       | _             -> dispatch_tac_a run env defs thms rules goal head args)
+  | _ -> <"err" | "expected_tactic_list">
 
-def run_tactic env goal tac0 =
-  let rec go req = dispatch_tac (<env, go>) req in
-  go (<goal, tac0>)
+def run_tactic_rules env defs thms rules goal tac0 =
+  let rec go e d th r g t = dispatch_tac go e d th r g t in
+  go env defs thms rules goal tac0
+
+def run_tactic env defs thms goal tac0 =
+  run_tactic_rules env defs thms [] goal tac0
 
 -- --- 4. Top-Level Theorem Checker & Kernel Certification ---
 
@@ -463,18 +1055,23 @@ def parse_eq_stmt stmt =
   go stmt []
 
 def check_vars_bound bound e =
-  let rec go t =
+  let rec go bnd t =
     match t with
     | <"const" | _>   -> true
-    | <"var" | w>     -> list_mem w bound
-    | <"stem" | a>    -> go a
-    | <"fork" | a, b> -> go a && go b
-    | <"app" | f, x>  -> go f && go x
+    | <"fnref" | _>   -> true
+    | <"var" | w>     -> list_mem w bnd
+    | <"stem" | a>    -> go bnd a
+    | <"fork" | a, b> -> go bnd a && go bnd b
+    | <"app" | f, x>  -> go bnd f && go bnd x
+    | <"match" | scrut, <"vars" | a, l, r>, bL, bS, bF> ->
+        go bnd scrut && go bnd bL
+        && go (a :: bnd) bS
+        && go (l :: r :: bnd) bF
     | _               -> true
   in
-  go e
+  go bound e
 
-def check_theorem env name stmt tac =
+def check_theorem env defs thms name stmt tac =
   match parse_eq_stmt stmt with
   | <"ok" | bound, l_sx, r_sx> ->
       (match elab_expr env l_sx with
@@ -485,11 +1082,14 @@ def check_theorem env name stmt tac =
                  | false -> <"err" | "unbound_var_in_stmt">
                  | true ->
                      let goal = <"goal" | [], lhs, rhs> in
-                     (match run_tactic env goal tac with
+                     (match run_tactic env defs thms goal tac with
                       | <"ok" | pf> ->
-                          (match check_proof [] lhs rhs pf with
-                           | true  -> <"ok" | pf>
-                           | false -> <"err" | "kernel_rejected_proof">)
+                          (match check_proof_defs defs [] lhs rhs pf with
+                           | true  -> <"ok" | <"thm" | lhs, rhs, pf>>
+                           | false ->
+                               (match check_proof_diag defs [] lhs rhs pf with
+                                | <"err" | msg> -> <"err" | "kernel_rejected_proof: " ++ msg>
+                                | _ -> <"err" | "kernel_rejected_proof">))
                       | err -> err))
             | err -> err)
        | err -> err)
@@ -497,18 +1097,61 @@ def check_theorem env name stmt tac =
 
 def step_def st dname expr_sx =
   match st with
-  | <"st" | env, n, acc> ->
+  | <"st" | env, defs, thms, n, acc> ->
       (match elab_expr env expr_sx with
-       | <"ok" | e>    -> <"ok" | <"st" | kv_set dname e env, n, acc>>
+       | <"ok" | e>    -> <"ok" | <"st" | kv_set dname e env, defs, thms, n, acc>>
        | <"err" | msg> -> <"err" | dname, msg>
        | _             -> <"err" | dname, "def_elab_failed">)
   | _ -> <"err" | dname, "bad_state">
 
+def parse_params sx =
+  let rec go items acc =
+    match items with
+    | [] -> <"ok" | list_rev acc>
+    | <"atom" | name> :: rest ->
+        (match list_mem name acc with
+         | true -> <"err" | "duplicate_param">
+         | false -> go rest (name :: acc))
+    | _ -> <"err" | "expected_param_atom">
+  in
+  match sx with
+  | <"list" | items> -> go items []
+  | _ -> <"err" | "expected_param_list">
+
+def rec lam_internal params body =
+  match params with
+  | [] -> body
+  | p :: rest -> tc_abstract p (lam_internal rest body)
+
+def step_defn st is_rec dname params_sx body_sx =
+  match st with
+  | <"st" | env, defs, thms, n, acc> ->
+      (match parse_params params_sx with
+       | <"err" | msg> -> <"err" | dname, msg>
+       | <"ok" | params> ->
+           let self_ref = <"fnref" | dname> in
+           let env_body =
+             (match is_rec with
+              | true -> kv_set dname self_ref env
+              | false -> env)
+           in
+           (match fn_elab env_body params body_sx with
+            | <"err" | msg> -> <"err" | dname, msg>
+            | <"ok" | body_expr> ->
+                (match expr_vars_ok params body_expr with
+                 | false -> <"err" | dname, "unbound_var_in_defn">
+                 | true ->
+                     let entry = <"def" | dname, params, body_expr> in
+                     let env2 = kv_set dname self_ref env in
+                     <"ok" | <"st" | env2, entry :: defs, thms, n, acc>>))
+       | _ -> <"err" | dname, "bad_params">)
+  | _ -> <"err" | dname, "bad_state">
+
 def step_thm st tname stmt tac =
   match st with
-  | <"st" | env, n, acc> ->
-      (match check_theorem env tname stmt tac with
-       | <"ok" | _>    -> <"ok" | <"st" | env, n + 1, (<"proved" | tname>) :: acc>>
+  | <"st" | env, defs, thms, n, acc> ->
+      (match check_theorem env defs thms tname stmt tac with
+       | <"ok" | thm> -> <"ok" | <"st" | env, defs, kv_set tname thm thms, n + 1, (<"proved" | tname>) :: acc>>
        | <"err" | msg> -> <"err" | tname, msg>
        | _             -> <"err" | tname, "theorem_failed">)
   | _ -> <"err" | tname, "bad_state">
@@ -517,16 +1160,20 @@ def step_form st form =
   match form with
   | <"list" | [ <"atom" | "def">; <"atom" | dname>; expr_sx ]> ->
       step_def st dname expr_sx
+  | <"list" | [ <"atom" | "defn">; <"atom" | "rec">; <"atom" | dname>; params_sx; body_sx ]> ->
+      step_defn st true dname params_sx body_sx
+  | <"list" | [ <"atom" | "defn">; <"atom" | dname>; params_sx; body_sx ]> ->
+      step_defn st false dname params_sx body_sx
   | <"list" | [ <"atom" | "theorem">; <"atom" | tname>; stmt; tac ]> ->
       step_thm st tname stmt tac
-  | _ -> <"err" | "<top>", "expected (def ...) or (theorem ...)">
+  | _ -> <"err" | "<top>", "expected (def ...), (defn ...) or (theorem ...)">
 
 def rec verify_loop st_forms =
   match st_forms with
   | <st, []> ->
       (match st with
-       | <"st" | _, n, acc> -> <"ok" | n, list_rev acc>
-       | _                  -> <"err" | "<internal>", "bad_state">)
+       | <"st" | _, _, _, n, acc> -> <"ok" | n, list_rev acc>
+       | _                     -> <"err" | "<internal>", "bad_state">)
   | <st, form :: rest> ->
       (match step_form st form with
        | <"ok" | st'> -> verify_loop (<st', rest>)
@@ -536,5 +1183,5 @@ def rec verify_loop st_forms =
 export def verify_tpf src =
   match parse_sexps src with
   | <"err" | msg>  -> <"err" | "<parse>", msg>
-  | <"ok" | forms> -> verify_loop (<(<"st" | [], 0, []>), forms>)
+  | <"ok" | forms> -> verify_loop (<(<"st" | [], [], [], 0, []>), forms>)
   | _              -> <"err" | "<parse>", "unexpected_parse_result">

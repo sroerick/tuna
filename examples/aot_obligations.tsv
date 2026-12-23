@@ -1,0 +1,42 @@
+# AOT proof obligations (pre-alpha).
+# Columns: rule, source_ref, status, theorem, proof_file, claim
+# status = proved (kernel-checked now) or open (model/lowering proof still owed).
+aot.beta.leaf	packages/core_aot_x64/aot_x64.tuna:emit_expr	proved	aot-leaf	examples/aot_laws.tpf	Leaf application lowers to beta-leaf
+aot.beta.stem	packages/core_aot_x64/aot_x64.tuna:emit_expr	proved	aot-stem	examples/aot_laws.tpf	Stem application lowers to beta-stem
+aot.beta.k	packages/core_aot_x64/aot_x64.tuna:emit_expr	proved	aot-k	examples/aot_laws.tpf	K application lowers to beta-k
+aot.beta.id	packages/core_aot_x64/aot_x64.tuna:emit_expr	proved	aot-id	examples/aot_laws.tpf	id identity over all trees
+aot.beta.b	packages/core_aot_x64/aot_x64.tuna:emit_expr	proved	aot-b-compose	examples/aot_laws.tpf	B composition law
+aot.beta.uncurried.k	packages/core_aot_x64/aot_x64.tuna:emit_expr	proved	aot2-k-uncurried	examples/aot_laws.tpf	uncurried K application
+aot.beta.uncurried.leaf	packages/core_aot_x64/aot_x64.tuna:emit_expr	proved	aot2-leaf-uncurried	examples/aot_laws.tpf	uncurried Leaf application
+aot.beta.uncurried.const	packages/core_aot_x64/aot_x64.tuna:emit_expr	proved	aot2-const-uncurried	examples/aot_laws.tpf	uncurried constant application
+aot.beta.uncurried.b	packages/core_aot_x64/aot_x64.tuna:emit_expr	proved	aot2-b-uncurried	examples/aot_laws.tpf	uncurried B composition
+aot.triage.first.leaf	packages/core_aot_x64/aot_x64.tuna:_aot_rt_is_leaf	proved	aot-first-leaf	examples/aot_laws.tpf	first on a leaf
+aot.triage.first.stem	packages/core_aot_x64/aot_x64.tuna:_aot_rt_unpack_stem	proved	aot-first-stem	examples/aot_laws.tpf	first on a stem
+aot.triage.first.fork	packages/core_aot_x64/aot_x64.tuna:_aot_rt_is_leaf	proved	aot-first-fork	examples/aot_laws.tpf	first projects fork left
+aot.triage.second.leaf	packages/core_aot_x64/aot_x64.tuna:_aot_rt_is_leaf	proved	aot-second-leaf	examples/aot_laws.tpf	second on a leaf
+aot.triage.second.stem	packages/core_aot_x64/aot_x64.tuna:_aot_rt_unpack_stem	proved	aot-second-stem	examples/aot_laws.tpf	second on a stem
+aot.triage.second.fork	packages/core_aot_x64/aot_x64.tuna:_aot_rt_is_leaf	proved	aot-second-fork	examples/aot_laws.tpf	second projects fork right
+aot.triage.is-leaf.leaf	packages/core_aot_x64/aot_x64.tuna:_aot_rt_is_leaf	proved	aot-is-leaf-leaf	examples/aot_laws.tpf	is-leaf accepts leaf
+aot.triage.is-leaf.stem	packages/core_aot_x64/aot_x64.tuna:_aot_rt_unpack_stem	proved	aot-is-leaf-stem	examples/aot_laws.tpf	is-leaf rejects stem
+aot.triage.is-leaf.fork	packages/core_aot_x64/aot_x64.tuna:_aot_rt_is_leaf	proved	aot-is-leaf-fork	examples/aot_laws.tpf	is-leaf rejects fork
+aot.bool.coerce.false	packages/core_aot_x64/aot_x64.tuna:_aot_rt_coerce_bool	proved	aot-bool-coerce-false	examples/aot_obligations.tpf	boxed false (Leaf) coerces to false
+aot.bool.coerce.true	packages/core_aot_x64/aot_x64.tuna:_aot_rt_coerce_bool	proved	aot-bool-coerce-true	examples/aot_obligations.tpf	boxed true (Stem Leaf) coerces to true
+aot.bool.coerce.reject-nested-stem	packages/core_aot_x64/aot_x64.tuna:_aot_rt_coerce_bool	proved	aot-bool-coerce-rejects-nested-stem	examples/aot_obligations.tpf	Stem(Stem a) is rejected
+aot.bool.coerce.reject-stem-fork	packages/core_aot_x64/aot_x64.tuna:_aot_rt_coerce_bool	proved	aot-bool-coerce-rejects-stem-fork	examples/aot_obligations.tpf	Stem(Fork u v) is rejected
+aot.bool.coerce.reject-fork	packages/core_aot_x64/aot_x64.tuna:_aot_rt_coerce_bool	proved	aot-bool-coerce-rejects-fork	examples/aot_obligations.tpf	Fork u v is rejected
+aot.bool.not.false	packages/core_aot_x64/aot_x64.tuna:emit_slice_test	proved	aot-bool-not-false	examples/aot_obligations.tpf	boolean negation of false is true
+aot.bool.not.true	packages/core_aot_x64/aot_x64.tuna:emit_slice_test	proved	aot-bool-not-true	examples/aot_obligations.tpf	boolean negation of true is false
+aot.bool.not.involutive-false	packages/core_aot_x64/aot_x64.tuna:emit_slice_test	proved	aot-bool-not-involutive-false	examples/aot_obligations.tpf	double negation of false
+aot.bool.not.involutive-true	packages/core_aot_x64/aot_x64.tuna:emit_slice_test	proved	aot-bool-not-involutive-true	examples/aot_obligations.tpf	double negation of true
+aot.bool.not.reject-fork	packages/core_aot_x64/aot_x64.tuna:emit_slice_test	proved	aot-bool-not-rejects-fork	examples/aot_obligations.tpf	negation rejects non-boolean fork
+aot.record.field-get.head-hit	packages/core_aot_x64/aot_x64.tuna:_aot_rt_field_get_lit	proved	aot-record-field-get-head-hit	examples/aot_obligations.tpf	literal key hit returns head entry value
+aot.record.kv-set.head-rebuild	packages/core_aot_x64/aot_x64.tuna:_aot_rt_kv_set_lit	proved	aot-record-kv-set-head-rebuilds	examples/aot_obligations.tpf	literal kv_set head hit rebuilds entry and tail
+aot.list.take.one-head	packages/core_aot_x64/aot_x64.tuna:_aot_rt_list_take	proved	aot-list-take-one-head	examples/aot_obligations.tpf	list_take one rebuilds head cons with empty tail
+aot.slice.direct-compare	packages/core_aot_x64/aot_x64.tuna:local_slice_test	open	-	-	native direct slice==literal equals bytes_slice+equality for all offsets/widths
+aot.slice.clamp	packages/core_aot_x64/aot_x64.tuna:_aot_rt_slice_eq_lit	open	-	-	negative/oversized start clamping and length prefilter match _vm_alloc_bytes_subslice
+aot.slice.no-allocation	packages/core_aot_x64/aot_x64.tuna:emit_slice_test	open	-	-	direct compare allocates no byte descriptor and no handle escapes
+aot.const-fold	packages/core_aot_x64/aot_x64.tuna:extract_const_defs	open	-	-	0-arg constant folding preserves canonical value
+aot.match.pattern	packages/core_aot_x64/aot_x64.tuna:emit_pat	open	-	-	pattern/decision-tree lowering equals structural match triage
+aot.tailrec.loop	packages/core_aot_x64/aot_x64.tuna:emit_expr	open	-	-	local tail recursion equals canonical recursive definition
+aot.std.fastpath	packages/core_aot_x64/aot_x64.tuna:emit_std_call	open	-	-	direct core/std fast calls match canonical definitions
+aot.fallback.intensional	packages/core_aot_x64/aot_x64.tuna:compile_aot_from_items	open	-	-	unsupported shapes return -2 and preserve canonical DAG pairing

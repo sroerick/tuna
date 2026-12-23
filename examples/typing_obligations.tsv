@@ -1,0 +1,11 @@
+# Typing-kernel proof obligations (pre-alpha model layer).
+# Columns: rule, source_ref, status, theorem, proof_file, claim
+typing.field-lookup.head-hit	packages/core_typing_kernel/typing.tuna:typing_field_lookup	proved	typing-field-lookup-head-hit	examples/typing_obligations.tpf	head record field returns some value
+typing.env-lookup.head-hit	packages/core_typing_kernel/typing.tuna:typing_env_lookup	proved	typing-env-lookup-head-hit	examples/typing_obligations.tpf	head environment binding returns some scheme
+typing.subst-lookup.head-hit	packages/core_typing_kernel/typing.tuna:typing_subst_lookup	proved	typing-subst-lookup-head-hit	examples/typing_obligations.tpf	head substitution binding returns some type
+typing.subst-lookup.empty-miss	packages/core_typing_kernel/typing.tuna:typing_subst_lookup	proved	typing-subst-lookup-empty-miss	examples/typing_obligations.tpf	lookup in the empty substitution list returns none (leaf)
+typing.binding.head-rebuild	packages/core_typing_kernel/typing.tuna:typing_env_extend	proved	typing-binding-head-rebuilds	examples/typing_obligations.tpf	prepending a binding shadows the head and preserves key/tail
+typing.subst.apply-identity	packages/core_typing_kernel/typing.tuna:typing_subst_apply	proved	typing-subst-apply-empty-identity	examples/typing_obligations.tpf	substitution application with empty substitution is identity over the tree model
+typing.unify.soundness	packages/core_typing_kernel/typing.tuna:typing_unify	open	-	-	successful unification returns a substitution equating both types
+typing.generalize.free-vars	packages/core_typing_kernel/typing.tuna:typing_generalize	open	-	-	generalization quantifies exactly free variables not in environment
+typing.infer.soundness	packages/core_typing_infer/typing.tuna:typing_infer	open	-	-	if inference succeeds, returned type is derivable from expression and environment

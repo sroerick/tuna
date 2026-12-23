@@ -1,0 +1,52 @@
+#!/bin/bash
+set -euo pipefail
+cd "$(dirname "$0")"
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+
+registry=examples/aot_obligations.tsv
+[[ -f $registry ]]
+
+# Verify every proof file referenced by a proved obligation once.
+while IFS= read -r proof; do
+  bin/tuna prove "$proof" > "$work/$(basename "$proof").out"
+done < <(awk -F'\t' '!/^#/ && NF && $3 == "proved" { print $5 }' "$registry" | sort -u)
+
+proved=0
+open=0
+while IFS=$'\t' read -r rule src status theorem proof claim; do
+  [[ -z ${rule:-} || $rule == \#* ]] && continue
+  case $status in
+    proved)
+      [[ -n ${theorem:-} && -n ${proof:-} && $theorem != - && $proof != - ]]
+      out="$work/$(basename "$proof").out"
+      [[ -f $out ]]
+      grep -Fxq "  QED  $theorem" "$out" || {
+        echo "Missing kernel-checked obligation $theorem for $rule" >&2
+        exit 1
+      }
+      path=${src%%:*}
+      symbol=${src#*:}
+      [[ -f $path ]] || {
+        echo "Missing source file for $rule: $path" >&2
+        exit 1
+      }
+      grep -Fq "$symbol" "$path" || {
+        echo "Missing source symbol for $rule: $symbol in $path" >&2
+        exit 1
+      }
+      proved=$((proved + 1))
+      ;;
+    open)
+      [[ $theorem == - && $proof == - ]]
+      open=$((open + 1))
+      ;;
+    *)
+      echo "Unknown obligation status for $rule: $status" >&2
+      exit 1
+      ;;
+  esac
+done < "$registry"
+
+[[ $proved -ge 31 && $open -ge 1 ]]
+echo "AOT proof obligation checks passed (proved=$proved open=$open)"

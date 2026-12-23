@@ -7,10 +7,12 @@
 --   <"stem" | a>        symbolic stem
 --   <"fork" | a, b>     symbolic fork
 --   <"app" | f, x>      symbolic application
+--   <"fnref" | name>    named recursive/nonrecursive function symbol
+--   <"match" | scrut, <"vars" | a, l, r>, bL, bS, bF>  structural match
 --
 -- Context: list of <"eq" | lhs, rhs> hypotheses.
 --
--- Proof objects (all 17 sound inference rules):
+-- Proof objects (all 22 sound inference rules):
 --   <"refl" |> | <"hyp" |> | <"const_stem" |> | <"const_fork" |>
 --   <"beta_leaf" |> | <"beta_stem" |> | <"beta_k" |> | <"beta_s" |> | <"beta_tri" |>
 --   <"sym" | p> | <"cong_stem" | p>
@@ -18,9 +20,14 @@
 --   <"subst" | <"bind" | v, val_e>, <"eq" | lhs0, rhs0>, p>
 --   <"cases" | <"vars" | v, a, l, r>, <"branches" | pL, pS, pF>>
 --   <"ind"   | <"vars" | v, a, l, r>, <"branches" | pL, pS, pF>>
+--   <"delta" | name>       unfold named definition from a supplied def table
+--   <"match_reduce" |>      reduce a match on a concrete leaf/stem/fork
+--   <"cong_match" | p>      rewrite the scrutinee of a structural match
+--   <"cong_match_branches" | pL, pS, pF>  rewrite binder-free match branch bodies
+--   <"hyp_inst" | binds, eq0>  instantiate unprotected parameters of an IH
 
 spec check_proof
-  "Total, pure Tree-Calculus equational and structural-induction proof kernel (17 rules, caps [])."
+  "Total, pure Tree-Calculus equational and structural-induction proof kernel (22 rules, caps [])."
   status implemented
   caps []
   accept "refl accepts identical expressions" =
@@ -73,6 +80,95 @@ spec check_proof
     let non_val = <"app" | <"var" | "f">, <"var" | "y">> in
     let pf = <"subst" | <"bind" | "x", non_val>, <"eq" | <"var" | "x">, <"var" | "x">>, <"refl" |>> in
     not (check_proof [] non_val non_val pf)
+  accept "delta unfolds a named definition and rejects a bogus unfolding" =
+    let defs = [ <"def" | "id", ["x"], <"var" | "x">> ] in
+    let lhs = <"app" | <"fnref" | "id">, <"var" | "y">> in
+    check_proof_defs defs [] lhs <"var" | "y"> <"delta" | "id">
+    && not (check_proof_defs defs [] lhs <"const" | <>> <"delta" | "id">)
+  accept "delta substitutes parameters simultaneously" =
+    let defs = [ <"def" | "first", ["x"; "y"], <"var" | "x">> ] in
+    let a1 = <"var" | "y"> in
+    let a2 = <"const" | <>> in
+    let inner = <"app" | <"fnref" | "first">, a1> in
+    let lhs = <"app" | inner, a2> in
+    check_proof_defs defs [] lhs <"var" | "y"> <"delta" | "first">
+  accept "cong_match_branches rewrites binder-free branches only" =
+    let a = <"var" | "a"> in
+    let z = <"const" | <>> in
+    let apz = <"app" | z, z> in
+    let stz = <"stem" | z> in
+    let vars = <"vars" | "u", "p", "q"> in
+    let rfl = <"refl" |> in
+    let m1 = <"match" | a, vars, z, apz, z> in
+    let m2 = <"match" | a, vars, z, stz, z> in
+    let pfb = <"cong_match_branches" | rfl, <"beta_leaf" |>, rfl> in
+    let uv = <"var" | "u"> in
+    let ust = <"stem" | uv> in
+    let bad1 = <"match" | a, vars, z, uv, z> in
+    let bad2 = <"match" | a, vars, z, ust, z> in
+    let badpf = <"cong_match_branches" | rfl, <"beta_leaf" |>, rfl> in
+    check_proof [] m1 m2 pfb && not (check_proof [] bad1 bad2 badpf)
+  accept "hyp_inst instantiates parameters but protects induction branch variables" =
+    let pbind = <"bind" | "p", <"const" | <>>> in
+    let binds = [pbind] in
+    let eq0 = <"eq" | <"var" | "p">, <"var" | "p">> in
+    let pih = <"pih" | ["a"], <"var" | "p">, <"var" | "p">> in
+    let pf = <"hyp_inst" | binds, eq0> in
+    let badbind = <"bind" | "a", <"const" | <>>> in
+    let badbinds = [badbind] in
+    let eqa = <"eq" | <"var" | "a">, <"var" | "a">> in
+    let piha = <"pih" | ["a"], <"var" | "a">, <"var" | "a">> in
+    let badpf = <"hyp_inst" | badbinds, eqa> in
+    check_proof [pih] <"const" | <>> <"const" | <>> pf
+    && not (check_proof [piha] <"const" | <>> <"const" | <>> badpf)
+  accept "match_reduce reduces concrete matches and rejects wrong branch" =
+    let scrut = <"stem" | <"var" | "y">> in
+    let vars = <"vars" | "a", "l", "r"> in
+    let bL = <"const" | <>> in
+    let bS = <"var" | "a"> in
+    let bF = <"fork" | <"var" | "l">, <"var" | "r">> in
+    let m = <"match" | scrut, vars, bL, bS, bF> in
+    check_proof [] m <"var" | "y"> <"match_reduce" |>
+    && not (check_proof [] m <"const" | <>> <"match_reduce" |>)
+  accept "definitions reduce algebraically even with non-value subterms" =
+    let xv = <"var" | "x"> in
+    let wrap_body = <"stem" | xv> in
+    let def0 = <"def" | "wrap", ["x"], wrap_body> in
+    let defs = [def0] in
+    let fv = <"var" | "f"> in
+    let zv = <"var" | "z"> in
+    let nonval = <"app" | fv, zv> in
+    let fre = <"fnref" | "wrap"> in
+    let lhs = <"app" | fre, nonval> in
+    let rhs = <"stem" | nonval> in
+    let dtag = <"delta" | "wrap"> in
+    let rv = <"var" | "r"> in
+    let dat = <"fork" | nonval, rv> in
+    let vars = <"vars" | "a", "l", "r"> in
+    let bL = <"const" | <>> in
+    let av = <"var" | "a"> in
+    let bS = <"stem" | av> in
+    let lv = <"var" | "l"> in
+    let bF = lv in
+    let match_lhs = <"match" | dat, vars, bL, bS, bF> in
+    check_proof_defs defs [] lhs rhs dtag
+    && check_proof [] match_lhs nonval <"match_reduce" |>
+  accept "cong_match rewrites a match scrutinee" =
+    let s1 = <"app" | <"const" | <>>, <"var" | "z">> in
+    let s2 = <"stem" | <"var" | "z">> in
+    let vars = <"vars" | "a", "l", "r"> in
+    let bL = <"const" | <>> in
+    let bS = <"var" | "a"> in
+    let bF = <"fork" | <"var" | "l">, <"var" | "r">> in
+    let lhs = <"match" | s1, vars, bL, bS, bF> in
+    let rhs = <"match" | s2, vars, bL, bS, bF> in
+    check_proof [] lhs rhs <"cong_match" | <"beta_leaf" |>>
+    && not (check_proof [] lhs rhs <"cong_match" | <"refl" |>>)
+
+  accept "diagnoses rejected proof rule and goal" =
+    match check_proof_diag [] [] <"var" | "x"> <"var" | "y"> <"refl" |> with
+    | <"err" | msg> -> msg == "leaf rule refl rejected on goal x = y"
+    | _ -> false
 
 -- --- 1. Structural Predicates & Substitution ---
 
@@ -80,6 +176,7 @@ export def rec is_val_expr e =
   match e with
   | <"const" | _>   -> true
   | <"var" | _>     -> true
+  | <"fnref" | _>   -> true
   | <"stem" | a>    -> is_val_expr a
   | <"fork" | a, b> -> is_val_expr a && is_val_expr b
   | _               -> false
@@ -88,10 +185,15 @@ export def has_var v e =
   let rec go t =
     match t with
     | <"const" | _>   -> false
+    | <"fnref" | _>   -> false
     | <"var" | w>     -> v == w
     | <"stem" | a>    -> go a
     | <"fork" | a, b> -> go a || go b
     | <"app" | f, x>  -> go f || go x
+    | <"match" | scrut, <"vars" | a, l, r>, bL, bS, bF> ->
+        go scrut || go bL
+        || (a != v && go bS)
+        || (l != v && r != v && go bF)
     | _               -> false
   in
   go e
@@ -101,9 +203,29 @@ export def ctx_has_var v ctx =
     match xs with
     | [] -> false
     | <"eq" | a, b> :: rest -> has_var v a || has_var v b || go rest
+    | <"pih" | _, a, b> :: rest -> has_var v a || has_var v b || go rest
     | _ :: rest -> go rest
   in
   go ctx
+
+def rec str_mem s xs =
+  match xs with
+  | [] -> false
+  | x :: rest -> s == x || str_mem s rest
+
+def rec str_union xs ys =
+  match xs with
+  | [] -> ys
+  | x :: rest ->
+      (match str_mem x ys with
+       | true  -> str_union rest ys
+       | false -> str_union rest (x :: ys))
+
+def rec ctx_protected ctx =
+  match ctx with
+  | [] -> []
+  | <"pih" | p, _, _> :: rest -> str_union p (ctx_protected rest)
+  | _ :: rest -> ctx_protected rest
 
 export def fresh_in_goal w goal =
   match goal with
@@ -111,20 +233,138 @@ export def fresh_in_goal w goal =
       not (ctx_has_var w ctx || has_var w lhs || has_var w rhs)
   | _ -> false
 
-export def subst_expr v rep e =
-  let rec go t =
-    match t with
-    | <"const" | c> -> <"const" | c>
-    | <"var" | w> ->
-        (match v == w with
-         | true  -> rep
-         | false -> <"var" | w>)
-    | <"stem" | a>    -> <"stem" | go a>
-    | <"fork" | a, b> -> <"fork" | go a, go b>
-    | <"app" | f, x>  -> <"app" | go f, go x>
-    | other           -> other
+def fresh_name base body rep =
+  let rec pick cand =
+    match has_var cand body || has_var cand rep with
+    | true  -> pick (cand ++ "'")
+    | false -> cand
   in
-  go e
+  pick base
+
+export def rec subst_expr v rep e =
+  match e with
+  | <"const" | _>   -> e
+  | <"fnref" | _>   -> e
+  | <"var" | w> ->
+      (match v == w with
+       | true  -> rep
+       | false -> e)
+  | <"stem" | a>    -> <"stem" | subst_expr v rep a>
+  | <"fork" | a, b> -> <"fork" | subst_expr v rep a, subst_expr v rep b>
+  | <"app" | f, x>  -> <"app" | subst_expr v rep f, subst_expr v rep x>
+  | <"match" | scrut, <"vars" | a, l, r>, bL, bS, bF> ->
+      let scrut1 = subst_expr v rep scrut in
+      let bL1 = subst_expr v rep bL in
+      let sres =
+        match a == v with
+        | true -> <a, bS>
+        | false ->
+            (match has_var a rep with
+             | false -> <a, subst_expr v rep bS>
+             | true ->
+                 let a1 = fresh_name a bS rep in
+                 let bS1 = subst_expr a <"var" | a1> bS in
+                 <a1, subst_expr v rep bS1>)
+      in
+      (match sres with
+       | <a1, bS1> ->
+           let fres =
+             match l == v || r == v with
+             | true -> <"vars" | l, r, bF>
+             | false ->
+                 let lres =
+                   match has_var l rep with
+                   | false -> <l, bF>
+                   | true ->
+                       let l1 = fresh_name l bF rep in
+                       <l1, subst_expr l <"var" | l1> bF>
+                 in
+                 (match lres with
+                  | <l1, bF1> ->
+                      let rres =
+                        match has_var r rep with
+                        | false -> <r, bF1>
+                        | true ->
+                            let r1 = fresh_name r bF1 rep in
+                            <r1, subst_expr r <"var" | r1> bF1>
+                      in
+                      (match rres with
+                       | <r1, bF2> -> <"vars" | l1, r1, subst_expr v rep bF2>))
+           in
+           (match fres with
+            | <"vars" | l1, r1, bF1> ->
+                <"match" | scrut1, <"vars" | a1, l1, r1>, bL1, bS1, bF1>)
+      | _ -> e)
+  | other -> other
+
+export def rec has_name w e =
+  match e with
+  | <"const" | _> -> false
+  | <"fnref" | _> -> false
+  | <"var" | n> -> w == n
+  | <"stem" | a> -> has_name w a
+  | <"fork" | a, b> -> has_name w a || has_name w b
+  | <"app" | f, x> -> has_name w f || has_name w x
+  | <"match" | scrut, <"vars" | a, l, r>, bL, bS, bF> ->
+      has_name w scrut || has_name w bL || a == w || has_name w bS
+      || l == w || r == w || has_name w bF
+  | _ -> false
+
+def rec args_have_name w args =
+  match args with
+  | [] -> false
+  | a :: rest -> has_name w a || args_have_name w rest
+
+def rec params_have_name w params =
+  match params with
+  | [] -> false
+  | p :: rest -> p == w || params_have_name w rest
+
+def rec make_temp_binds params args body =
+  match params with
+  | [] -> []
+  | p :: ps ->
+      (match args with
+       | [] -> []
+       | a :: as_ ->
+           let rec pick cand =
+             match has_name cand body || args_have_name cand args || params_have_name cand params with
+             | true  -> pick (cand ++ "'")
+             | false -> cand
+           in
+           let temp = pick (p ++ "#sub") in
+           <"bind" | p, temp> :: make_temp_binds ps as_ body)
+
+def rec rename_params binds body =
+  match binds with
+  | [] -> body
+  | <"bind" | p, temp> :: rest ->
+      rename_params rest (subst_expr p <"var" | temp> body)
+
+def rec apply_temp_binds binds args body =
+  match binds with
+  | [] -> body
+  | <"bind" | _, temp> :: rest ->
+      (match args with
+       | [] -> body
+       | a :: arest ->
+           apply_temp_binds rest arest (subst_expr temp a body))
+
+def rec all_params_match params args =
+  match params with
+  | [] -> true
+  | _ :: ps ->
+      (match args with
+       | [] -> false
+       | _ :: as_ -> all_params_match ps as_)
+
+export def subst_many params args e =
+  match all_params_match params args with
+  | false -> e
+  | true ->
+      let binds = make_temp_binds params args e in
+      let renamed = rename_params binds e in
+      apply_temp_binds binds args renamed
 
 export def subst_ctx v rep ctx =
   let rec go xs =
@@ -132,6 +372,7 @@ export def subst_ctx v rep ctx =
     | [] -> []
     | <"eq" | a, b> :: rest ->
         <"eq" | subst_expr v rep a, subst_expr v rep b> :: go rest
+    | <"pih" | p, a, b> :: rest -> <"pih" | p, a, b> :: go rest
     | other :: rest -> other :: go rest
   in
   go ctx
@@ -140,11 +381,72 @@ def ctx_has_eq target ctx =
   let rec go xs =
     match xs with
     | [] -> false
-    | h :: rest -> h == target || go rest
+    | <"eq" | a, b> :: rest ->
+        (match target with
+         | <"eq" | c, d> -> (a == c && b == d) || go rest
+         | _ -> go rest)
+    | <"pih" | _, a, b> :: rest ->
+        (match target with
+         | <"eq" | c, d> -> (a == c && b == d) || go rest
+         | _ -> go rest)
+    | _ :: rest -> go rest
   in
   go ctx
 
 -- --- 2. Base / Beta Rule Checkers ---
+
+def find_def name defs =
+  let rec go xs =
+    match xs with
+    | [] -> <"none" |>
+    | <"def" | dname, params, body> :: rest ->
+        (match dname == name with
+         | true  -> <"some" | params, body>
+         | false -> go rest)
+    | _ :: rest -> go rest
+  in
+  go defs
+
+def rec app_spine e acc =
+  match e with
+  | <"app" | f, x> -> app_spine f (x :: acc)
+  | head -> <head, acc>
+
+def rec all_vals xs =
+  match xs with
+  | [] -> true
+  | x :: rest -> is_val_expr x && all_vals rest
+
+def check_delta defs lhs rhs name =
+  match find_def name defs with
+  | <"some" | params, body> ->
+      (match app_spine lhs [] with
+       | <head, args> ->
+           (match head with
+            | <"fnref" | fname> ->
+                (match fname == name with
+                 | false -> false
+                 | true ->
+                     (match params with
+                      | [] -> args == [] && rhs == body
+                      | _ ->
+                          (match args with
+                           | [] -> false
+                           | _ ->
+                               rhs == subst_many params args body)))
+            | _ -> false))
+  | _ -> false
+
+def check_match lhs rhs =
+  match lhs with
+  | <"match" | scrut, <"vars" | a, l, r>, bL, bS, bF> ->
+      (match scrut with
+       | <"const" | <>> -> rhs == bL
+       | <"stem" | u> -> rhs == subst_expr a u bS
+       | <"fork" | u, v> ->
+           rhs == subst_many [l; r] [u; v] bF
+       | _ -> false)
+  | _ -> false
 
 def check_const_stem lhs rhs =
   match lhs with
@@ -201,20 +503,74 @@ def check_beta_tri lhs rhs =
       && check_beta_tri_inner <"tri" | a, b, c> x rhs
   | _ -> false
 
-def check_leaf_rule goal pf =
+def rec bind_var_in v binds =
+  match binds with
+  | [] -> false
+  | <"bind" | w, _> :: rest -> v == w || bind_var_in v rest
+  | _ :: rest -> bind_var_in v rest
+
+def rec binds_no_dup binds =
+  match binds with
+  | [] -> true
+  | <"bind" | v, _> :: rest -> not (bind_var_in v rest) && binds_no_dup rest
+  | _ :: rest -> false
+
+def rec binds_ok protected binds =
+  match binds with
+  | [] -> true
+  | <"bind" | v, val> :: rest ->
+      not (str_mem v protected) && is_val_expr val && binds_ok protected rest
+  | _ -> false
+
+def rec binds_collect binds =
+  match binds with
+  | [] -> <[], []>
+  | <"bind" | v, val> :: rest ->
+      (match binds_collect rest with
+       | <ps, as_> -> <v :: ps, val :: as_>)
+  | _ -> <[], []>
+
+def rec find_pih lhs0 rhs0 ctx =
+  match ctx with
+  | [] -> <"none" |>
+  | <"pih" | p, a, b> :: rest ->
+      (match a == lhs0 && b == rhs0 with
+       | true  -> <"some" | p>
+       | false -> find_pih lhs0 rhs0 rest)
+  | _ :: rest -> find_pih lhs0 rhs0 rest
+
+def check_hyp_inst ctx lhs rhs binds eq0 =
+  match eq0 with
+  | <"eq" | lhs0, rhs0> ->
+      (match find_pih lhs0 rhs0 ctx with
+       | <"some" | protected> ->
+           (match binds_ok protected binds && binds_no_dup binds with
+            | false -> false
+            | true ->
+                (match binds_collect binds with
+                 | <ps, as_> ->
+                     lhs == subst_many ps as_ lhs0
+                     && rhs == subst_many ps as_ rhs0))
+       | _ -> false)
+  | _ -> false
+
+def check_leaf_rule defs goal pf =
   match goal with
   | <"goal" | ctx, lhs, rhs> ->
       (match pf with
-       | <"refl" |>       -> lhs == rhs
-       | <"hyp" |>        -> ctx_has_eq <"eq" | lhs, rhs> ctx
-       | <"const_stem" |> -> check_const_stem lhs rhs
-       | <"const_fork" |> -> check_const_fork lhs rhs
-       | <"beta_leaf" |>  -> check_beta_leaf lhs rhs
-       | <"beta_stem" |>  -> check_beta_stem lhs rhs
-       | <"beta_k" |>     -> check_beta_k lhs rhs
-       | <"beta_s" |>     -> check_beta_s lhs rhs
-       | <"beta_tri" |>   -> check_beta_tri lhs rhs
-       | _                -> false)
+       | <"refl" |>         -> lhs == rhs
+       | <"hyp" |>          -> ctx_has_eq <"eq" | lhs, rhs> ctx
+       | <"const_stem" |>   -> check_const_stem lhs rhs
+       | <"const_fork" |>   -> check_const_fork lhs rhs
+       | <"beta_leaf" |>    -> check_beta_leaf lhs rhs
+       | <"beta_stem" |>    -> check_beta_stem lhs rhs
+       | <"beta_k" |>       -> check_beta_k lhs rhs
+       | <"beta_s" |>       -> check_beta_s lhs rhs
+       | <"beta_tri" |>     -> check_beta_tri lhs rhs
+       | <"delta" | name>   -> check_delta defs lhs rhs name
+       | <"match_reduce" |> -> check_match lhs rhs
+       | <"hyp_inst" | binds, eq0> -> check_hyp_inst ctx lhs rhs binds eq0
+       | _                  -> false)
   | _ -> false
 
 -- --- 3. Congruence, Subst, Cases, and Induction Helpers ---
@@ -253,6 +609,36 @@ def check_cong_app chk goal pf =
       (match pf with
        | <"cong_app" | p1, p2> ->
            chk (<(<"goal" | ctx, f1, f2>), p1>) && chk (<(<"goal" | ctx, x1, x2>), p2>)
+       | _ -> false)
+  | _ -> false
+
+def check_cong_match chk goal pf =
+  match goal with
+  | <"goal" | ctx,
+      <"match" | s1, v1, bL1, bS1, bF1>,
+      <"match" | s2, v2, bL2, bS2, bF2>> ->
+      v1 == v2 && bL1 == bL2 && bS1 == bS2 && bF1 == bF2
+      && chk (<(<"goal" | ctx, s1, s2>), pf>)
+  | _ -> false
+
+def binders_absent a l r bL bS bF =
+  not (has_var a bL || has_var a bS || has_var a bF
+       || has_var l bL || has_var l bS || has_var l bF
+       || has_var r bL || has_var r bS || has_var r bF)
+
+def check_cong_match_branches chk goal pf =
+  match goal with
+  | <"goal" | ctx,
+      <"match" | s1, <"vars" | a, l, r>, bL1, bS1, bF1>,
+      <"match" | s2, <"vars" | a2, l2, r2>, bL2, bS2, bF2>> ->
+      (match pf with
+       | <"cong_match_branches" | pL, pS, pF> ->
+           s1 == s2 && a == a2 && l == l2 && r == r2
+           && binders_absent a l r bL1 bS1 bF1
+           && binders_absent a l r bL2 bS2 bF2
+           && chk (<(<"goal" | ctx, bL1, bL2>), pL>)
+           && chk (<(<"goal" | ctx, bS1, bS2>), pS>)
+           && chk (<(<"goal" | ctx, bF1, bF2>), pF>)
        | _ -> false)
   | _ -> false
 
@@ -318,7 +704,10 @@ def ind_leaf_goal v goal =
 def ind_stem_goal v a goal =
   match goal with
   | <"goal" | ctx, lhs, rhs> ->
-      let ih = <"eq" | subst_expr v <"var" | a> lhs, subst_expr v <"var" | a> rhs> in
+      let protected = str_union [a] (ctx_protected ctx) in
+      let ih = <"pih" | protected,
+                   subst_expr v <"var" | a> lhs,
+                   subst_expr v <"var" | a> rhs> in
       let rep = <"stem" | <"var" | a>> in
       <"goal" | ih :: ctx, subst_expr v rep lhs, subst_expr v rep rhs>
   | other -> other
@@ -326,8 +715,13 @@ def ind_stem_goal v a goal =
 def ind_fork_goal v l r goal =
   match goal with
   | <"goal" | ctx, lhs, rhs> ->
-      let ihl = <"eq" | subst_expr v <"var" | l> lhs, subst_expr v <"var" | l> rhs> in
-      let ihr = <"eq" | subst_expr v <"var" | r> lhs, subst_expr v <"var" | r> rhs> in
+      let protected = str_union [l; r] (ctx_protected ctx) in
+      let ihl = <"pih" | protected,
+                    subst_expr v <"var" | l> lhs,
+                    subst_expr v <"var" | l> rhs> in
+      let ihr = <"pih" | protected,
+                    subst_expr v <"var" | r> lhs,
+                    subst_expr v <"var" | r> rhs> in
       let rep = <"fork" | <"var" | l>, <"var" | r>> in
       <"goal" | ihl :: ihr :: ctx, subst_expr v rep lhs, subst_expr v rep rhs>
   | other -> other
@@ -347,25 +741,243 @@ def check_ind chk goal pf =
 
 -- --- 4. Top-Level Entry Points ---
 
-def check_dispatch chk goal pf =
+def check_dispatch defs chk goal pf =
   match pf with
   | <"sym" | p>          -> check_sym chk goal p
   | <"trans" | _, _, _>  -> check_trans chk goal pf
   | <"cong_stem" | p>    -> check_cong_stem chk goal p
   | <"cong_fork" | _, _> -> check_cong_fork chk goal pf
   | <"cong_app" | _, _>  -> check_cong_app chk goal pf
+  | <"cong_match" | p>   -> check_cong_match chk goal p
+  | <"cong_match_branches" | _, _, _> -> check_cong_match_branches chk goal pf
   | <"subst" | _, _, _>  -> check_subst chk goal pf
   | <"cases" | _, _>     -> check_cases chk goal pf
   | <"ind" | _, _>       -> check_ind chk goal pf
-  | _                    -> check_leaf_rule goal pf
+  | _                    -> check_leaf_rule defs goal pf
 
-def rec check_step req =
+def rec check_step defs req =
   match req with
-  | <goal, pf> -> check_dispatch check_step goal pf
-  | _          -> false
+  | <goal, pf> ->
+      let chk = fn r -> check_step defs r in
+      check_dispatch defs chk goal pf
+  | _ -> false
 
 export def check_goal goal pf =
-  check_step (<goal, pf>)
+  check_step [] (<goal, pf>)
+
+export def check_proof_defs defs ctx lhs rhs pf =
+  check_step defs (<(<"goal" | ctx, lhs, rhs>), pf>)
 
 export def check_proof ctx lhs rhs pf =
-  check_step (<(<"goal" | ctx, lhs, rhs>), pf>)
+  check_proof_defs [] ctx lhs rhs pf
+
+-- --- 5. Diagnostic Proof Checker ---
+
+def rec diag_show_tree t =
+  match t with
+  | <> -> "<>"
+  | <a> -> "<" ++ diag_show_tree a ++ ">"
+  | <a, b> -> "(" ++ diag_show_tree a ++ ", " ++ diag_show_tree b ++ ")"
+
+def rec diag_show_expr e =
+  match e with
+  | <"const" | v> -> "const " ++ diag_show_tree v
+  | <"var" | n> -> n
+  | <"fnref" | n> -> "@" ++ n
+  | <"stem" | a> -> "<" ++ diag_show_expr a ++ ">"
+  | <"fork" | a, b> -> "(" ++ diag_show_expr a ++ ", " ++ diag_show_expr b ++ ")"
+  | <"app" | f, x> -> "(" ++ diag_show_expr f ++ " " ++ diag_show_expr x ++ ")"
+  | <"match" | scrut, <"vars" | a, l, r>, bL, bS, bF> ->
+      "(match " ++ diag_show_expr scrut ++ " {" ++ a ++ "," ++ l ++ "," ++ r
+      ++ ": " ++ diag_show_expr bL ++ " | " ++ diag_show_expr bS ++ " | "
+      ++ diag_show_expr bF ++ "})"
+  | _ -> "?"
+
+def diag_show_goal goal =
+  match goal with
+  | <"goal" | _, lhs, rhs> -> diag_show_expr lhs ++ " = " ++ diag_show_expr rhs
+  | _ -> "?"
+
+def diag_pf_tag pf =
+  match pf with
+  | <"refl" |> -> "refl"
+  | <"hyp" |> -> "hyp"
+  | <"const_stem" |> -> "const_stem"
+  | <"const_fork" |> -> "const_fork"
+  | <"beta_leaf" |> -> "beta_leaf"
+  | <"beta_stem" |> -> "beta_stem"
+  | <"beta_k" |> -> "beta_k"
+  | <"beta_s" |> -> "beta_s"
+  | <"beta_tri" |> -> "beta_tri"
+  | <"delta" | name> -> "delta(" ++ name ++ ")"
+  | <"match_reduce" |> -> "match_reduce"
+  | <"hyp_inst" | _, _> -> "hyp_inst"
+  | <"sym" | _> -> "sym"
+  | <"trans" | _, _, _> -> "trans"
+  | <"cong_stem" | _> -> "cong_stem"
+  | <"cong_fork" | _, _> -> "cong_fork"
+  | <"cong_app" | _, _> -> "cong_app"
+  | <"cong_match" | _> -> "cong_match"
+  | <"cong_match_branches" | _, _, _> -> "cong_match_branches"
+  | <"subst" | _, _, _> -> "subst"
+  | <"cases" | _, _> -> "cases"
+  | <"ind" | _, _> -> "ind"
+  | _ -> "unknown_rule"
+
+def diag_prefix tag res =
+  match res with
+  | <"err" | msg> -> <"err" | tag ++ msg>
+  | other -> other
+
+def rec diag_step defs goal pf =
+  match pf with
+  | <"sym" | p> ->
+      (match goal with
+       | <"goal" | ctx, lhs, rhs> ->
+           let g = <"goal" | ctx, rhs, lhs> in
+           (match check_step defs (<g, p>) with
+            | false -> diag_prefix "sym: " (diag_step defs g p)
+            | true -> <"err" | "sym: subgoal proved but symmetry shape rejected">)
+       | _ -> <"err" | "sym: bad goal">)
+  | <"trans" | mid, p1, p2> ->
+      (match goal with
+       | <"goal" | ctx, lhs, rhs> ->
+           let g1 = <"goal" | ctx, lhs, mid> in
+           let g2 = <"goal" | ctx, mid, rhs> in
+           (match check_step defs (<g1, p1>) with
+            | false -> diag_prefix "trans.left: " (diag_step defs g1 p1)
+            | true ->
+                (match check_step defs (<g2, p2>) with
+                 | false -> diag_prefix "trans.right: " (diag_step defs g2 p2)
+                 | true -> <"err" | "trans: both subgoals proved but wrapper rejected">))
+       | _ -> <"err" | "trans: bad goal">)
+  | <"cong_stem" | p> ->
+      (match goal with
+       | <"goal" | ctx, <"stem" | a>, <"stem" | b>> ->
+           let g = <"goal" | ctx, a, b> in
+           (match check_step defs (<g, p>) with
+            | false -> diag_prefix "cong_stem: " (diag_step defs g p)
+            | true -> <"err" | "cong_stem: subgoal proved but wrapper rejected">)
+       | _ -> <"err" | "cong_stem: goal is not stem = stem">)
+  | <"cong_fork" | p1, p2> ->
+      (match goal with
+       | <"goal" | ctx, <"fork" | a1, b1>, <"fork" | a2, b2>> ->
+           let g1 = <"goal" | ctx, a1, a2> in
+           let g2 = <"goal" | ctx, b1, b2> in
+           (match check_step defs (<g1, p1>) with
+            | false -> diag_prefix "cong_fork.left: " (diag_step defs g1 p1)
+            | true ->
+                (match check_step defs (<g2, p2>) with
+                 | false -> diag_prefix "cong_fork.right: " (diag_step defs g2 p2)
+                 | true -> <"err" | "cong_fork: subgoals proved but wrapper rejected">))
+       | _ -> <"err" | "cong_fork: goal is not fork = fork">)
+  | <"cong_app" | p1, p2> ->
+      (match goal with
+       | <"goal" | ctx, <"app" | f1, x1>, <"app" | f2, x2>> ->
+           let g1 = <"goal" | ctx, f1, f2> in
+           let g2 = <"goal" | ctx, x1, x2> in
+           (match check_step defs (<g1, p1>) with
+            | false -> diag_prefix "cong_app.fn: " (diag_step defs g1 p1)
+            | true ->
+                (match check_step defs (<g2, p2>) with
+                 | false -> diag_prefix "cong_app.arg: " (diag_step defs g2 p2)
+                 | true -> <"err" | "cong_app: subgoals proved but wrapper rejected">))
+       | _ -> <"err" | "cong_app: goal is not app = app">)
+  | <"cong_match" | p> ->
+      (match goal with
+       | <"goal" | ctx,
+           <"match" | s1, v1, bL1, bS1, bF1>,
+           <"match" | s2, v2, bL2, bS2, bF2>> ->
+           (match v1 == v2 && bL1 == bL2 && bS1 == bS2 && bF1 == bF2 with
+            | false -> <"err" | "cong_match: match binders or branch bodies differ">
+            | true ->
+                let g = <"goal" | ctx, s1, s2> in
+                (match check_step defs (<g, p>) with
+                 | false -> diag_prefix "cong_match.scrutinee: " (diag_step defs g p)
+                 | true -> <"err" | "cong_match: subgoal proved but wrapper rejected">))
+       | _ -> <"err" | "cong_match: goal is not match = match">)
+  | <"cong_match_branches" | pL, pS, pF> ->
+      (match goal with
+       | <"goal" | ctx,
+           <"match" | s1, <"vars" | a, l, r>, bL1, bS1, bF1>,
+           <"match" | s2, <"vars" | a2, l2, r2>, bL2, bS2, bF2>> ->
+           (match s1 == s2 && a == a2 && l == l2 && r == r2 with
+            | false -> <"err" | "cong_match_branches: scrutinee or binders differ">
+            | true ->
+                (match binders_absent a l r bL1 bS1 bF1
+                       && binders_absent a l r bL2 bS2 bF2 with
+                 | false -> <"err" | "cong_match_branches: bound variable occurs in branch body">
+                 | true ->
+                     let gL = <"goal" | ctx, bL1, bL2> in
+                     (match check_step defs (<gL, pL>) with
+                      | false -> diag_prefix "cong_match_branches.leaf: " (diag_step defs gL pL)
+                      | true ->
+                          let gS = <"goal" | ctx, bS1, bS2> in
+                          (match check_step defs (<gS, pS>) with
+                           | false -> diag_prefix "cong_match_branches.stem: " (diag_step defs gS pS)
+                           | true ->
+                               let gF = <"goal" | ctx, bF1, bF2> in
+                               (match check_step defs (<gF, pF>) with
+                                | false -> diag_prefix "cong_match_branches.fork: " (diag_step defs gF pF)
+                                | true -> <"err" | "cong_match_branches: subgoals proved but wrapper rejected">)))))
+       | _ -> <"err" | "cong_match_branches: goal is not match = match">)
+  | <"subst" | bind, eq0, p> ->
+      (match check_subst_eqs goal bind eq0 with
+       | false -> <"err" | "subst: replacement must be a value and match goal; " ++ diag_show_goal goal>
+       | true ->
+           (match eq0 with
+            | <"eq" | lhs0, rhs0> ->
+                let g = <"goal" | [], lhs0, rhs0> in
+                (match check_step defs (<g, p>) with
+                 | false -> diag_prefix "subst: " (diag_step defs g p)
+                 | true -> <"err" | "subst: subgoal proved but wrapper rejected">)
+            | _ -> <"err" | "subst: malformed equality">))
+  | <"cases" | vars, <"branches" | pL, pS, pF>> ->
+      (match check_vars_fresh vars goal with
+       | false -> <"err" | "cases: branch variables must be fresh and distinct; goal " ++ diag_show_goal goal>
+       | true ->
+           (match vars with
+            | <"vars" | v, a, l, r> ->
+                let gL = subst_goal v <"const" | <>> goal in
+                (match check_step defs (<gL, pL>) with
+                 | false -> diag_prefix "cases.leaf: " (diag_step defs gL pL)
+                 | true ->
+                     let gS = subst_goal v <"stem" | <"var" | a>> goal in
+                     (match check_step defs (<gS, pS>) with
+                      | false -> diag_prefix "cases.stem: " (diag_step defs gS pS)
+                      | true ->
+                          let gF = subst_goal v <"fork" | <"var" | l>, <"var" | r>> goal in
+                          (match check_step defs (<gF, pF>) with
+                           | false -> diag_prefix "cases.fork: " (diag_step defs gF pF)
+                           | true -> <"err" | "cases: subgoals proved but wrapper rejected">)))
+            | _ -> <"err" | "cases: malformed variable list">))
+  | <"ind" | vars, <"branches" | pL, pS, pF>> ->
+      (match check_vars_fresh vars goal with
+       | false -> <"err" | "ind: branch variables must be fresh and distinct; goal " ++ diag_show_goal goal>
+       | true ->
+           (match vars with
+            | <"vars" | v, a, l, r> ->
+                (match goal_ctx_free_of v goal with
+                 | false -> <"err" | "ind: induction variable occurs free in context">
+                 | true ->
+                     let gL = ind_leaf_goal v goal in
+                     (match check_step defs (<gL, pL>) with
+                      | false -> diag_prefix "ind.leaf: " (diag_step defs gL pL)
+                      | true ->
+                          let gS = ind_stem_goal v a goal in
+                          (match check_step defs (<gS, pS>) with
+                           | false -> diag_prefix "ind.stem: " (diag_step defs gS pS)
+                           | true ->
+                               let gF = ind_fork_goal v l r goal in
+                               (match check_step defs (<gF, pF>) with
+                                | false -> diag_prefix "ind.fork: " (diag_step defs gF pF)
+                                | true -> <"err" | "ind: subgoals proved but wrapper rejected">))))
+            | _ -> <"err" | "ind: malformed variable list">))
+  | _ -> <"err" | "leaf rule " ++ diag_pf_tag pf ++ " rejected on goal " ++ diag_show_goal goal>
+
+export def check_proof_diag defs ctx lhs rhs pf =
+  let goal = <"goal" | ctx, lhs, rhs> in
+  match check_step defs (<goal, pf>) with
+  | true -> <"ok" |>
+  | false -> diag_step defs goal pf
+

@@ -19,6 +19,27 @@ pack() {
   env -i "${fuel[@]}" "$vm" pack --no-stdlib --toolchain "$root/seed" "${args[@]}" "$name" 0.1.0 "$src" "$dst"
 }
 
+bundle_deps_stale() {
+  local cached=$1 dep
+  [[ -f $root/libraries/bundles.order ]] || return 1
+  while read -r dep _; do
+    [[ -z ${dep:-} || $dep == \#* ]] && continue
+    if [[ -f $root/libraries/$dep && $root/libraries/$dep -nt $cached ]]; then
+      return 0
+    fi
+  done < "$root/libraries/bundles.order"
+  return 1
+}
+
+repack_core() {
+  local fuel=${TCVM_SELFHOST_FUEL:-100000000000}
+  env -i TCVM_SELFHOST_FUEL="$fuel" "$vm" pack --toolchain "$root/seed" --no-stdlib     core/proof_kernel 0.1.0 "$root/packages/core_proof_kernel/proof_kernel.tuna"     "$root/libraries/core_proof_kernel.tpack"
+  env -i TCVM_SELFHOST_FUEL="$fuel" "$vm" pack --toolchain "$root/seed" --no-stdlib     --dep "$root/libraries/core_proof_kernel.tpack"     core/prover 0.1.0 "$root/packages/core_prover/prover.tuna"     "$root/libraries/core_prover.tpack"
+  env -i TCVM_SELFHOST_FUEL="$fuel" "$vm" pack --toolchain "$root/seed" --no-stdlib     --dep "$root/libraries/core_std.tpack"     --dep "$root/libraries/core_proof_kernel.tpack"     --dep "$root/libraries/core_prover.tpack"     core/tpf 0.1.0 "$root/packages/core_tpf/tpf.tuna"     "$root/libraries/core_tpf.tpack"
+  (cd "$root" && bash order.sh seed/tcvm libraries > libraries/.bundles.order.tmp     && mv libraries/.bundles.order.tmp libraries/bundles.order)
+  rm -f "$root/bin/.cache/tuna-prove" "$root/bin/.cache/tuna-check"         "$root/bin/.cache/core_source_check_sigs.tpack"
+}
+
 ensure_cached_dep() {
   local pkg_name=$1 tpack_name=$2 src=$3
   shift 3
@@ -26,6 +47,8 @@ ensure_cached_dep() {
   local cached=$cache_dir/$tpack_name
   local need_build=0
   if [[ ! -f $cached || $src -nt $cached || $vm -nt $cached || $root/libraries/bundles.order -nt $cached ]]; then
+    need_build=1
+  elif bundle_deps_stale "$cached"; then
     need_build=1
   else
     local dep
@@ -60,6 +83,8 @@ ensure_tool() {
   local cached=$cache_dir/$tool_name
   local need_build=0
   if [[ ! -x $cached || $src -nt $cached || $vm -nt $cached || $root/libraries/bundles.order -nt $cached ]]; then
+    need_build=1
+  elif bundle_deps_stale "$cached"; then
     need_build=1
   else
     local dep
@@ -165,6 +190,7 @@ build_dir_bundle() {
 
 case ${1:-} in
   pack) shift; pack "$@" ;;
+  repack-core) shift; repack_core ;;
   verify) shift; exec env -i "$vm" verify "$@" ;;
   prove)
     shift
@@ -424,6 +450,12 @@ case ${1:-} in
     shift 2
     pack app/main "$src" "$tmp/app.tpack" "$@" > "$tmp/app.manifest"
     if (( aot )); then
+      for proof in "$root/examples/aot_laws.tpf" "$root/examples/aot_obligations.tpf"; do
+        if ! "$root/bin/tuna" prove "$proof" >/dev/null; then
+          echo "AOT proof obligation check failed: $proof" >&2
+          exit 1
+        fi
+      done
       blen=$(wc -c < "$tmp/app.tpack")
       mlen=$(wc -c < "$tmp/app.manifest")
       printf 'AOT2' > "$tmp/app.aot2"
@@ -437,6 +469,7 @@ case ${1:-} in
     chmod 755 "$tmp/program"
     mv -T "$tmp/program" "$out" ;;
   *) echo 'Usage: tuna pack NAME SOURCE OUTPUT [DEP.tpack ...]
+       tuna repack-core
        tuna verify FILE.tpack
        tuna prove FILE.tpf
        tuna check FILE.tuna | tuna.manifest | DIR
