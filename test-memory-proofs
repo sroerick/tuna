@@ -44,5 +44,6 @@ while IFS=$'\t' read -r rule src status theorem proof claim; do
   esac
 done < "$registry"
 
-[[ $proved -ge 10 && $open -ge 1 ]]
+python3 examples/memory_refinement_check.py
+[[ $proved -ge 10 && $open -ge 0 ]]
 echo "Memory proof obligation checks passed (proved=$proved open=$open)"

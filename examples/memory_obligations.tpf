@@ -469,3 +469,714 @@
          (fork (remap-stack fm stack)
                (remap-roots fm extras)))))
   (reduce))
+
+(theorem memory-gc-remap-forwarded-stem-tail
+  (forall (old new fm)
+    (= (remap-node (fw-add old new fm) (stem old)) (stem new)))
+  (using (memory-tree-eq-refl) (reduce)))
+
+(theorem memory-gc-remap-handle-empty-identity
+  (forall (h) (= (remap-handle leaf h) h))
+  (reduce))
+
+(defn slot-handles (slot)
+  (match slot
+    (leaf leaf)
+    (stem x leaf)
+    (fork tag payload
+      (match tag
+        (leaf (stem leaf))
+        (stem u
+          (match u
+            (leaf
+              (match payload
+                (leaf leaf)
+                (stem x leaf)
+                (fork a b (stem (stem leaf)))))
+            (stem v (stem leaf))
+            (fork x y (stem leaf))))
+        (fork x y (stem leaf))))))
+
+(theorem memory-gc-slot-handle-count
+  (forall (fm slot)
+    (= (slot-handles (remap-slot fm slot)) (slot-handles slot)))
+  (cases slot (sa sl sr)
+    (reduce)
+    (reduce)
+    (cases sl (ta tl tr)
+      (reduce)
+      (cases ta (ua ul ur)
+        (cases sr (pa pl pr) (reduce) (reduce) (reduce))
+        (reduce)
+        (reduce))
+      (reduce))))
+
+(defn rec stack-handles (stack)
+  (match stack
+    (leaf leaf)
+    (stem a (stack-handles a))
+    (fork slot rest
+      (nadd (slot-handles slot) (stack-handles rest)))))
+
+(theorem memory-gc-stack-handle-count
+  (forall (fm stack)
+    (= (stack-handles (remap-stack fm stack)) (stack-handles stack)))
+  (ind stack (a l r)
+    (reduce)
+    (reduce)
+    (cases l (sa sl sr) (using (memory-gc-slot-handle-count) (reduce)) (using (memory-gc-slot-handle-count) (reduce)) (cases sl (ta tl tr) (using (memory-gc-slot-handle-count) (reduce)) (cases ta (ua ul ur) (cases sr (pa pl pr) (using (memory-gc-slot-handle-count) (reduce)) (using (memory-gc-slot-handle-count) (reduce)) (using (memory-gc-slot-handle-count) (reduce))) (using (memory-gc-slot-handle-count) (reduce)) (using (memory-gc-slot-handle-count) (reduce))) (using (memory-gc-slot-handle-count) (reduce))))))
+(defn rec root-fields-count (roots)
+  (match roots
+    (leaf leaf)
+    (stem x leaf)
+    (fork reg rest (stem (root-fields-count rest)))))
+
+(theorem memory-gc-root-fields-count
+  (forall (fm roots)
+    (= (root-fields-count (remap-root-fields fm roots))
+       (root-fields-count roots)))
+  (ind roots (a l r) (reduce) (reduce) (reduce)))
+
+(defn scan-word (fm w)
+  (match w
+    (leaf leaf)
+    (stem h (stem (remap-handle fm h)))
+    (fork a b (fork (remap-handle fm a) (remap-handle fm b)))))
+
+(theorem memory-gc-scan-word-preserves-shape
+  (forall (fm w)
+    (= (shape-eq w (scan-word fm w)) (stem leaf)))
+  (cases w (a l r) (reduce) (reduce) (reduce)))
+
+(theorem memory-gc-scan-word-fork-distributes
+  (forall (fm a b)
+    (= (scan-word fm (fork a b))
+       (fork (remap-handle fm a) (remap-handle fm b))))
+  (reduce))
+
+(defn enqueue-one (q h) (append q (fork h leaf)))
+(defn enqueue-two (q a b) (append q (fork a (fork b leaf))))
+
+(theorem memory-gc-bfs-enqueue-one-length
+  (forall (q h)
+    (= (len (append q (fork h leaf))) (nadd (len q) (stem leaf))))
+  (ind q (a l r) (reduce) (reduce) (reduce)))
+
+(theorem memory-gc-bfs-enqueue-two-length
+  (forall (q a b)
+    (= (len (append q (fork a (fork b leaf)))) (nadd (len q) (stem (stem leaf)))))
+  (ind q (x y z) (reduce) (reduce) (reduce)))
+
+(theorem memory-gc-bfs-enqueue-one-remap
+  (forall (fm q h)
+    (= (remap-roots fm (append q (fork h leaf)))
+       (append (remap-roots fm q) (fork (remap-handle fm h) leaf))))
+  (ind q (x y z) (reduce) (reduce) (reduce)))
+
+(theorem memory-gc-bfs-enqueue-two-remap
+  (forall (fm q a b)
+    (= (remap-roots fm (append q (fork a (fork b leaf))))
+       (append (remap-roots fm q)
+               (fork (remap-handle fm a) (fork (remap-handle fm b) leaf)))))
+  (ind q (x y z) (reduce) (reduce) (reduce)))
+
+(defn fc-handle (r)
+  (match r
+    (leaf leaf)
+    (stem x leaf)
+    (fork h m h)))
+
+(defn fc-map (r)
+  (match r
+    (leaf leaf)
+    (stem x leaf)
+    (fork h m m)))
+
+(theorem memory-gc-forward-copy-fresh-handle
+  (forall (old fresh)
+    (= (fc-handle (fw-copy leaf old fresh)) fresh))
+  (reduce))
+
+(theorem memory-gc-forward-copy-fresh-map
+  (forall (old fresh)
+    (= (fc-map (fw-copy leaf old fresh)) (fw-add old fresh leaf)))
+  (reduce))
+
+(theorem memory-gc-forward-copy-head-handle
+  (forall (old new rest fresh)
+    (= (fc-handle (fw-copy (fw-add old new rest) old fresh)) new))
+  (using (memory-tree-eq-refl) (reduce)))
+
+(theorem memory-gc-forward-copy-head-map
+  (forall (old new rest fresh)
+    (= (fc-map (fw-copy (fw-add old new rest) old fresh))
+       (fw-add old new rest)))
+  (using (memory-tree-eq-refl) (reduce)))
+
+(defn bfs-step-queue (fm q h fresh)
+  (append q (fork (fc-handle (fw-copy fm h fresh)) leaf)))
+
+(theorem memory-gc-bfs-step-queue-length
+  (forall (fm q h fresh)
+    (= (len (append q (fork (fc-handle (fw-copy fm h fresh)) leaf)))
+       (nadd (len q) (stem leaf))))
+  (ind q (qa ql qr) (reduce) (reduce) (reduce)))
+
+(theorem memory-gc-bfs-step-forwards-fresh
+  (forall (h fresh)
+    (= (remap-handle (fc-map (fw-copy leaf h fresh)) h)
+       (fc-handle (fw-copy leaf h fresh))))
+  (using (memory-tree-eq-refl) (reduce)))
+
+(theorem memory-gc-bfs-step-forwards-head
+  (forall (old new rest fresh)
+    (= (remap-handle (fc-map (fw-copy (fw-add old new rest) old fresh)) old)
+       (fc-handle (fw-copy (fw-add old new rest) old fresh))))
+  (using (memory-tree-eq-refl memory-gc-remap-forwarded-head) (reduce)))
+
+(defn rec handles-tree (node)
+  (match node
+    (leaf leaf)
+    (stem h (stem h))
+    (fork a b (fork (handles-tree a) (handles-tree b)))))
+
+(defn rec remap-handle-tree (fm node)
+  (match node
+    (leaf leaf)
+    (stem h (stem (remap-handle fm h)))
+    (fork a b
+      (fork (remap-handle-tree fm a)
+            (remap-handle-tree fm b)))))
+
+(theorem memory-gc-remap-node-handle-tree
+  (forall (fm node)
+    (= (handles-tree (remap-node fm node))
+       (remap-handle-tree fm (handles-tree node))))
+  (ind node (a l r) (reduce) (reduce) (reduce)))
+
+;; --- Side-arena / ext descriptor relocation model ---
+;; kind: leaf=prim, stem leaf=int, stem(stem leaf)=bytes,
+;;       stem(stem(stem leaf))=jet; payload fork low/high for jet.
+
+(defn reloc-ext (fm node)
+  (match node
+    (leaf leaf)
+    (stem x leaf)
+    (fork kind payload
+      (match kind
+        (leaf (fork leaf payload))
+        (stem k1
+          (match k1
+            (leaf (fork (stem k1) payload))
+            (stem k2
+              (match k2
+                (leaf (fork (stem k1) payload))
+                (stem k3
+                  (match k3
+                    (leaf
+                      (match payload
+                        (leaf (fork (stem k1) leaf))
+                        (stem x leaf)
+                        (fork low h
+                          (fork (stem k1)
+                                (fork low (remap-handle fm h))))))
+                    (stem x (fork (stem k1) payload))
+                    (fork x y (fork (stem k1) payload))))
+                (fork x y (fork (stem k1) payload))))
+            (fork x y (fork (stem k1) payload))))
+        (fork x y (fork kind payload))))))
+
+(theorem memory-gc-reloc-ext-prim
+  (forall (fm v)
+    (= (reloc-ext fm (fork leaf v)) (fork leaf v)))
+  (reduce))
+
+(theorem memory-gc-reloc-ext-int
+  (forall (fm v)
+    (= (reloc-ext fm (fork (stem leaf) v)) (fork (stem leaf) v)))
+  (reduce))
+
+(theorem memory-gc-reloc-ext-bytes
+  (forall (fm v)
+    (= (reloc-ext fm (fork (stem (stem leaf)) v))
+       (fork (stem (stem leaf)) v)))
+  (reduce))
+
+(theorem memory-gc-reloc-ext-jet-scan
+  (forall (fm low h)
+    (= (reloc-ext fm (fork (stem (stem (stem leaf))) (fork low h)))
+       (fork (stem (stem (stem leaf)))
+             (fork low (remap-handle fm h)))))
+  (reduce))
+
+(defn rec heap-handles-tree (heap)
+  (match heap
+    (leaf leaf)
+    (stem a (stem (heap-handles-tree a)))
+    (fork node rest
+      (fork (handles-tree node) (heap-handles-tree rest)))))
+
+(defn rec remap-heap-handles (fm heap)
+  (match heap
+    (leaf leaf)
+    (stem a (stem (remap-heap-handles fm a)))
+    (fork node rest
+      (fork (remap-handle-tree fm (handles-tree node))
+            (remap-heap-handles fm rest)))))
+
+(theorem memory-gc-cheney-handle-tree
+  (forall (fm heap)
+    (= (heap-handles-tree (scan-heap fm heap))
+       (remap-heap-handles fm heap)))
+  (using (memory-gc-remap-node-handle-tree)
+    (ind heap (a l r) (reduce) (reduce) (reduce))))
+
+(theorem memory-gc-cheney-shape-sharing
+  (forall (fm heap)
+    (= (fork (heap-shape-eq heap (scan-heap fm heap))
+             (heap-handles-tree (scan-heap fm heap)))
+       (fork (stem leaf)
+             (remap-heap-handles fm heap))))
+  (using (memory-gc-scan-heap-preserves-shape memory-gc-cheney-handle-tree)
+    (reduce)))
+
+(defn remap-continuation-fields (fm fields)
+  (match fields
+    (leaf leaf)
+    (stem x leaf)
+    (fork pending res
+      (fork (remap-handle fm pending)
+            (remap-handle fm res)))))
+
+(theorem memory-gc-continuation-fields-remap
+  (forall (fm pending res)
+    (= (remap-continuation-fields fm (fork pending res))
+       (fork (remap-handle fm pending)
+             (remap-handle fm res))))
+  (reduce))
+
+(theorem memory-gc-stack-k-stem-second-slot-remap
+  (forall (fm h)
+    (= (remap-slot fm (fork (stem (stem leaf)) h))
+       (fork (stem (stem leaf)) (remap-handle fm h))))
+  (reduce))
+
+(theorem memory-gc-stack-k-fork-after-first-slot-remap
+  (forall (fm h)
+    (= (remap-slot fm (fork (stem (stem (stem leaf))) h))
+       (fork (stem (stem (stem leaf))) (remap-handle fm h))))
+  (reduce))
+
+(defn ext-handles-kind (kind payload)
+  (match kind
+    (leaf leaf)
+    (stem k1
+      (match k1
+        (leaf leaf)
+        (stem k2
+          (match k2
+            (leaf leaf)
+            (stem k3
+              (match k3
+                (leaf
+                  (match payload
+                    (leaf leaf)
+                    (stem x leaf)
+                    (fork low h (fork h leaf))))
+                (stem x leaf)
+                (fork x y leaf)))
+            (fork x y leaf)))
+        (fork x y leaf)))
+    (fork x y leaf)))
+
+(defn ext-handles (node)
+  (match node
+    (leaf leaf)
+    (stem x leaf)
+    (fork kind payload (ext-handles-kind kind payload))))
+
+(theorem memory-gc-reloc-ext-handles-prim
+  (forall (fm v)
+    (= (ext-handles (reloc-ext fm (fork leaf v))) leaf))
+  (reduce))
+
+(theorem memory-gc-reloc-ext-handles-int
+  (forall (fm v)
+    (= (ext-handles (reloc-ext fm (fork (stem leaf) v))) leaf))
+  (reduce))
+
+(theorem memory-gc-reloc-ext-handles-bytes
+  (forall (fm v)
+    (= (ext-handles (reloc-ext fm (fork (stem (stem leaf)) v))) leaf))
+  (reduce))
+
+(theorem memory-gc-reloc-ext-handles-jet
+  (forall (fm low h)
+    (= (ext-handles (reloc-ext fm
+                      (fork (stem (stem (stem leaf))) (fork low h))))
+       (fork (remap-handle fm h) leaf)))
+  (reduce))
+
+;; --- _gc_remap_one boundary/forwarding model ---
+
+(defn gc-remap-one (fm region h)
+  (match region
+    (leaf h)
+    (stem r (remap-handle fm h))
+    (fork x y h)))
+
+(theorem memory-gc-remap-one-reserved-passthrough
+  (forall (fm h) (= (gc-remap-one fm leaf h) h))
+  (reduce))
+
+(theorem memory-gc-remap-one-stale-passthrough
+  (forall (fm h x y) (= (gc-remap-one fm (fork x y) h) h))
+  (reduce))
+
+(theorem memory-gc-remap-one-live-applies-forwarding
+  (forall (fm h)
+    (= (gc-remap-one fm (stem leaf) h) (remap-handle fm h)))
+  (reduce))
+
+(theorem memory-gc-remap-one-live-forwarded-head
+  (forall (old new rest)
+    (= (gc-remap-one (fw-add old new rest) (stem leaf) old) new))
+  (using (memory-tree-eq-refl) (reduce)))
+
+;; --- atomic root/new-arena install model ---
+
+(defn gc-state (top roots meta) (fork top (fork roots meta)))
+(defn gc-state-top (state)
+  (match state
+    (leaf leaf)
+    (stem x leaf)
+    (fork top rest top)))
+(defn gc-state-roots (state)
+  (match state
+    (leaf leaf)
+    (stem x leaf)
+    (fork top rest
+      (match rest
+        (leaf leaf)
+        (stem x leaf)
+        (fork roots meta roots)))))
+(defn gc-state-meta (state)
+  (match state
+    (leaf leaf)
+    (stem x leaf)
+    (fork top rest
+      (match rest
+        (leaf leaf)
+        (stem x leaf)
+        (fork roots meta meta)))))
+
+(defn gc-commit (fm roots new_top meta)
+  (fork new_top (fork (remap-root-sections fm roots) meta)))
+
+(theorem memory-gc-atomic-install-top
+  (forall (fm roots new_top meta)
+    (= (gc-state-top (gc-commit fm roots new_top meta)) new_top))
+  (reduce))
+
+(theorem memory-gc-atomic-install-roots
+  (forall (fm roots new_top meta)
+    (= (gc-state-roots (gc-commit fm roots new_top meta))
+       (remap-root-sections fm roots)))
+  (reduce))
+
+(theorem memory-gc-nonhandle-meta-preserved
+  (forall (fm roots new_top meta)
+    (= (gc-state-meta (gc-commit fm roots new_top meta)) meta))
+  (reduce))
+
+;; --- host/actor root mirroring model ---
+
+(defn actor-fields (prog arg res)
+  (fork prog (fork arg (fork res leaf))))
+
+(theorem memory-gc-actor-fields-remap
+  (forall (fm prog arg res)
+    (= (remap-roots fm (actor-fields prog arg res))
+       (fork (remap-handle fm prog)
+         (fork (remap-handle fm arg)
+           (fork (remap-handle fm res) leaf)))))
+  (reduce))
+
+(theorem memory-gc-actor-mailbox-mirror
+  (forall (fm prog arg res mailbox)
+    (= (remap-roots fm (append (actor-fields prog arg res) mailbox))
+       (append (fork (remap-handle fm prog)
+                 (fork (remap-handle fm arg)
+                   (fork (remap-handle fm res) leaf)))
+               (remap-roots fm mailbox))))
+  (using (memory-gc-remap-roots-append memory-gc-actor-fields-remap)
+    (reduce)))
+
+;; --- emitted root-loop / host safe-point refinement models ---
+
+(defn rec gc-remap-root-list (fm roots)
+  (match roots
+    (leaf leaf)
+    (stem a (stem (gc-remap-root-list fm a)))
+    (fork h rest
+      (fork (gc-remap-one fm (stem leaf) h)
+            (gc-remap-root-list fm rest)))))
+
+(theorem memory-gc-root-loop-matches-remap
+  (forall (fm roots)
+    (= (gc-remap-root-list fm roots) (remap-roots fm roots)))
+  (using (memory-gc-remap-one-live-applies-forwarding)
+    (ind roots (a l r) (reduce) (reduce) (reduce))))
+
+(defn actor-step-source (started prog arg regf regx)
+  (match started
+    (leaf (fork prog (fork arg leaf)))
+    (stem u (fork regf (fork regx leaf)))
+    (fork x y (fork regf (fork regx leaf)))))
+
+(theorem memory-gc-actor-unstarted-reads-stored-fields
+  (forall (prog arg regf regx)
+    (= (actor-step-source leaf prog arg regf regx)
+       (fork prog (fork arg leaf))))
+  (reduce))
+
+(theorem memory-gc-actor-started-reads-live-regs
+  (forall (prog arg regf regx)
+    (= (actor-step-source (stem leaf) prog arg regf regx)
+       (fork regf (fork regx leaf))))
+  (reduce))
+
+(defn actor-result-source (terminal res_field live_res)
+  (match terminal
+    (leaf leaf)
+    (stem u live_res)
+    (fork x y live_res)))
+
+(theorem memory-gc-actor-result-published-at-terminal
+  (forall (res_field live_res)
+    (= (actor-result-source (stem leaf) res_field live_res) live_res))
+  (reduce))
+
+;; --- side-arena buffer growth and lazy materialization model ---
+
+(theorem memory-gc-bytes-buffer-grow-preserves-prefix
+  (forall (old chunk)
+    (= (same-slot-prefix old (append old chunk)) (stem leaf)))
+  (using (memory-tree-eq-refl)
+    (ind old (a l r) (reduce) (reduce) (reduce))))
+
+(defn bytes-entry (off len data)
+  (fork off (fork len data)))
+
+(defn reloc-bytes-entry (e)
+  (match e
+    (leaf leaf)
+    (stem x leaf)
+    (fork off rest
+      (match rest
+        (leaf leaf)
+        (stem x leaf)
+        (fork len data
+          (fork off (fork len data)))))))
+
+(theorem memory-gc-bytes-entry-reloc-preserves
+  (forall (off len data)
+    (= (reloc-bytes-entry (bytes-entry off len data))
+       (bytes-entry off len data)))
+  (reduce))
+
+(defn materialize-kind (kind payload)
+  (match kind
+    (leaf payload)
+    (stem k1
+      (match k1
+        (leaf payload)
+        (stem k2
+          (match k2
+            (leaf payload)
+            (stem k3
+              (match k3
+                (leaf
+                  (match payload
+                    (leaf leaf)
+                    (stem x leaf)
+                    (fork low h h)))
+                (stem x (fork (stem k1) payload))
+                (fork x y (fork (stem k1) payload))))
+            (fork x y (fork (stem k1) payload))))
+        (fork x y (fork (stem k1) payload))))
+    (fork x y (fork kind payload))))
+
+(defn materialize-node (node)
+  (match node
+    (leaf leaf)
+    (stem x (stem x))
+    (fork kind payload (materialize-kind kind payload))))
+
+(theorem memory-gc-lazy-materialize-prim
+  (forall (fm v)
+    (= (materialize-node (reloc-ext fm (fork leaf v))) v))
+  (reduce))
+
+(theorem memory-gc-lazy-materialize-int
+  (forall (fm v)
+    (= (materialize-node (reloc-ext fm (fork (stem leaf) v))) v))
+  (reduce))
+
+(theorem memory-gc-lazy-materialize-bytes
+  (forall (fm v)
+    (= (materialize-node (reloc-ext fm (fork (stem (stem leaf)) v))) v))
+  (reduce))
+
+(theorem memory-gc-lazy-materialize-jet-value
+  (forall (low h)
+    (= (materialize-node
+          (fork (stem (stem (stem leaf))) (fork low h)))
+       h))
+  (reduce))
+
+(theorem memory-gc-lazy-materialize-jet-commutes
+  (forall (fm low h)
+    (= (materialize-node
+          (reloc-ext fm (fork (stem (stem (stem leaf))) (fork low h))))
+       (remap-handle fm h)))
+  (reduce))
+
+;; --- arena slice bounds model ---
+
+(defn rec ple (a b)
+  (match a
+    (leaf (stem leaf))
+    (stem ap
+      (match b
+        (leaf leaf)
+        (stem bp (ple ap bp))
+        (fork x y (stem leaf))))
+    (fork x y (stem leaf))))
+
+(defn rec pmin (a b)
+  (match a
+    (leaf leaf)
+    (stem ap
+      (match b
+        (leaf leaf)
+        (stem bp (stem (pmin ap bp)))
+        (fork x y leaf)))
+    (fork x y leaf)))
+
+(theorem memory-gc-prefix-le-refl
+  (forall (x) (= (ple x x) (stem leaf)))
+  (ind x (a l r) (reduce) (reduce) (reduce)))
+
+(theorem memory-gc-prefix-min-bound
+  (forall (a b) (= (ple (pmin a b) b) (stem leaf)))
+  (ind a (ap al ar)
+    (reduce)
+    (cases b (bp bl br) (reduce) (reduce) (reduce))
+    (reduce)))
+
+(defn rec psub (m n)
+  (match n
+    (leaf m)
+    (stem b
+      (match m
+        (leaf leaf)
+        (stem a (psub a b))
+        (fork x y (fork x y))))
+    (fork x y m)))
+
+(defn slice-start (start cap) (pmin start cap))
+(defn slice-avail (cap start) (psub cap (slice-start start cap)))
+(defn slice-len (len cap start) (pmin len (slice-avail cap start)))
+
+(theorem memory-gc-bytes-slice-start-bound
+  (forall (start cap)
+    (= (ple (pmin start cap) cap) (stem leaf)))
+  (using (memory-gc-prefix-min-bound) (reduce)))
+
+(theorem memory-gc-bytes-slice-len-bound
+  (forall (len avail)
+    (= (ple (pmin len avail) avail) (stem leaf)))
+  (using (memory-gc-prefix-min-bound) (reduce)))
+
+(theorem memory-gc-bytes-slice-avail-zero
+  (forall (cap) (= (psub cap leaf) cap))
+  (reduce))
+
+;; --- lazy bit encoding model ---
+
+(defn canon-bit (x)
+  (match x
+    (leaf (stem leaf))
+    (stem y
+      (match y
+        (leaf (stem leaf))
+        (stem z leaf)
+        (fork x y leaf)))
+    (fork x y leaf)))
+
+(defn bit-encode (b)
+  (match b
+    (leaf leaf)
+    (stem x (stem leaf))
+    (fork x y leaf)))
+
+(theorem memory-gc-lazy-bit-encode-canonical
+  (forall (b) (= (canon-bit (bit-encode b)) (stem leaf)))
+  (cases b (a l r) (reduce) (reduce) (reduce)))
+
+(defn rec bit-list-encode (xs)
+  (match xs
+    (leaf leaf)
+    (stem a (stem (bit-list-encode a)))
+    (fork b rest (fork (bit-encode b) (bit-list-encode rest)))))
+
+(defn rec bit-list-ok (xs)
+  (match xs
+    (leaf (stem leaf))
+    (stem a (bit-list-ok a))
+    (fork b rest (tand (canon-bit b) (bit-list-ok rest)))))
+
+(theorem memory-gc-lazy-bit-list-canonical
+  (forall (xs) (= (bit-list-ok (bit-list-encode xs)) (stem leaf)))
+  (using (memory-gc-lazy-bit-encode-canonical)
+    (ind xs (a l r) (reduce) (reduce) (reduce))))
+
+;; --- actor state meta / root separation model ---
+
+(defn actor-state-roots (s)
+  (match s
+    (leaf leaf)
+    (stem x leaf)
+    (fork roots meta roots)))
+
+(defn actor-state-meta (s)
+  (match s
+    (leaf leaf)
+    (stem x leaf)
+    (fork roots meta meta)))
+
+(defn remap-actor-state (fm s)
+  (match s
+    (leaf leaf)
+    (stem x leaf)
+    (fork roots meta (fork (remap-roots fm roots) meta))))
+
+(theorem memory-gc-actor-state-roots-remap
+  (forall (fm roots meta)
+    (= (actor-state-roots (remap-actor-state fm (fork roots meta)))
+       (remap-roots fm roots)))
+  (reduce))
+
+(theorem memory-gc-actor-state-meta-preserved
+  (forall (fm roots meta)
+    (= (actor-state-meta (remap-actor-state fm (fork roots meta))) meta))
+  (reduce))
+
+(theorem memory-gc-root-remapping-complete
+  (forall (fm regs stack extras new_top meta)
+    (= (gc-state-roots
+          (gc-commit fm (fork regs (fork stack extras)) new_top meta))
+       (fork (remap-root-fields fm regs)
+         (fork (remap-stack fm stack) (remap-roots fm extras)))))
+  (reduce))

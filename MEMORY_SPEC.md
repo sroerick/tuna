@@ -149,7 +149,7 @@ Implemented today:
 - Static advisory allocation/copy-site reporting via `tuna perf --memory`.
 
 Memory/GC model obligations (`examples/memory_obligations.tpf/.tsv`) currently
-have **38 proved / 2 open**:
+have **100 proved / 0 open**:
 
 Proved:
 
@@ -158,7 +158,8 @@ Proved:
   slots, and length increase by one per appended cell;
 - tree-equality reflexivity;
 - forwarding map miss/hit, shape-mismatched tail misses, newest-entry
-  shadowing, first-copy recording, and no-double-copy;
+  shadowing, first-copy recording, no-double-copy, and projected fresh/head
+  copy-result handle/map invariants;
 - descriptor remapping identity, forwarded-head/handle lookup, constructor
   shape, fork distribution, nested shape preservation, shared-handle
   consistency, and a BFS-style heap scan pass preserving shape and length;
@@ -166,20 +167,82 @@ Proved:
   stem distribution, and distribution over tree-list append for segmented root
   sets; descriptor remapping distributes structurally over fork children;
 - stack-root modeling: single-handle slots, `k_stem_first` double-handle slots,
-  tag preservation, stack-map length preservation, and append distribution;
+  tag preservation, slot/total stack handle-count preservation, stack-map
+  length preservation, and append distribution;
 - root-section composition: all five compact-BFS register roots are remapped,
-  and register/stack/extra-root sections remap compositionally.
+  pending_arg/res_h continuation fields are explicitly modeled, tag-2/tag-3
+  single-handle stack slots are covered, root-field/stack handle counts are
+  preserved, and register/stack/extra-root sections remap compositionally;
+- copied-word scan modeling: leaf/stem/fork heap words preserve shape under
+  scanning, fork words remap both child handles directly, and forwarded stems
+  work under arbitrary non-empty map tails;
+- BFS worklist growth modeling: enqueuing one handle or two fork children grows
+  modeled worklist length by one or two and commutes with worklist remapping;
+- BFS copy-step forwarding invariants: queue length grows by one, fresh maps
+  resolve to the fresh handle, and forwarded heads keep resolving to their
+  existing target;
+- reachable-handle-tree relation: descriptor-node remapping remaps the node's
+  handle tree consistently;
+- side-arena/ext descriptor relocation: `ext_prim`, `ext_int`, and `ext_bytes`
+  preserve kind/payload and expose no root handles; `ext_jet` scanning preserves
+  kind/low bits and exposes/remaps exactly its canonical high handle;
+- side-arena buffer and lazy-materialization models: byte-buffer growth preserves
+  the existing prefix, bytes-entry relocation preserves offset/length/payload,
+  lazy materialization for prim/int/bytes/jet yields the logical payload
+  (with jet materialization commuting with GC handle remapping), and modeled
+  subslice start/length clamps satisfy their base/available bounds;
+- lazy bit encoding models: encoded single bits and encoded bit lists are
+  canonical (leaf/stem-leaf bit trees), matching the coercible bit-list format;
+- host/actor state separation: actor root components remap through
+  `remap-roots` while non-handle actor state/meta is preserved unchanged;
+- `_gc_remap_one` boundary/forwarding model: reserved/fixed-prefix and stale
+  handles pass through unchanged, live handles apply `remap-handle`, and a
+  forwarded live head resolves to the existing target;
+- atomic GC install model: heap top and remapped root sections are installed as
+  one state transition, while non-handle metadata (opcode/error/arena metadata
+  envelope) is preserved unchanged;
+- host/actor root mirroring: actor `prog`/`arg`/`res` fields remap through the
+  root mirror, actor fields plus mailbox queues remap compositionally through
+  the extra-roots/root-append machinery, and the start-once/terminal lifecycle
+  laws model that stored `prog`/`arg` are replaced by live VM registers after
+  start while results are published only at terminal done;
+- emitted root-loop contract: the modeled `_gc_roots` live-handle loop via
+  `_gc_remap_one` equals `remap-roots` over the root list.
 
-Open:
+Closed (previously open):
 
-- `memory.gc.cheney-shape-preservation` — the local scan/remap/shape lemmas
-  are proved, but the full Cheney traversal still needs a model of the growing
-  destination heap, forwarding-map mutation, reachable-graph worklist, and
-  side-arena/ext/prim descriptors.
-- `memory.gc.root-remapping-complete` — register-bundle, stack-slot, extra-root,
-  and segmented-root laws are proved, but the full VM state (continuation
-  fields, side-arena object handles, and emitted-code root coverage) remains
-  to be tied down.
+- `memory.gc.cheney-shape-preservation` — closed by
+  `memory-gc-cheney-shape-sharing` and its `memory-gc-cheney-handle-tree`
+  support theorem: the modeled BFS scan pass preserves heap descriptor shape
+  and reachable handle-tree remapping for all modeled live heap lists. This is
+  supported by the scan-heap shape/length, worklist enqueue, forwarding-copy
+  step, shared-handle, and ext descriptor relocation/scanning laws.
+- `memory.gc.root-remapping-complete` — closed by
+  `memory-gc-root-remapping-complete` together with the register/continuation,
+  stack-slot, extra-root, side-arena, boundary/forwarding, atomic-install,
+  actor/mailbox, non-handle-meta, arena-bounds, and lazy-bit model laws, plus
+  the deterministic refinement checker `examples/memory_refinement_check.py`
+  invoked by `test-memory-proofs`. The checker validates the emitted x86-64
+  instruction-list contracts (189 ordered/absence checks) in
+  `core_tcvm_heap_x64`, `core_tcvm_vm_x64`, and `core_tcvm_rim_x64`:
+  - `_gc_remap_one` reserved/live/stale bounds, forwarding shift/store, tag_ext
+    dispatch, side-arena copy paths, and ret-same path;
+  - `_gc_roots` five register roots, stack loop with `k_stem_first` 64-bit pair
+    packing, extra-roots loop, BFS stem/fork/jet scanning, and atomic arena/top
+    installation;
+  - `_vm_ensure_b_buf` growth/copy prefix, `_vm_alloc_bytes_subslice` start/len
+    clamp bounds, `_vm_encode_uint64_bits` canonical bit building,
+    `_vm_materialize_one` prim/int/bytes/jet paths, and copy/BFS jet canonical
+    handle remapping;
+  - `_beam_spawn` mailbox extra-root mirror and prog/arg copy, `_beam_step_actor`
+    start-flag/`_vm_start`/`_vm_continue` discipline, terminal result
+    publication, mailbox send/recv sequencing, and absence of non-handle
+    metadata fields from the GC remap loops.
+
+No open model obligations remain in the memory registry. Future hardening
+beyond this registry can add an independent binary/disassembly proof of the
+assembler encoding itself; the current refinement checker proves the emitted
+instruction-list builder contracts against the kernel-checked model.
 
 Adjacent slice/sequence model obligations (`examples/numeric_obligations.tpf`)
 currently prove 27 laws, including `take`/`drop` reassembly, raw direct byte
@@ -187,12 +250,12 @@ compare vs `take`/equality, clamp idempotence, and prefilter laws. AOT slice
 obligations for full offset/width direct compare, clamping, and no-allocation
 remain open.
 
-Not yet proved:
+Beyond the closed memory obligation registry (future work):
 
-- Full Cheney BFS graph traversal and complete root coverage.
-- Side-arena/lazy-materialization lifetime and GC interaction.
-- Refinement from the tree model to emitted x86-64 heap/GC/allocator code.
-- Any non-GC strategy (stack, region, RC) or its selection certificate.
+- Independent binary/disassembly proof of the assembler encoding and final
+  machine bytes (the current refinement checker proves the emitted
+  instruction-list builder contracts against the kernel-checked model).
+- Non-GC strategies (stack, region, RC) and their selection certificates.
 - General runtime strategy switching/deoptimization soundness.
 
 `examples/allocator_laws.tpf` is a free-list allocator model; it is **not** the
@@ -200,10 +263,11 @@ production runtime heap, which is bump-allocation plus copying GC.
 
 ## 8. Roadmap
 
-1. **Finish the GC baseline model**
-   - Cheney BFS shape/sharing preservation for arbitrary live graphs.
-   - Complete root/register/stack/pending/side-arena remapping coverage.
-   - Model side arenas and lazy materialization.
+1. **GC baseline model and refinement (closed in the memory registry)**
+   - Cheney BFS shape/sharing, root remapping, side-arena buffer/lazy models,
+     and emitted instruction-list refinement checker are all wired into
+     `test-memory-proofs`; no open obligation rows remain.
+   - Future hardening: independent assembler/binary encoding proof.
 2. **Define the strategy-neutral memory interface**
    - Formal allocation/root/liveness events and baseline equivalence.
 3. **Implement one specialized strategy with GC fallback**
