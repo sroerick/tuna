@@ -53,6 +53,27 @@ spec core_std
     && int_to_bytes (-42) == "-42"
     && bytes_to_int "42" == <"some" | 42>
     && bytes_to_int "nope" == <"none" |>
+  accept "bytes_trim_text strips spaces both ends" =
+    bytes_trim_text "  hello  " == "hello"
+    && bytes_trim_text "" == ""
+    && bytes_trim_text "   " == ""
+    && bytes_trim_text "a" == "a"
+    && bytes_trim_text " \t x \r\n " == "\t x \r\n"
+  accept "bytes_split_once splits at first separator and trims spaces" =
+    bytes_split_once ":" "Host: 127.0.0.1" == <"some" | "Host", "127.0.0.1">
+    && bytes_split_once "?" "/a/b?x=1" == <"some" | "/a/b", "x=1">
+    && bytes_split_once "\r\n" "GET / HTTP/1.1\r\nHost: x" == <"some" | "GET / HTTP/1.1", "Host: x">
+    && bytes_split_once "=" "k=" == <"some" | "k", "">
+    && bytes_split_once ":" "nocolon" == <"none" |>
+    && bytes_split_once "" "abc" == <"none" |>
+  accept "bytes_repeat repeats exact count" =
+    bytes_repeat 0 "ab" == ""
+    && bytes_repeat (-3) "ab" == ""
+    && bytes_repeat 1 "ab" == "ab"
+    && bytes_repeat 3 "ab" == "ababab"
+    && bytes_repeat 5 "x" == "xxxxx"
+    && bytes_repeat 4 "" == ""
+    && bytes_len (bytes_repeat 1000 "ab") == 2000
   accept "PackInt bitwise and shift helpers" =
     int_band 240 170 == 160
     && int_bor 240 15 == 255
@@ -112,6 +133,15 @@ spec core_std
     && hex_val 97 == 10 && hex_val 102 == 15
     && hex_val 65 == 10 && hex_val 70 == 15
     && hex_val 103 == -1
+  accept "percent_decode decodes escapes in one pass" =
+    percent_decode "abc" == "abc"
+    && percent_decode "a%41b" == "aAb"
+    && percent_decode "%2e%2e%2f" == "../"
+    && percent_decode "%41%42%43" == "ABC"
+    && percent_decode "a%2" == "a%2"
+    && percent_decode "a%zzb" == "a%zzb"
+    && percent_decode "%%41" == "%A"
+    && percent_decode ".." == ".."
   accept "byte_str, ascii_lower, pow2, kv_sort" =
     bytes_len byte_lut == 256
     && byte_str 65 == "A"
@@ -426,6 +456,53 @@ def bytes_replace needle repl s =
   | true  -> s
   | false -> bytes_join repl (bytes_split needle s)
 
+def bytes_trim_text s =
+  let n = bytes_len s in
+  let rec left i =
+    match i < n && bytes_at s i == 32 with
+    | true  -> left (i + 1)
+    | false -> i
+  in
+  let rec right j =
+    match j > 0 && bytes_at s (j - 1) == 32 with
+    | true  -> right (j - 1)
+    | false -> j
+  in
+  let l = left 0 in
+  let r = right n in
+  match r <= l with
+  | true  -> ""
+  | false -> bytes_slice s l (r - l)
+
+def bytes_split_once sep s =
+  let slen = bytes_len sep in
+  match slen == 0 with
+  | true  -> <"none" |>
+  | false ->
+      let pos = bytes_find s sep in
+      (match pos < 0 with
+       | true  -> <"none" |>
+       | false ->
+           <"some" | bytes_slice s 0 pos,
+                     bytes_trim_text (bytes_slice_from s (pos + slen))>)
+
+def bytes_repeat n s =
+  match n <= 0 || bytes_len s == 0 with
+  | true  -> ""
+  | false ->
+      let rec go k chunk acc =
+        match k <= 0 with
+        | true  -> bytes_join "" acc
+        | false ->
+            (match k == 1 with
+             | true  -> bytes_join "" (chunk :: acc)
+             | false ->
+                 (match k % 2 == 1 with
+                  | true  -> go (k / 2) (chunk ++ chunk) (chunk :: acc)
+                  | false -> go (k / 2) (chunk ++ chunk) acc))
+      in
+      go n s []
+
 -- --- 5. Pure PackInt Bitwise & Shift Helpers ---
 
 def int_band a b = prim("int.band", a, b)
@@ -544,6 +621,27 @@ def byte_lut = "\x00\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c\x0d\x0e\x0f
 def byte_str b =
   let idx = ((b % 256) + 256) % 256 in
   bytes_slice byte_lut idx 1
+
+def percent_decode_chunk s i n =
+  match bytes_at s i == 37 && i + 2 < n with
+  | true ->
+      let h1 = hex_val (bytes_at s (i + 1)) in
+      let h2 = hex_val (bytes_at s (i + 2)) in
+      (match h1 >= 0 && h2 >= 0 with
+       | true  -> <3, byte_str (h1 * 16 + h2)>
+       | false -> <1, bytes_slice s i 1>)
+  | false -> <1, bytes_slice s i 1>
+
+def percent_decode s =
+  let n = bytes_len s in
+  let rec go i acc =
+    match i >= n with
+    | true  -> bytes_join "" (list_rev acc)
+    | false ->
+        (match percent_decode_chunk s i n with
+         | <step, chunk> -> go (i + step) (chunk :: acc))
+  in
+  go 0 []
 
 def ascii_lower s =
   let n = bytes_len s in

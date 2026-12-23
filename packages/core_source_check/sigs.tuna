@@ -77,6 +77,10 @@ def std_bytes_int_sigs = [
   <"bytes_join", mono (fn2 ty_string (ty_list ty_string) ty_string)>;
   <"is_ws_byte", mono (fn1 ty_nat ty_bool)>;
   <"bytes_trim", mono (fn1 ty_string ty_string)>;
+  <"bytes_trim_text", mono (fn1 ty_string ty_string)>;
+  <"bytes_split_once", mono (fn2 ty_string ty_string ty_tree)>;
+  <"bytes_repeat", mono (fn2 ty_nat ty_string ty_string)>;
+  <"percent_decode", mono (fn1 ty_string ty_string)>;
   <"bytes_replace", mono (fn3 ty_string ty_string ty_string ty_string)>;
   <"int_band", mono (fn2 ty_nat ty_nat ty_nat)>;
   <"int_bor", mono (fn2 ty_nat ty_nat ty_nat)>;
@@ -293,6 +297,9 @@ def http_sigs = [
   <"cookie_get", mono (fn2 ty_string ty_tree ty_tree)>;
   <"bearer_token", mono (fn1 ty_tree ty_tree)>;
   <"frame_request", mono (fn1 ty_string ty_tree)>;
+  <"normalize_path", mono (fn1 ty_string ty_tree)>;
+  <"framing_ok", mono (fn2 (ty_list ty_tree) ty_string ty_tree)>;
+  <"parse_header_lines_max", mono (fn2 ty_nat (ty_list ty_string) ty_tree)>;
   <"format_response_headers", poly1 (fn4 ty_string ty_string ty_string (fn2 ta ty_string ty_string))>;
   <"format_response", mono (fn4 ty_string ty_string ty_string ty_string ty_string)>;
   <"json_response_headers", mono (fn4 ty_string ty_string (ty_list ty_tree) ty_tree ty_string)>;
@@ -394,6 +401,21 @@ def rec append_all xs ys =
   | [] -> ys
   | h :: t -> h :: append_all t ys
 
+def auth_sigs = [
+  <"load_identities", mono (fn1 ta (ty_list ty_tree))>;
+  <"find_identity_by_name", mono (fn2 ty_string (ty_list ty_tree) ty_tree)>;
+  <"find_identity_by_token", mono (fn2 ty_string (ty_list ty_tree) ty_tree)>;
+  <"mint_identity_with_token", mono (fn3 ty_string ty_bool ty_string ty_tree)>;
+  <"mint_identity", mono (fn2 ty_string ty_bool ty_tree)>;
+  <"set_password", mono (fn2 ty_string ty_string ty_tree)>;
+  <"set_password_with_salt", mono (fn3 ty_string ty_string ty_string ty_tree)>;
+  <"authenticate_password", mono (fn2 ty_string ty_string ty_tree)>;
+  <"ident_is_admin", mono (fn1 ty_tree ty_bool)>;
+  <"ident_name", mono (fn1 ty_tree ty_string)>;
+  <"ident_id", mono (fn1 ty_tree ty_string)>;
+  <"list_identities_ordered", mono (fn1 ta (ty_list ty_tree))>
+]
+
 export def core_pkg_sigs pkg =
   match pkg with
   | "core/std" ->
@@ -405,6 +427,7 @@ export def core_pkg_sigs pkg =
   | "core/path" -> <"some" | path_sigs>
   | "core/fs" -> <"some" | fs_sigs>
   | "core/http" -> <"some" | http_sigs>
+  | "core/auth" -> <"some" | auth_sigs>
   | "core/proof_kernel" -> <"some" | proof_sigs>
   | "core/prover" -> <"some" | proof_sigs>
   | "core/tpf" -> <"some" | proof_sigs>
