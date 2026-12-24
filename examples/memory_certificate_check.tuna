@@ -27,8 +27,9 @@ def lbody = <"e_match" | <"e_var" | "tmp">, [
   <"arm" | <"p_list" | [<"p_num" | 2>; <"p_var" | "x">]>, <>, <"e_var" | "x">>;
   <"arm" | <"p_wild" |>, <>, <"e_num" | 0>>
 ]>
+def g_app = <"e_app" | <"e_var" | "f">, <"e_var" | "y">>
 def abody_guard = <"e_match" | <"e_var" | "tmp">, [
-  <"arm" | <"p_fork" | <"p_var" | "x">, <"p_var" | "y">>, <"e_bool" | true>,
+  <"arm" | <"p_fork" | <"p_var" | "x">, <"p_var" | "y">>, <g_app>,
     <"e_var" | "x">>
 ]>
 def aval = <"e_fork" |
@@ -52,6 +53,12 @@ def nbody_capture = <"e_match" | <"e_var" | "tmp">, [
   <"arm" | <"p_fork" | <"p_var" | "x">, <"p_var" | "y">>, <>,
     <"e_fn" | ["q"], <"e_var" | "tmp">>>
 ]>
+
+def mk_guard_body gwrap =
+  let pat = <"p_fork" | <"p_var" | "x">, <"p_var" | "y">> in
+  let bx = <"e_binop" | "+", <"e_var" | "x">, <"e_var" | "y">> in
+  let arm = <"arm" | pat, gwrap, bx> in
+  <"e_match" | <"e_var" | "tmp">, [arm]>
 
 def cert_claims c =
   match c with
@@ -158,6 +165,39 @@ export def main mode =
     let sc = mc_emit_direct_scalar_cert dval dpat in
     let bad = cert_with_obs sc (drop_obl_entry "int-leaf-plan" (cert_obs sc)) in
     if mc_verify_direct_scalar dval dpat bad == #gc then "gc" else "scalar"
+  else if mode == "scalar_guard_valid" then
+    let gv = <"e_binop" | "==", <"e_var" | "y">, <"e_num" | 2>> in
+    let gwrap = <gv> in
+    let guard_body = mk_guard_body gwrap in
+    let gval = <"e_fork" | <"e_num" | 1>, <"e_num" | 2>> in
+    let sc = mc_emit_named_scalar_cert "tmp" gval guard_body in
+    if mc_verify_named_scalar "tmp" gval guard_body sc == #scalar then "scalar" else "gc"
+  else if mode == "scalar_guard_reject_call" then
+    let gv = <"e_app" | <"e_var" | "f">, <"e_var" | "y">> in
+    let gwrap = <gv> in
+    let guard_body = mk_guard_body gwrap in
+    let sc = mc_emit_named_scalar_cert "tmp" dval guard_body in
+    if mc_verify_named_scalar "tmp" dval guard_body sc == #gc then "gc" else "scalar"
+  else if mode == "scalar_guard_missing_plan" then
+    let gv = <"e_binop" | "==", <"e_var" | "y">, <"e_num" | 2>> in
+    let gwrap = <gv> in
+    let guard_body = mk_guard_body gwrap in
+    let gval = <"e_fork" | <"e_num" | 1>, <"e_num" | 2>> in
+    let sc = mc_emit_named_scalar_cert "tmp" gval guard_body in
+    let bad = cert_with_obs sc (drop_obl_entry "scalar-guards" (cert_obs sc)) in
+    if mc_verify_named_scalar "tmp" gval guard_body bad == #gc then "gc" else "scalar"
+  else if mode == "scalar_guard_tampered" then
+    let gv = <"e_binop" | "==", <"e_var" | "y">, <"e_num" | 2>> in
+    let gw = <gv> in
+    let gv2 = <"e_binop" | "==", <"e_var" | "y">, <"e_num" | 3>> in
+    let gw2 = <gv2> in
+    let bx = <"e_binop" | "+", <"e_var" | "x">, <"e_var" | "y">> in
+    let pat = <"p_fork" | <"p_var" | "x">, <"p_var" | "y">> in
+    let body1 = <"e_match" | <"e_var" | "tmp">, [<"arm" | pat, gw, bx>]> in
+    let body2 = <"e_match" | <"e_var" | "tmp">, [<"arm" | pat, gw2, bx>]> in
+    let gval = <"e_fork" | <"e_num" | 1>, <"e_num" | 2>> in
+    let sc = mc_emit_named_scalar_cert "tmp" gval body1 in
+    if mc_verify_named_scalar "tmp" gval body2 sc == #gc then "gc" else "scalar"
   else if mode == "reject_direct_pat" then
     let c = mc_emit_direct_cert dval <"p_str" | "literal"> in
     if mc_verify_direct dval <"p_str" | "literal"> c == #gc then "gc" else "region"

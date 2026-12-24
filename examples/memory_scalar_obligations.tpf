@@ -564,3 +564,78 @@
 (theorem scalar-int-leaf-plan-malformed-fallback
   (= (sc-select (stem leaf) (stem leaf) leaf) leaf)
   (reduce))
+
+;; --- Guarded scalar arm slice ---
+;; Arm 1 guard succeeds for value 2 -> result 2; arm 2 for value 3 -> result 3;
+;; otherwise the fallback marker leaf (GC baseline) is selected.
+
+(defn sguard_dispatch (v)
+  (match (iteq v (stem (stem leaf)))
+    (leaf
+      (match (iteq v (stem (stem (stem leaf))))
+        (leaf leaf)
+        (stem u (stem (stem (stem leaf))))
+        (fork x y leaf)))
+    (stem u (stem (stem leaf)))
+    (fork x y leaf)))
+
+(defn sguard_verdict (v)
+  (match (sguard_dispatch v)
+    (leaf leaf)
+    (stem u (stem (stem leaf)))
+    (fork x y leaf)))
+
+(defn sguard_run (v s tree)
+  (salloc-verdict (sguard_verdict v) s tree))
+
+(theorem scalar-guard-true-first-arm
+  (= (sguard_dispatch (stem (stem leaf))) (stem (stem leaf)))
+  (reduce))
+
+(theorem scalar-guard-false-next-arm
+  (= (sguard_dispatch (stem (stem (stem leaf)))) (stem (stem (stem leaf))))
+  (reduce))
+
+(theorem scalar-guard-all-fail-fallback
+  (= (sguard_dispatch (stem leaf)) leaf)
+  (reduce))
+
+(theorem scalar-guard-verdict-true-selects-scalar
+  (= (sguard_verdict (stem (stem leaf))) (stem (stem leaf)))
+  (reduce))
+
+(theorem scalar-guard-verdict-fallback-gc
+  (= (sguard_verdict (stem leaf)) leaf)
+  (reduce))
+
+(theorem scalar-guard-run-preserves-heap
+  (forall (heap region slots tree)
+    (= (sheap (sguard_run (stem (stem leaf)) (sstate heap region slots) tree))
+       heap))
+  (reduce))
+
+(theorem scalar-guard-run-preserves-region
+  (forall (heap region slots tree)
+    (= (sregion (sguard_run (stem (stem leaf)) (sstate heap region slots) tree))
+       region))
+  (reduce))
+
+(theorem scalar-guard-run-fallback-gc
+  (forall (heap region slots tree)
+    (= (sguard_run (stem leaf) (sstate heap region slots) tree)
+       (sstate (fork tree heap) region slots)))
+  (reduce))
+
+(theorem scalar-guard-cert-missing-guards-fallback
+  (= (sc-select (stem leaf) leaf
+       (scert leaf (stem (stem leaf))
+         (fork (stem leaf) (stem leaf)) (fork leaf leaf)))
+     leaf)
+  (reduce))
+
+(theorem scalar-guard-cert-malformed-site-fallback
+  (= (sc-select leaf (stem leaf)
+       (scert leaf (stem (stem leaf))
+         (fork (stem leaf) (stem leaf)) (fork leaf leaf)))
+     leaf)
+  (reduce))

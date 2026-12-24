@@ -339,14 +339,35 @@ export def mc_scalar_direct_ok val pat =
   && mc_pat_scalar_safe pat
   && mc_scalar_shape_ok val pat
 
+export def rec mc_scalar_guard_ok expr =
+  match expr with
+  | <"e_num" | _> -> true
+  | <"e_bool" | _> -> true
+  | <"e_leaf" |> -> true
+  | <"e_var" | _> -> true
+  | <"e_neg" | a> -> mc_scalar_guard_ok a
+  | <"e_not" | a> -> mc_scalar_guard_ok a
+  | <"e_binop" | op, a, b> ->
+      (op == "==" || op == "!=" || op == "<" || op == "<="
+       || op == ">" || op == ">=" || op == "+" || op == "-"
+       || op == "*" || op == "/" || op == "%" || op == "&&" || op == "||")
+      && mc_scalar_guard_ok a && mc_scalar_guard_ok b
+  | _ -> false
+
+export def mc_guard_option_scalar_ok guard =
+  match guard with
+  | <> -> true
+  | <g> -> mc_scalar_guard_ok g
+  | _ -> false
+
 export def rec mc_arms_scalar_ok val arms =
   match arms with
   | [] -> true
   | <"arm" | pat, guard, _> :: rest ->
       let ok =
-        match guard with
-        | <> -> mc_pat_scalar_safe pat && mc_scalar_shape_ok val pat
-        | _ -> false
+        mc_pat_scalar_safe pat
+        && mc_scalar_shape_ok val pat
+        && mc_guard_option_scalar_ok guard
       in
       ok && mc_arms_scalar_ok val rest
   | _ :: rest -> mc_arms_scalar_ok val rest
@@ -624,6 +645,22 @@ def mc_scalar_body_witness name body =
   <"scalar-body" | name, list_len (mc_arms_of_body body),
     mc_arms_key (mc_arms_of_body body)>
 
+def mc_scalar_guard_key guard =
+  match guard with
+  | <> -> <"no-guard" |>
+  | <g> -> <"guard" | mc_expr_key g>
+  | _ -> <"bad-guard" |>
+
+def rec mc_scalar_guard_keys arms =
+  match arms with
+  | [] -> []
+  | <"arm" | _, guard, _> :: rest ->
+      mc_scalar_guard_key guard :: mc_scalar_guard_keys rest
+  | _ :: rest -> mc_scalar_guard_keys rest
+
+def mc_scalar_guards_witness body =
+  <"scalar-guards" | mc_scalar_guard_keys (mc_arms_of_body body)>
+
 def mc_scalar_tree_witness val =
   <"scalar-tree" | mc_expr_key val,
     mc_scalar_leaf_count val, mc_scalar_node_count val>
@@ -704,6 +741,7 @@ def mc_scalar_named_id_known id =
   || id == "int-leaf-plan"
   || id == "body-match"
   || id == "scalar-body"
+  || id == "scalar-guards"
   || id == "no-escape"
 
 def rec mc_scalar_named_obs_shape_ok obs =
@@ -731,6 +769,7 @@ def mc_named_scalar_obligations name val body = [
   <"obligation" | "int-leaf-plan", mc_int_leaf_plan_witness val>;
   <"obligation" | "body-match", mc_body_match_witness name body>;
   <"obligation" | "scalar-body", mc_scalar_body_witness name body>;
+  <"obligation" | "scalar-guards", mc_scalar_guards_witness body>;
   <"obligation" | "no-escape", mc_escape_witness name body>
 ]
 
@@ -778,6 +817,7 @@ export def mc_verify_named_scalar name val body cert =
          && mc_require_obl "int-leaf-plan" (mc_int_leaf_plan_witness val) obs
          && mc_require_obl "body-match" (mc_body_match_witness name body) obs
          && mc_require_obl "scalar-body" (mc_scalar_body_witness name body) obs
+         && mc_require_obl "scalar-guards" (mc_scalar_guards_witness body) obs
          && mc_require_obl "no-escape" (mc_escape_witness name body) obs
       then #scalar
       else #gc
@@ -934,6 +974,26 @@ spec mc_verify_named_scalar
     let p = <"p_fork" | <"p_var" | "a">, <"p_var" | "b">> in
     let c = mc_emit_direct_scalar_cert v p in
     mc_verify_direct_scalar v p c == #scalar
+  accept "guarded named arm with scalar-pure guard is scalar-applicable" =
+    let v = <"e_fork" | <"e_num" | 1>, <"e_num" | 2>> in
+    let g = <"e_binop" | "==", <"e_var" | "y">, <"e_num" | 2>> in
+    let guard = <g> in
+    let bx = <"e_binop" | "+", <"e_var" | "x">, <"e_var" | "y">> in
+    let pat = <"p_fork" | <"p_var" | "x">, <"p_var" | "y">> in
+    let arm = <"arm" | pat, guard, bx> in
+    let body = <"e_match" | <"e_var" | "tmp">, [arm]> in
+    let c = mc_emit_named_scalar_cert "tmp" v body in
+    mc_verify_named_scalar "tmp" v body c == #scalar
+  accept "guard with function call is not scalar-applicable" =
+    let v = <"e_fork" | <"e_num" | 1>, <"e_num" | 2>> in
+    let g = <"e_app" | <"e_var" | "f">, <"e_var" | "y">> in
+    let guard = <g> in
+    let bx = <"e_binop" | "+", <"e_var" | "x">, <"e_var" | "y">> in
+    let pat = <"p_fork" | <"p_var" | "x">, <"p_var" | "y">> in
+    let arm = <"arm" | pat, guard, bx> in
+    let body = <"e_match" | <"e_var" | "tmp">, [arm]> in
+    let c = mc_emit_named_scalar_cert "tmp" v body in
+    mc_verify_named_scalar "tmp" v body c == #gc
   accept "guarded named binding is not scalar-applicable" =
     let v = <"e_fork" | <"e_num" | 1>, <"e_num" | 2>> in
     let body = <"e_match" | <"e_var" | "tmp">, [

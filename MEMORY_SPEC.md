@@ -291,20 +291,23 @@ registry and runs deterministic structural checks for the checker's obligation
 replay and AOT verify-before-emit fallback wiring.
 
 Scalar-replacement / unboxed-leaf registry
-(`examples/memory_scalar_obligations.tsv`) currently has **43 proved / 0 open**
+(`examples/memory_scalar_obligations.tsv`) currently has **53 proved / 0 open**
 laws: nested leaf-slot order and immediate integer sum value preservation;
 fixed-length `p_list` length/order/projections and slot writes; `p_num`
 multi-arm dispatch and mismatch fallback; unboxed local/arithmetic integer-leaf
-sums and heap/region preservation; scalar allocation preserving heap/region and
-writing slots directly; scalar, region, GC, and unknown verdict dispatch; and
-scalar/multi-arm certificate acceptance/fallback/run behavior (valid
-site/claims, false site/obligations/claims/guarded arms, missing int-leaf-plan,
-wrong strategy/kind, malformed certificate). `test-memory-proofs` kernel-checks
-this registry and runs source-contract checks that scalar emission contains no
-heap/region allocation calls or temporary node stores/rollback, while
-`test-memory-strategy` checks VM/AOT parity across `TCVM_GC_MODE=0|1|2` with
-`TCVM_GC_STRESS=1` and measures the three-way benchmark (`gc_events` 2/1/0,
-deterministic allocation operations 4.4M/2.2M/0, scalar wall-time speedup).
+sums and heap/region preservation; guarded scalar arm dispatch (true guard,
+false guard next arm, all-fail fallback) and guard run heap/region/GC behavior;
+scalar allocation preserving heap/region and writing slots directly; scalar,
+region, GC, and unknown verdict dispatch; and scalar/multi-arm/guard certificate
+acceptance/fallback/run behavior (valid site/claims, false
+site/obligations/claims/guards, missing int-leaf-plan/scalar-guards, tampered
+guards, wrong strategy/kind, malformed certificate). `test-memory-proofs`
+kernel-checks this registry and runs source-contract checks that scalar emission
+contains no heap/region allocation calls or temporary node stores/rollback,
+while `test-memory-strategy` checks VM/AOT parity across `TCVM_GC_MODE=0|1|2`
+with `TCVM_GC_STRESS=1` and measures the three-way benchmark (`gc_events`
+2/1/0, deterministic allocation operations 4.4M/2.2M/0, scalar wall-time
+speedup).
 
 Adjacent slice/sequence model obligations (`examples/numeric_obligations.tpf`)
 currently prove 27 laws, including `take`/`drop` reassembly, raw direct byte
@@ -380,21 +383,23 @@ production runtime heap, which is bump-allocation plus copying GC.
      writes/rollback are eliminated, and immediate/local/arithmetic integer
      leaves stay unboxed instead of being boxed into heap `ext_int` nodes.
    - Extended scalar patterns to fixed-length `p_list` destructuring, no-
-     allocation refutable `p_num`/`p_bool`/`p_leaf` leaf checks, and unguarded
-     multi-arm named matches; guarded matches stay on the region path.
+     allocation refutable `p_num`/`p_bool`/`p_leaf` leaf checks, multi-arm
+     named matches, and scalar-pure guarded arms; guards containing calls/lets/
+     constructors stay on the region path.
    - The trusted checker boundary emits `#scalar` certificates with
-     `scalar-pattern`, `leaf-plan`, `int-leaf-plan`, and `scalar-body`
-     obligations plus mandatory `#scalar` -> `#region` -> `#gc` fallback on any
-     failed/malformed certificate.
+     `scalar-pattern`, `leaf-plan`, `int-leaf-plan`, `scalar-body`, and
+     `scalar-guards` obligations plus mandatory `#scalar` -> `#region` -> `#gc`
+     fallback on any failed/malformed certificate.
    - Kernel-checked scalar registry
-     (`examples/memory_scalar_obligations.tpf`/`.tsv`, **43 proved / 0 open**),
+     (`examples/memory_scalar_obligations.tpf`/`.tsv`, **53 proved / 0 open**),
      conformance, VM/AOT GC-stress parity, and three-way baseline/region/scalar
      benchmark (GC events 2/1/0, deterministic allocation operations
      4.4M/2.2M/0, scalar wall-time speedup) are wired into
      `test-memory-proofs` and `test-memory-strategy`.
-   - Honest limits: scalar named promotion requires unguarded arms; scalar
-     patterns cover fixed-length lists and no-allocation refutable literals but
-     not variable-length lists or string/rose literal patterns; unboxing covers
+   - Honest limits: scalar guards are restricted to scalar-pure expressions
+     (calls/lets/constructors remain region-only); scalar patterns cover
+     fixed-length lists and no-allocation refutable literals but not
+     variable-length lists or string/rose literal patterns; unboxing covers
      leaves already represented by the AOT type (not general aggregate/unboxed
      layouts); benchmark allocation counts are deterministic emitted-path
      operation counts validated against GC events and source contracts rather

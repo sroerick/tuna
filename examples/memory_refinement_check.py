@@ -406,10 +406,22 @@ ordered("cert-scalar-named-check", scalar_named_check, [
     '&& mc_require_obl "int-leaf-plan" (mc_int_leaf_plan_witness val) obs',
     '&& mc_require_obl "body-match" (mc_body_match_witness name body) obs',
     '&& mc_require_obl "scalar-body" (mc_scalar_body_witness name body) obs',
+    '&& mc_require_obl "scalar-guards" (mc_scalar_guards_witness body) obs',
     '&& mc_require_obl "no-escape" (mc_escape_witness name body) obs',
     'then #scalar',
     'else #gc',
     '_ -> #gc',
+])
+cert_guard = region(cert_src, 'export def rec mc_scalar_guard_ok expr =',
+                    'export def mc_guard_option_scalar_ok guard =',
+                    "cert-scalar-guard")
+ordered("cert-scalar-guard", cert_guard, [
+    '| <"e_num" | _> -> true',
+    '| <"e_bool" | _> -> true',
+    '| <"e_var" | _> -> true',
+    '| <"e_binop" | op, a, b> ->',
+    '&& mc_scalar_guard_ok a && mc_scalar_guard_ok b',
+    '| _ -> false',
 ])
 scalar_select = region(aot_src, 'def mem_scalar_strategy_direct val pat =',
                        'def rec scalar_drop_types n xs =',

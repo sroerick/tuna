@@ -56,10 +56,12 @@ def arith_leaf x =
   let <a, b> = <x + 1, x * 2> in
   a + b
 
+def id_bool x = x
+
 def guard_region tag =
   let tmp = <1, tag> in
   (match tmp with
-   | <1, y> when true -> "guard:" ++ y
+   | <1, y> when id_bool true -> "guard:" ++ y
    | _ -> "guard:no")
 
 export def main mode =
@@ -100,6 +102,17 @@ export def main mode =
     "arith_leaf:" ++ prim("int.to_bytes", arith_leaf 5)
   else if mode == "guard_region" then
     guard_region "g"
+  else if mode == "guard_scalar" then
+    let tmp = <1, 2> in
+    (match tmp with
+     | <1, y> when y == 2 -> "guard_scalar:ok"
+     | _ -> "guard_scalar:no")
+  else if mode == "guard_next" then
+    let tmp = <1, 2> in
+    (match tmp with
+     | <1, y> when y == 3 -> "guard_next:first"
+     | <1, y> -> "guard_next:" ++ prim("int.to_bytes", y)
+     | _ -> "guard_next:no")
   else if mode == "literal" then
     let <"tag", x> = <"tag", "ok"> in
     "literal:" ++ x
