@@ -62,7 +62,7 @@ import "core/memory_cert" [
   mc_region_node_expr, mc_region_leaves, mc_region_leaf_count,
   mc_pat_region_pure, mc_pat_consumes_tree, mc_site_is_region,
   mc_expr_refs_name, mc_arms_refs_name, mc_arms_region_ok,
-  mc_named_let_region_ok, mc_decode_named_block
+  mc_named_let_region_ok, mc_named_block_plan
 ]
 
 -- ── 1. O(log N) Integer Radix Map & TPK3 Export Merkle-Hash Extractor ───────
@@ -1220,12 +1220,7 @@ def arms_region_ok val arms = mc_arms_region_ok val arms
 
 def named_let_region_ok name val body = mc_named_let_region_ok name val body
 
-def named_block_decode name body = mc_decode_named_block name body
-
-def named_block_parts name body =
-  match named_block_decode name body with
-  | <"ok" | lets, match_body> -> <lets, match_body>
-  | _ -> <[], body>
+def named_block_plan name body = mc_named_block_plan name body
 
 def rec named_lets_max_slots ems cur lets =
   match lets with
@@ -1275,6 +1270,24 @@ def rec arms_max_slots ems cur arms =
       max2 (max2 cg cb) (arms_max_slots ems cur rest)
   | _ :: rest -> arms_max_slots ems cur rest
 
+def rec named_plan_max_slots ems cur plan =
+  match plan with
+  | <"lets" | lets, next> ->
+      let a = named_lets_max_slots ems cur lets in
+      let b = named_plan_max_slots ems (cur + list_len lets) next in
+      if a >= b then a else b
+  | <"match" | match_body> ->
+      let arms = match match_body with | <"e_match" | _, xs> -> xs | _ -> [] in
+      arms_max_slots ems cur arms
+  | <"branch" | cond, tp, ep> ->
+      let a = ems cur cond in
+      let b = named_plan_max_slots ems cur tp in
+      let c = named_plan_max_slots ems cur ep in
+      let m = if b >= c then b else c in
+      if a >= m then a else m
+  | <"inert" | expr> -> ems cur expr
+  | _ -> cur
+
 def rec expr_max_slots cur expr =
   match expr with
   | <"e_neg" | e> -> expr_max_slots cur e
@@ -1297,19 +1310,12 @@ def rec expr_max_slots cur expr =
       if named_let_region_ok name val body || named_scalar_ok name val body then
         let leaf_slots = max2 (region_leaf_count val) (scalar_leaf_count val) in
         let lets_start = cur + leaf_slots + 2 in
-        let <lets, match_body> = named_block_parts name body in
-        let k = list_len lets in
-        let after_lets = lets_start + k in
+        let plan = named_block_plan name body in
         let leaf_max = max2
-          (list_max_slots expr_max_slots after_lets (region_leaves val))
-          (list_max_slots expr_max_slots after_lets (scalar_leaves val)) in
-        let lets_max = named_lets_max_slots expr_max_slots lets_start lets in
-        let arms = match match_body with
-          | <"e_match" | _, xs> -> xs
-          | _ -> []
-        in
-        let body_max = arms_max_slots expr_max_slots after_lets arms in
-        max2 (max2 leaf_max lets_max) body_max
+          (list_max_slots expr_max_slots lets_start (region_leaves val))
+          (list_max_slots expr_max_slots lets_start (scalar_leaves val)) in
+        let plan_max = named_plan_max_slots expr_max_slots lets_start plan in
+        max2 leaf_max plan_max
       else
         max2 (expr_max_slots cur val) (expr_max_slots (cur + 1) body)
   | <"e_let" | _, _, params, val, body> ->
@@ -2867,6 +2873,20 @@ def quick_arms_target_ty consts std_map env sigs arms =
   in
   go arms (<"none" |>)
 
+def rec quick_plan_target_ty consts std_map env sigs plan =
+  match plan with
+  | <"lets" | _, next> -> quick_plan_target_ty consts std_map env sigs next
+  | <"match" | match_body> ->
+      (match match_body with
+       | <"e_match" | _, arms> -> quick_arms_target_ty consts std_map env sigs arms
+       | _ -> #tree)
+  | <"branch" | _, tp, ep> ->
+      let t1 = quick_plan_target_ty consts std_map env sigs tp in
+      let t2 = quick_plan_target_ty consts std_map env sigs ep in
+      if t1 == t2 then t1 else #tree
+  | <"inert" | expr> -> quick_expr_ty consts std_map env sigs expr
+  | _ -> #tree
+
 def rec emit_list_build emit_e ctx env lfns next_slot xs acc lid =
   let <_, _, _, _, _, _, _, _, fb_lbl, _> = ctx in
   match xs with
@@ -3274,55 +3294,135 @@ def emit_scalar_direct emit_e ctx env lfns next_slot fb_lbl val pat body is_tail
   in
   emit_e ctx env2 lfns after is_tail body a2 l2
 
+def rec emit_scalar_plan emit_e ctx env lfns leaf_base types next_slot fb_lbl val target_ty is_tail plan acc lid =
+  let <_, cur_id, _, _, _, _, _, _, _, _> = ctx in
+  match plan with
+  | <"lets" | lets, next> ->
+      let <env2, slot2, a1, l1> =
+        emit_named_intervening_lets emit_e ctx env lfns next_slot lets acc lid
+      in
+      emit_scalar_plan emit_e ctx env2 lfns leaf_base types slot2 fb_lbl val target_ty is_tail next a1 l1
+  | <"match" | match_body> ->
+      let arms = match match_body with | <"e_match" | _, xs> -> xs | _ -> [] in
+      let end_lbl = "_al_" ++ int_to_bytes cur_id ++ "_" ++ int_to_bytes (lid + 1) in
+      let rec go xs a l =
+        match xs with
+        | [] -> <rev_prepend [x_jmp fb_lbl; x_label end_lbl] a, l, target_ty>
+        | <"arm" | pat, guard, arm_body> :: rest ->
+            let next_lbl = "_al_" ++ int_to_bytes cur_id ++ "_" ++ int_to_bytes l in
+            let <env2, _, _, a_bind, l1> =
+              scalar_bind_tree next_lbl val pat leaf_base types env a (l + 1)
+            in
+            let <a_grd, l2> =
+              match guard with
+              | <> -> <a_bind, l1>
+              | <g> ->
+                  let <ag, lg, tg> = emit_e ctx env2 lfns next_slot false g a_bind l1 in
+                  let agb = emit_coerce tg #bool next_lbl ag in
+                  <rev_prepend [x_test_rr rax rax; x_jz next_lbl] agb, lg>
+              | _ -> <a_bind, l1>
+            in
+            let <a_body, l3, tb> =
+              emit_e ctx env2 lfns next_slot is_tail arm_body a_grd l2
+            in
+            let a_bodyc = emit_coerce tb target_ty fb_lbl a_body in
+            let irref = is_irrefutable_pat pat && (match guard with | <> -> true | _ -> false) in
+            if irref then
+              <x_label end_lbl :: a_bodyc, l3, target_ty>
+            else
+              let a_next = rev_prepend [x_jmp end_lbl; x_label next_lbl] a_bodyc in
+              go rest a_next l3
+        | _ -> <rev_prepend [x_jmp fb_lbl; x_label end_lbl] a, l, target_ty>
+      in
+      go arms acc (lid + 2)
+  | <"branch" | cond, tp, ep> ->
+      let <a_cond, l1, tc> = emit_e ctx env lfns next_slot false cond acc lid in
+      let a_bool = emit_coerce tc #bool fb_lbl a_cond in
+      let else_lbl = "_al_" ++ int_to_bytes cur_id ++ "_" ++ int_to_bytes l1 in
+      let join_lbl = "_al_" ++ int_to_bytes cur_id ++ "_" ++ int_to_bytes (l1 + 1) in
+      let a_test = rev_prepend [x_test_rr rax rax; x_jz else_lbl] a_bool in
+      let <a_then, l_then, _> =
+        emit_scalar_plan emit_e ctx env lfns leaf_base types next_slot fb_lbl val target_ty is_tail tp a_test (l1 + 2)
+      in
+      let a_then_j = x_jmp join_lbl :: a_then in
+      let a_else_start = x_label else_lbl :: a_then_j in
+      let <a_else, l_else, _> =
+        emit_scalar_plan emit_e ctx env lfns leaf_base types next_slot fb_lbl val target_ty is_tail ep a_else_start l_then
+      in
+      <x_label join_lbl :: a_else, l_else, target_ty>
+  | <"inert" | expr> ->
+      let <a1, l1, te> = emit_e ctx env lfns next_slot is_tail expr acc lid in
+      let a1c = emit_coerce te target_ty fb_lbl a1 in
+      <a1c, l1, target_ty>
+  | _ -> <x_jmp fb_lbl :: acc, lid, #tree>
+
 def emit_scalar_named emit_e ctx env lfns next_slot fb_lbl name val body is_tail acc lid =
-  let <_, cur_id, <_, cur_rty>, _, sigs, std_map, _, consts, _, _> = ctx in
-  let <lets, match_body> = named_block_parts name body in
-  let arms = match match_body with | <"e_match" | _, xs> -> xs | _ -> [] in
+  let <_, _, <_, cur_rty>, _, _, _, _, consts, _, _> = ctx in
+  let <_, _, _, _, sigs, std_map, _, _, _, _> = ctx in
+  let plan = named_block_plan name body in
   let lc = scalar_leaf_count val in
   let lets_start = next_slot + lc + 2 in
-  let after = lets_start + list_len lets in
   let <a0, l0, types> =
-    emit_scalar_leaves emit_e ctx env lfns after next_slot
+    emit_scalar_leaves emit_e ctx env lfns lets_start next_slot
       (scalar_leaves val) 0 acc lid []
-  in
-  let <env_lets, _, a1, l1> =
-    emit_named_intervening_lets emit_e ctx env lfns lets_start lets a0 l0
   in
   let target_ty =
     if is_tail then cur_rty
-    else quick_arms_target_ty consts std_map env_lets sigs arms
+    else quick_plan_target_ty consts std_map env sigs plan
   in
-  let end_lbl = "_al_" ++ int_to_bytes cur_id ++ "_" ++ int_to_bytes (l1 + 1) in
-  let rec go xs a l =
-    match xs with
-    | [] -> <rev_prepend [x_jmp fb_lbl; x_label end_lbl] a, l, target_ty>
-    | <"arm" | pat, guard, arm_body> :: rest ->
-        let next_lbl = "_al_" ++ int_to_bytes cur_id ++ "_" ++ int_to_bytes l in
-        let <env2, _, _, a_bind, l2> =
-          scalar_bind_tree next_lbl val pat next_slot types env_lets a (l + 1)
-        in
-        let <a_grd, l3> =
-          match guard with
-          | <> -> <a_bind, l2>
-          | <g> ->
-              let <ag, lg, tg> = emit_e ctx env2 lfns after false g a_bind l2 in
-              let agb = emit_coerce tg #bool next_lbl ag in
-              <rev_prepend [x_test_rr rax rax; x_jz next_lbl] agb, lg>
-          | _ -> <a_bind, l2>
-        in
-        let <a_body, l4, tb> =
-          emit_e ctx env2 lfns after is_tail arm_body a_grd l3
-        in
-        let a_bodyc = emit_coerce tb target_ty fb_lbl a_body in
-        let irref = is_irrefutable_pat pat && (match guard with | <> -> true | _ -> false) in
-        if irref then
-          <x_label end_lbl :: a_bodyc, l4, target_ty>
-        else
-          let a_next = rev_prepend [x_jmp end_lbl; x_label next_lbl] a_bodyc in
-          go rest a_next l4
-    | _ -> <rev_prepend [x_jmp fb_lbl; x_label end_lbl] a, l, target_ty>
+  emit_scalar_plan emit_e ctx env lfns next_slot types lets_start fb_lbl val target_ty is_tail plan a0 l0
+
+def rec emit_region_plan emit_e ctx env lfns leaf_base base_slot scrut_slot next_slot val fb_lbl target_ty is_tail plan acc lid =
+  let <_, cur_id, _, _, _, _, _, _, _, _> = ctx in
+  match plan with
+  | <"lets" | lets, next> ->
+      let <env2, slot2, a1, l1> =
+        emit_named_intervening_lets emit_e ctx env lfns next_slot lets acc lid
+      in
+      emit_region_plan emit_e ctx env2 lfns leaf_base base_slot scrut_slot slot2 val fb_lbl target_ty is_tail next a1 l1
+  | <"match" | match_body> ->
+      let arms = match match_body with | <"e_match" | _, xs> -> xs | _ -> [] in
+      let <a_alloc, l_alloc, _> =
+        emit_region_alloc ctx fb_lbl leaf_base val scrut_slot base_slot acc lid
+      in
+      let end_lbl = "_al_" ++ int_to_bytes cur_id ++ "_" ++ int_to_bytes (l_alloc + 1) in
+      emit_region_match_arms emit_e ctx env lfns scrut_slot #tree next_slot is_tail arms target_ty end_lbl base_slot a_alloc (l_alloc + 2)
+  | <"branch" | cond, tp, ep> ->
+      let <a_cond, l1, tc> = emit_e ctx env lfns next_slot false cond acc lid in
+      let a_bool = emit_coerce tc #bool fb_lbl a_cond in
+      let else_lbl = "_al_" ++ int_to_bytes cur_id ++ "_" ++ int_to_bytes l1 in
+      let join_lbl = "_al_" ++ int_to_bytes cur_id ++ "_" ++ int_to_bytes (l1 + 1) in
+      let a_test = rev_prepend [x_test_rr rax rax; x_jz else_lbl] a_bool in
+      let <a_then, l_then, _> =
+        emit_region_plan emit_e ctx env lfns leaf_base base_slot scrut_slot next_slot val fb_lbl target_ty is_tail tp a_test (l1 + 2)
+      in
+      let a_then_j = x_jmp join_lbl :: a_then in
+      let a_else_start = x_label else_lbl :: a_then_j in
+      let <a_else, l_else, _> =
+        emit_region_plan emit_e ctx env lfns leaf_base base_slot scrut_slot next_slot val fb_lbl target_ty is_tail ep a_else_start l_then
+      in
+      <x_label join_lbl :: a_else, l_else, target_ty>
+  | <"inert" | expr> ->
+      let <a1, l1, te> = emit_e ctx env lfns next_slot is_tail expr acc lid in
+      let a1c = emit_coerce te target_ty fb_lbl a1 in
+      <a1c, l1, target_ty>
+  | _ -> <x_jmp fb_lbl :: acc, lid, #tree>
+
+def emit_region_named emit_e ctx env lfns next_slot fb_lbl name val body is_tail acc lid =
+  let <_, _, <_, cur_rty>, _, sigs, std_map, _, consts, _, _> = ctx in
+  let plan = named_block_plan name body in
+  let lc = region_leaf_count val in
+  let base_slot = next_slot + lc in
+  let scrut_slot = base_slot + 1 in
+  let plan_slot = scrut_slot + 1 in
+  let <a_leaf, l_leaf> =
+    emit_region_eval_leaves emit_e ctx env lfns next_slot plan_slot val acc lid
   in
-  go arms a1 (l1 + 2)
+  let target_ty =
+    if is_tail then cur_rty
+    else quick_plan_target_ty consts std_map env sigs plan
+  in
+  emit_region_plan emit_e ctx env lfns next_slot base_slot scrut_slot plan_slot val fb_lbl target_ty is_tail plan a_leaf l_leaf
 
 -- Main expression emitter: returns `<acc2, next_lid, rep_ty>`.
 def rec emit_expr ctx env lfns next_slot is_tail expr acc lid =
@@ -3422,28 +3522,7 @@ def rec emit_expr ctx env lfns next_slot is_tail expr acc lid =
       if strat == #scalar then
         emit_scalar_named emit_expr ctx env lfns next_slot fb_lbl name val body is_tail acc lid
       else if strat == #region then
-        let <lets, match_body> = named_block_parts name body in
-        let lc = region_leaf_count val in
-        let base_slot = next_slot + lc in
-        let scrut_slot = base_slot + 1 in
-        let lets_start = scrut_slot + 1 in
-        let after_lets = lets_start + list_len lets in
-        let <a_leaf, l_leaf> =
-          emit_region_eval_leaves emit_expr ctx env lfns next_slot after_lets val acc lid
-        in
-        let <env_lets, after2, a_lets, l_lets> =
-          emit_named_intervening_lets emit_expr ctx env lfns lets_start lets a_leaf l_leaf
-        in
-        let <a0, l0, tv> =
-          emit_region_alloc ctx fb_lbl next_slot val scrut_slot base_slot a_lets l_lets
-        in
-        let arms = match match_body with | <"e_match" | _, xs> -> xs | _ -> [] in
-        let end_lbl = "_al_" ++ int_to_bytes cur_id ++ "_" ++ int_to_bytes l0 in
-        let target_ty =
-          if is_tail then cur_rty
-          else quick_arms_target_ty consts std_map env_lets sigs arms
-        in
-        emit_region_match_arms emit_expr ctx env_lets lfns scrut_slot tv after2 is_tail arms target_ty end_lbl base_slot a0 l0
+        emit_region_named emit_expr ctx env lfns next_slot fb_lbl name val body is_tail acc lid
       else
         let <a1, l1, tv> = emit_expr ctx env lfns next_slot false val acc lid in
         let a2 = x_store_disp rbp (slot_disp next_slot) rax :: a1 in

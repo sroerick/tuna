@@ -736,3 +736,105 @@
          (sstate heap region slots) tree)
        (sstate (fork tree heap) region slots)))
   (reduce))
+
+;; --- Branch-local scalar control-flow slice ---
+;; The same branch-flow shape decoding gates scalar replacement: valid
+;; both-consume, mixed inert/consume, and nested branches stay scalar with
+;; heap/region unchanged and leaf slots populated; cond/branch escape, capture,
+;; shadow, missing witness, and tampered witness force GC allocation.
+
+(defn sbr-shape-ok (shape)
+  (match shape
+    (leaf (stem leaf))
+    (stem s
+      (match s
+        (leaf (stem leaf))
+        (stem t
+          (match t
+            (leaf (stem leaf))
+            (stem u leaf)
+            (fork x y leaf)))
+        (fork x y leaf)))
+    (fork x y leaf)))
+
+(defn sbr-witness (shape)
+  (stem shape))
+
+(defn sbr-verify (shape w)
+  (mc-and (sbr-shape-ok shape)
+          (iteq w (sbr-witness shape))))
+
+(defn sbr-verdict (shape w)
+  (match (sbr-verify shape w)
+    (leaf leaf)
+    (stem u (stem (stem leaf)))
+    (fork x y leaf)))
+
+(defn sbr-run (shape w s tree)
+  (salloc-verdict (sbr-verdict shape w) s tree))
+
+(theorem scalar-branch-both-consume-selects-scalar
+  (= (sbr-verdict leaf (sbr-witness leaf)) (stem (stem leaf)))
+  (reduce))
+
+(theorem scalar-branch-one-inert-selects-scalar
+  (= (sbr-verdict (stem leaf) (sbr-witness (stem leaf)))
+     (stem (stem leaf)))
+  (reduce))
+
+(theorem scalar-branch-nested-selects-scalar
+  (= (sbr-verdict (stem (stem leaf)) (sbr-witness (stem (stem leaf))))
+     (stem (stem leaf)))
+  (reduce))
+
+(theorem scalar-branch-cond-escape-falls-back-gc
+  (= (sbr-verdict (fork leaf leaf) (sbr-witness (fork leaf leaf))) leaf)
+  (reduce))
+
+(theorem scalar-branch-escape-capture-falls-back-gc
+  (= (sbr-verdict (fork leaf (stem leaf))
+       (sbr-witness (fork leaf (stem leaf))))
+     leaf)
+  (reduce))
+
+(theorem scalar-branch-shadow-falls-back-gc
+  (= (sbr-verdict (fork (stem leaf) leaf)
+       (sbr-witness (fork (stem leaf) leaf)))
+     leaf)
+  (reduce))
+
+(theorem scalar-branch-missing-witness-falls-back-gc
+  (= (sbr-verdict leaf leaf) leaf)
+  (reduce))
+
+(theorem scalar-branch-tampered-witness-falls-back-gc
+  (= (sbr-verdict leaf (sbr-witness (stem leaf))) leaf)
+  (reduce))
+
+(theorem scalar-branch-valid-preserves-heap
+  (forall (heap region slots tree)
+    (= (sheap (sbr-run leaf (sbr-witness leaf)
+                 (sstate heap region slots) tree))
+       heap))
+  (reduce))
+
+(theorem scalar-branch-valid-preserves-region
+  (forall (heap region slots tree)
+    (= (sregion (sbr-run leaf (sbr-witness leaf)
+                   (sstate heap region slots) tree))
+       region))
+  (reduce))
+
+(theorem scalar-branch-valid-writes-slots
+  (forall (heap region slots tree)
+    (= (sslots (sbr-run leaf (sbr-witness leaf)
+                  (sstate heap region slots) tree))
+       (sleaves tree)))
+  (reduce))
+
+(theorem scalar-branch-cond-escape-run-gc
+  (forall (heap region slots tree)
+    (= (sbr-run (fork leaf leaf) (sbr-witness (fork leaf leaf))
+         (sstate heap region slots) tree)
+       (sstate (fork tree heap) region slots)))
+  (reduce))

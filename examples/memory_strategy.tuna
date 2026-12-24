@@ -101,6 +101,139 @@ def multi_shadow =
   (match tmp with
    | <a, b> -> prim("int.to_bytes", a + b))
 
+def branch_scalar flag xval =
+  let tmp = <xval, 2> in
+  let y = 10 in
+  if flag then
+    let z = y + 5 in
+    (match tmp with
+     | <a, b> -> a + b + z)
+  else
+    let w = y + 1 in
+    (match tmp with
+     | <a, b> -> a * 10 + b + w)
+
+def branch_scalar_inert flag xval =
+  let tmp = <xval, 2> in
+  let y = 10 in
+  if flag then
+    (match tmp with
+     | <a, b> -> a + b + y)
+  else
+    y + 100
+
+def branch_scalar_shadow flag xval =
+  let tmp = <xval, 2> in
+  let xval = 99 in
+  if flag then
+    (match tmp with
+     | <a, b> -> a * 100 + b)
+  else
+    (match tmp with
+     | <a, b> -> a * 10 + b)
+
+def branch_region flag tag =
+  let tmp = <1, tag> in
+  let y = 10 in
+  if id_bool flag then
+    let z = y + 5 in
+    (match tmp with
+     | <a, b> when id_bool true ->
+         b ++ ":" ++ prim("int.to_bytes", a + z)
+     | _ -> "no")
+  else
+    let w = y + 1 in
+    (match tmp with
+     | <a, b> when id_bool true ->
+         b ++ ":" ++ prim("int.to_bytes", a + w)
+     | _ -> "no")
+
+def branch_region_inert flag tag =
+  let tmp = <1, tag> in
+  let y = 10 in
+  if id_bool flag then
+    (match tmp with
+     | <a, b> when id_bool true ->
+         b ++ ":" ++ prim("int.to_bytes", a + y)
+     | _ -> "no")
+  else
+    "inert:" ++ prim("int.to_bytes", y)
+
+def branch_scalar_alloc flag xval =
+  let tmp = <xval, 2> in
+  if flag then
+    let spare = <xval, 5> in
+    (match tmp with
+     | <a, b> ->
+         (match spare with
+          | <s, t> -> prim("int.to_bytes", a + b + s + t)))
+  else
+    let spare = <xval, 7> in
+    (match spare with
+     | <s, t> -> prim("int.to_bytes", s + t))
+
+def branch_region_alloc flag tag =
+  let tmp = <1, tag> in
+  if id_bool flag then
+    let spare = <"spare", tag> in
+    (match tmp with
+     | <a, b> when id_bool true ->
+         (match spare with
+          | <s, t> ->
+              s ++ ":" ++ t ++ ":" ++ prim("int.to_bytes", a))
+     | _ -> "no")
+  else
+    let spare = <"else", tag> in
+    (match spare with
+     | <s, t> -> s ++ ":" ++ t)
+
+def branch_escape flag =
+  let tmp = <1, "ok"> in
+  if flag then
+    (match tmp with
+     | <a, b> -> b)
+  else
+    tmp
+
+def branch_capture flag =
+  let tmp = <1, "ok"> in
+  if flag then
+    (match tmp with
+     | <a, b> -> b)
+  else
+    let f = fn q -> tmp in
+    "captured"
+
+def branch_shadow flag =
+  let tmp = <1, 2> in
+  if flag then
+    (match tmp with
+     | <a, b> -> prim("int.to_bytes", a + b))
+  else
+    let tmp = <3, 4> in
+    (match tmp with
+     | <a, b> -> prim("int.to_bytes", a + b))
+
+def branch_cond_escape =
+  let tmp = <1, 2> in
+  if (match tmp with
+      | <a, b> -> a == 1)
+  then "cond-yes"
+  else "cond-no"
+
+def branch_nested f1 f2 xval =
+  let tmp = <xval, 2> in
+  if f1 then
+    if f2 then
+      (match tmp with
+       | <a, b> -> a + b)
+    else
+      (match tmp with
+       | <a, b> -> a * b)
+  else
+    (match tmp with
+     | <a, b> -> a - b)
+
 export def main mode =
   if mode == "stack" then
     "stack:" ++ prim("int.to_bytes", stack_pairs 40 0 ["a"; "b"])
@@ -160,6 +293,48 @@ export def main mode =
     "multi_escape:" ++ multi_escape
   else if mode == "multi_shadow" then
     "multi_shadow:" ++ multi_shadow
+  else if mode == "branch_scalar_t" then
+    "branch_scalar:" ++ prim("int.to_bytes", branch_scalar true 3)
+  else if mode == "branch_scalar_f" then
+    "branch_scalar:" ++ prim("int.to_bytes", branch_scalar false 3)
+  else if mode == "branch_scalar_inert_t" then
+    "branch_inert:" ++ prim("int.to_bytes", branch_scalar_inert true 3)
+  else if mode == "branch_scalar_inert_f" then
+    "branch_inert:" ++ prim("int.to_bytes", branch_scalar_inert false 3)
+  else if mode == "branch_scalar_shadow_t" then
+    "branch_scope:" ++ prim("int.to_bytes", branch_scalar_shadow true 4)
+  else if mode == "branch_scalar_shadow_f" then
+    "branch_scope:" ++ prim("int.to_bytes", branch_scalar_shadow false 4)
+  else if mode == "branch_region_t" then
+    "branch_region:" ++ branch_region true "uv"
+  else if mode == "branch_region_f" then
+    "branch_region:" ++ branch_region false "uv"
+  else if mode == "branch_region_inert_t" then
+    "branch_region_inert:" ++ branch_region_inert true "uv"
+  else if mode == "branch_region_inert_f" then
+    "branch_region_inert:" ++ branch_region_inert false "uv"
+  else if mode == "branch_scalar_alloc_t" then
+    "branch_scalar_alloc:" ++ branch_scalar_alloc true 3
+  else if mode == "branch_scalar_alloc_f" then
+    "branch_scalar_alloc:" ++ branch_scalar_alloc false 3
+  else if mode == "branch_region_alloc_t" then
+    "branch_region_alloc:" ++ branch_region_alloc true "uv"
+  else if mode == "branch_region_alloc_f" then
+    "branch_region_alloc:" ++ branch_region_alloc false "uv"
+  else if mode == "branch_escape_t" then
+    "branch_escape:" ++ branch_escape true
+  else if mode == "branch_capture_t" then
+    "branch_capture:" ++ branch_capture true
+  else if mode == "branch_shadow_f" then
+    "branch_shadow:" ++ branch_shadow false
+  else if mode == "branch_cond_escape" then
+    "branch_cond_escape:" ++ branch_cond_escape
+  else if mode == "branch_nested_tt" then
+    "branch_nested:" ++ prim("int.to_bytes", branch_nested true true 3)
+  else if mode == "branch_nested_tf" then
+    "branch_nested:" ++ prim("int.to_bytes", branch_nested true false 3)
+  else if mode == "branch_nested_f" then
+    "branch_nested:" ++ prim("int.to_bytes", branch_nested false true 3)
   else if mode == "literal" then
     let <"tag", x> = <"tag", "ok"> in
     "literal:" ++ x

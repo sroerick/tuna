@@ -239,50 +239,229 @@ export def rec mc_arms_bind_name name arms =
   | _ :: rest -> mc_arms_bind_name name rest
 
 -- Decode a local named binding block:
---   let x = val in let y1 = rhs1 in ... let yk = rhsk in match x with ...
--- Shadowing x or referencing x in any intervening rhs is rejected.  The
--- decoder returns <"ok" | lets, final_match_body> with lets in source order or
--- <"bad" | deterministic_reason>.
-export def rec mc_decode_named_block name body =
+--   let x = val in [let y1 = rhs1 in ...]
+--     (match x with ... | if cond then <branch> else <branch>)
+-- Intervening lets and branch bodies may include bounded simple non-recursive
+-- lets before a consuming match.  A branch that does not reference/shadow x is
+-- represented inert (its x value is simply unused on that path).  Referencing,
+-- capturing, or shadowing x anywhere in cond/branch lets/expressions is
+-- rejected with a deterministic reason.  Plan grammar:
+--   <"lets" | bindings, next>
+--   <"match" | match_on_x_body>
+--   <"branch" | cond, then_plan, else_plan>
+--   <"inert" | expr_without_x_ref_or_shadow>
+export def mc_params_bind_name name ps =
+  let rec go xs =
+    match xs with
+    | [] -> false
+    | h :: t -> h == name || go t
+  in
+  go ps
+
+export def rec mc_expr_binds_name name expr =
+  match expr with
+  | <"e_num" | _> -> false
+  | <"e_bool" | _> -> false
+  | <"e_str" | _> -> false
+  | <"e_kw" | _> -> false
+  | <"e_leaf" |> -> false
+  | <"e_var" | _> -> false
+  | <"e_neg" | a> -> mc_expr_binds_name name a
+  | <"e_not" | a> -> mc_expr_binds_name name a
+  | <"e_stem" | a> -> mc_expr_binds_name name a
+  | <"e_fork" | a, b> ->
+      mc_expr_binds_name name a || mc_expr_binds_name name b
+  | <"e_cons" | a, b> ->
+      mc_expr_binds_name name a || mc_expr_binds_name name b
+  | <"e_field" | a, _> -> mc_expr_binds_name name a
+  | <"e_binop" | _, a, b> ->
+      mc_expr_binds_name name a || mc_expr_binds_name name b
+  | <"e_app" | f, a> ->
+      mc_expr_binds_name name f || mc_expr_binds_name name a
+  | <"e_prim" | _, args> ->
+      let rec go xs =
+        match xs with
+        | [] -> false
+        | x :: rest -> mc_expr_binds_name name x || go rest
+      in
+      go args
+  | <"e_list" | xs> ->
+      let rec go ys =
+        match ys with
+        | [] -> false
+        | y :: rest -> mc_expr_binds_name name y || go rest
+      in
+      go xs
+  | <"e_rose" | _, xs> ->
+      let rec go ys =
+        match ys with
+        | [] -> false
+        | y :: rest -> mc_expr_binds_name name y || go rest
+      in
+      go xs
+  | <"e_record" | fields> ->
+      let rec go fs =
+        match fs with
+        | [] -> false
+        | <_, v> :: rest -> mc_expr_binds_name name v || go rest
+        | _ :: rest -> go rest
+      in
+      go fields
+  | <"e_let" | bname, _, params, val, body> ->
+      bname == name
+      || mc_params_bind_name name params
+      || mc_expr_binds_name name val
+      || mc_expr_binds_name name body
+  | <"e_let_pat" | pat, val, body> ->
+      mc_pat_binds_name name pat
+      || mc_expr_binds_name name val
+      || mc_expr_binds_name name body
+  | <"e_let_try" | binder, val, body> ->
+      mc_pat_binds_name name binder
+      || mc_expr_binds_name name val
+      || mc_expr_binds_name name body
+  | <"e_match" | scrut, arms> ->
+      mc_expr_binds_name name scrut
+      || (let rec go xs =
+            match xs with
+            | [] -> false
+            | <"arm" | pat, guard, body> :: rest ->
+                let hit =
+                  mc_pat_binds_name name pat
+                  || (match guard with
+                      | <> -> mc_expr_binds_name name body
+                      | <g> ->
+                          mc_expr_binds_name name g
+                          || mc_expr_binds_name name body)
+                in
+                hit || go rest
+            | _ :: rest -> go rest
+          in
+          go arms)
+  | <"e_fn" | params, body> ->
+      mc_params_bind_name name params || mc_expr_binds_name name body
+  | _ -> false
+
+def mc_if_parts arms =
+  match arms with
+  | [<"arm" | <"p_bool" | true>, <>, te>;
+     <"arm" | <"p_bool" | false>, <>, ee>] ->
+      <"if" | te, ee>
+  | _ -> <"no" |>
+
+def mc_other_branch_result name allow_inert body =
+  if mc_expr_refs_name name body then <"bad" | "branch-escape">
+  else if mc_expr_binds_name name body then <"bad" | "branch-shadow">
+  else if allow_inert then <"ok" | <"inert" | body>>
+  else <"bad" | "binding-not-consumed">
+
+export def rec mc_decode_plan name allow_inert body =
   match body with
-  | <"e_match" | <"e_var" | v>, _> ->
-      if v == name then <"ok" | [], body>
-      else <"bad" | "binding-not-consumed">
-  | <"e_match" | _, _> -> <"bad" | "binding-not-consumed">
   | <"e_let" | bname, false, [], rhs, rest> ->
       if bname == name then <"bad" | "intervening-shadow">
       else if mc_expr_refs_name name rhs then <"bad" | "intervening-escape">
+      else if mc_expr_binds_name name rhs then <"bad" | "intervening-shadow">
       else
-        let d = mc_decode_named_block name rest in
+        let d = mc_decode_plan name allow_inert rest in
         (match d with
          | <"bad" | r> -> <"bad" | r>
-         | <"ok" | lets, match_body> ->
-             <"ok" | <"letbind" | bname, rhs> :: lets, match_body>
+         | <"ok" | plan> ->
+             let plan2 =
+               match plan with
+               | <"lets" | lets, tail> ->
+                   <"lets" | <"letbind" | bname, rhs> :: lets, tail>
+               | _ -> <"lets" | [<"letbind" | bname, rhs>], plan>
+             in
+             <"ok" | plan2>
          | _ -> <"bad" | "malformed-block">)
   | <"e_let" | _, true, _, _, _> -> <"bad" | "intervening-rec">
   | <"e_let" | _, _, _, _, _> -> <"bad" | "intervening-fn">
   | <"e_let_pat" | _, _, _> -> <"bad" | "intervening-let-pat">
   | <"e_let_try" | _, _, _> -> <"bad" | "intervening-let-try">
-  | _ -> <"bad" | "binding-not-locally-consumed">
+  | <"e_match" | scrut, arms> ->
+      (match mc_if_parts arms with
+       | <"if" | te, ee> ->
+           if mc_expr_refs_name name scrut then <"bad" | "cond-escape">
+           else if mc_expr_binds_name name scrut then <"bad" | "cond-shadow">
+           else
+             (match mc_decode_plan name true te with
+              | <"ok" | tp> ->
+                  (match mc_decode_plan name true ee with
+                   | <"ok" | ep> ->
+                       <"ok" | <"branch" | scrut, tp, ep>>
+                   | <"bad" | r> -> <"bad" | r>
+                   | _ -> <"bad" | "malformed-block">)
+              | <"bad" | r> -> <"bad" | r>
+              | _ -> <"bad" | "malformed-block">)
+       | _ ->
+           (match scrut with
+            | <"e_var" | v> when v == name ->
+                if mc_expr_binds_name name body then <"bad" | "branch-shadow">
+                else <"ok" | <"match" | body>>
+            | _ -> mc_other_branch_result name allow_inert body))
+  | _ -> mc_other_branch_result name allow_inert body
+
+export def mc_decode_named_block name body =
+  mc_decode_plan name false body
+
+export def mc_named_block_plan name body =
+  match mc_decode_named_block name body with
+  | <"ok" | plan> -> plan
+  | <"bad" | r> -> <"bad-plan" | r>
+  | _ -> <"bad-plan" | "malformed">
+
+def rec mc_plan_first_match plan =
+  match plan with
+  | <"lets" | _, next> -> mc_plan_first_match next
+  | <"match" | match_body> -> match_body
+  | <"branch" | _, tp, _> -> mc_plan_first_match tp
+  | _ -> <"e_leaf" |>
 
 export def mc_named_match_body name body =
-  match mc_decode_named_block name body with
-  | <"ok" | _, match_body> -> match_body
+  match mc_named_block_plan name body with
+  | <"match" | mb> -> mb
+  | <"lets" | _, _> -> mc_plan_first_match (mc_named_block_plan name body)
+  | <"branch" | _, _, _> -> mc_plan_first_match (mc_named_block_plan name body)
   | _ -> body
 
-export def mc_named_block_lets name body =
-  match mc_decode_named_block name body with
-  | <"ok" | lets, _> -> lets
+def mc_plan_top_lets plan =
+  match plan with
+  | <"lets" | lets, _> -> lets
   | _ -> []
+
+export def mc_named_block_lets name body =
+  mc_plan_top_lets (mc_named_block_plan name body)
+
+export def rec mc_plan_arms plan =
+  match plan with
+  | <"lets" | _, next> -> mc_plan_arms next
+  | <"match" | match_body> -> mc_arms_of_body match_body
+  | <"branch" | _, tp, ep> ->
+      list_concat [mc_plan_arms tp; mc_plan_arms ep]
+  | _ -> []
+
+def rec mc_plan_region_ok name val plan =
+  match plan with
+  | <"lets" | _, next> -> mc_plan_region_ok name val next
+  | <"match" | match_body> ->
+      mc_body_is_match_on name match_body
+      && not (mc_arms_refs_name name (mc_arms_of_body match_body))
+      && not (mc_arms_bind_name name (mc_arms_of_body match_body))
+      && mc_arms_region_ok val (mc_arms_of_body match_body)
+  | <"branch" | cond, tp, ep> ->
+      not (mc_expr_refs_name name cond)
+      && not (mc_expr_binds_name name cond)
+      && mc_plan_region_ok name val tp
+      && mc_plan_region_ok name val ep
+  | <"inert" | expr> ->
+      not (mc_expr_refs_name name expr)
+      && not (mc_expr_binds_name name expr)
+  | _ -> false
 
 export def mc_named_let_region_ok name val body =
   mc_region_node_expr val
   && (match mc_decode_named_block name body with
-      | <"ok" | _, match_body> ->
-          mc_body_is_match_on name match_body
-          && not (mc_arms_refs_name name (mc_arms_of_body match_body))
-          && not (mc_arms_bind_name name (mc_arms_of_body match_body))
-          && mc_arms_region_ok val (mc_arms_of_body match_body)
+      | <"ok" | plan> -> mc_plan_region_ok name val plan
       | _ -> false)
 
 -- ── Scalar replacement / no-allocation certificate analysis ────────────────
@@ -444,18 +623,32 @@ export def rec mc_arms_scalar_ok val arms =
       ok && mc_arms_scalar_ok val rest
   | _ :: rest -> mc_arms_scalar_ok val rest
 
+def rec mc_plan_scalar_ok name val plan =
+  match plan with
+  | <"lets" | _, next> -> mc_plan_scalar_ok name val next
+  | <"match" | match_body> ->
+      (match match_body with
+       | <"e_match" | <"e_var" | v>, arms> ->
+           v == name
+           && list_len arms > 0
+           && not (mc_arms_refs_name name arms)
+           && not (mc_arms_bind_name name arms)
+           && mc_arms_scalar_ok val arms
+       | _ -> false)
+  | <"branch" | cond, tp, ep> ->
+      not (mc_expr_refs_name name cond)
+      && not (mc_expr_binds_name name cond)
+      && mc_plan_scalar_ok name val tp
+      && mc_plan_scalar_ok name val ep
+  | <"inert" | expr> ->
+      not (mc_expr_refs_name name expr)
+      && not (mc_expr_binds_name name expr)
+  | _ -> false
+
 export def mc_named_scalar_ok name val body =
   mc_scalar_val_expr val
   && (match mc_decode_named_block name body with
-      | <"ok" | _, match_body> ->
-          (match match_body with
-           | <"e_match" | <"e_var" | v>, arms> ->
-               v == name
-               && list_len arms > 0
-               && not (mc_arms_refs_name name arms)
-               && not (mc_arms_bind_name name arms)
-               && mc_arms_scalar_ok val arms
-           | _ -> false)
+      | <"ok" | plan> -> mc_plan_scalar_ok name val plan
       | _ -> false)
 
 -- ── Deterministic AST witnesses bound into certificate obligations ──────────
@@ -569,16 +762,6 @@ def mc_pure_witness pat =
 def mc_window_witness val =
   <"window" | mc_region_leaf_count val, mc_region_node_count val>
 
-def mc_body_match_witness name body =
-  let mb = mc_named_match_body name body in
-  <"body-match" | name, list_len (mc_arms_of_body mb)>
-
-def mc_arms_consume_witness val body =
-  <"arms-consume" | mc_tree_witness val, mc_arms_key (mc_arms_of_body body)>
-
-def mc_escape_witness name body =
-  <"no-escape" | name, mc_arms_key (mc_arms_of_body (mc_named_match_body name body))>
-
 def rec mc_letbind_keys lets =
   match lets with
   | [] -> []
@@ -586,11 +769,38 @@ def rec mc_letbind_keys lets =
       <"let" | n, mc_expr_key rhs> :: mc_letbind_keys rest
   | _ :: rest -> <"bad-let" |> :: mc_letbind_keys rest
 
+def rec mc_plan_key plan =
+  match plan with
+  | <"lets" | lets, next> ->
+      <"plan-lets" | mc_letbind_keys lets, mc_plan_key next>
+  | <"match" | body> ->
+      <"plan-match" | mc_arms_key (mc_arms_of_body body)>
+  | <"branch" | cond, tp, ep> ->
+      <"plan-branch" | mc_expr_key cond, mc_plan_key tp, mc_plan_key ep>
+  | <"inert" | expr> -> <"plan-inert" | mc_expr_key expr>
+  | <"bad-plan" | r> -> <"plan-bad" | r>
+  | _ -> <"plan-bad" | "malformed">
+
+def mc_branch_flow_witness name body =
+  <"branch-flow" | name, mc_plan_key (mc_named_block_plan name body)>
+
+def mc_body_match_witness name body =
+  let plan = mc_named_block_plan name body in
+  <"body-match" | name, list_len (mc_plan_arms plan), mc_plan_key plan>
+
+def mc_arms_consume_witness val plan =
+  <"arms-consume" | mc_tree_witness val, mc_arms_key (mc_plan_arms plan)>
+
+def mc_escape_witness name body =
+  <"no-escape" | name, mc_plan_key (mc_named_block_plan name body)>
+
 def mc_intervening_witness name body =
   match mc_decode_named_block name body with
-  | <"ok" | lets, _> ->
+  | <"ok" | _> ->
+      let lets = mc_named_block_lets name body in
       <"intervening-lets" | name, list_len lets, mc_letbind_keys lets>
   | <"bad" | r> -> <"intervening-lets-bad" | name, r>
+  | _ -> <"intervening-lets-bad" | name, "malformed">
 
 -- ── Obligation list validation and lookup ───────────────────────────────────
 
@@ -637,6 +847,7 @@ def mc_named_id_known id =
   id == "constructor-tree"
   || id == "body-match"
   || id == "arms-consume-tree"
+  || id == "branch-flow"
   || id == "intervening-lets"
   || id == "no-escape"
   || id == "region-window"
@@ -659,11 +870,14 @@ def mc_direct_obligations val pat = [
   <"obligation" | "region-window", mc_window_witness val>
 ]
 
-def mc_named_obligations name val body = [
+def mc_named_obligations name val body =
+  let plan = mc_named_block_plan name body in
+  [
   <"obligation" | "constructor-tree", mc_tree_witness val>;
   <"obligation" | "body-match", mc_body_match_witness name body>;
   <"obligation" | "arms-consume-tree",
-    mc_arms_consume_witness val (mc_named_match_body name body)>;
+    mc_arms_consume_witness val plan>;
+  <"obligation" | "branch-flow", mc_branch_flow_witness name body>;
   <"obligation" | "intervening-lets", mc_intervening_witness name body>;
   <"obligation" | "no-escape", mc_escape_witness name body>;
   <"obligation" | "region-window", mc_window_witness val>
@@ -679,17 +893,10 @@ export def mc_emit_direct_cert val pat =
 def mc_named_reject_reason name val body =
   match mc_decode_named_block name body with
   | <"bad" | r> -> r
-  | <"ok" | _, match_body> ->
-      (match match_body with
-       | <"e_match" | <"e_var" | v>, arms> ->
-           if v != name then "binding-not-consumed"
-           else if not (mc_region_node_expr val) then "value-not-constructor-tree"
-           else if list_len arms == 0 then "no-match-arms"
-           else if mc_arms_refs_name name arms then "binding-escapes"
-           else if mc_arms_bind_name name arms then "pattern-shadows-binding"
-           else if not (mc_arms_region_ok val arms) then "arms-not-pure-consume"
-           else "ok"
-       | _ -> "binding-not-locally-consumed")
+  | <"ok" | plan> ->
+      if not (mc_region_node_expr val) then "value-not-constructor-tree"
+      else if mc_plan_region_ok name val plan then "ok"
+      else "named-block-not-region-safe"
   | _ -> "malformed-block"
 
 export def mc_emit_named_cert name val body =
@@ -723,7 +930,9 @@ export def mc_verify_named name val body cert =
          && mc_require_obl "constructor-tree" (mc_tree_witness val) obs
          && mc_require_obl "body-match" (mc_body_match_witness name body) obs
          && mc_require_obl "arms-consume-tree"
-              (mc_arms_consume_witness val (mc_named_match_body name body)) obs
+              (mc_arms_consume_witness val (mc_named_block_plan name body)) obs
+         && mc_require_obl "branch-flow"
+              (mc_branch_flow_witness name body) obs
          && mc_require_obl "intervening-lets"
               (mc_intervening_witness name body) obs
          && mc_require_obl "no-escape" (mc_escape_witness name body) obs
@@ -741,10 +950,13 @@ def mc_scalar_pat_witness pat =
 def mc_scalar_arms_pattern_witness arms =
   <"scalar-patterns" | mc_arms_key arms>
 
+def mc_scalar_plan_pattern_witness plan =
+  <"scalar-patterns" | mc_arms_key (mc_plan_arms plan)>
+
 def mc_scalar_body_witness name body =
-  let mb = mc_named_match_body name body in
-  <"scalar-body" | name, list_len (mc_arms_of_body mb),
-    mc_arms_key (mc_arms_of_body mb)>
+  let plan = mc_named_block_plan name body in
+  <"scalar-body" | name, list_len (mc_plan_arms plan),
+    mc_plan_key plan>
 
 def mc_scalar_guard_key guard =
   match guard with
@@ -761,6 +973,18 @@ def rec mc_scalar_guard_keys arms =
 
 def mc_scalar_guards_witness body =
   <"scalar-guards" | mc_scalar_guard_keys (mc_arms_of_body body)>
+
+def rec mc_scalar_plan_guard_keys plan =
+  match plan with
+  | <"lets" | _, next> -> mc_scalar_plan_guard_keys next
+  | <"match" | body> -> mc_scalar_guard_keys (mc_arms_of_body body)
+  | <"branch" | _, tp, ep> ->
+      list_concat [mc_scalar_plan_guard_keys tp;
+                   mc_scalar_plan_guard_keys ep]
+  | _ -> []
+
+def mc_scalar_plan_guards_witness plan =
+  <"scalar-guards" | mc_scalar_plan_guard_keys plan>
 
 def mc_scalar_tree_witness val =
   <"scalar-tree" | mc_expr_key val,
@@ -843,6 +1067,7 @@ def mc_scalar_named_id_known id =
   || id == "body-match"
   || id == "scalar-body"
   || id == "scalar-guards"
+  || id == "branch-flow"
   || id == "intervening-lets"
   || id == "no-escape"
 
@@ -864,16 +1089,17 @@ def mc_direct_scalar_obligations val pat = [
 ]
 
 def mc_named_scalar_obligations name val body =
-  let mb = mc_named_match_body name body in
+  let plan = mc_named_block_plan name body in
   [
   <"obligation" | "constructor-tree", mc_scalar_tree_witness val>;
   <"obligation" | "region-window", mc_scalar_window_witness val>;
-  <"obligation" | "scalar-pattern", mc_scalar_arms_pattern_witness (mc_arms_of_body mb)>;
+  <"obligation" | "scalar-pattern", mc_scalar_plan_pattern_witness plan>;
   <"obligation" | "leaf-plan", mc_leaf_plan_witness val>;
   <"obligation" | "int-leaf-plan", mc_int_leaf_plan_witness val>;
   <"obligation" | "body-match", mc_body_match_witness name body>;
   <"obligation" | "scalar-body", mc_scalar_body_witness name body>;
-  <"obligation" | "scalar-guards", mc_scalar_guards_witness mb>;
+  <"obligation" | "scalar-guards", mc_scalar_plan_guards_witness plan>;
+  <"obligation" | "branch-flow", mc_branch_flow_witness name body>;
   <"obligation" | "intervening-lets", mc_intervening_witness name body>;
   <"obligation" | "no-escape", mc_escape_witness name body>
 ]
@@ -917,13 +1143,15 @@ export def mc_verify_named_scalar name val body cert =
          && mc_require_obl "constructor-tree" (mc_scalar_tree_witness val) obs
          && mc_require_obl "region-window" (mc_scalar_window_witness val) obs
          && mc_require_obl "scalar-pattern"
-              (mc_scalar_arms_pattern_witness (mc_arms_of_body (mc_named_match_body name body))) obs
+              (mc_scalar_plan_pattern_witness (mc_named_block_plan name body)) obs
          && mc_require_obl "leaf-plan" (mc_leaf_plan_witness val) obs
          && mc_require_obl "int-leaf-plan" (mc_int_leaf_plan_witness val) obs
          && mc_require_obl "body-match" (mc_body_match_witness name body) obs
          && mc_require_obl "scalar-body" (mc_scalar_body_witness name body) obs
          && mc_require_obl "scalar-guards"
-              (mc_scalar_guards_witness (mc_named_match_body name body)) obs
+              (mc_scalar_plan_guards_witness (mc_named_block_plan name body)) obs
+         && mc_require_obl "branch-flow"
+              (mc_branch_flow_witness name body) obs
          && mc_require_obl "intervening-lets"
               (mc_intervening_witness name body) obs
          && mc_require_obl "no-escape" (mc_escape_witness name body) obs
@@ -1129,6 +1357,67 @@ spec mc_verify_named_scalar
     let m = <"e_match" | <"e_var" | "tmp">, [arm]> in
     let body1 = <"e_let" | "y", false, [], <"e_num" | 5>, m> in
     let body2 = <"e_let" | "y", false, [], <"e_num" | 6>, m> in
+    let cr = mc_emit_named_cert "tmp" val body1 in
+    let cs = mc_emit_named_scalar_cert "tmp" val body1 in
+    mc_verify_named "tmp" val body2 cr == #gc
+    && mc_verify_named_scalar "tmp" val body2 cs == #gc
+  accept "branch flow scalar named certificate is valid" =
+    let val = <"e_fork" | <"e_var" | "root">, <"e_var" | "root">> in
+    let pat = <"p_fork" | <"p_var" | "x">, <"p_var" | "y">> in
+    let bx = <"e_binop" | "+", <"e_var" | "x">, <"e_var" | "y">> in
+    let arm = <"arm" | pat, <>, bx> in
+    let consume = <"e_match" | <"e_var" | "tmp">, [arm]> in
+    let ta = <"arm" | <"p_bool" | true>, <>, consume> in
+    let fa = <"arm" | <"p_bool" | false>, <>, consume> in
+    let body = <"e_match" | <"e_var" | "flag">, [ta; fa]> in
+    let c = mc_emit_named_scalar_cert "tmp" val body in
+    mc_verify_named_scalar "tmp" val body c == #scalar
+  accept "branch flow with inert branch region certificate is valid" =
+    let val = <"e_fork" | <"e_num" | 1>, <"e_var" | "root">> in
+    let pat = <"p_fork" | <"p_num" | 1>,
+      <"p_fork" | <"p_var" | "a">, <"p_var" | "b">>> in
+    let arm = <"arm" | pat, <>, <"e_var" | "a">> in
+    let consume = <"e_match" | <"e_var" | "tmp">, [arm]> in
+    let ta = <"arm" | <"p_bool" | true>, <>, consume> in
+    let fa = <"arm" | <"p_bool" | false>, <>, <"e_num" | 0>> in
+    let body = <"e_match" | <"e_var" | "flag">, [ta; fa]> in
+    let c = mc_emit_named_cert "tmp" val body in
+    mc_verify_named "tmp" val body c == #region
+  accept "branch cond escape or branch shadow rejects certificates" =
+    let val = <"e_fork" | <"e_num" | 1>, <"e_var" | "root">> in
+    let pat = <"p_fork" | <"p_var" | "x">, <"p_var" | "y">> in
+    let arm = <"arm" | pat, <>, <"e_var" | "x">> in
+    let consume = <"e_match" | <"e_var" | "tmp">, [arm]> in
+    let ta = <"arm" | <"p_bool" | true>, <>, consume> in
+    let fa = <"arm" | <"p_bool" | false>, <>, consume> in
+    let cond_esc = <"e_match" | <"e_var" | "tmp">, [ta; fa]> in
+    let ta2 = <"arm" | <"p_bool" | true>, <>, consume> in
+    let fa2 = <"arm" | <"p_bool" | false>, <>, <"e_var" | "tmp">> in
+    let branch_esc = <"e_match" | <"e_var" | "flag">, [ta2; fa2]> in
+    let shx = <"e_let" | "tmp", false, [], <"e_num" | 1>,
+      <"e_match" | <"e_var" | "flag">, [ta; fa]>> in
+    let c1r = mc_emit_named_cert "tmp" val cond_esc in
+    let c1s = mc_emit_named_scalar_cert "tmp" val cond_esc in
+    let c2r = mc_emit_named_cert "tmp" val branch_esc in
+    let c2s = mc_emit_named_scalar_cert "tmp" val branch_esc in
+    let c3r = mc_emit_named_cert "tmp" val shx in
+    let c3s = mc_emit_named_scalar_cert "tmp" val shx in
+    mc_verify_named "tmp" val cond_esc c1r == #gc
+    && mc_verify_named_scalar "tmp" val cond_esc c1s == #gc
+    && mc_verify_named "tmp" val branch_esc c2r == #gc
+    && mc_verify_named_scalar "tmp" val branch_esc c2s == #gc
+    && mc_verify_named "tmp" val shx c3r == #gc
+    && mc_verify_named_scalar "tmp" val shx c3s == #gc
+  accept "branch flow witness tampering rejects certificates" =
+    let val = <"e_fork" | <"e_var" | "root">, <"e_var" | "root">> in
+    let pat = <"p_fork" | <"p_var" | "x">, <"p_var" | "y">> in
+    let arm = <"arm" | pat, <>, <"e_var" | "x">> in
+    let consume = <"e_match" | <"e_var" | "tmp">, [arm]> in
+    let ta = <"arm" | <"p_bool" | true>, <>, consume> in
+    let fa = <"arm" | <"p_bool" | false>, <>, <"e_num" | 0>> in
+    let fa2 = <"arm" | <"p_bool" | false>, <>, <"e_num" | 1>> in
+    let body1 = <"e_match" | <"e_var" | "flag">, [ta; fa]> in
+    let body2 = <"e_match" | <"e_var" | "flag">, [ta; fa2]> in
     let cr = mc_emit_named_cert "tmp" val body1 in
     let cs = mc_emit_named_scalar_cert "tmp" val body1 in
     mc_verify_named "tmp" val body2 cr == #gc

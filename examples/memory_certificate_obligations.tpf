@@ -683,3 +683,106 @@
          (rstate heap region) node)
        (rstate (fork node heap) region)))
   (reduce))
+
+;; --- Branch-local control-flow slice ---
+;; Branch-flow shapes:
+;;   leaf                     both if branches locally consume x (valid)
+;;   stem leaf                one branch consumes x, other is inert (valid)
+;;   stem (stem leaf)         nested valid branch planes both consume x (valid)
+;;   fork leaf leaf           condition references/captures x (escape)
+;;   fork leaf (stem leaf)    a branch references/captures x (escape)
+;;   fork (stem leaf) leaf    a branch shadows x
+;; Accepted branch flow requires the deterministic branch-flow witness;
+;; missing/tampered witness or cond/branch escape/capture/shadow uses GC.
+
+(defn br-shape-ok (shape)
+  (match shape
+    (leaf (stem leaf))
+    (stem s
+      (match s
+        (leaf (stem leaf))
+        (stem t
+          (match t
+            (leaf (stem leaf))
+            (stem u leaf)
+            (fork x y leaf)))
+        (fork x y leaf)))
+    (fork x y leaf)))
+
+(defn br-witness (shape)
+  (stem shape))
+
+(defn br-verify (shape w)
+  (mc-and (br-shape-ok shape)
+          (iteq w (br-witness shape))))
+
+(defn br-verdict (shape w)
+  (match (br-verify shape w)
+    (leaf leaf)
+    (stem u (stem (stem leaf)))
+    (fork x y leaf)))
+
+(defn br-run (shape w s node)
+  (mc-alloc-verdict (br-verdict shape w) s node))
+
+(theorem mc-branch-valid-both-consume-selects-region
+  (= (br-verdict leaf (br-witness leaf)) (stem (stem leaf)))
+  (reduce))
+
+(theorem mc-branch-valid-one-inert-selects-region
+  (= (br-verdict (stem leaf) (br-witness (stem leaf)))
+     (stem (stem leaf)))
+  (reduce))
+
+(theorem mc-branch-valid-nested-selects-region
+  (= (br-verdict (stem (stem leaf)) (br-witness (stem (stem leaf))))
+     (stem (stem leaf)))
+  (reduce))
+
+(theorem mc-branch-cond-escape-falls-back-gc
+  (= (br-verdict (fork leaf leaf) (br-witness (fork leaf leaf))) leaf)
+  (reduce))
+
+(theorem mc-branch-escape-capture-falls-back-gc
+  (= (br-verdict (fork leaf (stem leaf))
+       (br-witness (fork leaf (stem leaf))))
+     leaf)
+  (reduce))
+
+(theorem mc-branch-shadow-falls-back-gc
+  (= (br-verdict (fork (stem leaf) leaf)
+       (br-witness (fork (stem leaf) leaf)))
+     leaf)
+  (reduce))
+
+(theorem mc-branch-missing-witness-falls-back-gc
+  (= (br-verdict leaf leaf) leaf)
+  (reduce))
+
+(theorem mc-branch-tampered-witness-falls-back-gc
+  (= (br-verdict leaf (br-witness (stem leaf))) leaf)
+  (reduce))
+
+(theorem mc-branch-accepted-preserves-heap
+  (forall (heap region node)
+    (= (rheap
+         (br-run leaf (br-witness leaf)
+           (rstate heap region) node))
+       heap))
+  (reduce))
+
+(theorem mc-branch-accepted-rolls-back-region
+  (forall (heap region node)
+    (= (region-reset
+         (br-run leaf (br-witness leaf)
+           (rstate heap region) node)
+         region)
+       (rstate heap region)))
+  (reduce))
+
+(theorem mc-branch-cond-escape-run-uses-gc
+  (forall (heap region node)
+    (= (br-run (fork leaf leaf) (br-witness (fork leaf leaf))
+         (rstate heap region) node)
+       (rstate (fork node heap) region)))
+  (reduce))

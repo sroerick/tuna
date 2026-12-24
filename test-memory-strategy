@@ -14,7 +14,7 @@ check_parity() {
   local label=$1
   shift
   local mode a b
-  for mode in stack gc named named_ints scalar_ints stem nested chained ints list_ints list_num num_leaf arith_leaf guard_region guard_scalar guard_next multi_scalar multi_scalar_shadow multi_region multi_escape multi_shadow literal fallback store escape; do
+  for mode in stack gc named named_ints scalar_ints stem nested chained ints list_ints list_num num_leaf arith_leaf guard_region guard_scalar guard_next multi_scalar multi_scalar_shadow multi_region multi_escape multi_shadow branch_scalar_t branch_scalar_f branch_scalar_inert_t branch_scalar_inert_f branch_scalar_shadow_t branch_scalar_shadow_f branch_region_t branch_region_f branch_region_inert_t branch_region_inert_f branch_escape_t branch_capture_t branch_shadow_f branch_cond_escape branch_nested_tt branch_nested_tf branch_nested_f branch_scalar_alloc_t branch_scalar_alloc_f branch_region_alloc_t branch_region_alloc_f literal fallback store escape; do
     a=$(env -i "$@" "$work/aot" "$mode")
     b=$(env -i "$@" "$work/vm" "$mode")
     [[ $a == "$b" ]] || {
@@ -43,6 +43,27 @@ check_parity() {
       multi_region) [[ $a == multi_region:uv:16 ]] ;;
       multi_escape) [[ $a == multi_escape:ok ]] ;;
       multi_shadow) [[ $a == multi_shadow:7 ]] ;;
+      branch_scalar_t) [[ $a == branch_scalar:20 ]] ;;
+      branch_scalar_f) [[ $a == branch_scalar:43 ]] ;;
+      branch_scalar_inert_t) [[ $a == branch_inert:15 ]] ;;
+      branch_scalar_inert_f) [[ $a == branch_inert:110 ]] ;;
+      branch_scalar_shadow_t) [[ $a == branch_scope:402 ]] ;;
+      branch_scalar_shadow_f) [[ $a == branch_scope:42 ]] ;;
+      branch_region_t) [[ $a == branch_region:uv:16 ]] ;;
+      branch_region_f) [[ $a == branch_region:uv:12 ]] ;;
+      branch_region_inert_t) [[ $a == branch_region_inert:uv:11 ]] ;;
+      branch_region_inert_f) [[ $a == branch_region_inert:inert:10 ]] ;;
+      branch_escape_t) [[ $a == branch_escape:ok ]] ;;
+      branch_capture_t) [[ $a == branch_capture:ok ]] ;;
+      branch_shadow_f) [[ $a == branch_shadow:7 ]] ;;
+      branch_cond_escape) [[ $a == branch_cond_escape:cond-yes ]] ;;
+      branch_nested_tt) [[ $a == branch_nested:5 ]] ;;
+      branch_nested_tf) [[ $a == branch_nested:6 ]] ;;
+      branch_nested_f) [[ $a == branch_nested:1 ]] ;;
+      branch_scalar_alloc_t) [[ $a == branch_scalar_alloc:13 ]] ;;
+      branch_scalar_alloc_f) [[ $a == branch_scalar_alloc:10 ]] ;;
+      branch_region_alloc_t) [[ $a == branch_region_alloc:spare:uv:1 ]] ;;
+      branch_region_alloc_f) [[ $a == branch_region_alloc:else:uv ]] ;;
       literal) [[ $a == literal:ok ]] ;;
       fallback) [[ $a == fallback:b ]] ;;
     esac
@@ -115,6 +136,16 @@ intervening_shadow_named:gc
 intervening_pattern_shadow:gc
 intervening_missing_witness:gc
 intervening_tampered_witness:gc
+branch_scalar_named:scalar
+branch_scalar_inert:scalar
+branch_region_inert:region
+branch_cond_escape:gc
+branch_escape_named:gc
+branch_capture_named:gc
+branch_shadow_named:gc
+branch_pattern_shadow:gc
+branch_missing_witness:gc
+branch_tampered_witness:gc
 CERTS
 
 # Roadmap Step 5 before/after benchmark on a 2,200,000-iteration workload:

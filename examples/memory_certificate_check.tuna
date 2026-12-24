@@ -63,6 +63,11 @@ def mk_guard_body gwrap =
 def mk_let_body bname rhs final_body =
   <"e_let" | bname, false, [], rhs, final_body>
 
+def mk_branch_body cond then_e else_e =
+  let ta = <"arm" | <"p_bool" | true>, <>, then_e> in
+  let fa = <"arm" | <"p_bool" | false>, <>, else_e> in
+  <"e_match" | cond, [ta; fa]>
+
 def mk_region_match arms_body =
   let pat = <"p_fork" | <"p_num" | 1>,
     <"p_fork" | <"p_var" | "a">, <"p_var" | "b">>> in
@@ -105,6 +110,14 @@ def cert_with_obs c obs =
   match c with
   | <"memcert" | kind, strat, claims, _> -> <"memcert" | kind, strat, claims, obs>
   | _ -> c
+
+def rec replace_obl_witness id nw obs =
+  match obs with
+  | [] -> []
+  | <"obligation" | oid, w> :: rest ->
+      if oid == id then <"obligation" | oid, nw> :: rest
+      else <"obligation" | oid, w> :: replace_obl_witness id nw rest
+  | h :: rest -> h :: replace_obl_witness id nw rest
 
 def rec drop_obl_entry id obs =
   match obs with
@@ -287,6 +300,87 @@ export def main mode =
     let cr = mc_emit_named_cert "tmp" ival mr1 in
     if mc_verify_named_scalar "tmp" nval bs2 cs == #gc
        && mc_verify_named "tmp" ival mr2 cr == #gc then "gc" else "bad"
+  else if mode == "branch_scalar_named" then
+    let m = mk_scalar_match in
+    let body = mk_branch_body <"e_var" | "flag"> m m in
+    let sc = mc_emit_named_scalar_cert "tmp" nval body in
+    if mc_verify_named_scalar "tmp" nval body sc == #scalar then "scalar" else "gc"
+  else if mode == "branch_scalar_inert" then
+    let body = mk_branch_body <"e_var" | "flag"> mk_scalar_match <"e_num" | 0> in
+    let sc = mc_emit_named_scalar_cert "tmp" nval body in
+    if mc_verify_named_scalar "tmp" nval body sc == #scalar then "scalar" else "gc"
+  else if mode == "branch_region_inert" then
+    let m = mk_region_match <"e_var" | "a"> in
+    let body = mk_branch_body <"e_var" | "flag"> m <"e_num" | 0> in
+    let c = mc_emit_named_cert "tmp" ival body in
+    if mc_verify_named "tmp" ival body c == #region then "region" else "gc"
+  else if mode == "branch_cond_escape" then
+    let m = mk_scalar_match in
+    let body = mk_branch_body <"e_var" | "tmp"> m m in
+    let cr = mc_emit_named_cert "tmp" nval body in
+    let cs = mc_emit_named_scalar_cert "tmp" nval body in
+    if mc_verify_named "tmp" nval body cr == #gc
+       && mc_verify_named_scalar "tmp" nval body cs == #gc then "gc" else "bad"
+  else if mode == "branch_escape_named" then
+    let m = mk_scalar_match in
+    let body = mk_branch_body <"e_var" | "flag"> m <"e_var" | "tmp"> in
+    let cr = mc_emit_named_cert "tmp" nval body in
+    let cs = mc_emit_named_scalar_cert "tmp" nval body in
+    if mc_verify_named "tmp" nval body cr == #gc
+       && mc_verify_named_scalar "tmp" nval body cs == #gc then "gc" else "bad"
+  else if mode == "branch_capture_named" then
+    let m = mk_scalar_match in
+    let cap = <"e_fn" | ["q"], <"e_var" | "tmp">> in
+    let body = mk_branch_body <"e_var" | "flag"> m cap in
+    let cr = mc_emit_named_cert "tmp" nval body in
+    let cs = mc_emit_named_scalar_cert "tmp" nval body in
+    if mc_verify_named "tmp" nval body cr == #gc
+       && mc_verify_named_scalar "tmp" nval body cs == #gc then "gc" else "bad"
+  else if mode == "branch_shadow_named" then
+    let m = mk_scalar_match in
+    let shadow = <"e_let" | "tmp", false, [], <"e_num" | 1>, m> in
+    let body = mk_branch_body <"e_var" | "flag"> m shadow in
+    let cr = mc_emit_named_cert "tmp" nval body in
+    let cs = mc_emit_named_scalar_cert "tmp" nval body in
+    if mc_verify_named "tmp" nval body cr == #gc
+       && mc_verify_named_scalar "tmp" nval body cs == #gc then "gc" else "bad"
+  else if mode == "branch_pattern_shadow" then
+    let p = <"p_var" | "tmp"> in
+    let arm = <"arm" | p, <>, <"e_var" | "y">> in
+    let m = <"e_match" | <"e_var" | "tmp">, [arm]> in
+    let body = mk_branch_body <"e_var" | "flag"> m m in
+    let cr = mc_emit_named_cert "tmp" nval body in
+    let cs = mc_emit_named_scalar_cert "tmp" nval body in
+    if mc_verify_named "tmp" nval body cr == #gc
+       && mc_verify_named_scalar "tmp" nval body cs == #gc then "gc" else "bad"
+  else if mode == "branch_missing_witness" then
+    let mr = mk_region_match <"e_var" | "a"> in
+    let br = mk_branch_body <"e_var" | "flag"> mr <"e_num" | 0> in
+    let cr = mc_emit_named_cert "tmp" ival br in
+    let bcr = cert_with_obs cr
+      (drop_obl_entry "branch-flow" (cert_obs cr)) in
+    let ms = mk_scalar_match in
+    let bs = mk_branch_body <"e_var" | "flag"> ms <"e_num" | 0> in
+    let cs = mc_emit_named_scalar_cert "tmp" nval bs in
+    let bcs = cert_with_obs cs
+      (drop_obl_entry "branch-flow" (cert_obs cs)) in
+    if mc_verify_named "tmp" ival br bcr == #gc
+       && mc_verify_named_scalar "tmp" nval bs bcs == #gc then "gc" else "bad"
+  else if mode == "branch_tampered_witness" then
+    let mr = mk_region_match <"e_var" | "a"> in
+    let br = mk_branch_body <"e_var" | "flag"> mr <"e_num" | 0> in
+    let cr = mc_emit_named_cert "tmp" ival br in
+    let tcr = cert_with_obs cr
+      (replace_obl_witness "branch-flow" <"tampered" |>
+        (cert_obs cr)) in
+    let ms = mk_scalar_match in
+    let bs = mk_branch_body <"e_var" | "flag"> ms <"e_num" | 0> in
+    let cs = mc_emit_named_scalar_cert "tmp" nval bs in
+    let tcs = cert_with_obs cs
+      (replace_obl_witness "branch-flow" <"tampered" |>
+        (cert_obs cs)) in
+    if mc_verify_named "tmp" ival br tcr == #gc
+       && mc_verify_named_scalar "tmp" nval bs tcs == #gc then "gc" else "bad"
   else if mode == "reject_direct_pat" then
     let c = mc_emit_direct_cert dval <"p_str" | "literal"> in
     if mc_verify_direct dval <"p_str" | "literal"> c == #gc then "gc" else "region"
