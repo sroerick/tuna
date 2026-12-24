@@ -20,6 +20,24 @@ def rec gc_pairs n acc root =
           (match p with
            | <x, y> -> gc_pairs (n - 1) (acc + 1) x)
 
+def rec named_tree n acc root =
+  match root with
+  | <a, b> ->
+      match n <= 0 with
+      | true -> acc
+      | false ->
+          let tmp = <root, <root, root>> in
+          (match tmp with
+           | <x, <y, z>> -> named_tree (n - 1) (acc + 1) x)
+
+def rec named_ints n acc =
+  match n <= 0 with
+  | true -> acc
+  | false ->
+      let tmp = <1, <2, 3>> in
+      (match tmp with
+       | <a, <b, c>> -> named_ints (n - 1) (acc + a + b + c))
+
 def rec stack_stem n acc root =
   match n <= 0 with
   | true -> acc
@@ -32,11 +50,18 @@ export def main mode =
     "stack:" ++ prim("int.to_bytes", stack_pairs 40 0 ["a"; "b"])
   else if mode == "gc" then
     "gc:" ++ prim("int.to_bytes", gc_pairs 40 0 ["a"; "b"])
+  else if mode == "named" then
+    "named:" ++ prim("int.to_bytes", named_tree 40 0 ["a"; "b"])
+  else if mode == "named_ints" then
+    "named_ints:" ++ prim("int.to_bytes", named_ints 40 0)
   else if mode == "stem" then
     "stem:" ++ prim("int.to_bytes", stack_stem 40 0 "root")
   else if mode == "nested" then
     let <a, <b, c>> = <"x", <"y", "z">> in
     "nested:" ++ a ++ b ++ c
+  else if mode == "chained" then
+    let <<a, b>, <c, d>> = <<"x", "y">, <"z", "w">> in
+    "chained:" ++ a ++ b ++ c ++ d
   else if mode == "ints" then
     let <a, b> = <1, 2> in
     "ints:" ++ prim("int.to_bytes", a + b)
@@ -46,6 +71,10 @@ export def main mode =
   else if mode == "fallback" then
     let ["a"; x] = ["a"; "b"] in
     "fallback:" ++ x
+  else if mode == "store" then
+    -- Named binding stored in an escaping constructor: must stay on GC path.
+    let p = <"stored", "value"> in
+    <p, "tail">
   else
     -- Escaping local constructor: the certificate is unsafe/unknown and the
     -- strategy must keep the GC baseline path (value is returned).

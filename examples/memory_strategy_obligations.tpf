@@ -272,3 +272,133 @@
                   (rstate heap region) node))
        region))
   (reduce))
+
+;; --- Multi-node local region block laws ---
+
+(theorem strategy-region-two-temp-order
+  (forall (heap base n1 n2)
+    (= (rregion (region-alloc (region-alloc (rstate heap base) n1) n2))
+       (fork n2 (fork n1 base))))
+  (reduce))
+
+(theorem strategy-region-two-heap-preserved
+  (forall (heap base n1 n2)
+    (= (rheap (region-alloc (region-alloc (rstate heap base) n1) n2))
+       heap))
+  (reduce))
+
+(theorem strategy-region-two-rollback
+  (forall (heap base n1 n2)
+    (= (region-reset
+         (region-alloc (region-alloc (rstate heap base) n1) n2)
+         base)
+       (rstate heap base)))
+  (reduce))
+
+(theorem strategy-region-three-rollback
+  (forall (heap base n1 n2 n3)
+    (= (region-reset
+         (region-alloc
+           (region-alloc
+             (region-alloc (rstate heap base) n1) n2)
+           n3)
+         base)
+       (rstate heap base)))
+  (reduce))
+
+(theorem strategy-region-nested-destructure-left
+  (forall (a b c d)
+    (= (fork-left (fork-left (fork (fork a b) (fork c d)))) a))
+  (reduce))
+
+(theorem strategy-region-nested-destructure-right
+  (forall (a b c d)
+    (= (fork-right (fork-right (fork (fork a b) (fork c d)))) d))
+  (reduce))
+
+(theorem strategy-region-nested-repair
+  (forall (a b c d)
+    (= (fork
+         (fork (fork-left (fork-left (fork (fork a b) (fork c d))))
+               (fork-right (fork-left (fork (fork a b) (fork c d)))))
+         (fork (fork-left (fork-right (fork (fork a b) (fork c d))))
+               (fork-right (fork-right (fork (fork a b) (fork c d))))))
+       (fork (fork a b) (fork c d))))
+  (reduce))
+
+;; --- Escape-checked named binding certificate boundary ---
+;; kind = leaf: consumed locally by match
+;; kind = stem leaf: returned; stem(stem leaf): stored in escaping ctor;
+;; kind = stem(stem(stem leaf)): captured in closure; other: unknown.
+
+(defn named-escape-safe (kind)
+  (match kind
+    (leaf (stem leaf))
+    (stem x leaf)
+    (fork x y leaf)))
+
+(defn named-site-cert (kind)
+  (match kind
+    (leaf (scert (stem (stem leaf)) (stem leaf) (stem leaf)))
+    (stem x (scert leaf leaf leaf))
+    (fork x y (scert leaf leaf leaf))))
+
+(defn named-strategy-alloc (kind s node)
+  (strategy-alloc (named-site-cert kind) s node))
+
+(theorem strategy-named-consumed-selects-region
+  (= (sselect (named-site-cert leaf)) (stem (stem leaf)))
+  (reduce))
+
+(theorem strategy-named-consumed-uses-region-alloc
+  (forall (heap base node)
+    (= (named-strategy-alloc leaf (rstate heap base) node)
+       (region-alloc (rstate heap base) node)))
+  (reduce))
+
+(theorem strategy-named-consumed-rollback-preserves-heap
+  (forall (heap base node)
+    (= (rheap
+         (region-reset
+           (named-strategy-alloc leaf (rstate heap base) node) base))
+       heap))
+  (reduce))
+
+(theorem strategy-named-consumed-roundtrip
+  (forall (heap base node)
+    (= (region-reset
+         (named-strategy-alloc leaf (rstate heap base) node) base)
+       (rstate heap base)))
+  (reduce))
+
+(theorem strategy-named-return-falls-back-gc
+  (forall (heap base node)
+    (= (named-strategy-alloc (stem leaf) (rstate heap base) node)
+       (gc-alloc (rstate heap base) node)))
+  (reduce))
+
+(theorem strategy-named-store-falls-back-gc
+  (forall (heap base node)
+    (= (named-strategy-alloc (stem (stem leaf)) (rstate heap base) node)
+       (gc-alloc (rstate heap base) node)))
+  (reduce))
+
+(theorem strategy-named-capture-falls-back-gc
+  (forall (heap base node)
+    (= (named-strategy-alloc (stem (stem (stem leaf)))
+         (rstate heap base) node)
+       (gc-alloc (rstate heap base) node)))
+  (reduce))
+
+(theorem strategy-named-unknown-falls-back-gc
+  (forall (a b heap base node)
+    (= (named-strategy-alloc (fork a b) (rstate heap base) node)
+       (gc-alloc (rstate heap base) node)))
+  (reduce))
+
+(theorem strategy-named-escape-preserves-old-heap
+  (forall (heap base node)
+    (= (rheap
+         (named-strategy-alloc (stem leaf) (rstate heap base) node))
+       (fork node heap)))
+  (reduce))

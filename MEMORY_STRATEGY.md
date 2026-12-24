@@ -1,38 +1,51 @@
 # Tuna Inferred Non-Escaping Region/Stack Strategy (Roadmap Step 3)
 
-Status: **pre-alpha first specialized memory strategy**. This document records
-the implemented strategy, its automatic certificate/selection boundary, safe GC
+Status: **pre-alpha specialized memory strategy**. This document records the
+implemented strategy, its automatic certificate/selection boundary, safe GC
 fallback, proof obligations, and conformance/cost checks. It builds directly on
 the strategy-neutral interface in [`MEMORY_INTERFACE.md`](MEMORY_INTERFACE.md)
 and the baseline GC model in `examples/memory_obligations.tpf`.
 
-## 1. Scope of the first strategy
+## 1. Scope of the implemented strategy
 
-The first specialized strategy targets **non-escaping local constructor
-temporaries** in the AOT x86-64 compiler
-(`packages/core_aot_x64/aot_x64.tuna`). Ordinary Tuna source programs need **no
-memory or lifetime annotations**.
+The specialized strategy targets **non-escaping local constructor temporaries**
+in the AOT x86-64 compiler (`packages/core_aot_x64/aot_x64.tuna`). Ordinary Tuna
+source programs need **no memory or lifetime annotations**.
 
-The compiler recognizes an expression of the form:
+Two syntactically checked local forms are recognized:
 
-```text
-let <pattern> = <constructor> in body
-```
+1. **Direct destructuring** (`e_let_pat`):
 
-where:
+   ```text
+   let <pattern> = <constructor-tree> in body
+   ```
 
-- the value is a single-node tree constructor (`e_fork`, `e_cons`, or `e_stem`);
-- the pattern consumes/destructures the root immediately (`p_fork`, `p_cons`,
-  non-empty `p_list`, or `p_stem`);
-- every sub-pattern is **region-pure** (`pat_region_pure`): it contains no
-  literal-string/keyword/rose-tag matching that would allocate bytes while
-  matching;
-- the bound root node is not bound to a variable or returned; only its already
-  evaluated children are visible to `body`.
+   where the value is a nested/chained constructor tree (`e_fork`, `e_cons`, or
+   `e_stem`) with one or more nodes, the pattern consumes the tree immediately
+   (`p_fork`, `p_cons`, non-empty `p_list`, `p_stem`), and every sub-pattern is
+   region-pure (no literal-string/keyword/rose-tag matching that could allocate
+   bytes while matching).
 
-All other cases — named `let` bindings consumed later, escaping values, literal
-patterns, unknown shapes, unsupported patterns, and every non-AOT execution —
-stay on the **GC baseline** path.
+2. **Escaping-checked named local binding** (`e_let` with no parameters):
+
+   ```text
+   let tmp = <constructor-tree> in
+   match tmp with
+   | <pattern> -> body
+   ...
+   ```
+
+   The compiler requires the binding body to be a local `match` on `tmp`; every
+   arm pattern must be region-pure and consume the same constructor tree shape;
+   no arm body or guard may reference `tmp` (conservative syntactic escape
+   scan over variables, constructors, applications, lets, matches, guards, and
+   function/lambda bodies). Thus `tmp` is not returned, stored in an escaping
+   constructor, captured in a closure, or otherwise leaked from the local
+   scope.
+
+All other cases — general named `let` bindings consumed later, escaping values,
+literal/wildcard patterns, unknown shapes, unsupported patterns, and every
+non-AOT execution — stay on the **GC baseline** path.
 
 ## 2. Automatic certificate and selection
 
@@ -43,11 +56,11 @@ The AOT compiler implements the certificate boundary from
 mem_cert strategy nonescape bounded = <strategy, <nonescape, bounded>>
 ```
 
-`mem_site_cert val pat` emits a certificate for each `let <path> = val`
-allocation site:
+`mem_site_cert val pat` and `mem_named_cert name val body` emit a certificate
+for each allocation site:
 
-- eligible single-node non-escaping destructuring:
-  `strategy = #region`, `nonescape = true`, `bounded = true`;
+- eligible non-escaping direct destructuring or locally consumed named
+  binding: `strategy = #region`, `nonescape = true`, `bounded = true`;
 - everything else: `strategy = #gc`, `nonescape = false`, `bounded = false`.
 
 `mem_cert_safe` accepts GC, stack-if-nonescape, and region-if-bounded;
@@ -56,42 +69,49 @@ safety bit is true and otherwise returns `#gc`. Unknown strategy tags also
 return `#gc`. Thus any unsafe, failed, or unknown certificate has a mandatory
 GC fallback.
 
-## 3. Region/stack allocation contract
+## 3. Multi-node region block contract
 
-For a certified eligible site, `emit_region_ctor` emits code that:
+For a certified site, `emit_region_ctor` emits a scoped region block that:
 
-1. evaluates and coerces the constructor's child values first, so child
-   handles allocate below the saved region base and remain valid after rollback;
-2. checks `vm_off_top < vm_off_cap`; if there is no capacity, jumps to the AOT
-   fallback label (`rdx=1`, `rax=-2`) which transparently re-runs the canonical
-   Tree Calculus path on the GC baseline;
-3. writes the single constructor word directly into `nodes[vm_off_top]`, bumps
-   `vm_off_top` by one, stores its handle in the scratch frame slot, and saves
-   the old top as the region base;
-4. runs the allocation-free, pure structural pattern match to bind the
-   children into frame slots;
-5. restores `vm_off_top` to the saved base, dropping the temporary root node
-   before evaluating `body`.
+1. flattens the nested/chained constructor tree into its leaf expressions and
+   evaluates/coerces **all leaves first**, below the future region base, storing
+   their handles in reserved frame slots so they remain valid after rollback;
+2. saves the current `vm_off_top` as the region base in a frame slot;
+3. builds the constructor tree bottom-up with `emit_region_build`: each
+   `e_fork`/`e_cons`/`e_stem` node is written directly into
+   `nodes[vm_off_top]` and bumps `vm_off_top` by one; if the node arena is full
+   the builder calls `_vm_grow_nodes` (preserving all existing handle indices
+   and already-built region nodes) rather than abandoning the AOT path;
+4. stores the root handle in a scratch frame slot and performs the pure
+   structural pattern match (and any pure guard) to bind child handles into
+   frame slots;
+5. restores `vm_off_top` to the saved region base exactly once before entering
+   the selected arm/body, dropping **all** temporary nodes in the block together.
 
-Because the allocation-to-rollback window contains no GC safepoint and the
-pattern is required to be pure, no collection or moving GC can happen while the
-temporary node is live. Existing heap slots below the base are untouched by
-rollback, and the baseline GC path is preserved for every unpromoted site and
-for all canonical/non-AOT execution.
+Because the allocation-to-rollback window contains no GC safepoint and every
+pattern is pure, no collection or moving GC can happen while temporary nodes are
+live. Existing heap slots below the base are untouched by rollback, and the
+baseline GC path is preserved for every unpromoted site and for all
+canonical/non-AOT execution.
 
-Shape/pattern mismatch and capacity guards use the existing AOT `-2` fallback to
+Shape/pattern mismatch guards still use the existing AOT `-2` fallback to
 canonical GC reduction, so even an unexpected runtime edge case preserves
-semantics.
+semantics. Capacity exhaustion is handled by arena growth, preserving handle
+indices.
 
 ## 4. Kernel-checked strategy obligations
 
 `examples/memory_strategy_obligations.tpf` / `.tsv` currently prove
-**25 proved / 0 open** obligations, wired into `test-memory-proofs`:
+**41 proved / 0 open** obligations, wired into `test-memory-proofs`:
 
 - scoped region allocation leaves the persistent heap unchanged and records
-  only a temporary node in the region stack;
+  only temporary nodes in the region stack;
 - region reset drops temporary nodes, preserves the persistent heap, and
   restores the exact saved state in allocate→reset roundtrip;
+- **multi-node region blocks**: chained allocation records temporary nodes
+  newest-first; two- and three-node blocks preserve the persistent heap and
+  roll back exactly to the saved state; nested constructor destructuring and
+  leaf re-pairing agree;
 - GC baseline allocation places the node at the persistent heap head and leaves
   any region stack unchanged;
 - pure fork destructuring reads the exact child values and re-pairing preserves
@@ -99,42 +119,53 @@ semantics.
 - certificate safety and selection gates for stack/region;
 - certified region/stack allocation dispatches to the scoped temporary
   allocator; unsafe/unknown certificates dispatch to GC allocation;
-- GC fallback leaves any outer region stack unchanged.
+- GC fallback leaves any outer region stack unchanged;
+- **escape-checked named bindings**: consumed named bindings select scoped
+  region allocation, preserve the heap, and round-trip on rollback; returned,
+  stored, closure-captured, and unknown escape shapes fall back to GC and keep
+  the old heap as tail.
 
 ## 5. End-to-end conformance and before/after cost check
 
 `examples/memory_strategy.tuna` is the annotation-free conformance workload:
 
-- `stack`, `stem`, `nested`, and `ints` exercise automatic inferred
-  region/stack allocation (including children that are existing tree handles or
-  boxed integers);
+- `stack`, `named`, `named_ints`, `stem`, `nested`, `chained`, and `ints`
+  exercise automatic inferred region/stack allocation, including named local
+  bindings, multi-node nested/chained constructor trees, tree-handle leaves, and
+  boxed-integer leaves;
 - `gc`, `literal`, and `fallback` exercise safe GC fallback paths;
-- `escape` returns a heap value from a named binding to exercise the escaping
-  GC path.
+- `store` stores a named local constructor in an escaping constructor and
+  `escape` returns a named binding, exercising conservative escape rejection
+  and the GC path.
 
 `test-memory-strategy` runs the workload built both non-AOT (pure GC baseline)
 and `--aot` under normal execution and under all `TCVM_GC_MODE=0|1|2` modes
 with `TCVM_GC_STRESS=1`, asserting byte-for-byte identical observable outputs.
 
 It also performs a deterministic before/after allocation/GC-cost check on a
-representative 2,200,000-iteration local-pair workload:
+representative 2,200,000-iteration workload:
 
-- the named-`let`/match variant (`gc`) is uncertified, allocates one fork per
-  iteration on the baseline path, and triggers a full GC at the AOT safepoint
-  threshold;
-- the non-escaping `let <x,y> = ...` variant (`stack`) is automatically
-  certified, rolls the scoped region back each iteration, and triggers zero GC
-  events;
+- the baseline variant (`gc`) stores a named local constructor into another
+  named local (`hold`), so `tmp` escapes the direct-consumption analysis and
+  allocates one persistent fork per iteration; it triggers GC at the AOT
+  safepoint threshold;
+- the promoted variant (`stack`) uses a locally consumed named binding whose
+  value is a multi-node constructor tree; automatic escape analysis proves it
+  does not escape and the scoped region block builds and rolls back all
+  temporary nodes before each tail call;
 - both produce the identical numeric result; the test asserts
-  `gc_events(stack=0, gc=1)`.
+  `gc_events(stack=0, gc>=1)` (currently `gc=2` for the 2,200,000-iteration
+  workload).
 
 ## 6. Honest limits / next work
 
-This is the first specialized strategy, not the full adaptive memory system:
+This is a first specialized strategy, not the full adaptive memory system:
 
-- it handles AOT `let <pattern> = <single-node constructor>` destructuring;
-  multi-node/region blocks, general escape/lifetime analysis over arbitrary
-  bindings, and non-AOT specialized execution remain future work;
+- escape analysis is syntactic and intentionally local: it recognizes only
+  direct destructuring and immediately matched named bindings of constructor
+  trees; general interprocedural/control-flow escape and lifetime analysis, and
+  arbitrary multi-statement region blocks, remain future work;
+- non-AOT execution remains on the GC baseline;
 - stack/region laws are kernel-checked over the abstract model and the compiler
   emits the certified path, while conformance/GC-stress tests and the
   deterministic refinement checks bridge to implementation behavior; full

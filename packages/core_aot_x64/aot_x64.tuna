@@ -1177,6 +1177,173 @@ def solve_eligible_sigs consts std_map cands =
 
 -- ── 4. Exact Frame Slot Sizing ──────────────────────────────────────────────
 
+-- ── Syntactic region/escape helpers shared by slot sizing and codegen ───────
+
+def region_node_expr expr =
+  match expr with
+  | <"e_fork" | _, _> -> true
+  | <"e_cons" | _, _> -> true
+  | <"e_stem" | _> -> true
+  | _ -> false
+
+def rec region_leaves expr =
+  match expr with
+  | <"e_fork" | a, b> -> list_concat [region_leaves a; region_leaves b]
+  | <"e_cons" | a, b> -> list_concat [region_leaves a; region_leaves b]
+  | <"e_stem" | a> -> region_leaves a
+  | _ -> [expr]
+
+def region_leaf_count expr = list_len (region_leaves expr)
+
+def region_temp_slots expr = region_leaf_count expr + 2
+
+def rec pat_region_pure pat =
+  match pat with
+  | <"p_wild" |> -> true
+  | <"p_var" | _> -> true
+  | <"p_leaf" |> -> true
+  | <"p_bool" | _> -> true
+  | <"p_num" | _> -> true
+  | <"p_stem" | p> -> pat_region_pure p
+  | <"p_fork" | a, b> -> pat_region_pure a && pat_region_pure b
+  | <"p_cons" | a, b> -> pat_region_pure a && pat_region_pure b
+  | <"p_list" | ps> ->
+      let rec go xs =
+        match xs with
+        | [] -> true
+        | h :: t -> pat_region_pure h && go t
+      in
+      go ps
+  | _ -> false
+
+-- Pattern statically consumes the root constructor tree without binding any
+-- region-allocated constructor node (leaf bindings are baseline handles).
+def rec pat_consumes_tree val pat =
+  if not (pat_region_pure pat) then false
+  else
+    let v = match val with
+      | <"e_cons" | a, b> -> <"e_fork" | a, b>
+      | _ -> val
+    in
+    match v with
+    | <"e_fork" | a, b> ->
+        (match pat with
+         | <"p_wild" |> -> true
+         | <"p_fork" | pa, pb> -> pat_consumes_tree a pa && pat_consumes_tree b pb
+         | <"p_cons" | pa, pb> -> pat_consumes_tree a pa && pat_consumes_tree b pb
+         | <"p_list" | ps> ->
+             (match ps with
+              | [] -> false
+              | h :: t -> pat_consumes_tree a h && pat_consumes_tree b (<"p_list" | t>))
+         | _ -> false)
+    | <"e_stem" | a> ->
+        (match pat with
+         | <"p_wild" |> -> true
+         | <"p_stem" | child> -> pat_consumes_tree a child
+         | _ -> false)
+    | _ -> true
+
+def site_is_region val pat =
+  region_node_expr val && pat_region_pure pat && pat_consumes_tree val pat
+
+-- Conservative free-reference check used to reject escaping named lets.
+def rec expr_refs_name name expr =
+  match expr with
+  | <"e_var" | v> -> v == name
+  | <"e_num" | _> -> false
+  | <"e_bool" | _> -> false
+  | <"e_str" | _> -> false
+  | <"e_kw" | _> -> false
+  | <"e_leaf" |> -> false
+  | <"e_neg" | a> -> expr_refs_name name a
+  | <"e_not" | a> -> expr_refs_name name a
+  | <"e_stem" | a> -> expr_refs_name name a
+  | <"e_fork" | a, b> -> expr_refs_name name a || expr_refs_name name b
+  | <"e_cons" | a, b> -> expr_refs_name name a || expr_refs_name name b
+  | <"e_field" | a, _> -> expr_refs_name name a
+  | <"e_binop" | _, a, b> -> expr_refs_name name a || expr_refs_name name b
+  | <"e_app" | f, a> -> expr_refs_name name f || expr_refs_name name a
+  | <"e_prim" | _, args> ->
+      let rec go xs =
+        match xs with
+        | [] -> false
+        | x :: rest -> expr_refs_name name x || go rest
+      in
+      go args
+  | <"e_list" | xs> ->
+      let rec go ys =
+        match ys with
+        | [] -> false
+        | y :: rest -> expr_refs_name name y || go rest
+      in
+      go xs
+  | <"e_rose" | _, xs> ->
+      let rec go ys =
+        match ys with
+        | [] -> false
+        | y :: rest -> expr_refs_name name y || go rest
+      in
+      go xs
+  | <"e_record" | fields> ->
+      let rec go fs =
+        match fs with
+        | [] -> false
+        | <_, v> :: rest -> expr_refs_name name v || go rest
+        | _ :: rest -> go rest
+      in
+      go fields
+  | <"e_let" | _, _, _, val, body> ->
+      expr_refs_name name val || expr_refs_name name body
+  | <"e_let_pat" | _, val, body> ->
+      expr_refs_name name val || expr_refs_name name body
+  | <"e_let_try" | _, val, body> ->
+      expr_refs_name name val || expr_refs_name name body
+  | <"e_match" | scrut, arms> ->
+      expr_refs_name name scrut ||
+      (let rec go xs =
+         match xs with
+         | [] -> false
+         | <"arm" | _, guard, body> :: rest ->
+             (match guard with
+              | <> -> expr_refs_name name body || go rest
+              | <g> -> expr_refs_name name g || expr_refs_name name body || go rest)
+         | _ :: rest -> go rest
+       in
+       go arms)
+  | <"e_fn" | _, body> -> expr_refs_name name body
+  | _ -> false
+
+def rec arms_refs_name name arms =
+  match arms with
+  | [] -> false
+  | <"arm" | _, guard, body> :: rest ->
+      let hit =
+        match guard with
+        | <> -> expr_refs_name name body
+        | <g> -> expr_refs_name name g || expr_refs_name name body
+      in
+      hit || arms_refs_name name rest
+  | _ :: rest -> arms_refs_name name rest
+
+def rec arms_region_ok val arms =
+  match arms with
+  | [] -> true
+  | <"arm" | pat, _, _> :: rest ->
+      pat_region_pure pat && pat_consumes_tree val pat && arms_region_ok val rest
+  | _ :: rest -> arms_region_ok val rest
+
+-- Named let consumed immediately by a local match: tmp is not returned,
+-- closed over, stored/used by arms/guards, and crosses no GC safepoint.
+def named_let_region_ok name val body =
+  match body with
+  | <"e_match" | <"e_var" | v>, arms> ->
+      v == name
+      && region_node_expr val
+      && list_len arms > 0
+      && not (arms_refs_name name arms)
+      && arms_region_ok val arms
+  | _ -> false
+
 def max2 a b = if a >= b then a else b
 
 def rec pat_slot_count pat =
@@ -1226,15 +1393,32 @@ def rec expr_max_slots cur expr =
         match l with | [] -> m | <_, v> :: t -> go t (max2 m (expr_max_slots cur v)) | _ :: t -> go t m
       in
       go fields cur
-  | <"e_let" | _, false, [], val, body> ->
-      max2 (expr_max_slots cur val) (expr_max_slots (cur + 1) body)
+  | <"e_let" | name, false, [], val, body> ->
+      if named_let_region_ok name val body then
+        let base_next = cur + region_temp_slots val in
+        let leaf_max = list_max_slots expr_max_slots base_next (region_leaves val) in
+        let arms = match body with
+          | <"e_match" | _, xs> -> xs
+          | _ -> []
+        in
+        let body_max = arms_max_slots expr_max_slots base_next arms in
+        max2 leaf_max body_max
+      else
+        max2 (expr_max_slots cur val) (expr_max_slots (cur + 1) body)
   | <"e_let" | _, _, params, val, body> ->
       let k = list_len params in
       let after_val = expr_max_slots (cur + k) val in
       expr_max_slots after_val body
   | <"e_let_pat" | pat, val, body> ->
-      let after_pat = cur + 1 + pat_slot_count pat in
-      max2 (expr_max_slots cur val) (expr_max_slots after_pat body)
+      if site_is_region val pat then
+        let base_next = cur + region_temp_slots val in
+        let leaf_max = list_max_slots expr_max_slots base_next (region_leaves val) in
+        let after_pat = base_next + pat_slot_count pat in
+        let body_max = expr_max_slots after_pat body in
+        max2 leaf_max body_max
+      else
+        let after_pat = cur + 1 + pat_slot_count pat in
+        max2 (expr_max_slots cur val) (expr_max_slots after_pat body)
   | <"e_match" | <"e_leaf" |>, arms> -> arms_max_slots expr_max_slots cur arms
   | <"e_match" | scrut, arms> ->
       max2 (expr_max_slots cur scrut) (arms_max_slots expr_max_slots (cur + 1) arms)
@@ -2820,86 +3004,48 @@ def mem_select_strategy c =
   else if s == #region then (if mem_cert_bounded c then #region else #gc)
   else #gc
 
--- Structural patterns that need no allocation while matching a local node.
-def rec pat_region_pure pat =
-  match pat with
-  | <"p_wild" |> -> true
-  | <"p_var" | _> -> true
-  | <"p_leaf" |> -> true
-  | <"p_bool" | _> -> true
-  | <"p_num" | _> -> true
-  | <"p_stem" | p> -> pat_region_pure p
-  | <"p_fork" | a, b> -> pat_region_pure a && pat_region_pure b
-  | <"p_cons" | a, b> -> pat_region_pure a && pat_region_pure b
-  | <"p_list" | ps> ->
-      let rec go xs =
-        match xs with
-        | [] -> true
-        | h :: t -> pat_region_pure h && go t
-      in
-      go ps
-  | _ -> false
-
-def pat_list_nonempty pat =
-  match pat with
-  | <"p_list" | ps> -> (match ps with | [] -> false | _ :: _ -> true)
-  | _ -> false
-
-def pat_is_fork_pat pat =
-  match pat with
-  | <"p_fork" | _, _> -> true
-  | <"p_cons" | _, _> -> true
-  | _ -> false
-
-def pat_is_stem_pat pat =
-  match pat with
-  | <"p_stem" | _> -> true
-  | _ -> false
-
 def mem_site_cert val pat =
-  let eligible =
-    if not (pat_region_pure pat) then false
-    else
-      match val with
-      | <"e_fork" | _, _> ->
-          cond
-          | pat_is_fork_pat pat -> true
-          | pat_list_nonempty pat -> true
-          | _ -> false
-      | <"e_cons" | _, _> ->
-          cond
-          | pat_is_fork_pat pat -> true
-          | pat_list_nonempty pat -> true
-          | _ -> false
-      | <"e_stem" | _> -> pat_is_stem_pat pat
-      | _ -> false
-  in
+  let eligible = site_is_region val pat in
   mem_cert (if eligible then #region else #gc) eligible eligible
 
--- Emit a single-node constructor into the top of the heap as a scoped region
--- allocation. Child values are evaluated first so rollback preserves them.
--- Leaves the region base on the native stack; caller restores vm_off_top after
--- the pure structural pattern has consumed the root node.
-def emit_region_ctor emit_e ctx env lfns next_slot fb_lbl val scrut_slot acc lid =
-  let v2 = match val with
+def mem_named_cert name val body =
+  let eligible = named_let_region_ok name val body in
+  mem_cert (if eligible then #region else #gc) eligible eligible
+
+def region_rollback_code base_slot acc =
+  rev_prepend [
+    x_load_disp rcx rbp (slot_disp base_slot);
+    x_store_disp r15 vm_off_top rcx
+  ] acc
+
+-- Bottom-up allocation of a nested/chained constructor tree into the current
+-- scoped region. Leaf handles were evaluated into reserved frame slots before
+-- the region base was saved, so all leaves survive rollback. When the node
+-- arena is full, grow it (preserving handle indices and existing region nodes)
+-- rather than aborting the AOT function.
+def rec emit_region_build fb_lbl lbl_prefix val leaf_base idx lid acc =
+  let v = match val with
     | <"e_cons" | a, b> -> <"e_fork" | a, b>
     | _ -> val
   in
-  match v2 with
+  match v with
   | <"e_fork" | a, b> ->
-      let <a1, l1, t1> = emit_e ctx env lfns next_slot false a acc lid in
-      let a1t = emit_coerce t1 #tree fb_lbl a1 in
-      let a2 = x_push rax :: a1t in
-      let <a3, l2, t2> = emit_e ctx env lfns next_slot false b a2 l1 in
-      let a3t = emit_coerce t2 #tree fb_lbl a3 in
+      let <a1, l1, i1> = emit_region_build fb_lbl lbl_prefix a leaf_base idx lid acc in
+      let a2 = x_push rax :: a1 in
+      let <a3, l2, i2> = emit_region_build fb_lbl lbl_prefix b leaf_base i1 l1 a2 in
+      let ok_lbl = lbl_prefix ++ "_" ++ int_to_bytes l2 in
       let a4 = rev_prepend [
-        x_push rax;
+        x_mov_rr rsi rax;
+        x_pop rdi;
         x_load_disp rcx r15 vm_off_top;
         x_load_disp rdx r15 vm_off_cap;
-        x_cmp_rr rcx rdx; x_jge fb_lbl;
+        x_cmp_rr rcx rdx; x_jl ok_lbl;
+        x_push rdi; x_push rsi;
+        x_call "_vm_grow_nodes";
+        x_pop rsi; x_pop rdi;
+        x_load_disp rcx r15 vm_off_top;
+        x_label ok_lbl;
         x_load_disp r8 r15 vm_off_nodes;
-        x_pop rsi;
-        x_pop rdi;
         x_shl_ri rdi 2;
         x_shl_ri rsi 32;
         x_or_rr rdi rsi;
@@ -2907,31 +3053,92 @@ def emit_region_ctor emit_e ctx env lfns next_slot fb_lbl val scrut_slot acc lid
         x_store_sib8 r8 rcx rdi;
         x_mov_rr rax rcx;
         x_add_ri rcx 1;
-        x_store_disp r15 vm_off_top rcx;
-        x_store_disp rbp (slot_disp scrut_slot) rax;
-        x_push rax
-      ] a3t in
-      <a4, l2, #tree>
+        x_store_disp r15 vm_off_top rcx
+      ] a3 in
+      <a4, l2 + 1, i2>
   | <"e_stem" | a> ->
-      let <a1, l1, t1> = emit_e ctx env lfns next_slot false a acc lid in
-      let a1t = emit_coerce t1 #tree fb_lbl a1 in
+      let <a1, l1, i1> = emit_region_build fb_lbl lbl_prefix a leaf_base idx lid acc in
+      let ok_lbl = lbl_prefix ++ "_" ++ int_to_bytes l1 in
       let a2 = rev_prepend [
         x_mov_rr r9 rax;
         x_load_disp rcx r15 vm_off_top;
         x_load_disp rdx r15 vm_off_cap;
-        x_cmp_rr rcx rdx; x_jge fb_lbl;
+        x_cmp_rr rcx rdx; x_jl ok_lbl;
+        x_push r9;
+        x_call "_vm_grow_nodes";
+        x_pop r9;
+        x_load_disp rcx r15 vm_off_top;
+        x_label ok_lbl;
         x_load_disp r8 r15 vm_off_nodes;
         x_shl_ri r9 2;
         x_or_ri r9 tag_stem;
         x_store_sib8 r8 rcx r9;
         x_mov_rr rax rcx;
         x_add_ri rcx 1;
-        x_store_disp r15 vm_off_top rcx;
-        x_store_disp rbp (slot_disp scrut_slot) rax;
-        x_push rax
-      ] a1t in
-      <a2, l1, #tree>
-  | _ -> <x_jmp fb_lbl :: acc, lid, #tree>
+        x_store_disp r15 vm_off_top rcx
+      ] a1 in
+      <a2, l1 + 1, i1>
+  | _ ->
+      let a1 = x_load_disp rax rbp (slot_disp (leaf_base + idx)) :: acc in
+      <a1, lid, idx + 1>
+
+-- Emit a complete local constructor region block: evaluate all leaves on the
+-- baseline below the region base, then allocate every constructor node in the
+-- region, leaving the root handle in scrut_slot and the saved base in base_slot.
+def emit_region_ctor emit_e ctx env lfns next_slot fb_lbl val scrut_slot base_slot acc lid =
+  let <_, cur_id, _, _, _, _, _, _, _, _> = ctx in
+  let leaves = region_leaves val in
+  let base_next = next_slot + region_temp_slots val in
+  let rec eval_leaves xs idx a l =
+    match xs with
+    | [] -> <a, l>
+    | leaf :: rest ->
+        let <a1, l1, t1> = emit_e ctx env lfns base_next false leaf a l in
+        let a1t = emit_coerce t1 #tree fb_lbl a1 in
+        let a2 = x_store_disp rbp (slot_disp (next_slot + idx)) rax :: a1t in
+        eval_leaves rest (idx + 1) a2 l1
+  in
+  let <a0, l1> = eval_leaves leaves 0 acc lid in
+  let a1 = rev_prepend [
+    x_load_disp rax r15 vm_off_top;
+    x_store_disp rbp (slot_disp base_slot) rax
+  ] a0 in
+  let lbl_prefix = "_ar_" ++ int_to_bytes cur_id in
+  let <a2, l2, _> = emit_region_build fb_lbl lbl_prefix val next_slot 0 l1 a1 in
+  let a3 = x_store_disp rbp (slot_disp scrut_slot) rax :: a2 in
+  <a3, l2, #tree>
+
+def emit_region_match_arms emit_e ctx env lfns scrut_slot scrut_ty next_slot is_tail arms target_ty end_lbl base_slot acc lid =
+  let <_, cur_id, _, _, _, _, lit_tbl, _, fb_lbl, _> = ctx in
+  let rec go xs a l =
+    match xs with
+    | [] -> <rev_prepend [x_jmp fb_lbl; x_label end_lbl] a, l, target_ty>
+    | <"arm" | pat, guard, body> :: rest ->
+        let next_lbl = "_al_" ++ int_to_bytes cur_id ++ "_" ++ int_to_bytes l in
+        let <env2, ns2, a_pat, l1> =
+          emit_pat lit_tbl fb_lbl pat scrut_slot scrut_ty env next_slot next_lbl a (l + 1)
+        in
+        let <a_grd, l2> =
+          match guard with
+          | <> -> <a_pat, l1>
+          | <g> ->
+              let <ag, lg, tg> = emit_e ctx env2 lfns ns2 false g a_pat l1 in
+              let agb = emit_coerce tg #bool fb_lbl ag in
+              <rev_prepend [x_test_rr rax rax; x_jz next_lbl] agb, lg>
+          | _ -> <a_pat, l1>
+        in
+        let a_rb = region_rollback_code base_slot a_grd in
+        let <a_body, l3, tb> = emit_e ctx env2 lfns ns2 is_tail body a_rb l2 in
+        let a_bodyc = emit_coerce tb target_ty fb_lbl a_body in
+        let irref = is_irrefutable_pat pat && (match guard with | <> -> true | _ -> false) in
+        if irref then
+          <x_label end_lbl :: a_bodyc, l3, target_ty>
+        else
+          let a_next = rev_prepend [x_jmp end_lbl; x_label next_lbl] a_bodyc in
+          go rest a_next l3
+    | _ -> <rev_prepend [x_jmp fb_lbl; x_label end_lbl] a, l, target_ty>
+  in
+  go arms acc lid
 
 -- Main expression emitter: returns `<acc2, next_lid, rep_ty>`.
 def rec emit_expr ctx env lfns next_slot is_tail expr acc lid =
@@ -3024,9 +3231,26 @@ def rec emit_expr ctx env lfns next_slot is_tail expr acc lid =
   | <"e_prim" | pname, args> ->
       emit_prim emit_expr ctx env lfns next_slot pname args acc lid
   | <"e_let" | name, false, [], val, body> ->
-      let <a1, l1, tv> = emit_expr ctx env lfns next_slot false val acc lid in
-      let a2 = x_store_disp rbp (slot_disp next_slot) rax :: a1 in
-      emit_expr ctx (map_put name (<next_slot, tv>) env) lfns (next_slot + 1) is_tail body a2 l1
+      let cert = mem_named_cert name val body in
+      if mem_select_strategy cert == #region then
+        let lc = region_leaf_count val in
+        let base_slot = next_slot + lc in
+        let scrut_slot = base_slot + 1 in
+        let after_tmp = scrut_slot + 1 in
+        let <a0, l0, tv> =
+          emit_region_ctor emit_expr ctx env lfns next_slot fb_lbl val scrut_slot base_slot acc lid
+        in
+        let arms = match body with | <"e_match" | _, xs> -> xs | _ -> [] in
+        let end_lbl = "_al_" ++ int_to_bytes cur_id ++ "_" ++ int_to_bytes l0 in
+        let target_ty =
+          if is_tail then cur_rty
+          else quick_arms_target_ty consts std_map env sigs arms
+        in
+        emit_region_match_arms emit_expr ctx env lfns scrut_slot tv after_tmp is_tail arms target_ty end_lbl base_slot a0 l0
+      else
+        let <a1, l1, tv> = emit_expr ctx env lfns next_slot false val acc lid in
+        let a2 = x_store_disp rbp (slot_disp next_slot) rax :: a1 in
+        emit_expr ctx (map_put name (<next_slot, tv>) env) lfns (next_slot + 1) is_tail body a2 l1
   | <"e_let" | name, _, params, val, body> ->
       -- Compile local `let rec` / helper as in-frame subroutine sharing rbp!
       let lptypes = infer_local_fn_ptypes std_map params val in
@@ -3055,14 +3279,17 @@ def rec emit_expr ctx env lfns next_slot is_tail expr acc lid =
       let cert = mem_site_cert val pat in
       let strat = mem_select_strategy cert in
       if strat == #region then
-        let scrut_slot = next_slot in
+        let lc = region_leaf_count val in
+        let base_slot = next_slot + lc in
+        let scrut_slot = base_slot + 1 in
+        let after_tmp = scrut_slot + 1 in
         let <a1, l1, tv> =
-          emit_region_ctor emit_expr ctx env lfns next_slot fb_lbl val scrut_slot acc lid
+          emit_region_ctor emit_expr ctx env lfns next_slot fb_lbl val scrut_slot base_slot acc lid
         in
         let <env2, ns2, a3, l2> =
-          emit_pat lit_tbl fb_lbl pat scrut_slot tv env (next_slot + 1) fb_lbl a1 l1
+          emit_pat lit_tbl fb_lbl pat scrut_slot tv env after_tmp fb_lbl a1 l1
         in
-        let a4 = rev_prepend [x_pop rcx; x_store_disp r15 vm_off_top rcx] a3 in
+        let a4 = region_rollback_code base_slot a3 in
         emit_expr ctx env2 lfns ns2 is_tail body a4 l2
       else
         let <a1, l1, tv> = emit_expr ctx env lfns next_slot false val acc lid in

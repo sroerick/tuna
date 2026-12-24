@@ -14,7 +14,7 @@ check_parity() {
   local label=$1
   shift
   local mode a b
-  for mode in stack gc stem nested ints literal fallback escape; do
+  for mode in stack gc named named_ints stem nested chained ints literal fallback store escape; do
     a=$(env -i "$@" "$work/aot" "$mode")
     b=$(env -i "$@" "$work/vm" "$mode")
     [[ $a == "$b" ]] || {
@@ -24,8 +24,11 @@ check_parity() {
     case $mode in
       stack) [[ $a == stack:40 ]] ;;
       gc) [[ $a == gc:40 ]] ;;
+      named) [[ $a == named:40 ]] ;;
+      named_ints) [[ $a == named_ints:240 ]] ;;
       stem) [[ $a == stem:40 ]] ;;
       nested) [[ $a == nested:xyz ]] ;;
+      chained) [[ $a == chained:xyzw ]] ;;
       ints) [[ $a == ints:3 ]] ;;
       literal) [[ $a == literal:ok ]] ;;
       fallback) [[ $a == fallback:b ]] ;;
@@ -39,13 +42,16 @@ for mode in 0 1 2; do
 done
 
 # Before/after allocation / GC-cost check on a representative workload:
-# - `gc` uses a named let binding consumed by match: certificate is unknown /
-#   unsafe, so the baseline GC allocator allocates one fork per iteration.
-# - `stack` uses non-escaping `let <x,y> = <root,root>`: automatically inferred
-#   scoped region/stack allocation rolls the region back before each tail call.
+# - `gc` stores a named local constructor into another named local (`hold`),
+#   making `tmp` escape the direct-consumption analysis; the site stays on the
+#   baseline GC allocator and allocates one persistent fork per iteration.
+# - `stack` uses a locally consumed named binding whose value is a multi-node
+#   constructor tree: automatic escape analysis proves it does not escape and
+#   the scoped region block builds and rolls back every temporary node before
+#   each tail call.
 # With the AOT safepoint threshold at 2,097,152 nodes, the baseline variant
-# triggers a full GC while the inferred region variant allocates no persistent
-# nodes and triggers no GC. Both must return the identical result.
+# triggers GC while the inferred named/multi-node region variant triggers none.
+# Both must return the identical result.
 cat > "$work/bench.tuna" <<'TUNA'
 def rec stack_work i acc root =
   match root with
@@ -53,8 +59,9 @@ def rec stack_work i acc root =
       match i <= 0 with
       | true -> acc
       | false ->
-          let <x, y> = <root, root> in
-          stack_work (i - 1) (acc + 1) x
+          let tmp = <root, <root, root>> in
+          (match tmp with
+           | <x, <y, z>> -> stack_work (i - 1) (acc + 1) x)
 
 def rec gc_work i acc root =
   match root with
@@ -62,9 +69,10 @@ def rec gc_work i acc root =
       match i <= 0 with
       | true -> acc
       | false ->
-          let p = <root, root> in
-          (match p with
-           | <x, y> -> gc_work (i - 1) (acc + 1) x)
+          let tmp = <root, <root, root>> in
+          let hold = <tmp, root> in
+          (match hold with
+           | <_x, _y> -> gc_work (i - 1) (acc + 1) root)
 
 export def main mode =
   if mode == "gc" then gc_work 2200000 0 ["a"; "b"]
