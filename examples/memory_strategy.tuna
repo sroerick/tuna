@@ -665,6 +665,133 @@ def local_loop_mutual n acc root =
   in
   go n acc root
 
+def rec nested_loop_region n acc root =
+  if n <= 0 then acc
+  else
+    let tmp = <root, root> in
+    (match tmp with
+     | <a, b> when root == "never" ->
+         let rec inner m x r =
+           if m <= 0 then x
+           else
+             let itmp = <r, r> in
+             (match itmp with
+              | <u, v> when r == "never" -> inner (m - 1) (x + 1) r
+              | <u, v> -> inner (m - 1) (x + 1) r)
+         in
+         let res = inner 2 acc root in
+         nested_loop_region (n - 1) (res + 1) root
+     | <a, b> ->
+         let rec inner m x r =
+           if m <= 0 then x
+           else
+             let itmp = <r, r> in
+             (match itmp with
+              | <u, v> when r == "never" -> inner (m - 1) (x + 1) r
+              | <u, v> -> inner (m - 1) (x + 1) r)
+         in
+         let res = inner 2 acc root in
+         nested_loop_region (n - 1) (res + 1) root)
+
+def local_nested_loop_region n acc root =
+  let rec outer o a r =
+    if o <= 0 then a
+    else
+      let otmp = <r, r> in
+      (match otmp with
+       | <oa, ob> when r == "never" ->
+           let rec inner m x rr =
+             if m <= 0 then x
+             else
+               let itmp = <rr, rr> in
+               (match itmp with
+                | <u, v> when rr == "never" -> inner (m - 1) (x + 1) rr
+                | <u, v> -> inner (m - 1) (x + 1) rr)
+           in
+           let res = inner 2 a r in
+           outer (o - 1) (res + 1) r
+       | <oa, ob> ->
+           let rec inner m x rr =
+             if m <= 0 then x
+             else
+               let itmp = <rr, rr> in
+               (match itmp with
+                | <u, v> when rr == "never" -> inner (m - 1) (x + 1) rr
+                | <u, v> -> inner (m - 1) (x + 1) rr)
+           in
+           let res = inner 2 a r in
+           outer (o - 1) (res + 1) r)
+  in
+  outer n acc root
+
+def rec nested_loop_escape n acc root =
+  if n <= 0 then acc
+  else
+    let tmp = <root, root> in
+    (match tmp with
+     | <a, b> ->
+         let rec inner m x r =
+           if m <= 0 then x
+           else
+             let itmp = <r, r> in
+             (match itmp with
+              | <u, v> -> inner (m - 1) (x + 1) a)
+         in
+         let res = inner 2 acc root in
+         nested_loop_escape (n - 1) (res + 1) root)
+
+def rec nested_loop_store n acc root =
+  if n <= 0 then acc
+  else
+    let tmp = <root, root> in
+    (match tmp with
+     | <a, b> ->
+         let rec inner m x r =
+           if m <= 0 then x
+           else
+             let itmp = <r, r> in
+             (match itmp with
+              | <u, v> ->
+                  let hold = <u, v> in
+                  inner (m - 1) (x + 1) r)
+         in
+         let res = inner 2 acc root in
+         nested_loop_store (n - 1) (res + 1) root)
+
+def rec nested_loop_capture n acc root =
+  if n <= 0 then acc
+  else
+    let tmp = <root, root> in
+    (match tmp with
+     | <a, b> ->
+         let rec inner m x r =
+           if m <= 0 then x
+           else
+             let itmp = <r, r> in
+             (match itmp with
+              | <u, v> ->
+                  let f = fn q -> u in
+                  inner (m - 1) (x + 1) r)
+         in
+         let res = inner 2 acc root in
+         nested_loop_capture (n - 1) (res + 1) root)
+
+def rec nested_loop_shadow n acc root =
+  if n <= 0 then acc
+  else
+    let tmp = <root, root> in
+    (match tmp with
+     | <a, b> ->
+         let rec inner m x a =
+           if m <= 0 then x
+           else
+             let itmp = <a, a> in
+             (match itmp with
+              | <u, v> -> inner (m - 1) (x + 1) a)
+         in
+         let res = inner 2 acc root in
+         nested_loop_shadow (n - 1) (res + 1) root)
+
 def rec loop_multisite n acc root =
   if n <= 0 then acc
   else
@@ -966,6 +1093,18 @@ export def main mode =
     "multisite_capture:" ++ prim("int.to_bytes", loop_multisite_capture 10 0 (<"r", "s">))
   else if mode == "multisite_shadow" then
     "multisite_shadow:" ++ prim("int.to_bytes", loop_multisite_shadow 20 0 (<"r", "s">))
+  else if mode == "nested_loop_region" then
+    "nested_loop_region:" ++ prim("int.to_bytes", nested_loop_region 20 0 (<"r", "s">))
+  else if mode == "local_nested_loop_region" then
+    "local_nested_loop_region:" ++ prim("int.to_bytes", local_nested_loop_region 20 0 (<"r", "s">))
+  else if mode == "nested_escape" then
+    "nested_escape:" ++ prim("int.to_bytes", nested_loop_escape 20 0 (<"r", "s">))
+  else if mode == "nested_store" then
+    "nested_store:" ++ prim("int.to_bytes", nested_loop_store 20 0 (<"r", "s">))
+  else if mode == "nested_capture" then
+    "nested_capture:" ++ prim("int.to_bytes", nested_loop_capture 10 0 (<"r", "s">))
+  else if mode == "nested_shadow" then
+    "nested_shadow:" ++ prim("int.to_bytes", nested_loop_shadow 20 0 (<"r", "s">))
   else if mode == "literal" then
     let <"tag", x> = <"tag", "ok"> in
     "literal:" ++ x

@@ -14,7 +14,8 @@ import "core/memory_cert" [
   mc_callee_summary, mc_verify_callee_summary,
   mc_emit_loop_cert, mc_emit_loop_cert_helpers, mc_verify_loop,
   mc_verify_loop_helpers, mc_loop_body_ok, mc_loop_body_ok_helpers,
-  mc_loop_cert_with_obs, mc_loop_site_keys, mc_emit_local_loop_cert,
+  mc_loop_cert_with_obs, mc_loop_site_keys, mc_loop_nested_keys,
+  mc_emit_local_loop_cert,
   mc_emit_local_loop_cert_helpers, mc_verify_local_loop,
   mc_verify_local_loop_helpers, mc_local_loop_ok,
   mc_local_loop_outer_ok, mc_local_loop_cert_with_obs
@@ -146,6 +147,64 @@ def loop_site_at lname pat body =
 def multi_site_body inner_tail =
   loop_shell (loop_site_at "tmp1" loop_pat
     (loop_site_at "tmp2" loop_pat2 inner_tail))
+
+def nested_build variant =
+  let outerp = ["n"; "acc"; "root"] in
+  let outer_val = <"e_fork" | <"e_var" | "root">, <"e_var" | "root">> in
+  let outer_pat = <"p_fork" | <"p_var" | "a">, <"p_var" | "b">> in
+  let inner_val = <"e_fork" | <"e_var" | "r">, <"e_var" | "r">> in
+  let inner_pat = <"p_fork" | <"p_var" | "u">, <"p_var" | "v">> in
+  let inner_params =
+    if variant == "shadow" then ["m"; "a"; "r"]
+    else ["m"; "x"; "r"] in
+  let tail_third =
+    if variant == "escape" || variant == "shadow" then <"e_var" | "a">
+    else <"e_var" | "r"> in
+  let call = mk_call3 "inner"
+    <"e_binop" | "-", <"e_var" | "m">, <"e_num" | 1>>
+    <"e_binop" | "+", <"e_var" | "x">, <"e_num" | 1>>
+    tail_third in
+  let arm_body =
+    if variant == "store" then
+      mk_let_body "hold" <"e_fork" | <"e_var" | "u">, <"e_var" | "v">> call
+    else if variant == "capture" then
+      mk_let_body "f" <"e_fn" | ["q"], <"e_var" | "u">> call
+    else call in
+  let inner_sb = <"e_match" | <"e_var" | "itmp">,
+    [<"arm" | inner_pat, <>, arm_body>]> in
+  let inner_site = <"e_let" | "itmp", false, [], inner_val, inner_sb> in
+  let inner_base = <"arm" | <"p_bool" | true>, <>, <"e_var" | "x">> in
+  let inner_fbody = <"e_match" |
+    <"e_binop" | "<=", <"e_var" | "m">, <"e_num" | 0>>,
+    [inner_base; <"arm" | <"p_bool" | false>, <>, inner_site>]> in
+  let inner_call0 = mk_call3 "inner"
+    <"e_num" | 50> <"e_var" | "acc"> <"e_var" | "root"> in
+  let outer_call = mk_call3 "outer"
+    <"e_binop" | "-", <"e_var" | "n">, <"e_num" | 1>>
+    <"e_var" | "res"> <"e_var" | "root"> in
+  let cont = <"e_let" | "res", false, [], inner_call0, outer_call> in
+  let inner_def = <"e_let" | "inner", true, inner_params,
+    inner_fbody, cont> in
+  let outer_sb = <"e_match" | <"e_var" | "tmp">,
+    [<"arm" | outer_pat, <>, inner_def>]> in
+  let outer_site = <"e_let" | "tmp", false, [], outer_val, outer_sb> in
+  let outer_base = <"arm" | <"p_bool" | true>, <>, <"e_var" | "acc">> in
+  let outer_body = <"e_match" |
+    <"e_binop" | "<=", <"e_var" | "n">, <"e_num" | 0>>,
+    [outer_base; <"arm" | <"p_bool" | false>, <>, outer_site>]> in
+  let outer_cont = mk_call3 "outer"
+    <"e_var" | "n"> <"e_var" | "acc"> <"e_var" | "root"> in
+  <outerp, outer_body, outer_cont>
+
+def loop_cert_obs c =
+  match c with
+  | <"loopcert" | _, _, _, obs> -> obs
+  | _ -> []
+
+def local_loop_cert_obs c =
+  match c with
+  | <"loopcert" | _, _, _, obs> -> obs
+  | _ -> []
 
 def cert_claims c =
   match c with
@@ -931,6 +990,74 @@ export def main mode =
     let body = multi_site_body bad in
     let c = mc_emit_loop_cert "spin" loop_params body in
     if mc_verify_loop "spin" loop_params body c == #gc then "gc" else "bad"
+  else if mode == "nested_loop_valid" then
+    let <bp, body, outer> = nested_build "valid" in
+    let c = mc_emit_loop_cert "outer" bp body in
+    let lc = mc_emit_local_loop_cert "outer" bp body outer in
+    if mc_verify_loop "outer" bp body c == #region
+       && mc_verify_local_loop "outer" bp body outer lc == #region
+       && list_len (mc_loop_nested_keys [] body) == 1
+       then "region" else "gc"
+  else if mode == "local_nested_loop_valid" then
+    let <bp, body, outer> = nested_build "valid" in
+    let lc = mc_emit_local_loop_cert "outer" bp body outer in
+    if mc_verify_local_loop "outer" bp body outer lc == #region
+       && list_len (mc_loop_nested_keys [] body) == 1
+       then "region" else "gc"
+  else if mode == "nested_loop_nested_missing" then
+    let <bp, body, _outer> = nested_build "valid" in
+    let c = mc_emit_loop_cert "outer" bp body in
+    let bad = mc_loop_cert_with_obs c
+      (drop_obl_entry "loop-nested" (loop_cert_obs c)) in
+    if mc_verify_loop "outer" bp body bad == #gc then "gc" else "bad"
+  else if mode == "nested_loop_nested_tampered" then
+    let <bp, body, _outer> = nested_build "valid" in
+    let c = mc_emit_loop_cert "outer" bp body in
+    let bad = mc_loop_cert_with_obs c
+      (replace_obl_witness "loop-nested" <"tampered" |>
+        (loop_cert_obs c)) in
+    if mc_verify_loop "outer" bp body bad == #gc then "gc" else "bad"
+  else if mode == "local_nested_loop_nested_missing" then
+    let <bp, body, outer> = nested_build "valid" in
+    let c = mc_emit_local_loop_cert "outer" bp body outer in
+    let bad = mc_local_loop_cert_with_obs c
+      (drop_obl_entry "loop-nested" (local_loop_cert_obs c)) in
+    if mc_verify_local_loop "outer" bp body outer bad == #gc then "gc" else "bad"
+  else if mode == "local_nested_loop_nested_tampered" then
+    let <bp, body, outer> = nested_build "valid" in
+    let c = mc_emit_local_loop_cert "outer" bp body outer in
+    let bad = mc_local_loop_cert_with_obs c
+      (replace_obl_witness "loop-nested" <"tampered" |>
+        (local_loop_cert_obs c)) in
+    if mc_verify_local_loop "outer" bp body outer bad == #gc then "gc" else "bad"
+  else if mode == "nested_cross_escape" then
+    let <bp, body, outer> = nested_build "escape" in
+    let c = mc_emit_loop_cert "outer" bp body in
+    let lc = mc_emit_local_loop_cert "outer" bp body outer in
+    if mc_verify_loop "outer" bp body c == #gc
+       && mc_verify_local_loop "outer" bp body outer lc == #gc
+       then "gc" else "bad"
+  else if mode == "nested_cross_store" then
+    let <bp, body, outer> = nested_build "store" in
+    let c = mc_emit_loop_cert "outer" bp body in
+    let lc = mc_emit_local_loop_cert "outer" bp body outer in
+    if mc_verify_loop "outer" bp body c == #gc
+       && mc_verify_local_loop "outer" bp body outer lc == #gc
+       then "gc" else "bad"
+  else if mode == "nested_cross_capture" then
+    let <bp, body, outer> = nested_build "capture" in
+    let c = mc_emit_loop_cert "outer" bp body in
+    let lc = mc_emit_local_loop_cert "outer" bp body outer in
+    if mc_verify_loop "outer" bp body c == #gc
+       && mc_verify_local_loop "outer" bp body outer lc == #gc
+       then "gc" else "bad"
+  else if mode == "nested_cross_shadow" then
+    let <bp, body, outer> = nested_build "shadow" in
+    let c = mc_emit_loop_cert "outer" bp body in
+    let lc = mc_emit_local_loop_cert "outer" bp body outer in
+    if mc_verify_loop "outer" bp body c == #gc
+       && mc_verify_local_loop "outer" bp body outer lc == #gc
+       then "gc" else "bad"
   else if mode == "reject_direct_pat" then
     let c = mc_emit_direct_cert dval <"p_str" | "literal"> in
     if mc_verify_direct dval <"p_str" | "literal"> c == #gc then "gc" else "region"

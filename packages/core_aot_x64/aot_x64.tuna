@@ -533,6 +533,65 @@ def pat_scrut_hint pat =
   | <"p_kw" | _> -> <"some" | #tree>
   | _ -> <"none" |>
 
+def rec propagate_call_hints sigs expr hints =
+  match expr with
+  | <"e_neg" | e> -> propagate_call_hints sigs e hints
+  | <"e_not" | e> -> propagate_call_hints sigs e hints
+  | <"e_stem" | e> -> propagate_call_hints sigs e hints
+  | <"e_fork" | a, b> -> propagate_call_hints sigs b (propagate_call_hints sigs a hints)
+  | <"e_cons" | a, b> -> propagate_call_hints sigs b (propagate_call_hints sigs a hints)
+  | <"e_field" | lhs, _> -> propagate_call_hints sigs lhs hints
+  | <"e_binop" | _, a, b> -> propagate_call_hints sigs b (propagate_call_hints sigs a hints)
+  | <"e_list" | xs> ->
+      let rec go l acc = match l with | [] -> acc | h :: t -> go t (propagate_call_hints sigs h acc) in
+      go xs hints
+  | <"e_rose" | _, xs> ->
+      let rec go l acc = match l with | [] -> acc | h :: t -> go t (propagate_call_hints sigs h acc) in
+      go xs hints
+  | <"e_record" | fields> ->
+      let rec go l acc =
+        match l with | [] -> acc | <_, v> :: t -> go t (propagate_call_hints sigs v acc) | _ :: t -> go t acc
+      in
+      go fields hints
+  | <"e_prim" | _, args> ->
+      let rec go l acc = match l with | [] -> acc | h :: t -> go t (propagate_call_hints sigs h acc) in
+      go args hints
+  | <"e_let" | _, _, _, val, body> ->
+      propagate_call_hints sigs body (propagate_call_hints sigs val hints)
+  | <"e_let_pat" | _, val, body> ->
+      propagate_call_hints sigs body (propagate_call_hints sigs val hints)
+  | <"e_match" | scrut, arms> ->
+      let h1 = propagate_call_hints sigs scrut hints in
+      let rec go l acc =
+        match l with
+        | [] -> acc
+        | <"arm" | _, guard, body> :: t ->
+            let a1 = match guard with | <g> -> propagate_call_hints sigs g acc | _ -> acc in
+            go t (propagate_call_hints sigs body a1)
+        | _ :: t -> go t acc
+      in
+      go arms h1
+  | <"e_app" | _, _> ->
+      (match collect_app expr with
+       | <"call" | fname, args> ->
+           let h1 =
+             match kv_get fname sigs with
+             | <"some" | <"sig" | ptypes, _>> ->
+                 let rec bind_h ps as_ acc =
+                   match <ps, as_> with
+                   | <<_, pt> :: pr, a :: ar> ->
+                       let acc2 = if pt == #any then acc else hint_var a pt acc in
+                       bind_h pr ar acc2
+                   | _ -> acc
+                 in
+                 bind_h ptypes args hints
+             | _ -> hints
+           in
+           let rec go l acc = match l with | [] -> acc | h :: t -> go t (propagate_call_hints sigs h acc) in
+           go args h1
+       | _ -> hints)
+  | _ -> hints
+
 def rec collect_hints_expr std_map expr hints =
   match expr with
   | <"e_not" | e> -> collect_hints_expr std_map e (hint_var e #bool hints)
@@ -585,8 +644,23 @@ def rec collect_hints_expr std_map expr hints =
       in
       let rec go_args l acc = match l with | [] -> acc | x :: t -> go_args t (collect_hints_expr std_map x acc) in
       go_args args h1
-  | <"e_let" | _, _, _, val, body> ->
-      collect_hints_expr std_map body (collect_hints_expr std_map val hints)
+  | <"e_let" | name, _, params, val, body> ->
+      let h1 = collect_hints_expr std_map val hints in
+      if list_len params == 0 then
+        collect_hints_expr std_map body h1
+      else
+        let lh = collect_hints_expr std_map val [] in
+        let rec param_types ps acc =
+          match ps with
+          | [] -> list_rev acc
+          | p :: rest ->
+              let ty = match kv_get p lh with | <"some" | t> -> t | _ -> #tree in
+              param_types rest (<p, ty> :: acc)
+        in
+        let lptypes = param_types params [] in
+        let lfns_hint = map_put name (<"sig" | lptypes, #tree>) [] in
+        let h2 = propagate_call_hints lfns_hint body h1 in
+        collect_hints_expr std_map body h2
   | <"e_let_pat" | pat, val, body> ->
       let h1 =
         match pat_scrut_hint pat with
@@ -649,65 +723,6 @@ def build_param_types_raw std_map params body =
         go rest (<p, ty> :: acc)
   in
   go params []
-
-def rec propagate_call_hints sigs expr hints =
-  match expr with
-  | <"e_neg" | e> -> propagate_call_hints sigs e hints
-  | <"e_not" | e> -> propagate_call_hints sigs e hints
-  | <"e_stem" | e> -> propagate_call_hints sigs e hints
-  | <"e_fork" | a, b> -> propagate_call_hints sigs b (propagate_call_hints sigs a hints)
-  | <"e_cons" | a, b> -> propagate_call_hints sigs b (propagate_call_hints sigs a hints)
-  | <"e_field" | lhs, _> -> propagate_call_hints sigs lhs hints
-  | <"e_binop" | _, a, b> -> propagate_call_hints sigs b (propagate_call_hints sigs a hints)
-  | <"e_list" | xs> ->
-      let rec go l acc = match l with | [] -> acc | h :: t -> go t (propagate_call_hints sigs h acc) in
-      go xs hints
-  | <"e_rose" | _, xs> ->
-      let rec go l acc = match l with | [] -> acc | h :: t -> go t (propagate_call_hints sigs h acc) in
-      go xs hints
-  | <"e_record" | fields> ->
-      let rec go l acc =
-        match l with | [] -> acc | <_, v> :: t -> go t (propagate_call_hints sigs v acc) | _ :: t -> go t acc
-      in
-      go fields hints
-  | <"e_prim" | _, args> ->
-      let rec go l acc = match l with | [] -> acc | h :: t -> go t (propagate_call_hints sigs h acc) in
-      go args hints
-  | <"e_let" | _, _, _, val, body> ->
-      propagate_call_hints sigs body (propagate_call_hints sigs val hints)
-  | <"e_let_pat" | _, val, body> ->
-      propagate_call_hints sigs body (propagate_call_hints sigs val hints)
-  | <"e_match" | scrut, arms> ->
-      let h1 = propagate_call_hints sigs scrut hints in
-      let rec go l acc =
-        match l with
-        | [] -> acc
-        | <"arm" | _, guard, body> :: t ->
-            let a1 = match guard with | <g> -> propagate_call_hints sigs g acc | _ -> acc in
-            go t (propagate_call_hints sigs body a1)
-        | _ :: t -> go t acc
-      in
-      go arms h1
-  | <"e_app" | _, _> ->
-      (match collect_app expr with
-       | <"call" | fname, args> ->
-           let h1 =
-             match kv_get fname sigs with
-             | <"some" | <"sig" | ptypes, _>> ->
-                 let rec bind_h ps as_ acc =
-                   match <ps, as_> with
-                   | <<_, pt> :: pr, a :: ar> ->
-                       let acc2 = if pt == #any then acc else hint_var a pt acc in
-                       bind_h pr ar acc2
-                   | _ -> acc
-                 in
-                 bind_h ptypes args hints
-             | _ -> hints
-           in
-           let rec go l acc = match l with | [] -> acc | h :: t -> go t (propagate_call_hints sigs h acc) in
-           go args h1
-       | _ -> hints)
-  | _ -> hints
 
 def resolve_any_cands cands =
   let make_sigs cs =
@@ -3754,7 +3769,17 @@ def rec emit_expr ctx env lfns next_slot is_tail expr acc lid =
         | <pn, pt> :: rest -> bind_lps rest (i + 1) (map_put pn (<base_slot + i, pt>) e)
       in
       let lenv = bind_lps lptypes 0 env in
-      let lrty = if is_tail then cur_rty else #tree in
+      let lrty_env = extend_env_ptypes lptypes [] in
+      let lrty =
+        match check_expr consts std_map lrty_env
+                (map_put name (<"sig" | lptypes, #int>) []) sigs val with
+        | <"ok" | #int> -> #int
+        | _ ->
+            (match check_expr consts std_map lrty_env
+                     (map_put name (<"sig" | lptypes, #bool>) []) sigs val with
+             | <"ok" | #bool> -> #bool
+             | _ -> #tree)
+      in
       let lreset =
         if loop_reset_ok then <"active" | loop_base_slot> else <"inactive" |>
       in

@@ -1306,3 +1306,98 @@
          (sstate heap region slots) tree)
        (sstate (fork tree heap) region slots)))
   (reduce))
+
+;; --- Nested self-tail loops: scalar fallback model ---
+
+(defn ssn-shape-ok (shape)
+  (match shape
+    (leaf (stem leaf))
+    (stem s
+      (match s
+        (leaf (stem leaf))
+        (stem u leaf)
+        (fork x y leaf)))
+    (fork x y leaf)))
+
+(defn ssn-nested-keys (shape)
+  (fork (stem shape) (stem leaf)))
+
+(defn ssn-witness (shape)
+  (fork (stem leaf) (fork (stem shape) (ssn-nested-keys shape))))
+
+(defn ssn-verify (shape w)
+  (mc-and (ssn-shape-ok shape)
+          (iteq w (ssn-witness shape))))
+
+(defn ssn-verdict (shape w)
+  (match (ssn-verify shape w)
+    (leaf leaf)
+    (stem u (stem (stem leaf)))
+    (fork x y leaf)))
+
+(defn ssn-run (shape w s tree)
+  (match (ssn-verdict shape w)
+    (leaf (gc-alloc-node s tree))
+    (stem u
+      (match u
+        (leaf (region-alloc-node s tree))
+        (stem v
+          (match v
+            (leaf s)
+            (stem x (gc-alloc-node s tree))
+            (fork x y (gc-alloc-node s tree))))
+        (fork x y (gc-alloc-node s tree))))
+    (fork x y (gc-alloc-node s tree))))
+
+(theorem scalar-nested-top-local-valid-selects-loop-region
+  (= (ssn-verdict leaf (ssn-witness leaf)) (stem (stem leaf)))
+  (reduce))
+
+(theorem scalar-nested-local-local-valid-selects-loop-region
+  (= (ssn-verdict (stem leaf) (ssn-witness (stem leaf)))
+     (stem (stem leaf)))
+  (reduce))
+
+(theorem scalar-nested-cross-escape-falls-back-gc
+  (= (ssn-verdict (fork leaf leaf) (ssn-witness (fork leaf leaf))) leaf)
+  (reduce))
+
+(theorem scalar-nested-cross-store-capture-shadow-falls-back-gc
+  (= (ssn-verdict (fork (stem leaf) leaf)
+       (ssn-witness (fork (stem leaf) leaf)))
+     leaf)
+  (reduce))
+
+(theorem scalar-nested-nontail-mutual-falls-back-gc
+  (= (ssn-verdict (fork (stem (stem leaf)) leaf)
+       (ssn-witness (fork (stem (stem leaf)) leaf)))
+     leaf)
+  (reduce))
+
+(theorem scalar-nested-missing-nested-witness-falls-back-gc
+  (= (ssn-verdict leaf (fork (stem leaf) (stem leaf))) leaf)
+  (reduce))
+
+(theorem scalar-nested-tampered-nested-witness-falls-back-gc
+  (= (ssn-verdict leaf (ssn-witness (stem leaf))) leaf)
+  (reduce))
+
+(theorem scalar-nested-accepted-preserves-heap
+  (forall (heap region slots tree)
+    (= (sheap (ssn-run leaf (ssn-witness leaf)
+               (sstate heap region slots) tree))
+       heap))
+  (reduce))
+
+(theorem scalar-nested-accepted-restores-state
+  (forall (heap region slots tree)
+    (= (ssn-run leaf (ssn-witness leaf) (sstate heap region slots) tree)
+       (sstate heap region slots)))
+  (reduce))
+
+(theorem scalar-nested-rejected-run-uses-gc
+  (forall (heap region slots tree)
+    (= (ssn-run (fork leaf leaf) (ssn-witness (fork leaf leaf))
+         (sstate heap region slots) tree)
+       (sstate (fork tree heap) region slots)))
+  (reduce))

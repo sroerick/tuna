@@ -14,7 +14,7 @@ check_parity() {
   local label=$1
   shift
   local mode a b
-  for mode in stack gc named named_ints scalar_ints stem nested chained ints list_ints list_num num_leaf arith_leaf guard_region guard_scalar guard_next multi_scalar multi_scalar_shadow multi_region multi_escape multi_shadow branch_scalar_t branch_scalar_f branch_scalar_inert_t branch_scalar_inert_f branch_scalar_shadow_t branch_scalar_shadow_f branch_region_t branch_region_f branch_region_inert_t branch_region_inert_f branch_escape_t branch_capture_t branch_shadow_f branch_cond_escape branch_nested_tt branch_nested_tf branch_nested_f branch_scalar_alloc_t branch_scalar_alloc_f branch_region_alloc_t branch_region_alloc_f call_sum call_big call_preserve_t call_preserve_f call_branch call_switch_1 call_switch_2 call_switch_inert call_escape call_store call_capture call_nested loop_region loop_branch loop_switch loop_helper loop_helper_base loop_escape loop_store loop_capture loop_shadow loop_nontail local_region local_branch local_switch local_helper local_helper_base local_escape local_store local_capture local_capture_helper local_shadow local_nontail local_alloc local_mutual multisite local_multisite multisite_escape multisite_store multisite_capture multisite_shadow literal fallback store escape; do
+  for mode in stack gc named named_ints scalar_ints stem nested chained ints list_ints list_num num_leaf arith_leaf guard_region guard_scalar guard_next multi_scalar multi_scalar_shadow multi_region multi_escape multi_shadow branch_scalar_t branch_scalar_f branch_scalar_inert_t branch_scalar_inert_f branch_scalar_shadow_t branch_scalar_shadow_f branch_region_t branch_region_f branch_region_inert_t branch_region_inert_f branch_escape_t branch_capture_t branch_shadow_f branch_cond_escape branch_nested_tt branch_nested_tf branch_nested_f branch_scalar_alloc_t branch_scalar_alloc_f branch_region_alloc_t branch_region_alloc_f call_sum call_big call_preserve_t call_preserve_f call_branch call_switch_1 call_switch_2 call_switch_inert call_escape call_store call_capture call_nested loop_region loop_branch loop_switch loop_helper loop_helper_base loop_escape loop_store loop_capture loop_shadow loop_nontail local_region local_branch local_switch local_helper local_helper_base local_escape local_store local_capture local_capture_helper local_shadow local_nontail local_alloc local_mutual multisite local_multisite multisite_escape multisite_store multisite_capture multisite_shadow nested_loop_region local_nested_loop_region nested_escape nested_store nested_capture nested_shadow literal fallback store escape; do
     a=$(env -i "$@" "$work/aot" "$mode")
     b=$(env -i "$@" "$work/vm" "$mode")
     [[ $a == "$b" ]] || {
@@ -121,6 +121,12 @@ check_parity() {
       multisite_store) [[ $a == multisite_store:20 ]] ;;
       multisite_capture) [[ $a == multisite_capture:10 ]] ;;
       multisite_shadow) [[ $a == multisite_shadow:20 ]] ;;
+      nested_loop_region) [[ $a == nested_loop_region:60 ]] ;;
+      local_nested_loop_region) [[ $a == local_nested_loop_region:60 ]] ;;
+      nested_escape) [[ $a == nested_escape:60 ]] ;;
+      nested_store) [[ $a == nested_store:60 ]] ;;
+      nested_capture) [[ $a == nested_capture:30 ]] ;;
+      nested_shadow) [[ $a == nested_shadow:60 ]] ;;
       literal) [[ $a == literal:ok ]] ;;
       fallback) [[ $a == fallback:b ]] ;;
     esac
@@ -262,6 +268,16 @@ local_loop_carried_escape:gc
 local_loop_tampered_reset:gc
 local_loop_tampered_handle:gc
 local_loop_missing_handle:gc
+nested_loop_valid:region
+local_nested_loop_valid:region
+nested_loop_nested_missing:gc
+nested_loop_nested_tampered:gc
+local_nested_loop_nested_missing:gc
+local_nested_loop_nested_tampered:gc
+nested_cross_escape:gc
+nested_cross_store:gc
+nested_cross_capture:gc
+nested_cross_shadow:gc
 CERTS
 
 # Roadmap Step 5 before/after benchmark on a 2,200,000-iteration workload:
@@ -361,6 +377,65 @@ def local_multisite_work i acc root =
   in
   go i acc root
 
+def rec nested_work i acc root =
+  if i <= 0 then acc
+  else
+    let tmp = <root, root> in
+    (match tmp with
+     | <a, b> when root == "never" ->
+         let rec inner m x r =
+           if m <= 0 then x
+           else
+             let itmp = <r, r> in
+             (match itmp with
+              | <u, v> when r == "never" -> inner (m - 1) (x + 1) r
+              | <u, v> -> inner (m - 1) (x + 1) r)
+         in
+         let res = inner 2 acc root in
+         nested_work (i - 1) (res + 1) root
+     | <a, b> ->
+         let rec inner m x r =
+           if m <= 0 then x
+           else
+             let itmp = <r, r> in
+             (match itmp with
+              | <u, v> when r == "never" -> inner (m - 1) (x + 1) r
+              | <u, v> -> inner (m - 1) (x + 1) r)
+         in
+         let res = inner 2 acc root in
+         nested_work (i - 1) (res + 1) root)
+
+def local_nested_work i acc root =
+  let rec outer o a r =
+    if o <= 0 then a
+    else
+      let otmp = <r, r> in
+      (match otmp with
+       | <oa, ob> when r == "never" ->
+           let rec inner m x rr =
+             if m <= 0 then x
+             else
+               let itmp = <rr, rr> in
+               (match itmp with
+                | <u, v> when rr == "never" -> inner (m - 1) (x + 1) rr
+                | <u, v> -> inner (m - 1) (x + 1) rr)
+           in
+           let res = inner 2 a r in
+           outer (o - 1) (res + 1) r
+       | <oa, ob> ->
+           let rec inner m x rr =
+             if m <= 0 then x
+             else
+               let itmp = <rr, rr> in
+               (match itmp with
+                | <u, v> when rr == "never" -> inner (m - 1) (x + 1) rr
+                | <u, v> -> inner (m - 1) (x + 1) rr)
+           in
+           let res = inner 2 a r in
+           outer (o - 1) (res + 1) r)
+  in
+  outer i acc root
+
 export def main mode =
   if mode == "gc" then gc_work 2200000 0 ["a"; "b"]
   else if mode == "region" then region_work 2200000 0 ["a"; "b"]
@@ -368,7 +443,9 @@ export def main mode =
   else if mode == "loop" then loop_work 2200000 0 ["a"; "b"]
   else if mode == "local_loop" then local_loop_work 2200000 0 ["a"; "b"]
   else if mode == "multisite_loop" then multisite_work 2200000 0 ["a"; "b"]
-  else local_multisite_work 2200000 0 ["a"; "b"]
+  else if mode == "local_multisite_loop" then local_multisite_work 2200000 0 ["a"; "b"]
+  else if mode == "nested_loop" then nested_work 1100000 0 ["a"; "b"]
+  else local_nested_work 1100000 0 ["a"; "b"]
 TUNA
 bin/tuna build --aot "$work/bench.tuna" "$work/bench" >/dev/null
 
@@ -453,4 +530,24 @@ for lmode in multisite_loop local_multisite_loop; do
   done
   if [[ $lmode == multisite_loop ]]; then ms_ms=$mms; else lms_ms=$mms; fi
 done
-echo "memory strategy conformance passed; benchmark gc_events(gc=${gc_events[gc]},region=${gc_events[region]},scalar=0) allocs(gc=${alloc_ops[gc]},region=${alloc_ops[region]},scalar=0) region_writes(gc=0,region=${region_writes[region]},scalar=0) ms(gc=${best_ms[gc]},region=${best_ms[region]},scalar=${best_ms[scalar]}) speedup=${speedup}x; loop_benchmark iterations=2200000 region_writes=2200000 region_depth=1 gc_events=${loop_gc_events} allocs=0 ms=${loop_ms}; local_loop_benchmark iterations=2200000 region_writes=2200000 region_depth=1 gc_events=${local_loop_gc_events} allocs=0 ms=${local_loop_ms}; multisite_loop_benchmark iterations=2200000 region_writes=4400000 region_depth=1 gc_events=0 allocs=0 ms=${ms_ms}; local_multisite_loop_benchmark iterations=2200000 region_writes=4400000 region_depth=1 gc_events=0 allocs=0 ms=${lms_ms}"
+# Nested self-tail loop benchmark: outer loop 1,100,000 iterations each run
+# inner local self-tail loop 2 iterations => 3,300,000 total loop iterations
+# and 3,300,000 region writes (1 outer site + 2 inner sites per outer
+# iteration), with each level saving/restoring its own base slot so live
+# region depth stays bounded at 1 and GC/allocs remain zero.
+for nmode in nested_loop local_nested_loop; do
+  env -i TCVM_GC_STATS=1 "$work/bench" "$nmode" > "$work/$nmode.out" 2> "$work/$nmode.err"
+  [[ $(cat "$work/$nmode.out") == 3300000 ]]
+  ngc=$(grep -c '^gc ' "$work/$nmode.err" || true)
+  [[ $ngc == 0 ]]
+  nms=999999999
+  for _ in 1 2 3; do
+    start=$(date +%s%N)
+    env -i "$work/bench" "$nmode" > /dev/null
+    end=$(date +%s%N)
+    ms=$(( (end - start) / 1000000 ))
+    if (( ms < nms )); then nms=$ms; fi
+  done
+  if [[ $nmode == nested_loop ]]; then nms_top=$nms; else nms_local=$nms; fi
+done
+echo "memory strategy conformance passed; benchmark gc_events(gc=${gc_events[gc]},region=${gc_events[region]},scalar=0) allocs(gc=${alloc_ops[gc]},region=${alloc_ops[region]},scalar=0) region_writes(gc=0,region=${region_writes[region]},scalar=0) ms(gc=${best_ms[gc]},region=${best_ms[region]},scalar=${best_ms[scalar]}) speedup=${speedup}x; loop_benchmark iterations=2200000 region_writes=2200000 region_depth=1 gc_events=${loop_gc_events} allocs=0 ms=${loop_ms}; local_loop_benchmark iterations=2200000 region_writes=2200000 region_depth=1 gc_events=${local_loop_gc_events} allocs=0 ms=${local_loop_ms}; multisite_loop_benchmark iterations=2200000 region_writes=4400000 region_depth=1 gc_events=0 allocs=0 ms=${ms_ms}; local_multisite_loop_benchmark iterations=2200000 region_writes=4400000 region_depth=1 gc_events=0 allocs=0 ms=${lms_ms}; nested_loop_benchmark iterations=3300000 region_writes=3300000 region_depth=1 gc_events=0 allocs=0 ms=${nms_top}; local_nested_loop_benchmark iterations=3300000 region_writes=3300000 region_depth=1 gc_events=0 allocs=0 ms=${nms_local}"

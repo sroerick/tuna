@@ -1284,3 +1284,115 @@
          (rstate heap region) node)
        (rstate (fork node heap) region)))
   (reduce))
+
+;; --- Nested self-tail-recursive loops with per-level entry-base reset ---
+
+(defn nw-shape-ok (shape)
+  (match shape
+    (leaf (stem leaf))
+    (stem s
+      (match s
+        (leaf (stem leaf))
+        (stem u leaf)
+        (fork x y leaf)))
+    (fork x y leaf)))
+
+(defn nw-nested-keys (shape)
+  (fork (stem shape) (stem leaf)))
+
+(defn nw-witness (shape)
+  (fork (stem leaf) (fork (stem shape) (nw-nested-keys shape))))
+
+(defn nw-verify (shape w)
+  (mc-and (nw-shape-ok shape)
+          (iteq w (nw-witness shape))))
+
+(defn nw-verdict (shape w)
+  (match (nw-verify shape w)
+    (leaf leaf)
+    (stem u (stem (stem leaf)))
+    (fork x y leaf)))
+
+(defn nw-inner-reset (s node)
+  (ml-reset-run s node))
+
+(defn nw-outer-reset (s node)
+  (ml-reset-run s node))
+
+(defn nw-nested-reset (s node)
+  (nw-outer-reset (nw-inner-reset s node) node))
+
+(defn nw-run (shape w s node)
+  (match (nw-verdict shape w)
+    (leaf (gc-alloc s node))
+    (stem u
+      (match u
+        (leaf (region-alloc s node))
+        (stem v
+          (match v
+            (leaf (nw-nested-reset s node))
+            (stem x (gc-alloc s node))
+            (fork x y (gc-alloc s node))))
+        (fork x y (gc-alloc s node))))
+    (fork x y (gc-alloc s node))))
+
+(theorem mc-nested-top-local-valid-selects-loop-region
+  (= (nw-verdict leaf (nw-witness leaf)) (stem (stem leaf)))
+  (reduce))
+
+(theorem mc-nested-local-local-valid-selects-loop-region
+  (= (nw-verdict (stem leaf) (nw-witness (stem leaf)))
+     (stem (stem leaf)))
+  (reduce))
+
+(theorem mc-nested-cross-escape-falls-back-gc
+  (= (nw-verdict (fork leaf leaf) (nw-witness (fork leaf leaf))) leaf)
+  (reduce))
+
+(theorem mc-nested-cross-store-capture-shadow-falls-back-gc
+  (= (nw-verdict (fork (stem leaf) leaf)
+       (nw-witness (fork (stem leaf) leaf)))
+     leaf)
+  (reduce))
+
+(theorem mc-nested-nontail-mutual-falls-back-gc
+  (= (nw-verdict (fork (stem (stem leaf)) leaf)
+       (nw-witness (fork (stem (stem leaf)) leaf)))
+     leaf)
+  (reduce))
+
+(theorem mc-nested-missing-nested-witness-falls-back-gc
+  (= (nw-verdict leaf (fork (stem leaf) (stem leaf))) leaf)
+  (reduce))
+
+(theorem mc-nested-tampered-nested-witness-falls-back-gc
+  (= (nw-verdict leaf (nw-witness (stem leaf))) leaf)
+  (reduce))
+
+(theorem mc-nested-accepted-preserves-heap
+  (forall (heap region node)
+    (= (rheap (nw-run leaf (nw-witness leaf)
+               (rstate heap region) node))
+       heap))
+  (reduce))
+
+(theorem mc-nested-accepted-restores-both-loop-bases
+  (forall (heap region node)
+    (= (rregion (nw-run leaf (nw-witness leaf)
+                  (rstate heap region) node))
+       region))
+  (reduce))
+
+(theorem mc-nested-accepted-run-is-identity-state
+  (forall (heap region node)
+    (= (nw-run leaf (nw-witness leaf)
+         (rstate heap region) node)
+       (rstate heap region)))
+  (reduce))
+
+(theorem mc-nested-rejected-run-uses-gc
+  (forall (heap region node)
+    (= (nw-run (fork leaf leaf) (nw-witness (fork leaf leaf))
+         (rstate heap region) node)
+       (rstate (fork node heap) region)))
+  (reduce))

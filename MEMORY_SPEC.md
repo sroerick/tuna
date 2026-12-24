@@ -229,7 +229,7 @@ Closed (previously open):
   actor/mailbox, non-handle-meta, arena-bounds, and lazy-bit model laws, plus
   the deterministic refinement checker `examples/memory_refinement_check.py`
   invoked by `test-memory-proofs`. The checker validates the emitted x86-64
-  instruction-list contracts (781 ordered/absence checks total, including GC
+  instruction-list contracts (854 ordered/absence checks total, including GC
   and certificate/AOT contracts) in
   `core_tcvm_heap_x64`, `core_tcvm_vm_x64`, and `core_tcvm_rim_x64`:
   - `_gc_remap_one` reserved/live/stale bounds, forwarding shift/store, tag_ext
@@ -282,7 +282,7 @@ three-way baseline/region/scalar benchmark measuring GC events, deterministic
 allocation-operation counts, and wall-time speedup.
 
 Proof-carrying certificate registry
-(`examples/memory_certificate_obligations.tsv`) currently has **103 proved /
+(`examples/memory_certificate_obligations.tsv`) currently has **114 proved /
 0 open** laws modelling the trusted checker: valid direct/named certificate
 acceptance, rejected-site and escaping-binding fallback, missing/wrong-witness/
 duplicate/unknown/malformed obligation rejection, false-claim/wrong-strategy/
@@ -305,7 +305,12 @@ simple/plan loops select loop-region reset and restore heap/region state
 exactly with O(1) region and zero persistent allocation; loop-carried escapes,
 stores, captures, shadowing, non-tail recursion, missing loop sites, and
 missing/tampered loop-reset witnesses fall back to GC and GC heap allocation),
-and local self-tail-recursive loop reset (valid simple/plan local loops select
+nested self-tail-recursive loop reset (valid top-level/local outer loops with
+an inner local self-tail loop select per-level loop-region reset with separate
+base slots and restore heap/region state with bounded O(1) region and zero
+persistent allocation; cross-level escape/store/capture/shadow, non-tail/mutual
+calls, and missing/tampered `loop-nested` witnesses fall back to GC), and
+local self-tail-recursive loop reset (valid simple/plan local loops select
 local loop-region reset and restore heap/region state exactly with O(1) region
 and zero persistent allocation; captured/escaping/stored/shadowed local loop
 handles, mutual recursion/missing outer call, loop-carried escapes/stores/
@@ -321,7 +326,7 @@ registry and runs deterministic structural checks for the checker's obligation
 replay and AOT verify-before-emit fallback wiring.
 
 Scalar-replacement / unboxed-leaf registry
-(`examples/memory_scalar_obligations.tsv`) currently has **129 proved / 0 open**
+(`examples/memory_scalar_obligations.tsv`) currently has **139 proved / 0 open**
 laws: nested leaf-slot order and immediate integer sum value preservation;
 fixed-length `p_list` length/order/projections and slot writes; `p_num`
 multi-arm dispatch and mismatch fallback; unboxed local/arithmetic integer-leaf
@@ -353,11 +358,15 @@ state with O(1) region and zero persistent allocation; captured/escaping/
 stored/shadowed local handles, mutual recursion/missing outer call, loop-
 carried escapes/stores/captures/non-tail recursion, and missing/tampered
 loop-reset or loop-handle witnesses fall back to GC and GC heap allocation),
-and multi-site loop bodies (valid two-site loops fall back to shared entry-base
+multi-site loop bodies (valid two-site loops fall back to shared entry-base
 loop-region reset and restore state with O(1) region and zero persistent
 allocation; cross-site escapes/stores/captures/shadowing, allocating/non-tail
 recursion, and missing/tampered `loop-sites` witnesses fall back to GC and GC
-heap allocation).
+heap allocation), and nested self-tail loops (valid top-level/local outer +
+inner local loops restore heap/region/slots state with bounded O(1) region and
+zero persistent allocation; cross-level escape/store/capture/shadowing,
+non-tail/mutual calls, and missing/tampered `loop-nested` witnesses fall back
+to GC).
 `test-memory-proofs`
 kernel-checks this registry and runs source-contract checks that scalar emission
 contains no heap/region allocation calls or temporary node stores/rollback,
@@ -383,8 +392,11 @@ Beyond the closed memory obligation registry (future work):
   and simple non-escaping intervening let chains, tail-loop reset beyond top-
   level and local `let rec` self-tail-recursive functions with allocation-free
   loop/tail expressions, multiple sequential certified sites sharing one entry
-  base reset, and no loop-carried/cross-site handle escape; mutually recursive,
-  loop-carried region-handle, and general loops over temporary regions remain
+  base reset, nested inner local self-tail loops with explicit `loop-nested`
+  witnesses and separate per-level base slots, and no loop-carried/cross-site/
+  cross-level handle escape; mutually recursive, loop-carried region-handle,
+  deeper arbitrary nestings beyond the certified inner-local shape, and general
+  loops over temporary regions remain
   future work), general
   scalar replacement/unboxed aggregate layouts beyond irrefutable leaf
   patterns, non-AOT execution) and full emitted-code refinement for the first
@@ -431,14 +443,17 @@ production runtime heap, which is bump-allocation plus copying GC.
      `arms-consume-tree`, `branch-flow`, `match-flow`, `intervening-lets`,
      `callee-summary`, `no-escape`); plus a separate `<"loopcert" |
      <"tail-region" |>, #region, <"claims" | true, true>, obligations>`
-     family with `loop-tail`, `loop-site`, `loop-sites`, `loop-reset`, and
-     `no-loop-carried-escape` obligations, plus `<"loopcert" |
-     <"local-tail-region" |>, ...>` for local self-tail loops with those five
+     family with `loop-tail`, `loop-site`, `loop-sites`, `loop-nested`,
+     `loop-reset`, and `no-loop-carried-escape` obligations, plus `<"loopcert" |
+     <"local-tail-region" |>, ...>` for local self-tail loops with those six
      obligations plus `loop-handle`. `loop-sites` is the ordered list of all
-     certified region-site keys in the loop body; multi-site bodies share one
-     loop entry-base reset while each consuming site retains its own rollback
-     window, and cross-site/cross-iteration escape, store, capture, or
-     site/derived-binder shadowing forces `#gc`.
+     certified region-site keys in the loop body; `loop-nested` lists ordered
+     descriptors of certified inner local self-tail loops nested inside the
+     loop body. Multi-site bodies share one loop entry-base reset while each
+     consuming site retains its own rollback window; nested loops save and
+     restore a separate base slot per level, with cross-level escape/store/
+     capture/shadow and missing/tampered `loop-nested` witnesses rejected to
+     `#gc`.
    - Named bindings may be interleaved with a chain of simple non-escaping
      intervening `let y = rhs` bindings, a certified boolean `if`/two-arm branch
      plan, or a multi-arm `match` switch plan (scrutinee, per-arm patterns,
@@ -469,7 +484,7 @@ production runtime heap, which is bump-allocation plus copying GC.
      malformed, tampered, unsafe, or wrong-kind certificates with mandatory
      `#gc` fallback before region emission.
    - Kernel-checked certificate registry
-     (`examples/memory_certificate_obligations.tpf`/`.tsv`, **103 proved / 0
+     (`examples/memory_certificate_obligations.tpf`/`.tsv`, **114 proved / 0
      open**), conformance (`examples/memory_certificate_check.tuna`), and
      source-contract refinement checks are wired into `test-memory-proofs` and
      `test-memory-strategy` (`MEMORY_STRATEGY.md`).
@@ -507,8 +522,11 @@ production runtime heap, which is bump-allocation plus copying GC.
      sequential certified region sites use the same shared entry-base slot and
      back-edge reset; `loop-sites` witnesses bind the ordered site keys and
      cross-site escape/store/capture/shadow or tampering disables reset.
+     Nested loops with an inner local self-tail loop get separate per-level
+     base slots and an explicit `loop-nested` witness; cross-level escape/
+     store/capture/shadow and missing/tampered nested witnesses disable reset.
    - Kernel-checked scalar registry
-     (`examples/memory_scalar_obligations.tpf`/`.tsv`, **129 proved / 0 open**),
+     (`examples/memory_scalar_obligations.tpf`/`.tsv`, **139 proved / 0 open**),
      conformance, VM/AOT GC-stress parity, and three-way baseline/region/scalar
      benchmark (GC events 2/1/0, deterministic allocation operations
      4.4M/2.2M/0, scalar wall-time speedup) are wired into

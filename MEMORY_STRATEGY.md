@@ -389,6 +389,39 @@ store, capture, or shadowing (including an inner site or arm pattern binder
 shadowing an outer site temp/derived binder) forces `#gc` and disables reset for
 that loop.
 
+Nested self-tail-recursive loop region reset extends the same per-level
+discipline to an inner local `let rec` self-tail loop defined inside an outer
+top-level `def rec` or local `let rec` self-tail loop. Each loop level owns a
+distinct frame base slot: the outer loop entry saves `vm_off_top` into its base
+slot and restores it on the outer back-edge, while the inner local loop entry
+saves its own entry base into its own base slot and restores that slot on every
+inner back-edge. Inner iterations therefore reclaim only their own temporary
+region nodes above the inner entry base without clobbering the outer saved
+base; after the inner loop returns, the outer continuation still tail-calls
+the outer loop and restores the outer base. Both certificate levels carry an
+explicit `loop-nested` obligation listing ordered nested-loop descriptors
+(inner loop name, arity, body key, continuation key) plus the existing
+`loop-tail`, `loop-site`, `loop-sites`, `loop-reset`, and
+`no-loop-carried-escape` (and local `loop-handle`) obligations. The outer
+checker accepts a nested local definition only when the inner local-loop
+certificate predicate succeeds (inner self-tail body plus direct handle use in
+the continuation), no inner body reference escapes to the outer loop
+function/site handles, and inner loop names/params/binders do not shadow outer
+loop/site names; the outer continuation is then rechecked with the inner handle
+in scope so only direct calls to the certified inner handle and the outer
+self-tail call are permitted. Cross-level handle escape, store, capture,
+shadowing, mutual/non-tail calls, and missing or tampered `loop-nested`/local
+nested witnesses reject to `#gc` and disable the outer reset. Rejected nested
+cases fall back to the ordinary/GC path; live region depth stays bounded
+(constant for a fixed nesting depth, depth 1 for the benchmark shape), with
+zero persistent allocations and zero GC events. To keep certified nested
+tail arguments unboxed and avoid discarding a live tail-argument handle at the
+outer reset, the AOT type inference propagates local call-argument hints into
+outer parameter types and infers a local self-tail loop's scalar return type
+(int/bool) instead of defaulting it to `#tree`; the refinement checks pin
+these hint-propagation and local-return-type paths alongside the per-level
+base-slot save/reset wiring.
+
 ## 4. Kernel-checked strategy, certificate, and scalar obligations
 
 Three registries are wired into `test-memory-proofs`:
@@ -418,7 +451,7 @@ Three registries are wired into `test-memory-proofs`:
   the old heap as tail.
 
 2. `examples/memory_certificate_obligations.tpf` / `.tsv` —
-   **103 proved / 0 open** proof-carrying certificate obligations modelling the
+   **114 proved / 0 open** proof-carrying certificate obligations modelling the
    trusted checker:
    - valid direct and named certificates select region allocation and preserve
      the persistent heap / roll back exactly;
@@ -467,10 +500,17 @@ Three registries are wired into `test-memory-proofs`:
      persistent allocation); cross-site/cross-iteration escapes, stores,
      captures, site/derived-binder shadowing, allocating tail/non-tail
      recursion, and missing/tampered `loop-sites` witnesses fall back to GC and
+     GC heap allocation;
+   - nested self-tail-recursive loops: valid top-level-outer/local-inner and
+     local-outer/local-inner nested loops select per-level loop-region reset,
+     preserve the persistent heap, restore each level's own base and exact
+     heap/region state (bounded O(1) region, zero persistent allocation);
+     cross-level handle escape, store, capture, shadowing, non-tail/mutual
+     calls, and missing/tampered `loop-nested` witnesses fall back to GC and
      GC heap allocation.
 
 3. `examples/memory_scalar_obligations.tpf` / `.tsv` —
-   **129 proved / 0 open** scalar-replacement / unboxed-leaf / guarded-arm /
+   **139 proved / 0 open** scalar-replacement / unboxed-leaf / guarded-arm /
    multi-statement-block / branch-flow / switch-flow / helper-call-fallback /
    loop-reset-fallback obligations:
    - nested constructor trees destructure into exact ordered leaf slots and
@@ -523,6 +563,12 @@ Three registries are wired into `test-memory-proofs`:
      (O(1) region, zero persistent allocation); cross-site escapes, stores,
      captures, shadowing, allocating/non-tail recursion, and missing/tampered
      `loop-sites` witnesses fall back to GC and GC heap allocation;
+   - nested self-tail loops: valid top-level-outer/local-inner and
+     local-outer/local-inner nested loops fall back to per-level loop-region
+     reset and restore heap/region/slots state exactly (bounded O(1) region,
+     zero persistent allocation); cross-level escape/store/capture/shadow,
+     non-tail/mutual calls, and missing/tampered `loop-nested` witnesses fall
+     back to GC and GC heap allocation;
    - accepted scalar runs preserve heap/region, rejected/malformed runs use GC
      allocation.
 
@@ -594,6 +640,11 @@ emitted Tuna builders/source, not an independent binary proof.
   `multisite_escape`, `multisite_store`, `multisite_capture`, and
   `multisite_shadow` exercise cross-site/cross-iteration escape, store,
   capture, and shadow rejection with parity;
+- `nested_loop_region` and `local_nested_loop_region` exercise an inner local `let rec` self-tail loop
+  nested inside a top-level or local outer self-tail loop with per-level
+  region-base save/reset; negative modes `nested_escape`, `nested_store`,
+  `nested_capture`, and `nested_shadow` exercise cross-level escape, store,
+  capture, and parameter shadowing rejection with parity;
 - `gc`, `literal`, and `fallback` exercise safe GC fallback paths;
 - `store` stores a named local constructor in an escaping constructor and
   `escape` returns a named binding, exercising conservative escape rejection
@@ -630,7 +681,9 @@ missing/tampered `loop-sites`/`loop-reset`/`loop-handle` witnesses, valid
 two-site top-level/local loop certificates with ordered site-list witness,
 cross-site escape/store/capture/shadow and non-tail rejection, and missing or
 tampered `intervening-lets`/`branch-flow`/`match-flow`/`callee-summary`
-witnesses.
+witnesses, plus valid nested top-level/local and local/local loop certificates
+with ordered `loop-nested` descriptors, missing/tampered `loop-nested` (top and
+local) witnesses, and cross-level escape/store/capture/shadow rejection.
 
 It also performs a deterministic before/after three-way benchmark on a
 2,200,000-iteration workload (all variants return the identical result):
@@ -675,7 +728,13 @@ reports `region_writes = 2,200,000`, `region_depth = 1`, `gc_events = 0`, and
 sequential certified temporary region sites per iteration across both branch
 arms; both report `region_writes = 4,400,000` (two per iteration),
 `region_depth = 1` (shared O(1) entry-base reset), `gc_events = 0`, and
-`allocs = 0`.
+`allocs = 0`. Two nested-loop benchmarks (`nested_loop_benchmark` top-level
+outer with inner local loop, and `local_nested_loop_benchmark` local outer with
+inner local loop) run 1,100,000 outer iterations each with 2 inner iterations,
+i.e. 3,300,000 total loop iterations and 3,300,000 temporary region writes,
+with each level saving/restoring its own base slot; both report
+`region_writes = 3,300,000`, `region_depth = 1`, `gc_events = 0`, `allocs = 0`,
+and identical result `3300000`.
 
 ## 6. Honest limits / next work
 
@@ -702,10 +761,15 @@ first scalar/unboxing performance slice, not the full adaptive memory system:
   reset, and no loop-carried or cross-site temp/pattern-handle escape, store,
   capture, shadowing, or non-tail recursion; local loops additionally require
   the outer body to call the local loop directly with no handle escape/store/
-  capture/shadow or mutual/non-self calls (mutually recursive functions, loops
-  carrying region handles across iterations, general interprocedural/control-flow
-  escape and lifetime analysis, arbitrary loops over temporary regions,
-  call/cc-style control flow, and exceptions remain future work);
+  capture/shadow or mutual/non-self calls; nested self-tail loops (an inner
+  local `let rec` loop inside a certified top-level or local loop) are
+  certified with separate per-level base slots and an explicit `loop-nested`
+  witness, rejecting cross-level escape/store/capture/shadow; deeper arbitrary
+  nestings beyond this certified inner-local shape, mutually recursive
+  functions, loops carrying region handles across iterations, general
+  interprocedural/control-flow escape and lifetime analysis, arbitrary loops
+  over temporary regions, call/cc-style control flow, and exceptions remain
+  future work);
 - scalar replacement is intentionally conservative: patterns cover irrefutable
   binders, fixed-length `p_list`, and no-allocation refutable
   `p_num`/`p_bool`/`p_leaf` leaves; named scalar promotion covers multi-arm
@@ -729,8 +793,9 @@ first scalar/unboxing performance slice, not the full adaptive memory system:
   trusted input table built by the compiler from its eligible local definitions,
   and the refinement checks separately verify that table construction, shadow
   rejection, caller-scoped allocation/call/rollback ordering, strategy
-  selection, loop certificate gating, loop-entry base save, and reset-before-
-  back-edge ordering match the certified contract;
+  selection, loop certificate gating, loop-entry base save, reset-before-
+  back-edge ordering, and nested per-level base-slot save/reset separation match
+  the certified contract;
 - non-AOT execution remains on the GC baseline;
 - stack/region/scalar laws are kernel-checked over the abstract model and the
   compiler emits the certified paths, while conformance/GC-stress tests and

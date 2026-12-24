@@ -813,7 +813,7 @@ ordered("cert-loop-analysis", cert_loop_analysis, [
     '| <"e_var" | v> -> v != fname && not (mc_name_in v names)',
     'def mc_loop_collect_app expr =',
     'def rec mc_loop_plan_derived_names plan =',
-    'export def rec mc_loop_expr_safe helpers fname prot names is_tail under_site expr =',
+    'def rec mc_loop_expr_safe_l helpers fname prot names locals is_tail under_site expr =',
     'let rec check_plan plan shadow_names names is_tail under_site =',
     '| <"lets" | lets, next> ->',
     'if mc_name_in bname prot || mc_name_in bname shadow_names then',
@@ -894,6 +894,7 @@ ordered("cert-loop-verify", cert_loop_verify, [
     '&& mc_require_obl "loop-tail"',
     '&& mc_require_obl "loop-site"',
     '&& mc_require_obl "loop-sites"',
+    '&& mc_require_obl "loop-nested"',
     '&& mc_require_obl "loop-reset"',
     '&& mc_require_obl "no-loop-carried-escape"',
     'then #region',
@@ -1018,6 +1019,7 @@ ordered("cert-local-verify", cert_local_verify, [
     '&& mc_require_obl "loop-tail"',
     '&& mc_require_obl "loop-site"',
     '&& mc_require_obl "loop-sites"',
+    '&& mc_require_obl "loop-nested"',
     '&& mc_require_obl "loop-reset"',
     '&& mc_require_obl "no-loop-carried-escape"',
     '&& mc_require_obl "loop-handle"',
@@ -1096,11 +1098,11 @@ ordered("cert-multisite-shadow", cert_multisite_shadow, [
     'mc_loop_protected_binds prot pat || mc_loop_protected_binds names pat',
 ])
 cert_multisite_cross = region(cert_src,
-                              'export def rec mc_loop_expr_safe helpers fname prot names is_tail under_site expr =',
+                              'def rec mc_loop_expr_safe_l helpers fname prot names locals is_tail under_site expr =',
                               'export def mc_loop_body_ok_helpers',
                               "cert-multisite-cross")
 ordered("cert-multisite-cross", cert_multisite_cross, [
-    'export def rec mc_loop_expr_safe helpers fname prot names is_tail under_site expr =',
+    'def rec mc_loop_expr_safe_l helpers fname prot names locals is_tail under_site expr =',
     'let rec check_plan plan shadow_names names is_tail under_site =',
     'if mc_name_in bname prot || mc_name_in bname shadow_names then',
     'if mc_loop_shadow_binds prot shadow_names pat then',
@@ -1127,5 +1129,122 @@ ordered("aot-multisite-shared-local-reset", aot_local_save, [
     'x_load_disp rax r15 vm_off_top;',
     'x_store_disp rbp (slot_disp loop_base_slot) rax]',
     'let <a_val, l1, tv> = emit_expr lctx lenv lfns2 val_start true val a0 (lid + 3) in',
+])
+cert_nested_analysis = region(cert_src,
+    'def mc_loop_refs_any names expr =',
+    'export def mc_loop_body_ok_helpers',
+    "cert-nested-loop-analysis")
+ordered("cert-nested-loop-analysis", cert_nested_analysis, [
+    'def mc_loop_refs_any names expr =',
+    'def mc_loop_params_forbid names ps =',
+    'export def rec mc_loop_no_shadow names expr =',
+    'def rec mc_loop_expr_safe_l helpers fname prot names locals is_tail under_site expr =',
+    'else if mc_name_in callee locals then',
+    'if go_args args then <"ok" | false>',
+    'if not is_rec || list_len params == 0 then',
+    'else if mc_name_in name prot || mc_name_in name names then',
+    'else if mc_loop_params_forbid prot params',
+    'mc_local_loop_outer_ok name body',
+    'else if mc_loop_refs_any (fname :: names) val then',
+    'else if not (mc_loop_no_shadow prot val)',
+    'mc_loop_expr_safe_l helpers fname prot names (name :: locals)',
+    'is_tail under_site body',
+    'export def mc_loop_expr_safe helpers fname prot names is_tail under_site expr =',
+    'mc_loop_expr_safe_l helpers fname prot names [] is_tail under_site expr',
+])
+cert_nested_witness = region(cert_src,
+    'def mc_loop_nested_entry_key helpers name params val body =',
+    'export def mc_emit_loop_cert_helpers',
+    "cert-nested-witness")
+ordered("cert-nested-witness", cert_nested_witness, [
+    'def mc_loop_nested_entry_key helpers name params val body =',
+    'mc_local_loop_ok_helpers helpers name params val body then',
+    'export def rec mc_loop_nested_keys helpers expr =',
+    '| <"e_let" | name, true, params, val, body> ->',
+    'mc_loop_nested_entry_key helpers name params val body;',
+    '|| id == "loop-nested"',
+    'def mc_loop_nested_witness helpers fname params body =',
+    '<"loop-nested" | fname, list_len params,',
+    '<"obligation" | "loop-nested",',
+    'mc_loop_nested_witness helpers fname params body>;',
+])
+cert_nested_verify = region(cert_src,
+    'export def mc_verify_loop_helpers',
+    'export def mc_verify_loop fname params body cert =',
+    "cert-nested-verify")
+ordered("cert-nested-verify", cert_nested_verify, [
+    'export def mc_verify_loop_helpers helpers fname params body cert =',
+    '&& mc_require_obl "loop-nested"',
+    'mc_loop_nested_witness helpers fname params body) obs',
+])
+cert_nested_local_witness = region(cert_src,
+    'def mc_local_loop_nested_witness helpers fname params fbody outer =',
+    'def mc_local_loop_reset_witness fname params fbody outer =',
+    "cert-nested-local-witness")
+ordered("cert-nested-local-witness", cert_nested_local_witness, [
+    'def mc_local_loop_nested_witness helpers fname params fbody outer =',
+    '<"local-loop-nested" | fname, list_len params,',
+    'mc_loop_nested_keys helpers fbody>',
+])
+cert_nested_local_verify = region(cert_src,
+    'export def mc_verify_local_loop_helpers',
+    'export def mc_verify_local_loop fname params fbody outer cert =',
+    "cert-nested-local-verify")
+ordered("cert-nested-local-verify", cert_nested_local_verify, [
+    'export def mc_verify_local_loop_helpers helpers fname params fbody outer cert =',
+    '&& mc_local_loop_obs_shape_ok obs',
+    '&& mc_require_obl "loop-nested"',
+    '&& mc_require_obl "loop-handle"',
+])
+aot_nested_levels = region(aot_src, 'def apply_local_loop_reset lreset acc =',
+    'def emit_call emit_e', "aot-nested-level-reset")
+ordered("aot-nested-level-reset", aot_nested_levels, [
+    'def apply_local_loop_reset lreset acc =',
+    '| <"active" | bslot> ->',
+    'x_load_disp rcx rbp (slot_disp bslot);',
+    'x_store_disp r15 vm_off_top rcx',
+])
+ordered("aot-nested-per-level-slots", aot_local_save, [
+    'let helpers = named_helpers consts in',
+    'let loop_reset_ok = mem_local_loop_reset_ok helpers is_rec name params val body in',
+    'let loop_base_slot = base_slot + k in',
+    'let lreset =',
+    'if loop_reset_ok then <"active" | loop_base_slot> else <"inactive" |>',
+    'x_store_disp rbp (slot_disp loop_base_slot) rax]',
+    'let <a_val, l1, tv> = emit_expr lctx lenv lfns2 val_start true val a0 (lid + 3) in',
+    'emit_expr ctx env lfns2 after_val_slot is_tail body a_after l1',
+])
+ordered("aot-nested-outer-reset-preserved", aot_loop_save, [
+    '[x_label loop_lbl];',
+    'x_load_disp rax r15 vm_off_top;',
+    'x_store_disp rbp (slot_disp loop_base_slot) rax]',
+    'let <body_rev, _, bty> = emit_expr ctx env0 [] body_start true body [] 0 in',
+])
+aot_hint_local = region(aot_src,
+    'def rec collect_hints_expr std_map expr hints =',
+    'def build_param_types_raw std_map params body =',
+    "aot-local-hint-propagation")
+ordered("aot-local-hint-propagation", aot_hint_local, [
+    '| <"e_let" | name, _, params, val, body> ->',
+    'let lh = collect_hints_expr std_map val [] in',
+    'let rec param_types ps acc =',
+    'let lptypes = param_types params [] in',
+    'let lfns_hint = map_put name (<"sig" | lptypes, #tree>) [] in',
+    'let h2 = propagate_call_hints lfns_hint body h1 in',
+    'collect_hints_expr std_map body h2',
+])
+ordered("aot-local-return-wire", aot_local_save, [
+    'let lptypes = infer_local_fn_ptypes std_map params val in',
+    'let lenv = bind_lps lptypes 0 env in',
+    'let lrty_env = extend_env_ptypes lptypes [] in',
+    'let lrty =',
+    'match check_expr consts std_map lrty_env',
+    '(map_put name (<"sig" | lptypes, #int>) []) sigs val with',
+    '| <"ok" | #int> -> #int',
+    '(match check_expr consts std_map lrty_env',
+    '(map_put name (<"sig" | lptypes, #bool>) []) sigs val with',
+    '| <"ok" | #bool> -> #bool',
+    '| _ -> #tree)',
+    'let lreset =',
 ])
 print(f"memory refinement checks passed (checks={checks})")
