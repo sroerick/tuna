@@ -12,6 +12,8 @@ def fn1 a r = ty_fun a r
 def fn2 a b r = ty_fun a (ty_fun b r)
 def fn3 a b c r = ty_fun a (ty_fun b (ty_fun c r))
 def fn4 a b c d r = ty_fun a (ty_fun b (ty_fun c (ty_fun d r)))
+def fn5 a b c d e r = ty_fun a (ty_fun b (ty_fun c (ty_fun d (ty_fun e r))))
+def fn6 a b c d e f r = ty_fun a (ty_fun b (ty_fun c (ty_fun d (ty_fun e (ty_fun f r)))))
 
 def mono ty = <"scheme" | [], ty>
 def poly1 ty = <"scheme" | [-1], ty>
@@ -487,6 +489,48 @@ def notes_sigs = [
   <"tcvm_pp_notes_validate_node", mono (ty_fun (ty_list (ty_string)) (ty_fun (ty_tree) (ty_tree)))>;
 ]
 
+def pads_sigs = [
+  <"tcvm_pp_pads_attr_ns", mono (fn1 ty_tree ty_string)>;
+  <"tcvm_pp_pads_attr_name", mono (fn1 ty_tree ty_string)>;
+  <"tcvm_pp_pads_attr_val", poly1 (fn1 ty_tree ta)>;
+  <"tcvm_pp_pads_make_attr", poly1 (fn3 ty_string ty_string ta ty_tree)>;
+  <"tcvm_pp_pads_tier_of_tag", mono (fn1 ty_string ty_string)>;
+  <"tcvm_pp_pads_node", mono (fn5 ty_string ty_string ty_string (ty_list ty_tree) (ty_list ty_tree) ty_tree)>;
+  <"tcvm_pp_pads_text_run", mono (fn3 ty_string (ty_list ty_tree) (ty_list ty_tree) ty_tree)>;
+  <"tcvm_pp_pads_doc", mono (fn3 ty_tree (ty_list ty_tree) ty_tree ty_tree)>;
+  <"tcvm_pp_pads_float", mono (fn6 ty_string ty_tree ty_nat ty_string ty_tree ty_tree ty_tree)>;
+  <"tcvm_pp_pads_modal", mono (fn3 ty_string ty_string ty_tree ty_tree)>;
+  <"tcvm_pp_pads_span_text", mono (fn1 ty_string ty_tree)>;
+  <"tcvm_pp_pads_span_code", mono (fn1 ty_string ty_tree)>;
+  <"tcvm_pp_pads_span_emphasis", mono (fn1 (ty_list ty_tree) ty_tree)>;
+  <"tcvm_pp_pads_span_strong", mono (fn1 (ty_list ty_tree) ty_tree)>;
+  <"tcvm_pp_pads_span_link", mono (fn2 ty_string (ty_list ty_tree) ty_tree)>;
+  <"tcvm_pp_pads_span_badge", mono (fn2 ty_string ty_string ty_tree)>;
+  <"tcvm_pp_pads_anchor_event", mono (fn2 ty_nat ty_nat ty_tree)>;
+  <"tcvm_pp_pads_anchor_element", mono (fn2 ty_string ty_string ty_tree)>;
+  <"tcvm_pp_pads_anchor_viewport", mono (fn1 ty_tree ty_tree)>;
+  <"tcvm_pp_pads_modal_none", poly1 (fn1 ta ty_tree)>;
+  <"tcvm_pp_pads_modal_some", poly1 (fn1 ta ty_tree)>;
+  <"tcvm_pp_pads_node_id", mono (fn1 ty_tree ty_string)>;
+  <"tcvm_pp_pads_node_tag", mono (fn1 ty_tree ty_string)>;
+  <"tcvm_pp_pads_node_tier", mono (fn1 ty_tree ty_string)>;
+  <"tcvm_pp_pads_node_attrs", mono (fn1 ty_tree (ty_list ty_tree))>;
+  <"tcvm_pp_pads_get_kids", mono (fn1 ty_tree ty_tree)>;
+  <"tcvm_pp_pads_set_kids", mono (fn2 ty_tree (ty_list ty_tree) ty_tree)>;
+  <"tcvm_pp_pads_find_id", mono (fn2 ty_tree ty_string ty_tree)>;
+  <"tcvm_pp_pads_smoke", poly1 (fn1 ta ty_tree)>;
+  <"tcvm_pp_pads_kids_list", mono (fn1 ty_tree (ty_list ty_tree))>;
+  <"tcvm_pp_pads_validate_layers", mono (fn1 ty_tree ty_tree)>;
+  <"tcvm_pp_pads_validate", mono (fn1 ty_tree ty_tree)>;
+  <"tcvm_pp_pads_lower_clay", mono (fn1 ty_tree ty_tree)>;
+  <"tcvm_pp_pads_lower_html", mono (fn1 ty_tree ty_tree)>;
+  <"tcvm_pp_pads_lower_text", mono (fn1 ty_tree ty_tree)>;
+  <"tcvm_pp_pads_route_event", mono (fn2 ty_tree ty_string ty_tree)>;
+  <"tcvm_pp_pads_diff", mono (fn2 ty_tree ty_tree ty_tree)>;
+  <"tcvm_pp_pads_verify_idempotent", mono (fn1 ty_tree ty_tree)>;
+  <"tcvm_pp_pads_apply_ops", mono (fn2 ty_tree (ty_list ty_tree) ty_tree)>
+]
+
 export def core_pkg_sigs pkg =
   match pkg with
   | "core/std" ->
@@ -505,6 +549,7 @@ export def core_pkg_sigs pkg =
   | "core/typing" -> <"some" | typing_pkg_sigs>
   | "pkg/tcvm_pp_onetree" -> <"some" | onetree_sigs>
   | "pkg/tcvm_pp_notes" -> <"some" | notes_sigs>
+  | "pkg/tcvm_pp_pads" -> <"some" | pads_sigs>
   | _ -> <"none" |>
 
 -- Primitive descriptors: <"some" | arity, helper_var_name, return_ty>
