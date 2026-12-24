@@ -229,7 +229,7 @@ Closed (previously open):
   actor/mailbox, non-handle-meta, arena-bounds, and lazy-bit model laws, plus
   the deterministic refinement checker `examples/memory_refinement_check.py`
   invoked by `test-memory-proofs`. The checker validates the emitted x86-64
-  instruction-list contracts (854 ordered/absence checks total, including GC
+  instruction-list contracts (879 ordered/absence checks total, including GC
   and certificate/AOT contracts) in
   `core_tcvm_heap_x64`, `core_tcvm_vm_x64`, and `core_tcvm_rim_x64`:
   - `_gc_remap_one` reserved/live/stale bounds, forwarding shift/store, tag_ext
@@ -282,7 +282,8 @@ three-way baseline/region/scalar benchmark measuring GC events, deterministic
 allocation-operation counts, and wall-time speedup.
 
 Proof-carrying certificate registry
-(`examples/memory_certificate_obligations.tsv`) currently has **114 proved /
+(`examples/memory_certificate_obligations.tsv`, with guarded-helper model laws
+in `examples/memory_guard_obligations.tpf`) currently has **124 proved /
 0 open** laws modelling the trusted checker: valid direct/named certificate
 acceptance, rejected-site and escaping-binding fallback, missing/wrong-witness/
 duplicate/unknown/malformed obligation rejection, false-claim/wrong-strategy/
@@ -296,11 +297,13 @@ branch escape/capture/shadow, missing/tampered branch-flow witness force GC
 fallback), and multi-arm match switch control flow (all-consume, guard+inert,
 and nested arm plans preserve region heap/rollback; scrutinee/guard escape,
 pattern-binder shadow, arm escape/capture/shadow, missing/tampered match-flow
-witness force GC fallback), and single-hop helper call summaries (safe simple/
+witness force GC fallback), single-hop helper call summaries (safe simple/
 nested calls select caller-scoped region allocation/rollback and preserve the
-persistent heap; unknown, higher-order/recursive/nested-call, escaping/storing/
-closure-capturing callees and missing/tampered callee-summary witnesses fall
-back to GC and GC heap allocation), and tail-recursive loop region reset (valid
+persistent heap; scalar-pure guarded helper arms select the same region window
+and preserve heap/rollback; unknown, higher-order/recursive/nested-call,
+escaping/storing/closure-capturing callees, impure/escaping/capturing/
+shadowing guards, and missing/tampered callee-summary or guard-key witnesses
+fall back to GC and GC heap allocation), and tail-recursive loop region reset (valid
 simple/plan loops select loop-region reset and restore heap/region state
 exactly with O(1) region and zero persistent allocation; loop-carried escapes,
 stores, captures, shadowing, non-tail recursion, missing loop sites, and
@@ -326,8 +329,9 @@ registry and runs deterministic structural checks for the checker's obligation
 replay and AOT verify-before-emit fallback wiring.
 
 Scalar-replacement / unboxed-leaf registry
-(`examples/memory_scalar_obligations.tsv`) currently has **139 proved / 0 open**
-laws: nested leaf-slot order and immediate integer sum value preservation;
+(`examples/memory_scalar_obligations.tsv`, with guarded-helper scalar fallback
+laws in `examples/memory_scalar_guard_obligations.tpf`) currently has
+**149 proved / 0 open** laws: nested leaf-slot order and immediate integer sum value preservation;
 fixed-length `p_list` length/order/projections and slot writes; `p_num`
 multi-arm dispatch and mismatch fallback; unboxed local/arithmetic integer-leaf
 sums and heap/region preservation; guarded scalar arm dispatch (true guard,
@@ -346,7 +350,8 @@ multi-arm switch control flow (all-consume, guard+inert, nested arm plans
 preserve scalar heap/region/slots; scrutinee/guard escape, pattern-binder
 shadow, arm escape/capture/shadow, missing/tampered match-flow witness force GC
 allocation), and single-hop helper calls (not scalar-certified; safe simple/
-nested calls fall back to the region path preserving heap and slots, while
+nested calls and scalar-pure guarded helper calls fall back to the region path
+preserving heap and slots, while impure/escaping/capturing/shadowing guards,
 unknown, higher-order/recursive/nested-call, escaping/storing/capturing, and
 missing/tampered-summary calls fall back to GC and GC heap allocation), and
 tail-recursive loop reset fallback (valid simple/plan loops restore state with
@@ -469,12 +474,19 @@ production runtime heap, which is bump-allocation plus copying GC.
      allocate no region constructor at all. A single-hop direct helper call
      `f(x)` (sole variable argument, `f != x`) is a shared plan node certified
      by a deterministic `callee-summary` witness recomputed from a compiler-
-     supplied local helper table: the helper must be arity-1, non-recursive,
-     a local match on its parameter with unguarded patterns and pure/non-
-     allocating scalar arms, and all its arm patterns must match the caller's
-     constructor-tree value without binding internal subtrees; escaping,
-     storing, closure-capturing, higher-order, nested-call, unknown, mismatched,
-     and missing/tampered-summary callees force GC. The AOT call window builds
+     supplied local helper table (whose AOT construction filters eligible
+     arity-1 definitions through the same `mc_callee_body_ok` predicate): the
+     helper must be arity-1, non-recursive, a local match on its parameter with
+     patterns that do not shadow the parameter/helper and pure/non-allocating
+     scalar arms, optional scalar-pure guards over arm pattern binders that
+     neither reference/bind the helper parameter/callee nor capture outer names,
+     and all its arm patterns must match the caller's constructor-tree value
+     without binding internal subtrees. The summary is
+     `<"callee-summary" | fname, param, <"pure-scalar" | guard-keys>,
+     expr-key(body)>`, explicitly binding ordered guard digests in addition to
+     the body key. Escaping, storing, closure-capturing, higher-order,
+     nested-call, unknown, mismatched, impure/escaping/capturing/shadowing-guard,
+     and missing/tampered-summary or guard-key callees force GC. The AOT call window builds
      the argument in the caller-scoped region, calls the pure helper, and rolls
      the region base back after return, preserving persistent allocations made
      before the window; scalar certificates reject call nodes and fall back to
@@ -484,7 +496,7 @@ production runtime heap, which is bump-allocation plus copying GC.
      malformed, tampered, unsafe, or wrong-kind certificates with mandatory
      `#gc` fallback before region emission.
    - Kernel-checked certificate registry
-     (`examples/memory_certificate_obligations.tpf`/`.tsv`, **114 proved / 0
+     (`examples/memory_certificate_obligations.tpf`/`.tsv`, **124 proved / 0
      open**), conformance (`examples/memory_certificate_check.tuna`), and
      source-contract refinement checks are wired into `test-memory-proofs` and
      `test-memory-strategy` (`MEMORY_STRATEGY.md`).
@@ -510,7 +522,9 @@ production runtime heap, which is bump-allocation plus copying GC.
      branch plans, and multi-arm match switch plans with leaf-first evaluation,
      arm-local environment propagation, and zero constructor allocation/
      rollback; helper call plans are rejected by the scalar checker and may
-     only use the certified region call window or GC. Tail-recursive loops
+     only use the certified region call window or GC (scalar-pure guarded
+     helper calls fall back to region; impure/escaping/capturing/shadowing
+     guards fall back to GC). Tail-recursive loops
      with a certified loop-reset certificate reuse a per-iteration region
      base saved at loop entry and restored before the self-tail-call back-edge;
      this is verified in the scalar fallback model as O(1) region reset with
@@ -526,7 +540,7 @@ production runtime heap, which is bump-allocation plus copying GC.
      base slots and an explicit `loop-nested` witness; cross-level escape/
      store/capture/shadow and missing/tampered nested witnesses disable reset.
    - Kernel-checked scalar registry
-     (`examples/memory_scalar_obligations.tpf`/`.tsv`, **139 proved / 0 open**),
+     (`examples/memory_scalar_obligations.tpf`/`.tsv`, **149 proved / 0 open**),
      conformance, VM/AOT GC-stress parity, and three-way baseline/region/scalar
      benchmark (GC events 2/1/0, deterministic allocation operations
      4.4M/2.2M/0, scalar wall-time speedup) are wired into

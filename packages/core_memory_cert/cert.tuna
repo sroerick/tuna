@@ -511,14 +511,43 @@ export def rec mc_callee_expr_pure allowed expr =
       && mc_callee_expr_pure (bname :: allowed) body
   | _ -> false
 
-def mc_arm_unguarded guard =
+export def rec mc_scalar_guard_ok expr =
+  match expr with
+  | <"e_num" | _> -> true
+  | <"e_bool" | _> -> true
+  | <"e_leaf" |> -> true
+  | <"e_var" | _> -> true
+  | <"e_neg" | a> -> mc_scalar_guard_ok a
+  | <"e_not" | a> -> mc_scalar_guard_ok a
+  | <"e_binop" | op, a, b> ->
+      (op == "==" || op == "!=" || op == "<" || op == "<="
+       || op == ">" || op == ">=" || op == "+" || op == "-"
+       || op == "*" || op == "/" || op == "%" || op == "&&" || op == "||")
+      && mc_scalar_guard_ok a && mc_scalar_guard_ok b
+  | _ -> false
+
+export def mc_guard_option_scalar_ok guard =
   match guard with
   | <> -> true
+  | <g> -> mc_scalar_guard_ok g
+  | _ -> false
+
+export def mc_callee_guard_ok fname param pat guard =
+  match guard with
+  | <> -> true
+  | <g> ->
+      mc_scalar_guard_ok g
+      && mc_callee_expr_pure (mc_pat_var_names pat) g
+      && not (mc_expr_refs_name param g)
+      && not (mc_expr_refs_name fname g)
+      && not (mc_expr_binds_name param g)
+      && not (mc_expr_binds_name fname g)
   | _ -> false
 
 def mc_callee_arm_ok fname param pat guard body =
-  mc_arm_unguarded guard
+  mc_callee_guard_ok fname param pat guard
   && not (mc_pat_binds_name param pat)
+  && not (mc_pat_binds_name fname pat)
   && not (mc_expr_refs_name param body)
   && not (mc_expr_binds_name param body)
   && not (mc_expr_refs_name fname body)
@@ -549,8 +578,10 @@ def mc_callee_reject_reason fname param body =
           match xs with
           | [] -> "ok"
           | <"arm" | pat, guard, abody> :: rest ->
-              if not (mc_arm_unguarded guard) then "callee-guard-unsupported"
+              if not (mc_callee_guard_ok fname param pat guard) then
+                "callee-guard-unsupported"
               else if mc_pat_binds_name param pat then "callee-pattern-shadows-param"
+              else if mc_pat_binds_name fname pat then "callee-pattern-shadows-helper"
               else if mc_expr_refs_name param abody then "callee-param-escape"
               else if mc_expr_binds_name param abody then "callee-param-shadow"
               else if mc_expr_refs_name fname abody then "callee-higher-order-or-recursive"
@@ -896,27 +927,6 @@ export def mc_scalar_direct_ok val pat =
   mc_scalar_val_expr val
   && mc_pat_scalar_safe pat
   && mc_scalar_shape_ok val pat
-
-export def rec mc_scalar_guard_ok expr =
-  match expr with
-  | <"e_num" | _> -> true
-  | <"e_bool" | _> -> true
-  | <"e_leaf" |> -> true
-  | <"e_var" | _> -> true
-  | <"e_neg" | a> -> mc_scalar_guard_ok a
-  | <"e_not" | a> -> mc_scalar_guard_ok a
-  | <"e_binop" | op, a, b> ->
-      (op == "==" || op == "!=" || op == "<" || op == "<="
-       || op == ">" || op == ">=" || op == "+" || op == "-"
-       || op == "*" || op == "/" || op == "%" || op == "&&" || op == "||")
-      && mc_scalar_guard_ok a && mc_scalar_guard_ok b
-  | _ -> false
-
-export def mc_guard_option_scalar_ok guard =
-  match guard with
-  | <> -> true
-  | <g> -> mc_scalar_guard_ok g
-  | _ -> false
 
 export def rec mc_arms_scalar_ok val arms =
   match arms with
@@ -1641,9 +1651,29 @@ def mc_expr_key expr = mc_node_key expr
 
 def mc_pat_key pat = mc_node_key pat
 
+def mc_callee_arm_guard_key arm =
+  match arm with
+  | <"arm" | _, guard, _> ->
+      (match guard with
+       | <> -> <"no-guard" |>
+       | <g> -> <"guard" | mc_expr_key g>
+       | _ -> <"bad-guard" |>)
+  | _ -> <"bad-arm" |>
+
+def rec mc_callee_guard_keys arms =
+  match arms with
+  | [] -> []
+  | a :: rest -> mc_callee_arm_guard_key a :: mc_callee_guard_keys rest
+
+def mc_callee_body_guard_keys body =
+  match body with
+  | <"e_match" | _, arms> -> mc_callee_guard_keys arms
+  | _ -> []
+
 export def mc_callee_summary fname param body =
   if mc_callee_body_ok fname param body then
-    <"callee-summary" | fname, param, <"pure-scalar" | true>,
+    <"callee-summary" | fname, param,
+      <"pure-scalar" | mc_callee_body_guard_keys body>,
       mc_expr_key body>
   else
     <"callee-rejected" | fname, mc_callee_reject_reason fname param body>
@@ -2909,6 +2939,33 @@ spec mc_verify_named_scalar
        == <"memcert-not-applicable" | <"named" |>>
     && mc_verify_callee_summary "sum_pair" "p" hbody
          (mc_callee_summary "sum_pair" "p" hbody) == true
+  accept "scalar-pure guarded helper call region certificate is valid" =
+    let val = <"e_fork" | <"e_var" | "root">, <"e_var" | "root">> in
+    let hp = <"p_fork" | <"p_var" | "a">, <"p_var" | "b">> in
+    let g = <"e_binop" | "<", <"e_var" | "a">, <"e_var" | "b">> in
+    let bx = <"e_binop" | "+", <"e_var" | "a">, <"e_var" | "b">> in
+    let arm1 = <"arm" | hp, <g>, bx> in
+    let arm2 = <"arm" | hp, <>, <"e_var" | "b">> in
+    let hbody = <"e_match" | <"e_var" | "p">, [arm1; arm2]> in
+    let helpers = [<"helper" | "guarded_pair", "p", hbody>] in
+    let call = <"e_app" | <"e_var" | "guarded_pair">, <"e_var" | "tmp">> in
+    let c = mc_emit_named_cert_helpers helpers "tmp" val call in
+    let summary = mc_callee_summary "guarded_pair" "p" hbody in
+    mc_verify_named_helpers helpers "tmp" val call c == #region
+    && mc_verify_callee_summary "guarded_pair" "p" hbody summary == true
+  accept "impure guarded helper call rejects region certificate" =
+    let val = <"e_fork" | <"e_var" | "root">, <"e_var" | "root">> in
+    let hp = <"p_fork" | <"p_var" | "a">, <"p_var" | "b">> in
+    let g = <"e_app" | <"e_var" | "f">, <"e_var" | "a">> in
+    let bx = <"e_binop" | "+", <"e_var" | "a">, <"e_var" | "b">> in
+    let arm1 = <"arm" | hp, <g>, bx> in
+    let hbody = <"e_match" | <"e_var" | "p">, [arm1]> in
+    let helpers = [<"helper" | "guarded_bad", "p", hbody>] in
+    let call = <"e_app" | <"e_var" | "guarded_bad">, <"e_var" | "tmp">> in
+    let c = mc_emit_named_cert_helpers helpers "tmp" val call in
+    let summary = mc_callee_summary "guarded_bad" "p" hbody in
+    mc_verify_named_helpers helpers "tmp" val call c == #gc
+    && mc_verify_callee_summary "guarded_bad" "p" hbody summary == false
   accept "unsafe or unknown helper calls reject region certificates" =
     let val = <"e_fork" | <"e_var" | "root">, <"e_var" | "root">> in
     let hp = <"p_fork" | <"p_var" | "a">, <"p_var" | "b">> in

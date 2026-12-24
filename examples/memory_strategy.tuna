@@ -346,6 +346,38 @@ def sum_pair_big p =
   match p with
   | <a, <b, c>> -> a + b + c
 
+def guard_outer = 1
+
+def guarded_pair p =
+  match p with
+  | <a, b> when a < b -> a + b
+  | <a, b> -> a * 10 + b
+
+def guarded_pair_impure p =
+  match p with
+  | <a, b> when id_bool (a < b) -> a
+  | <a, b> -> b
+
+def guarded_pair_escape p =
+  match p with
+  | <a, b> when p == p -> a
+  | <a, b> -> b
+
+def guarded_pair_capture p =
+  match p with
+  | <a, b> when guard_outer == 1 -> a
+  | <a, b> -> b
+
+def guarded_pair_store p =
+  match p with
+  | <a, b> when (<a, b>) == (<a, b>) -> a
+  | <a, b> -> b
+
+def guarded_pair_shadow p =
+  match p with
+  | <a, b> when (let p = true in p) -> a
+  | <a, b> -> b
+
 def escape_param p =
   match p with
   | <a, b> -> p
@@ -415,6 +447,34 @@ def call_capture_mode =
 def call_nested_mode =
   let tmp = <1, 2> in
   nested_call tmp
+
+def call_guard_mode =
+  let tmp = <1, 2> in
+  guarded_pair tmp
+
+def call_guard_false_mode =
+  let tmp = <2, 1> in
+  guarded_pair tmp
+
+def call_guard_impure_mode =
+  let tmp = <1, 2> in
+  guarded_pair_impure tmp
+
+def call_guard_escape_mode =
+  let tmp = <1, 2> in
+  guarded_pair_escape tmp
+
+def call_guard_capture_mode =
+  let tmp = <1, 2> in
+  guarded_pair_capture tmp
+
+def call_guard_store_mode =
+  let tmp = <1, 2> in
+  guarded_pair_store tmp
+
+def call_guard_shadow_mode =
+  let tmp = <1, 2> in
+  guarded_pair_shadow tmp
 
 def rec loop_region n acc root =
   if n <= 0 then acc
@@ -1035,6 +1095,20 @@ export def main mode =
     "call_capture:" ++ prim("int.to_bytes", call_capture_mode)
   else if mode == "call_nested" then
     "call_nested:" ++ prim("int.to_bytes", call_nested_mode)
+  else if mode == "call_guard" then
+    "call_guard:" ++ prim("int.to_bytes", call_guard_mode)
+  else if mode == "call_guard_false" then
+    "call_guard_false:" ++ prim("int.to_bytes", call_guard_false_mode)
+  else if mode == "call_guard_impure" then
+    "call_guard_impure:" ++ prim("int.to_bytes", call_guard_impure_mode)
+  else if mode == "call_guard_escape" then
+    "call_guard_escape:" ++ prim("int.to_bytes", call_guard_escape_mode)
+  else if mode == "call_guard_capture" then
+    "call_guard_capture:" ++ prim("int.to_bytes", call_guard_capture_mode)
+  else if mode == "call_guard_store" then
+    "call_guard_store:" ++ prim("int.to_bytes", call_guard_store_mode)
+  else if mode == "call_guard_shadow" then
+    "call_guard_shadow:" ++ prim("int.to_bytes", call_guard_shadow_mode)
   else if mode == "loop_region" then
     "loop_region:" ++ prim("int.to_bytes", loop_region 20 0 (<"r", "s">))
   else if mode == "loop_branch" then

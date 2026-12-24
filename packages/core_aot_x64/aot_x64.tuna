@@ -66,6 +66,7 @@ import "core/memory_cert" [
   mc_named_let_region_candidate, mc_named_let_region_ok_helpers,
   mc_named_scalar_ok_helpers, mc_emit_named_cert_helpers,
   mc_emit_named_scalar_cert_helpers, mc_verify_named_helpers,
+  mc_callee_body_ok,
   mc_verify_named_scalar_helpers, mc_emit_loop_cert_helpers,
   mc_verify_loop_helpers, mc_emit_local_loop_cert_helpers,
   mc_verify_local_loop_helpers
@@ -4016,7 +4017,10 @@ def collect_aot_helpers elig_defs =
     | [] -> list_rev acc
     | <"elig" | _, name, _, ptypes, _, body> :: rest ->
         (match ptypes with
-         | [<pn, _>] -> go rest (<"helper" | name, pn, body> :: acc)
+         | [<pn, _>] ->
+             if mc_callee_body_ok name pn body then
+               go rest (<"helper" | name, pn, body> :: acc)
+             else go rest acc
          | _ -> go rest acc)
     | _ :: rest -> go rest acc
   in

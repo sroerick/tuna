@@ -14,7 +14,7 @@ check_parity() {
   local label=$1
   shift
   local mode a b
-  for mode in stack gc named named_ints scalar_ints stem nested chained ints list_ints list_num num_leaf arith_leaf guard_region guard_scalar guard_next multi_scalar multi_scalar_shadow multi_region multi_escape multi_shadow branch_scalar_t branch_scalar_f branch_scalar_inert_t branch_scalar_inert_f branch_scalar_shadow_t branch_scalar_shadow_f branch_region_t branch_region_f branch_region_inert_t branch_region_inert_f branch_escape_t branch_capture_t branch_shadow_f branch_cond_escape branch_nested_tt branch_nested_tf branch_nested_f branch_scalar_alloc_t branch_scalar_alloc_f branch_region_alloc_t branch_region_alloc_f call_sum call_big call_preserve_t call_preserve_f call_branch call_switch_1 call_switch_2 call_switch_inert call_escape call_store call_capture call_nested loop_region loop_branch loop_switch loop_helper loop_helper_base loop_escape loop_store loop_capture loop_shadow loop_nontail local_region local_branch local_switch local_helper local_helper_base local_escape local_store local_capture local_capture_helper local_shadow local_nontail local_alloc local_mutual multisite local_multisite multisite_escape multisite_store multisite_capture multisite_shadow nested_loop_region local_nested_loop_region nested_escape nested_store nested_capture nested_shadow literal fallback store escape; do
+  for mode in stack gc named named_ints scalar_ints stem nested chained ints list_ints list_num num_leaf arith_leaf guard_region guard_scalar guard_next multi_scalar multi_scalar_shadow multi_region multi_escape multi_shadow branch_scalar_t branch_scalar_f branch_scalar_inert_t branch_scalar_inert_f branch_scalar_shadow_t branch_scalar_shadow_f branch_region_t branch_region_f branch_region_inert_t branch_region_inert_f branch_escape_t branch_capture_t branch_shadow_f branch_cond_escape branch_nested_tt branch_nested_tf branch_nested_f branch_scalar_alloc_t branch_scalar_alloc_f branch_region_alloc_t branch_region_alloc_f call_sum call_big call_preserve_t call_preserve_f call_branch call_switch_1 call_switch_2 call_switch_inert call_escape call_store call_capture call_nested call_guard call_guard_false call_guard_impure call_guard_escape call_guard_capture call_guard_store call_guard_shadow loop_region loop_branch loop_switch loop_helper loop_helper_base loop_escape loop_store loop_capture loop_shadow loop_nontail local_region local_branch local_switch local_helper local_helper_base local_escape local_store local_capture local_capture_helper local_shadow local_nontail local_alloc local_mutual multisite local_multisite multisite_escape multisite_store multisite_capture multisite_shadow nested_loop_region local_nested_loop_region nested_escape nested_store nested_capture nested_shadow literal fallback store escape; do
     a=$(env -i "$@" "$work/aot" "$mode")
     b=$(env -i "$@" "$work/vm" "$mode")
     [[ $a == "$b" ]] || {
@@ -92,6 +92,13 @@ check_parity() {
       call_store) [[ $a == call_store:3 ]] ;;
       call_capture) [[ $a == call_capture:2 ]] ;;
       call_nested) [[ $a == call_nested:3 ]] ;;
+      call_guard) [[ $a == call_guard:3 ]] ;;
+      call_guard_false) [[ $a == call_guard_false:21 ]] ;;
+      call_guard_impure) [[ $a == call_guard_impure:1 ]] ;;
+      call_guard_escape) [[ $a == call_guard_escape:1 ]] ;;
+      call_guard_capture) [[ $a == call_guard_capture:1 ]] ;;
+      call_guard_store) [[ $a == call_guard_store:1 ]] ;;
+      call_guard_shadow) [[ $a == call_guard_shadow:1 ]] ;;
       loop_region) [[ $a == loop_region:20 ]] ;;
       loop_branch) [[ $a == loop_branch:30 ]] ;;
       loop_switch) [[ $a == loop_switch:41 ]] ;;
@@ -229,6 +236,14 @@ call_helper_higher_order:gc
 call_helper_inner_binding:gc
 call_helper_missing_witness:gc
 call_helper_tampered_witness:gc
+call_helper_guard_valid:region
+call_helper_guard_impure:gc
+call_helper_guard_escape:gc
+call_helper_guard_capture:gc
+call_helper_guard_store:gc
+call_helper_guard_shadow:gc
+call_helper_guard_missing_witness:gc
+call_helper_guard_tampered_witness:gc
 loop_valid:region
 loop_valid_branch:region
 loop_valid_switch:region
@@ -330,6 +345,17 @@ def rec scalar_work i acc root =
            | [1; x] -> scalar_work (i - 1) (acc + x) root
            | [2; x] -> scalar_work (i - 1) (acc + x) root
            | _ -> scalar_work (i - 1) acc root)
+
+def guard_bench_pair p =
+  match p with
+  | <a, b> when a == b -> 1
+  | <a, b> -> 2
+
+def rec guard_bench_work i acc root =
+  if i <= 0 then acc
+  else
+    guard_bench_work (i - 1)
+      (acc + (let tmp = <root, root> in guard_bench_pair tmp)) root
 
 def rec loop_work i acc root =
   if i <= 0 then acc
@@ -445,6 +471,7 @@ export def main mode =
   else if mode == "multisite_loop" then multisite_work 2200000 0 ["a"; "b"]
   else if mode == "local_multisite_loop" then local_multisite_work 2200000 0 ["a"; "b"]
   else if mode == "nested_loop" then nested_work 1100000 0 ["a"; "b"]
+  else if mode == "guard_call" then guard_bench_work 2200000 0 ["a"; "b"]
   else local_nested_work 1100000 0 ["a"; "b"]
 TUNA
 bin/tuna build --aot "$work/bench.tuna" "$work/bench" >/dev/null
@@ -550,4 +577,20 @@ for nmode in nested_loop local_nested_loop; do
   done
   if [[ $nmode == nested_loop ]]; then nms_top=$nms; else nms_local=$nms; fi
 done
-echo "memory strategy conformance passed; benchmark gc_events(gc=${gc_events[gc]},region=${gc_events[region]},scalar=0) allocs(gc=${alloc_ops[gc]},region=${alloc_ops[region]},scalar=0) region_writes(gc=0,region=${region_writes[region]},scalar=0) ms(gc=${best_ms[gc]},region=${best_ms[region]},scalar=${best_ms[scalar]}) speedup=${speedup}x; loop_benchmark iterations=2200000 region_writes=2200000 region_depth=1 gc_events=${loop_gc_events} allocs=0 ms=${loop_ms}; local_loop_benchmark iterations=2200000 region_writes=2200000 region_depth=1 gc_events=${local_loop_gc_events} allocs=0 ms=${local_loop_ms}; multisite_loop_benchmark iterations=2200000 region_writes=4400000 region_depth=1 gc_events=0 allocs=0 ms=${ms_ms}; local_multisite_loop_benchmark iterations=2200000 region_writes=4400000 region_depth=1 gc_events=0 allocs=0 ms=${lms_ms}; nested_loop_benchmark iterations=3300000 region_writes=3300000 region_depth=1 gc_events=0 allocs=0 ms=${nms_top}; local_nested_loop_benchmark iterations=3300000 region_writes=3300000 region_depth=1 gc_events=0 allocs=0 ms=${nms_local}"
+# Scalar-pure guarded helper call benchmark: 2,200,000 iterations each build a
+# certified temporary pair, invoke the guarded pure helper in a caller-scoped
+# region call window, and roll back that window; one region fork write per
+# iteration, zero persistent allocations and zero GC events.
+env -i TCVM_GC_STATS=1 "$work/bench" guard_call > "$work/guard_call.out" 2> "$work/guard_call.err"
+[[ $(cat "$work/guard_call.out") == 2200000 ]]
+guard_gc_events=$(grep -c '^gc ' "$work/guard_call.err" || true)
+[[ $guard_gc_events == 0 ]]
+guard_ms=999999999
+for _ in 1 2 3; do
+  start=$(date +%s%N)
+  env -i "$work/bench" guard_call > /dev/null
+  end=$(date +%s%N)
+  ms=$(( (end - start) / 1000000 ))
+  if (( ms < guard_ms )); then guard_ms=$ms; fi
+done
+echo "memory strategy conformance passed; benchmark gc_events(gc=${gc_events[gc]},region=${gc_events[region]},scalar=0) allocs(gc=${alloc_ops[gc]},region=${alloc_ops[region]},scalar=0) region_writes(gc=0,region=${region_writes[region]},scalar=0) ms(gc=${best_ms[gc]},region=${best_ms[region]},scalar=${best_ms[scalar]}) speedup=${speedup}x; loop_benchmark iterations=2200000 region_writes=2200000 region_depth=1 gc_events=${loop_gc_events} allocs=0 ms=${loop_ms}; local_loop_benchmark iterations=2200000 region_writes=2200000 region_depth=1 gc_events=${local_loop_gc_events} allocs=0 ms=${local_loop_ms}; multisite_loop_benchmark iterations=2200000 region_writes=4400000 region_depth=1 gc_events=0 allocs=0 ms=${ms_ms}; local_multisite_loop_benchmark iterations=2200000 region_writes=4400000 region_depth=1 gc_events=0 allocs=0 ms=${lms_ms}; nested_loop_benchmark iterations=3300000 region_writes=3300000 region_depth=1 gc_events=0 allocs=0 ms=${nms_top}; local_nested_loop_benchmark iterations=3300000 region_writes=3300000 region_depth=1 gc_events=0 allocs=0 ms=${nms_local}; guard_call_benchmark iterations=2200000 region_writes=2200000 region_depth=1 gc_events=${guard_gc_events} allocs=0 ms=${guard_ms}"

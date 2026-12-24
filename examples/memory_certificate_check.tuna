@@ -710,6 +710,105 @@ export def main mode =
     let helpers2 = [mk_sum_helper "sum_pair" "p" "a" "c"] in
     if mc_verify_named_helpers helpers "tmp" nval call bad == #gc
        && mc_verify_named_helpers helpers2 "tmp" nval call c == #gc then "gc" else "bad"
+  else if mode == "call_helper_guard_valid" then
+    let hp = <"p_fork" | <"p_var" | "a">, <"p_var" | "b">> in
+    let g = <"e_binop" | "<", <"e_var" | "a">, <"e_var" | "b">> in
+    let bx = <"e_binop" | "+", <"e_var" | "a">, <"e_var" | "b">> in
+    let arm1 = <"arm" | hp, <g>, bx> in
+    let arm2 = <"arm" | hp, <>, <"e_var" | "b">> in
+    let hbody = <"e_match" | <"e_var" | "p">, [arm1; arm2]> in
+    let helpers = [<"helper" | "guard_pair", "p", hbody>] in
+    let call = <"e_app" | <"e_var" | "guard_pair">, <"e_var" | "tmp">> in
+    let c = mc_emit_named_cert_helpers helpers "tmp" nval call in
+    if mc_verify_named_helpers helpers "tmp" nval call c == #region
+       && mc_verify_callee_summary "guard_pair" "p" hbody
+            (mc_callee_summary "guard_pair" "p" hbody) == true
+       then "region" else "gc"
+  else if mode == "call_helper_guard_impure" then
+    let hp = <"p_fork" | <"p_var" | "a">, <"p_var" | "b">> in
+    let g = <"e_app" | <"e_var" | "f">, <"e_var" | "a">> in
+    let bx = <"e_binop" | "+", <"e_var" | "a">, <"e_var" | "b">> in
+    let hbody = <"e_match" | <"e_var" | "p">,
+      [<"arm" | hp, <g>, bx>]> in
+    let helpers = [<"helper" | "guard_bad", "p", hbody>] in
+    let call = <"e_app" | <"e_var" | "guard_bad">, <"e_var" | "tmp">> in
+    let c = mc_emit_named_cert_helpers helpers "tmp" nval call in
+    if mc_verify_named_helpers helpers "tmp" nval call c == #gc
+       && mc_verify_callee_summary "guard_bad" "p" hbody
+            (mc_callee_summary "guard_bad" "p" hbody) == false
+       then "gc" else "bad"
+  else if mode == "call_helper_guard_escape" then
+    let hp = <"p_fork" | <"p_var" | "a">, <"p_var" | "b">> in
+    let g = <"e_binop" | "==", <"e_var" | "p">, <"e_var" | "p">> in
+    let bx = <"e_binop" | "+", <"e_var" | "a">, <"e_var" | "b">> in
+    let hbody = <"e_match" | <"e_var" | "p">,
+      [<"arm" | hp, <g>, bx>]> in
+    let helpers = [<"helper" | "guard_esc", "p", hbody>] in
+    let call = <"e_app" | <"e_var" | "guard_esc">, <"e_var" | "tmp">> in
+    let c = mc_emit_named_cert_helpers helpers "tmp" nval call in
+    if mc_verify_named_helpers helpers "tmp" nval call c == #gc then "gc" else "bad"
+  else if mode == "call_helper_guard_capture" then
+    let hp = <"p_fork" | <"p_var" | "a">, <"p_var" | "b">> in
+    let g = <"e_binop" | "==", <"e_var" | "root">, <"e_var" | "a">> in
+    let bx = <"e_binop" | "+", <"e_var" | "a">, <"e_var" | "b">> in
+    let hbody = <"e_match" | <"e_var" | "p">,
+      [<"arm" | hp, <g>, bx>]> in
+    let helpers = [<"helper" | "guard_cap", "p", hbody>] in
+    let call = <"e_app" | <"e_var" | "guard_cap">, <"e_var" | "tmp">> in
+    let c = mc_emit_named_cert_helpers helpers "tmp" nval call in
+    if mc_verify_named_helpers helpers "tmp" nval call c == #gc then "gc" else "bad"
+  else if mode == "call_helper_guard_store" then
+    let hp = <"p_fork" | <"p_var" | "a">, <"p_var" | "b">> in
+    let g = <"e_fork" | <"e_var" | "a">, <"e_var" | "b">> in
+    let bx = <"e_binop" | "+", <"e_var" | "a">, <"e_var" | "b">> in
+    let hbody = <"e_match" | <"e_var" | "p">,
+      [<"arm" | hp, <g>, bx>]> in
+    let helpers = [<"helper" | "guard_store", "p", hbody>] in
+    let call = <"e_app" | <"e_var" | "guard_store">, <"e_var" | "tmp">> in
+    let c = mc_emit_named_cert_helpers helpers "tmp" nval call in
+    if mc_verify_named_helpers helpers "tmp" nval call c == #gc then "gc" else "bad"
+  else if mode == "call_helper_guard_shadow" then
+    let hp = <"p_fork" | <"p_var" | "a">, <"p_var" | "b">> in
+    let g = <"e_let" | "p", false, [], <"e_bool" | true>, <"e_var" | "a">> in
+    let bx = <"e_binop" | "+", <"e_var" | "a">, <"e_var" | "b">> in
+    let hbody = <"e_match" | <"e_var" | "p">,
+      [<"arm" | hp, <g>, bx>]> in
+    let helpers = [<"helper" | "guard_shadow", "p", hbody>] in
+    let call = <"e_app" | <"e_var" | "guard_shadow">, <"e_var" | "tmp">> in
+    let c = mc_emit_named_cert_helpers helpers "tmp" nval call in
+    if mc_verify_named_helpers helpers "tmp" nval call c == #gc then "gc" else "bad"
+  else if mode == "call_helper_guard_missing_witness" then
+    let hp = <"p_fork" | <"p_var" | "a">, <"p_var" | "b">> in
+    let g = <"e_binop" | "<", <"e_var" | "a">, <"e_var" | "b">> in
+    let bx = <"e_binop" | "+", <"e_var" | "a">, <"e_var" | "b">> in
+    let hbody = <"e_match" | <"e_var" | "p">,
+      [<"arm" | hp, <g>, bx>]> in
+    let helpers = [<"helper" | "guard_pair", "p", hbody>] in
+    let call = <"e_app" | <"e_var" | "guard_pair">, <"e_var" | "tmp">> in
+    let c = mc_emit_named_cert_helpers helpers "tmp" nval call in
+    let bad = cert_with_obs c
+      (drop_obl_entry "callee-summary" (cert_obs c)) in
+    if mc_verify_named_helpers helpers "tmp" nval call bad == #gc
+       then "gc" else "bad"
+  else if mode == "call_helper_guard_tampered_witness" then
+    let hp = <"p_fork" | <"p_var" | "a">, <"p_var" | "b">> in
+    let g = <"e_binop" | "<", <"e_var" | "a">, <"e_var" | "b">> in
+    let bx = <"e_binop" | "+", <"e_var" | "a">, <"e_var" | "b">> in
+    let hbody = <"e_match" | <"e_var" | "p">,
+      [<"arm" | hp, <g>, bx>]> in
+    let helpers = [<"helper" | "guard_pair", "p", hbody>] in
+    let call = <"e_app" | <"e_var" | "guard_pair">, <"e_var" | "tmp">> in
+    let c = mc_emit_named_cert_helpers helpers "tmp" nval call in
+    let bad = cert_with_obs c
+      (replace_obl_witness "callee-summary" <"tampered" |>
+        (cert_obs c)) in
+    let g2 = <"e_binop" | ">", <"e_var" | "a">, <"e_var" | "b">> in
+    let hbody2 = <"e_match" | <"e_var" | "p">,
+      [<"arm" | hp, <g2>, bx>]> in
+    let helpers2 = [<"helper" | "guard_pair", "p", hbody2>] in
+    if mc_verify_named_helpers helpers "tmp" nval call bad == #gc
+       && mc_verify_named_helpers helpers2 "tmp" nval call c == #gc
+       then "gc" else "bad"
   else if mode == "loop_valid" then
     let c = mc_emit_loop_cert "spin" loop_params loop_body in
     if mc_verify_loop "spin" loop_params loop_body c == #region
