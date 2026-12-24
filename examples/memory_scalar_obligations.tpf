@@ -639,3 +639,100 @@
          (fork (stem leaf) (stem leaf)) (fork leaf leaf)))
      leaf)
   (reduce))
+
+;; --- Multi-statement scalar local block slice ---
+;; The same block-shape decoding gates scalar replacement. Valid zero/one/two
+;; intervening lets keep the scalar fast path and leave heap/region unchanged;
+;; escaping/capturing/shadowed bindings, missing witnesses, and tampered
+;; witnesses force GC fallback.
+
+(defn sblk-shape-ok (shape)
+  (match shape
+    (leaf (stem leaf))
+    (stem s
+      (match s
+        (leaf (stem leaf))
+        (stem t
+          (match t
+            (leaf (stem leaf))
+            (stem u leaf)
+            (fork x y leaf)))
+        (fork x y leaf)))
+    (fork x y leaf)))
+
+(defn sblk-witness (shape)
+  (stem shape))
+
+(defn sblk-verify (shape w)
+  (mc-and (sblk-shape-ok shape)
+          (iteq w (sblk-witness shape))))
+
+(defn sblk-verdict (shape w)
+  (match (sblk-verify shape w)
+    (leaf leaf)
+    (stem u (stem (stem leaf)))
+    (fork x y leaf)))
+
+(defn sblk-run (shape w s tree)
+  (salloc-verdict (sblk-verdict shape w) s tree))
+
+(theorem scalar-block-valid-one-let-selects-scalar
+  (= (sblk-verdict (stem leaf) (stem (stem leaf))) (stem (stem leaf)))
+  (reduce))
+
+(theorem scalar-block-valid-two-chained-lets-selects-scalar
+  (= (sblk-verdict (stem (stem leaf)) (stem (stem (stem leaf))))
+     (stem (stem leaf)))
+  (reduce))
+
+(theorem scalar-block-intervening-escape-falls-back-gc
+  (= (sblk-verdict (fork leaf leaf) (stem (fork leaf leaf))) leaf)
+  (reduce))
+
+(theorem scalar-block-intervening-capture-falls-back-gc
+  (= (sblk-verdict (fork leaf (stem leaf))
+       (stem (fork leaf (stem leaf))))
+     leaf)
+  (reduce))
+
+(theorem scalar-block-intervening-shadow-falls-back-gc
+  (= (sblk-verdict (fork (stem leaf) leaf)
+       (stem (fork (stem leaf) leaf)))
+     leaf)
+  (reduce))
+
+(theorem scalar-block-missing-witness-falls-back-gc
+  (= (sblk-verdict (stem leaf) leaf) leaf)
+  (reduce))
+
+(theorem scalar-block-tampered-witness-falls-back-gc
+  (= (sblk-verdict (stem leaf) (stem (stem (stem leaf)))) leaf)
+  (reduce))
+
+(theorem scalar-block-valid-preserves-heap
+  (forall (heap region slots tree)
+    (= (sheap (sblk-run (stem leaf) (stem (stem leaf))
+                 (sstate heap region slots) tree))
+       heap))
+  (reduce))
+
+(theorem scalar-block-valid-preserves-region
+  (forall (heap region slots tree)
+    (= (sregion (sblk-run (stem leaf) (stem (stem leaf))
+                   (sstate heap region slots) tree))
+       region))
+  (reduce))
+
+(theorem scalar-block-valid-writes-slots
+  (forall (heap region slots tree)
+    (= (sslots (sblk-run (stem leaf) (stem (stem leaf))
+                  (sstate heap region slots) tree))
+       (sleaves tree)))
+  (reduce))
+
+(theorem scalar-block-escape-run-gc
+  (forall (heap region slots tree)
+    (= (sblk-run (fork leaf leaf) (stem (fork leaf leaf))
+         (sstate heap region slots) tree)
+       (sstate (fork tree heap) region slots)))
+  (reduce))

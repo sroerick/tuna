@@ -207,11 +207,83 @@ def mc_body_is_match_on name body =
       v == name && list_len arms > 0
   | _ -> false
 
+export def rec mc_pat_binds_name name pat =
+  match pat with
+  | <"p_var" | v> -> v == name
+  | <"p_stem" | p> -> mc_pat_binds_name name p
+  | <"p_fork" | a, b> ->
+      mc_pat_binds_name name a || mc_pat_binds_name name b
+  | <"p_cons" | a, b> ->
+      mc_pat_binds_name name a || mc_pat_binds_name name b
+  | <"p_list" | ps> ->
+      let rec go xs =
+        match xs with
+        | [] -> false
+        | h :: t -> mc_pat_binds_name name h || go t
+      in
+      go ps
+  | <"p_rose" | _, ps> ->
+      let rec go xs =
+        match xs with
+        | [] -> false
+        | h :: t -> mc_pat_binds_name name h || go t
+      in
+      go ps
+  | _ -> false
+
+export def rec mc_arms_bind_name name arms =
+  match arms with
+  | [] -> false
+  | <"arm" | pat, _, _> :: rest ->
+      mc_pat_binds_name name pat || mc_arms_bind_name name rest
+  | _ :: rest -> mc_arms_bind_name name rest
+
+-- Decode a local named binding block:
+--   let x = val in let y1 = rhs1 in ... let yk = rhsk in match x with ...
+-- Shadowing x or referencing x in any intervening rhs is rejected.  The
+-- decoder returns <"ok" | lets, final_match_body> with lets in source order or
+-- <"bad" | deterministic_reason>.
+export def rec mc_decode_named_block name body =
+  match body with
+  | <"e_match" | <"e_var" | v>, _> ->
+      if v == name then <"ok" | [], body>
+      else <"bad" | "binding-not-consumed">
+  | <"e_match" | _, _> -> <"bad" | "binding-not-consumed">
+  | <"e_let" | bname, false, [], rhs, rest> ->
+      if bname == name then <"bad" | "intervening-shadow">
+      else if mc_expr_refs_name name rhs then <"bad" | "intervening-escape">
+      else
+        let d = mc_decode_named_block name rest in
+        (match d with
+         | <"bad" | r> -> <"bad" | r>
+         | <"ok" | lets, match_body> ->
+             <"ok" | <"letbind" | bname, rhs> :: lets, match_body>
+         | _ -> <"bad" | "malformed-block">)
+  | <"e_let" | _, true, _, _, _> -> <"bad" | "intervening-rec">
+  | <"e_let" | _, _, _, _, _> -> <"bad" | "intervening-fn">
+  | <"e_let_pat" | _, _, _> -> <"bad" | "intervening-let-pat">
+  | <"e_let_try" | _, _, _> -> <"bad" | "intervening-let-try">
+  | _ -> <"bad" | "binding-not-locally-consumed">
+
+export def mc_named_match_body name body =
+  match mc_decode_named_block name body with
+  | <"ok" | _, match_body> -> match_body
+  | _ -> body
+
+export def mc_named_block_lets name body =
+  match mc_decode_named_block name body with
+  | <"ok" | lets, _> -> lets
+  | _ -> []
+
 export def mc_named_let_region_ok name val body =
   mc_region_node_expr val
-  && mc_body_is_match_on name body
-  && not (mc_arms_refs_name name (mc_arms_of_body body))
-  && mc_arms_region_ok val (mc_arms_of_body body)
+  && (match mc_decode_named_block name body with
+      | <"ok" | _, match_body> ->
+          mc_body_is_match_on name match_body
+          && not (mc_arms_refs_name name (mc_arms_of_body match_body))
+          && not (mc_arms_bind_name name (mc_arms_of_body match_body))
+          && mc_arms_region_ok val (mc_arms_of_body match_body)
+      | _ -> false)
 
 -- ── Scalar replacement / no-allocation certificate analysis ────────────────
 
@@ -374,12 +446,16 @@ export def rec mc_arms_scalar_ok val arms =
 
 export def mc_named_scalar_ok name val body =
   mc_scalar_val_expr val
-  && (match body with
-      | <"e_match" | <"e_var" | v>, arms> ->
-          v == name
-          && list_len arms > 0
-          && not (mc_arms_refs_name name arms)
-          && mc_arms_scalar_ok val arms
+  && (match mc_decode_named_block name body with
+      | <"ok" | _, match_body> ->
+          (match match_body with
+           | <"e_match" | <"e_var" | v>, arms> ->
+               v == name
+               && list_len arms > 0
+               && not (mc_arms_refs_name name arms)
+               && not (mc_arms_bind_name name arms)
+               && mc_arms_scalar_ok val arms
+           | _ -> false)
       | _ -> false)
 
 -- ── Deterministic AST witnesses bound into certificate obligations ──────────
@@ -494,13 +570,27 @@ def mc_window_witness val =
   <"window" | mc_region_leaf_count val, mc_region_node_count val>
 
 def mc_body_match_witness name body =
-  <"body-match" | name, list_len (mc_arms_of_body body)>
+  let mb = mc_named_match_body name body in
+  <"body-match" | name, list_len (mc_arms_of_body mb)>
 
 def mc_arms_consume_witness val body =
   <"arms-consume" | mc_tree_witness val, mc_arms_key (mc_arms_of_body body)>
 
 def mc_escape_witness name body =
-  <"no-escape" | name, mc_arms_key (mc_arms_of_body body)>
+  <"no-escape" | name, mc_arms_key (mc_arms_of_body (mc_named_match_body name body))>
+
+def rec mc_letbind_keys lets =
+  match lets with
+  | [] -> []
+  | <"letbind" | n, rhs> :: rest ->
+      <"let" | n, mc_expr_key rhs> :: mc_letbind_keys rest
+  | _ :: rest -> <"bad-let" |> :: mc_letbind_keys rest
+
+def mc_intervening_witness name body =
+  match mc_decode_named_block name body with
+  | <"ok" | lets, _> ->
+      <"intervening-lets" | name, list_len lets, mc_letbind_keys lets>
+  | <"bad" | r> -> <"intervening-lets-bad" | name, r>
 
 -- ── Obligation list validation and lookup ───────────────────────────────────
 
@@ -547,6 +637,7 @@ def mc_named_id_known id =
   id == "constructor-tree"
   || id == "body-match"
   || id == "arms-consume-tree"
+  || id == "intervening-lets"
   || id == "no-escape"
   || id == "region-window"
 
@@ -571,7 +662,9 @@ def mc_direct_obligations val pat = [
 def mc_named_obligations name val body = [
   <"obligation" | "constructor-tree", mc_tree_witness val>;
   <"obligation" | "body-match", mc_body_match_witness name body>;
-  <"obligation" | "arms-consume-tree", mc_arms_consume_witness val body>;
+  <"obligation" | "arms-consume-tree",
+    mc_arms_consume_witness val (mc_named_match_body name body)>;
+  <"obligation" | "intervening-lets", mc_intervening_witness name body>;
   <"obligation" | "no-escape", mc_escape_witness name body>;
   <"obligation" | "region-window", mc_window_witness val>
 ]
@@ -584,15 +677,20 @@ export def mc_emit_direct_cert val pat =
     <"memcert-rejected" | <"direct" |>, "site-not-region-safe">
 
 def mc_named_reject_reason name val body =
-  match body with
-  | <"e_match" | <"e_var" | v>, arms> ->
-      if v != name then "binding-not-consumed"
-      else if not (mc_region_node_expr val) then "value-not-constructor-tree"
-      else if list_len arms == 0 then "no-match-arms"
-      else if mc_arms_refs_name name arms then "binding-escapes"
-      else if not (mc_arms_region_ok val arms) then "arms-not-pure-consume"
-      else "ok"
-  | _ -> "binding-not-locally-consumed"
+  match mc_decode_named_block name body with
+  | <"bad" | r> -> r
+  | <"ok" | _, match_body> ->
+      (match match_body with
+       | <"e_match" | <"e_var" | v>, arms> ->
+           if v != name then "binding-not-consumed"
+           else if not (mc_region_node_expr val) then "value-not-constructor-tree"
+           else if list_len arms == 0 then "no-match-arms"
+           else if mc_arms_refs_name name arms then "binding-escapes"
+           else if mc_arms_bind_name name arms then "pattern-shadows-binding"
+           else if not (mc_arms_region_ok val arms) then "arms-not-pure-consume"
+           else "ok"
+       | _ -> "binding-not-locally-consumed")
+  | _ -> "malformed-block"
 
 export def mc_emit_named_cert name val body =
   if mc_named_let_region_ok name val body then
@@ -625,7 +723,9 @@ export def mc_verify_named name val body cert =
          && mc_require_obl "constructor-tree" (mc_tree_witness val) obs
          && mc_require_obl "body-match" (mc_body_match_witness name body) obs
          && mc_require_obl "arms-consume-tree"
-              (mc_arms_consume_witness val body) obs
+              (mc_arms_consume_witness val (mc_named_match_body name body)) obs
+         && mc_require_obl "intervening-lets"
+              (mc_intervening_witness name body) obs
          && mc_require_obl "no-escape" (mc_escape_witness name body) obs
          && mc_require_obl "region-window" (mc_window_witness val) obs
       then #region
@@ -642,8 +742,9 @@ def mc_scalar_arms_pattern_witness arms =
   <"scalar-patterns" | mc_arms_key arms>
 
 def mc_scalar_body_witness name body =
-  <"scalar-body" | name, list_len (mc_arms_of_body body),
-    mc_arms_key (mc_arms_of_body body)>
+  let mb = mc_named_match_body name body in
+  <"scalar-body" | name, list_len (mc_arms_of_body mb),
+    mc_arms_key (mc_arms_of_body mb)>
 
 def mc_scalar_guard_key guard =
   match guard with
@@ -742,6 +843,7 @@ def mc_scalar_named_id_known id =
   || id == "body-match"
   || id == "scalar-body"
   || id == "scalar-guards"
+  || id == "intervening-lets"
   || id == "no-escape"
 
 def rec mc_scalar_named_obs_shape_ok obs =
@@ -761,15 +863,18 @@ def mc_direct_scalar_obligations val pat = [
   <"obligation" | "int-leaf-plan", mc_int_leaf_plan_witness val>
 ]
 
-def mc_named_scalar_obligations name val body = [
+def mc_named_scalar_obligations name val body =
+  let mb = mc_named_match_body name body in
+  [
   <"obligation" | "constructor-tree", mc_scalar_tree_witness val>;
   <"obligation" | "region-window", mc_scalar_window_witness val>;
-  <"obligation" | "scalar-pattern", mc_scalar_arms_pattern_witness (mc_arms_of_body body)>;
+  <"obligation" | "scalar-pattern", mc_scalar_arms_pattern_witness (mc_arms_of_body mb)>;
   <"obligation" | "leaf-plan", mc_leaf_plan_witness val>;
   <"obligation" | "int-leaf-plan", mc_int_leaf_plan_witness val>;
   <"obligation" | "body-match", mc_body_match_witness name body>;
   <"obligation" | "scalar-body", mc_scalar_body_witness name body>;
-  <"obligation" | "scalar-guards", mc_scalar_guards_witness body>;
+  <"obligation" | "scalar-guards", mc_scalar_guards_witness mb>;
+  <"obligation" | "intervening-lets", mc_intervening_witness name body>;
   <"obligation" | "no-escape", mc_escape_witness name body>
 ]
 
@@ -812,12 +917,15 @@ export def mc_verify_named_scalar name val body cert =
          && mc_require_obl "constructor-tree" (mc_scalar_tree_witness val) obs
          && mc_require_obl "region-window" (mc_scalar_window_witness val) obs
          && mc_require_obl "scalar-pattern"
-              (mc_scalar_arms_pattern_witness (mc_arms_of_body body)) obs
+              (mc_scalar_arms_pattern_witness (mc_arms_of_body (mc_named_match_body name body))) obs
          && mc_require_obl "leaf-plan" (mc_leaf_plan_witness val) obs
          && mc_require_obl "int-leaf-plan" (mc_int_leaf_plan_witness val) obs
          && mc_require_obl "body-match" (mc_body_match_witness name body) obs
          && mc_require_obl "scalar-body" (mc_scalar_body_witness name body) obs
-         && mc_require_obl "scalar-guards" (mc_scalar_guards_witness body) obs
+         && mc_require_obl "scalar-guards"
+              (mc_scalar_guards_witness (mc_named_match_body name body)) obs
+         && mc_require_obl "intervening-lets"
+              (mc_intervening_witness name body) obs
          && mc_require_obl "no-escape" (mc_escape_witness name body) obs
       then #scalar
       else #gc
@@ -974,6 +1082,57 @@ spec mc_verify_named_scalar
     let p = <"p_fork" | <"p_var" | "a">, <"p_var" | "b">> in
     let c = mc_emit_direct_scalar_cert v p in
     mc_verify_direct_scalar v p c == #scalar
+  accept "intervening let scalar named certificate is valid" =
+    let val = <"e_fork" | <"e_num" | 1>, <"e_var" | "root">> in
+    let pat = <"p_fork" | <"p_var" | "x">, <"p_var" | "y">> in
+    let bx = <"e_binop" | "+", <"e_var" | "x">, <"e_var" | "y">> in
+    let arm = <"arm" | pat, <>, bx> in
+    let m = <"e_match" | <"e_var" | "tmp">, [arm]> in
+    let body = <"e_let" | "y", false, [], <"e_num" | 5>, m> in
+    let c = mc_emit_named_scalar_cert "tmp" val body in
+    mc_verify_named_scalar "tmp" val body c == #scalar
+  accept "intervening let region named certificate is valid" =
+    let val = <"e_fork" | <"e_num" | 1>, <"e_var" | "root">> in
+    let pat = <"p_fork" | <"p_num" | 1>,
+      <"p_fork" | <"p_var" | "a">, <"p_var" | "b">>> in
+    let bx = <"e_binop" | "+", <"e_var" | "a">, <"e_var" | "b">> in
+    let arm = <"arm" | pat, <>, bx> in
+    let m = <"e_match" | <"e_var" | "tmp">, [arm]> in
+    let body = <"e_let" | "y", false, [], <"e_num" | 5>, m> in
+    let c = mc_emit_named_cert "tmp" val body in
+    mc_verify_named "tmp" val body c == #region
+  accept "intervening escaping reference rejects named certificates" =
+    let val = <"e_fork" | <"e_num" | 1>, <"e_var" | "root">> in
+    let pat = <"p_fork" | <"p_var" | "x">, <"p_var" | "y">> in
+    let arm = <"arm" | pat, <>, <"e_var" | "x">> in
+    let m = <"e_match" | <"e_var" | "tmp">, [arm]> in
+    let rhs = <"e_fork" | <"e_var" | "tmp">, <"e_var" | "x">> in
+    let body = <"e_let" | "y", false, [], rhs, m> in
+    let cr = mc_emit_named_cert "tmp" val body in
+    let cs = mc_emit_named_scalar_cert "tmp" val body in
+    mc_verify_named "tmp" val body cr == #gc
+    && mc_verify_named_scalar "tmp" val body cs == #gc
+  accept "intervening shadowing of binding rejects certificates" =
+    let val = <"e_fork" | <"e_num" | 1>, <"e_var" | "root">> in
+    let pat = <"p_fork" | <"p_var" | "x">, <"p_var" | "y">> in
+    let arm = <"arm" | pat, <>, <"e_var" | "x">> in
+    let m = <"e_match" | <"e_var" | "tmp">, [arm]> in
+    let body = <"e_let" | "tmp", false, [], <"e_num" | 5>, m> in
+    let cr = mc_emit_named_cert "tmp" val body in
+    let cs = mc_emit_named_scalar_cert "tmp" val body in
+    mc_verify_named "tmp" val body cr == #gc
+    && mc_verify_named_scalar "tmp" val body cs == #gc
+  accept "intervening witness tampering rejects certificates" =
+    let val = <"e_fork" | <"e_num" | 1>, <"e_var" | "root">> in
+    let pat = <"p_fork" | <"p_var" | "x">, <"p_var" | "y">> in
+    let arm = <"arm" | pat, <>, <"e_var" | "x">> in
+    let m = <"e_match" | <"e_var" | "tmp">, [arm]> in
+    let body1 = <"e_let" | "y", false, [], <"e_num" | 5>, m> in
+    let body2 = <"e_let" | "y", false, [], <"e_num" | 6>, m> in
+    let cr = mc_emit_named_cert "tmp" val body1 in
+    let cs = mc_emit_named_scalar_cert "tmp" val body1 in
+    mc_verify_named "tmp" val body2 cr == #gc
+    && mc_verify_named_scalar "tmp" val body2 cs == #gc
   accept "guarded named arm with scalar-pure guard is scalar-applicable" =
     let v = <"e_fork" | <"e_num" | 1>, <"e_num" | 2>> in
     let g = <"e_binop" | "==", <"e_var" | "y">, <"e_num" | 2>> in

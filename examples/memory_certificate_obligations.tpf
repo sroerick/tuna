@@ -581,3 +581,105 @@
     (= (rregion (mc-alloc-verdict leaf (rstate heap region) node))
        region))
   (reduce))
+
+;; --- Multi-statement local block slice ---
+;; Block shapes:
+;;   leaf                     immediate match on binding (valid)
+;;   stem leaf                one valid intervening let (valid)
+;;   stem (stem leaf)         two chained valid intervening lets (valid)
+;;   fork leaf leaf           intervening rhs references binding (escape)
+;;   fork leaf (stem leaf)    intervening rhs captures binding (closure)
+;;   fork (stem leaf) leaf    intervening let shadows binding
+;; Valid shape requires expected deterministic intervening-let witness;
+;; missing or tampered witness forces GC fallback.
+
+(defn blk-shape-ok (shape)
+  (match shape
+    (leaf (stem leaf))
+    (stem s
+      (match s
+        (leaf (stem leaf))
+        (stem t
+          (match t
+            (leaf (stem leaf))
+            (stem u leaf)
+            (fork x y leaf)))
+        (fork x y leaf)))
+    (fork x y leaf)))
+
+(defn blk-witness (shape)
+  (stem shape))
+
+(defn blk-verify (shape w)
+  (mc-and (blk-shape-ok shape)
+          (iteq w (blk-witness shape))))
+
+(defn blk-verdict (shape w)
+  (match (blk-verify shape w)
+    (leaf leaf)
+    (stem u (stem (stem leaf)))
+    (fork x y leaf)))
+
+(defn blk-run (shape w s node)
+  (mc-alloc-verdict (blk-verdict shape w) s node))
+
+(theorem mc-block-valid-zero-lets-selects-region
+  (= (blk-verdict leaf (stem leaf)) (stem (stem leaf)))
+  (reduce))
+
+(theorem mc-block-valid-one-let-selects-region
+  (= (blk-verdict (stem leaf) (stem (stem leaf))) (stem (stem leaf)))
+  (reduce))
+
+(theorem mc-block-valid-two-chained-lets-selects-region
+  (= (blk-verdict (stem (stem leaf)) (stem (stem (stem leaf))))
+     (stem (stem leaf)))
+  (reduce))
+
+(theorem mc-block-intervening-escape-falls-back-gc
+  (= (blk-verdict (fork leaf leaf) (stem (fork leaf leaf))) leaf)
+  (reduce))
+
+(theorem mc-block-intervening-capture-falls-back-gc
+  (= (blk-verdict (fork leaf (stem leaf))
+       (stem (fork leaf (stem leaf))))
+     leaf)
+  (reduce))
+
+(theorem mc-block-intervening-shadow-falls-back-gc
+  (= (blk-verdict (fork (stem leaf) leaf)
+       (stem (fork (stem leaf) leaf)))
+     leaf)
+  (reduce))
+
+(theorem mc-block-missing-intervening-witness-falls-back-gc
+  (= (blk-verdict (stem leaf) leaf) leaf)
+  (reduce))
+
+(theorem mc-block-tampered-intervening-witness-falls-back-gc
+  (= (blk-verdict (stem leaf) (stem (stem (stem leaf)))) leaf)
+  (reduce))
+
+(theorem mc-block-accepted-preserves-heap
+  (forall (heap region node)
+    (= (rheap
+         (blk-run (stem leaf) (stem (stem leaf))
+           (rstate heap region) node))
+       heap))
+  (reduce))
+
+(theorem mc-block-accepted-rolls-back-region
+  (forall (heap region node)
+    (= (region-reset
+         (blk-run (stem leaf) (stem (stem leaf))
+           (rstate heap region) node)
+         region)
+       (rstate heap region)))
+  (reduce))
+
+(theorem mc-block-escape-run-uses-gc
+  (forall (heap region node)
+    (= (blk-run (fork leaf leaf) (stem (fork leaf leaf))
+         (rstate heap region) node)
+       (rstate (fork node heap) region)))
+  (reduce))

@@ -60,6 +60,22 @@ def mk_guard_body gwrap =
   let arm = <"arm" | pat, gwrap, bx> in
   <"e_match" | <"e_var" | "tmp">, [arm]>
 
+def mk_let_body bname rhs final_body =
+  <"e_let" | bname, false, [], rhs, final_body>
+
+def mk_region_match arms_body =
+  let pat = <"p_fork" | <"p_num" | 1>,
+    <"p_fork" | <"p_var" | "a">, <"p_var" | "b">>> in
+  let bx = arms_body in
+  let arm = <"arm" | pat, <>, bx> in
+  <"e_match" | <"e_var" | "tmp">, [arm]>
+
+def mk_scalar_match =
+  let pat = <"p_fork" | <"p_var" | "x">, <"p_var" | "y">> in
+  let bx = <"e_binop" | "+", <"e_var" | "x">, <"e_var" | "y">> in
+  let arm = <"arm" | pat, <>, bx> in
+  <"e_match" | <"e_var" | "tmp">, [arm]>
+
 def cert_claims c =
   match c with
   | <"memcert" | _, _, claims, _> -> claims
@@ -198,6 +214,79 @@ export def main mode =
     let gval = <"e_fork" | <"e_num" | 1>, <"e_num" | 2>> in
     let sc = mc_emit_named_scalar_cert "tmp" gval body1 in
     if mc_verify_named_scalar "tmp" gval body2 sc == #gc then "gc" else "scalar"
+  else if mode == "intervening_scalar_named" then
+    let body = mk_let_body "y" <"e_num" | 5> mk_scalar_match in
+    let sc = mc_emit_named_scalar_cert "tmp" nval body in
+    if mc_verify_named_scalar "tmp" nval body sc == #scalar then "scalar" else "gc"
+  else if mode == "intervening_region_named" then
+    let m = mk_region_match <"e_binop" | "+", <"e_var" | "a">, <"e_var" | "b">> in
+    let body = mk_let_body "y" <"e_num" | 5> m in
+    let c = mc_emit_named_cert "tmp" ival body in
+    if mc_verify_named "tmp" ival body c == #region then "region" else "gc"
+  else if mode == "intervening_region_chain" then
+    let m = mk_region_match <"e_binop" | "+", <"e_var" | "a">, <"e_var" | "b">> in
+    let m2 = mk_let_body "z" <"e_binop" | "+", <"e_var" | "y">, <"e_num" | 1>> m in
+    let body = mk_let_body "y" <"e_num" | 5> m2 in
+    let c = mc_emit_named_cert "tmp" ival body in
+    if mc_verify_named "tmp" ival body c == #region then "region" else "gc"
+  else if mode == "intervening_escape_named" then
+    let rhs = <"e_fork" | <"e_var" | "tmp">, <"e_var" | "x">> in
+    let bs = mk_let_body "y" rhs mk_scalar_match in
+    let br = mk_let_body "y" rhs
+      (mk_region_match <"e_var" | "a">) in
+    let cs = mc_emit_named_scalar_cert "tmp" nval bs in
+    let cr = mc_emit_named_cert "tmp" ival br in
+    if mc_verify_named_scalar "tmp" nval bs cs == #gc
+       && mc_verify_named "tmp" ival br cr == #gc then "gc" else "bad"
+  else if mode == "intervening_capture_named" then
+    let rhs = <"e_fn" | ["q"], <"e_var" | "tmp">> in
+    let bs = mk_let_body "y" rhs mk_scalar_match in
+    let br = mk_let_body "y" rhs (mk_region_match <"e_var" | "a">) in
+    let cs = mc_emit_named_scalar_cert "tmp" nval bs in
+    let cr = mc_emit_named_cert "tmp" ival br in
+    if mc_verify_named_scalar "tmp" nval bs cs == #gc
+       && mc_verify_named "tmp" ival br cr == #gc then "gc" else "bad"
+  else if mode == "intervening_shadow_named" then
+    let bs = mk_let_body "tmp" <"e_num" | 5> mk_scalar_match in
+    let br = mk_let_body "tmp" <"e_num" | 5>
+      (mk_region_match <"e_var" | "a">) in
+    let cs = mc_emit_named_scalar_cert "tmp" nval bs in
+    let cr = mc_emit_named_cert "tmp" ival br in
+    if mc_verify_named_scalar "tmp" nval bs cs == #gc
+       && mc_verify_named "tmp" ival br cr == #gc then "gc" else "bad"
+  else if mode == "intervening_pattern_shadow" then
+    let pat = <"p_var" | "tmp"> in
+    let arm = <"arm" | pat, <>, <"e_var" | "tmp">> in
+    let m = <"e_match" | <"e_var" | "tmp">, [arm]> in
+    let bs = mk_let_body "y" <"e_num" | 5> m in
+    let br = mk_let_body "y" <"e_num" | 5> m in
+    let cs = mc_emit_named_scalar_cert "tmp" nval bs in
+    let cr = mc_emit_named_cert "tmp" ival br in
+    if mc_verify_named_scalar "tmp" nval bs cs == #gc
+       && mc_verify_named "tmp" ival br cr == #gc then "gc" else "bad"
+  else if mode == "intervening_missing_witness" then
+    let bs = mk_let_body "y" <"e_num" | 5> mk_scalar_match in
+    let ms = mc_emit_named_scalar_cert "tmp" nval bs in
+    let bms = cert_with_obs ms
+      (drop_obl_entry "intervening-lets" (cert_obs ms)) in
+    let br = mk_let_body "y" <"e_num" | 5>
+      (mk_region_match <"e_var" | "a">) in
+    let mr = mc_emit_named_cert "tmp" ival br in
+    let bmr = cert_with_obs mr
+      (drop_obl_entry "intervening-lets" (cert_obs mr)) in
+    if mc_verify_named_scalar "tmp" nval bs bms == #gc
+       && mc_verify_named "tmp" ival br bmr == #gc then "gc" else "bad"
+  else if mode == "intervening_tampered_witness" then
+    let bs1 = mk_let_body "y" <"e_num" | 5> mk_scalar_match in
+    let bs2 = mk_let_body "y" <"e_num" | 6> mk_scalar_match in
+    let mr1 = mk_let_body "y" <"e_num" | 5>
+      (mk_region_match <"e_var" | "a">) in
+    let mr2 = mk_let_body "y" <"e_num" | 6>
+      (mk_region_match <"e_var" | "a">) in
+    let cs = mc_emit_named_scalar_cert "tmp" nval bs1 in
+    let cr = mc_emit_named_cert "tmp" ival mr1 in
+    if mc_verify_named_scalar "tmp" nval bs2 cs == #gc
+       && mc_verify_named "tmp" ival mr2 cr == #gc then "gc" else "bad"
   else if mode == "reject_direct_pat" then
     let c = mc_emit_direct_cert dval <"p_str" | "literal"> in
     if mc_verify_direct dval <"p_str" | "literal"> c == #gc then "gc" else "region"

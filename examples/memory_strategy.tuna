@@ -64,6 +64,43 @@ def guard_region tag =
    | <1, y> when id_bool true -> "guard:" ++ y
    | _ -> "guard:no")
 
+def rec multi_scalar n acc =
+  match n <= 0 with
+  | true -> acc
+  | false ->
+      let tmp = <1, 2> in
+      let y = 10 in
+      let z = y + 5 in
+      (match tmp with
+       | <a, b> -> multi_scalar (n - 1) (acc + a + b + z))
+
+def multi_scalar_shadow x =
+  let tmp = <x, 2> in
+  let x = 99 in
+  (match tmp with
+   | <a, b> -> a * 100 + b)
+
+def multi_region tag =
+  let tmp = <1, tag> in
+  let y = 10 in
+  let z = y + 5 in
+  (match tmp with
+   | <x, yv> when id_bool true ->
+       yv ++ ":" ++ prim("int.to_bytes", x + z)
+   | _ -> "multi_region:no")
+
+def multi_escape =
+  let tmp = <1, "ok"> in
+  let y = <"capture", tmp> in
+  (match tmp with
+   | <a, b> -> b)
+
+def multi_shadow =
+  let tmp = <1, 2> in
+  let tmp = <3, 4> in
+  (match tmp with
+   | <a, b> -> prim("int.to_bytes", a + b))
+
 export def main mode =
   if mode == "stack" then
     "stack:" ++ prim("int.to_bytes", stack_pairs 40 0 ["a"; "b"])
@@ -113,6 +150,16 @@ export def main mode =
      | <1, y> when y == 3 -> "guard_next:first"
      | <1, y> -> "guard_next:" ++ prim("int.to_bytes", y)
      | _ -> "guard_next:no")
+  else if mode == "multi_scalar" then
+    "multi_scalar:" ++ prim("int.to_bytes", multi_scalar 40 0)
+  else if mode == "multi_scalar_shadow" then
+    "multi_scalar_shadow:" ++ prim("int.to_bytes", multi_scalar_shadow 7)
+  else if mode == "multi_region" then
+    "multi_region:" ++ multi_region "uv"
+  else if mode == "multi_escape" then
+    "multi_escape:" ++ multi_escape
+  else if mode == "multi_shadow" then
+    "multi_shadow:" ++ multi_shadow
   else if mode == "literal" then
     let <"tag", x> = <"tag", "ok"> in
     "literal:" ++ x

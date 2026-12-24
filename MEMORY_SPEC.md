@@ -281,17 +281,20 @@ three-way baseline/region/scalar benchmark measuring GC events, deterministic
 allocation-operation counts, and wall-time speedup.
 
 Proof-carrying certificate registry
-(`examples/memory_certificate_obligations.tsv`) currently has **26 proved /
+(`examples/memory_certificate_obligations.tsv`) currently has **37 proved /
 0 open** laws modelling the trusted checker: valid direct/named certificate
 acceptance, rejected-site and escaping-binding fallback, missing/wrong-witness/
 duplicate/unknown/malformed obligation rejection, false-claim/wrong-strategy/
-malformed-certificate/kind-mismatch fallback, and heap/region-stack behavior
-of accepted vs fallback dispatch. `test-memory-proofs` kernel-checks this
+malformed-certificate/kind-mismatch fallback, heap/region-stack behavior of
+accepted vs fallback dispatch, and multi-statement named blocks (valid
+zero/one/two intervening lets keep region acceptance; escaping/capturing/
+shadowing intervening lets, missing witness, and tampered witness force GC
+fallback and GC heap allocation). `test-memory-proofs` kernel-checks this
 registry and runs deterministic structural checks for the checker's obligation
 replay and AOT verify-before-emit fallback wiring.
 
 Scalar-replacement / unboxed-leaf registry
-(`examples/memory_scalar_obligations.tsv`) currently has **53 proved / 0 open**
+(`examples/memory_scalar_obligations.tsv`) currently has **64 proved / 0 open**
 laws: nested leaf-slot order and immediate integer sum value preservation;
 fixed-length `p_list` length/order/projections and slot writes; `p_num`
 multi-arm dispatch and mismatch fallback; unboxed local/arithmetic integer-leaf
@@ -301,7 +304,10 @@ scalar allocation preserving heap/region and writing slots directly; scalar,
 region, GC, and unknown verdict dispatch; and scalar/multi-arm/guard certificate
 acceptance/fallback/run behavior (valid site/claims, false
 site/obligations/claims/guards, missing int-leaf-plan/scalar-guards, tampered
-guards, wrong strategy/kind, malformed certificate). `test-memory-proofs`
+guards, wrong strategy/kind, malformed certificate, and multi-statement
+intervening-let blocks (valid one/two chained lets preserve scalar heap/region/
+slots; escape/capture/shadow/missing/tampered witnesses force GC allocation).
+`test-memory-proofs`
 kernel-checks this registry and runs source-contract checks that scalar emission
 contains no heap/region allocation calls or temporary node stores/rollback,
 while `test-memory-strategy` checks VM/AOT parity across `TCVM_GC_MODE=0|1|2`
@@ -321,7 +327,8 @@ Beyond the closed memory obligation registry (future work):
   machine bytes (the current refinement checker proves the emitted
   instruction-list builder contracts against the kernel-checked model).
 - Broader specialized strategy coverage (general/interprocedural escape and
-  lifetime analysis, arbitrary multi-statement region blocks, general scalar
+  lifetime analysis, multi-statement blocks beyond simple non-escaping
+  intervening let chains, general scalar
   replacement/unboxed aggregate layouts beyond irrefutable leaf patterns,
   non-AOT execution) and full emitted-code refinement for the first AOT
   scalar/region strategy.
@@ -357,19 +364,27 @@ production runtime heap, which is bump-allocation plus copying GC.
    - No mandatory user annotations; kernel-checked strategy obligations and
      conformance/cost checks are wired into `test-memory-proofs` and
      `test-memory-strategy`.
-   - Future expansion: general escape/lifetime analysis, arbitrary region blocks,
-     general scalar/unboxed aggregate layouts, and non-AOT specialization.
+   - Future expansion: general escape/lifetime analysis, multi-statement blocks
+     beyond simple non-escaping intervening let chains, general scalar/unboxed
+     aggregate layouts, and non-AOT specialization.
 4. **Proof-carrying analysis certificates (implemented with trusted checker)**
    - The AOT escape/region analysis emits structured certificates with
      deterministic AST witnesses and explicit obligations (`constructor-tree`,
      `consumes-tree`, `pure-pattern`, `region-window`, `body-match`,
-     `arms-consume-tree`, `no-escape`).
+     `arms-consume-tree`, `intervening-lets`, `no-escape`).
+   - Named bindings may be interleaved with a chain of simple non-escaping
+     intervening `let y = rhs` bindings before the consuming `match`; the
+     trusted checker recomputes the ordered binding witness and rejects escape/
+     capture/shadowing/pattern-shadowing or tampered/missing witness. Leaves
+     are evaluated before intervening lets (preserving lexical scope) and region
+     allocation happens after them (so rollback cannot clobber persistent heap
+     allocations by intervening rhs expressions).
    - The small trusted pure-Tuna checker in `core/memory_cert` independently
      replays predicates/witnesses and rejects missing, duplicate, unknown,
      malformed, tampered, unsafe, or wrong-kind certificates with mandatory
      `#gc` fallback before region emission.
    - Kernel-checked certificate registry
-     (`examples/memory_certificate_obligations.tpf`/`.tsv`, **26 proved / 0
+     (`examples/memory_certificate_obligations.tpf`/`.tsv`, **37 proved / 0
      open**), conformance (`examples/memory_certificate_check.tuna`), and
      source-contract refinement checks are wired into `test-memory-proofs` and
      `test-memory-strategy` (`MEMORY_STRATEGY.md`).
@@ -387,11 +402,13 @@ production runtime heap, which is bump-allocation plus copying GC.
      named matches, and scalar-pure guarded arms; guards containing calls/lets/
      constructors stay on the region path.
    - The trusted checker boundary emits `#scalar` certificates with
-     `scalar-pattern`, `leaf-plan`, `int-leaf-plan`, `scalar-body`, and
-     `scalar-guards` obligations plus mandatory `#scalar` -> `#region` -> `#gc`
-     fallback on any failed/malformed certificate.
+     `scalar-pattern`, `leaf-plan`, `int-leaf-plan`, `scalar-body`,
+     `scalar-guards`, and `intervening-lets` obligations plus mandatory
+     `#scalar` -> `#region` -> `#gc` fallback on any failed/malformed
+     certificate; named scalar blocks support chains of simple non-escaping
+     intervening lets with leaf-first evaluation and environment propagation.
    - Kernel-checked scalar registry
-     (`examples/memory_scalar_obligations.tpf`/`.tsv`, **53 proved / 0 open**),
+     (`examples/memory_scalar_obligations.tpf`/`.tsv`, **64 proved / 0 open**),
      conformance, VM/AOT GC-stress parity, and three-way baseline/region/scalar
      benchmark (GC events 2/1/0, deterministic allocation operations
      4.4M/2.2M/0, scalar wall-time speedup) are wired into

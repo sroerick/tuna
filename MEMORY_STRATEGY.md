@@ -93,8 +93,8 @@ Certificate shape:
 - every obligation is `<"obligation" | id, witness>`, where the witness is a
   deterministic digest/key derived from the program AST (`tree`, `consume`,
   `pure`, `window`, `body-match`, `arms-consume`, `no-escape`, `scalar-pattern`,
-  `leaf-plan`, `int-leaf-plan`, `scalar-body`, `scalar-guards`, `scalar-tree`,
-  `scalar-window`);
+  `leaf-plan`, `int-leaf-plan`, `scalar-body`, `scalar-guards`,
+  `intervening-lets`, `scalar-tree`, `scalar-window`);
 - rejected region analysis sites emit `<"memcert-rejected" | kind, reason>`;
 - scalar-ineligible sites emit `<"memcert-not-applicable" | kind>` so the AOT
   selector proceeds to the region certificate; malformed scalar certificates
@@ -105,7 +105,7 @@ Region obligations:
 - **direct** — `constructor-tree`, `consumes-tree`, `pure-pattern`,
   `region-window`;
 - **named** — `constructor-tree`, `body-match`, `arms-consume-tree`,
-  `no-escape`, `region-window`.
+  `intervening-lets`, `no-escape`, `region-window`.
 
 Scalar obligations:
 
@@ -113,13 +113,18 @@ Scalar obligations:
   `leaf-plan`, `int-leaf-plan`;
 - **named** — `constructor-tree`, `region-window`, `scalar-pattern` (all arm
   patterns), `leaf-plan`, `int-leaf-plan`, `body-match`, `scalar-body`,
-  `scalar-guards`, `no-escape`.
+  `scalar-guards`, `intervening-lets`, `no-escape`.
 
 `leaf-plan` records leaf count plus immediate integer/scalar counts;
 `int-leaf-plan` records leaf count, immediate integer count, and syntactic
 local/arithmetic integer-leaf count (`e_num`, local `e_var`, unary/binary
 integer arithmetic). `scalar-guards` records the ordered arm guard expressions
-and binds the verifier to their scalar-pure check.
+and binds the verifier to their scalar-pure check. `intervening-lets` records
+the ordered intervening `let y = rhs` bindings between a named constructor
+binding and its consuming `match x`; the shared block decoder rejects any rhs
+that references/captures `x`, any intervening binder that shadows `x`, and
+non-simple intervening forms (`let rec`, function-bind, `let <pat>`, `let try`),
+and the match arms must not bind `x` either.
 
 `mc_verify_direct`, `mc_verify_named`, `mc_verify_direct_scalar`, and
 `mc_verify_named_scalar` independently recompute the AST predicates and
@@ -162,23 +167,39 @@ Guarded named arms with scalar-pure guards are scalar-certified and emit
 `emit_coerce ... #bool; x_jz next_arm` dispatch without allocation; guards with
 calls/lets/constructors remain on the region path.
 
+For a certified named multi-statement block (`let x = ctor(...) in let y1 = rhs1
+in ... match x ...`), `emit_scalar_named` evaluates the constructor leaves into
+their frame slots using the surrounding environment first, then emits the
+intervening lets sequentially (each binding gets its own frame slot and extends
+the environment), then dispatches the match arms binding pattern variables to
+the reserved leaf slots. This preserves lexical scope if an intervening let
+shadows a variable used by a leaf expression, and arm bodies can use intervening
+bindings; no heap or region allocation is introduced by the fast path.
+
 ### 3.2 Multi-node region block
 
-For a certified region site, `emit_region_ctor` emits a scoped region block that:
+For a certified region site, `emit_region_ctor` / the named-block path emits a
+scoped region block that:
 
 1. flattens the nested/chained constructor tree into its leaf expressions and
-   evaluates/coerces **all leaves first**, below the future region base, storing
-   their handles in reserved frame slots so they remain valid after rollback;
-2. saves the current `vm_off_top` as the region base in a frame slot;
-3. builds the constructor tree bottom-up with `emit_region_build`: each
+   evaluates/coerces **all leaves first** in the surrounding environment,
+   storing their handles in reserved frame slots so they remain valid after
+   rollback;
+2. for a multi-statement named block, emits the certified intervening
+   `let y = rhs` bindings sequentially into their own frame slots before the
+   region base is saved (so allocations performed by those rhs expressions are
+   persistent heap allocations below the region window and cannot be clobbered
+   by rollback), updating the arm environment;
+3. saves the current `vm_off_top` as the region base in a frame slot;
+4. builds the constructor tree bottom-up with `emit_region_build`: each
    `e_fork`/`e_cons`/`e_stem` node is written directly into
    `nodes[vm_off_top]` and bumps `vm_off_top` by one; if the node arena is full
    the builder calls `_vm_grow_nodes` (preserving all existing handle indices
    and already-built region nodes) rather than abandoning the AOT path;
-4. stores the root handle in a scratch frame slot and performs the pure
+5. stores the root handle in a scratch frame slot and performs the pure
    structural pattern match (and any pure guard) to bind child handles into
    frame slots;
-5. restores `vm_off_top` to the saved region base exactly once before entering
+6. restores `vm_off_top` to the saved region base exactly once before entering
    the selected arm/body, dropping **all** temporary nodes in the block together.
 
 Because the allocation-to-rollback window contains no GC safepoint and every
@@ -221,7 +242,7 @@ Three registries are wired into `test-memory-proofs`:
   the old heap as tail.
 
 2. `examples/memory_certificate_obligations.tpf` / `.tsv` —
-   **26 proved / 0 open** proof-carrying certificate obligations modelling the
+   **37 proved / 0 open** proof-carrying certificate obligations modelling the
    trusted checker:
    - valid direct and named certificates select region allocation and preserve
      the persistent heap / roll back exactly;
@@ -232,11 +253,15 @@ Three registries are wired into `test-memory-proofs`:
    - false `nonescape` / `bounded` claims, wrong strategy tags, malformed
      certificate trees, and direct/named kind confusion all force GC fallback;
    - GC fallback preserves any outer region stack, while region dispatch leaves
-     the persistent heap unchanged.
+     the persistent heap unchanged;
+   - multi-statement local blocks: zero/one/two chained non-escaping intervening
+     lets select and preserve region allocation/rollback; escaping, closure-
+     capturing, or shadowing intervening lets, missing witness, and tampered
+     witness all fall back to GC and place the node at the persistent heap head.
 
 3. `examples/memory_scalar_obligations.tpf` / `.tsv` —
-   **53 proved / 0 open** scalar-replacement / unboxed-leaf / guarded-arm
-   obligations:
+   **64 proved / 0 open** scalar-replacement / unboxed-leaf / guarded-arm /
+   multi-statement-block obligations:
    - nested constructor trees destructure into exact ordered leaf slots and
      immediate integer leaf sums preserve arithmetic values;
    - fixed-length `p_list` values preserve length/order and slot projections;
@@ -254,6 +279,10 @@ Three registries are wired into `test-memory-proofs`:
    - valid scalar and multi-arm certificates select the scalar fast path; false
      site/obs predicates, guarded arms, wrong strategy/claims/kind, and
      malformed/missing-int-plan certificates fall back to GC;
+   - multi-statement scalar blocks: one/two chained non-escaping intervening
+     lets preserve scalar heap/region/slot behavior; escaping/capturing/
+     shadowed intervening lets, missing witness, and tampered witness force GC
+     allocation;
    - accepted scalar runs preserve heap/region, rejected/malformed runs use GC
      allocation.
 
@@ -279,6 +308,12 @@ emitted Tuna builders/source, not an independent binary proof.
 - `guard_region` exercises a guarded named match whose guard contains a function
   call, stays non-scalar-certified, and falls through to the inferred region
   path;
+- `multi_scalar`, `multi_scalar_shadow`, `multi_region`, `multi_escape`, and
+  `multi_shadow` exercise multi-statement local blocks: valid chained
+  intervening lets for scalar and region paths, lexical preservation when an
+  intervening let shadows a variable captured by the constructor leaves,
+  escaping intervening rhs fallback to GC, and shadowing of the bound name
+  fallback to GC;
 - `gc`, `literal`, and `fallback` exercise safe GC fallback paths;
 - `store` stores a named local constructor in an escaping constructor and
   `escape` returns a named binding, exercising conservative escape rejection
@@ -297,7 +332,10 @@ obligation, unknown obligation, malformed obligation, false claims, malformed
 non-boolean claims, wrong strategy, malformed certificate, direct/named kind
 mismatch, fixed-list length mismatch, scalar-pure guarded arm acceptance,
 call-guard scalar rejection, missing `int-leaf-plan`/`scalar-guards`, tampered
-guard expressions, and scalar-ineligible/tampered/malformed scalar certificates.
+guard expressions, scalar-ineligible/tampered/malformed scalar certificates,
+valid intervening-let scalar/region certificates (including chained lets),
+escaping/capturing/shadowing/pattern-shadowing intervening lets, and missing or
+tampered `intervening-lets` witnesses.
 
 It also performs a deterministic before/after three-way benchmark on a
 2,200,000-iteration workload (all variants return the identical result):
@@ -330,10 +368,13 @@ allocation counter.
 This is a pre-alpha specialized strategy with proof-carrying certificates and a
 first scalar/unboxing performance slice, not the full adaptive memory system:
 
-- escape analysis is syntactic and intentionally local: it recognizes only
-  direct destructuring and immediately matched named bindings of constructor
-  trees; general interprocedural/control-flow escape and lifetime analysis, and
-  arbitrary multi-statement region blocks, remain future work;
+- escape analysis is syntactic and intentionally local: it recognizes direct
+  destructuring and named constructor bindings consumed by a match either
+  immediately or after a bounded chain of simple non-recursive intervening
+  `let y = rhs` bindings that do not reference/capture the bound name, shadow
+  it, or bind it in match patterns; general interprocedural/control-flow escape
+  and lifetime analysis, arbitrary statements/control flow between allocation
+  and consumption, and loops over temporary regions remain future work;
 - scalar replacement is intentionally conservative: patterns cover irrefutable
   binders, fixed-length `p_list`, and no-allocation refutable
   `p_num`/`p_bool`/`p_leaf` leaves; named scalar promotion covers multi-arm

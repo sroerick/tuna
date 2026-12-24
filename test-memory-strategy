@@ -14,7 +14,7 @@ check_parity() {
   local label=$1
   shift
   local mode a b
-  for mode in stack gc named named_ints scalar_ints stem nested chained ints list_ints list_num num_leaf arith_leaf guard_region guard_scalar guard_next literal fallback store escape; do
+  for mode in stack gc named named_ints scalar_ints stem nested chained ints list_ints list_num num_leaf arith_leaf guard_region guard_scalar guard_next multi_scalar multi_scalar_shadow multi_region multi_escape multi_shadow literal fallback store escape; do
     a=$(env -i "$@" "$work/aot" "$mode")
     b=$(env -i "$@" "$work/vm" "$mode")
     [[ $a == "$b" ]] || {
@@ -38,6 +38,11 @@ check_parity() {
       guard_region) [[ $a == guard:g ]] ;;
       guard_scalar) [[ $a == guard_scalar:ok ]] ;;
       guard_next) [[ $a == guard_next:2 ]] ;;
+      multi_scalar) [[ $a == multi_scalar:720 ]] ;;
+      multi_scalar_shadow) [[ $a == multi_scalar_shadow:702 ]] ;;
+      multi_region) [[ $a == multi_region:uv:16 ]] ;;
+      multi_escape) [[ $a == multi_escape:ok ]] ;;
+      multi_shadow) [[ $a == multi_shadow:7 ]] ;;
       literal) [[ $a == literal:ok ]] ;;
       fallback) [[ $a == fallback:b ]] ;;
     esac
@@ -101,6 +106,15 @@ scalar_guard_valid:scalar
 scalar_guard_reject_call:gc
 scalar_guard_missing_plan:gc
 scalar_guard_tampered:gc
+intervening_scalar_named:scalar
+intervening_region_named:region
+intervening_region_chain:region
+intervening_escape_named:gc
+intervening_capture_named:gc
+intervening_shadow_named:gc
+intervening_pattern_shadow:gc
+intervening_missing_witness:gc
+intervening_tampered_witness:gc
 CERTS
 
 # Roadmap Step 5 before/after benchmark on a 2,200,000-iteration workload:
