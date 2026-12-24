@@ -1351,11 +1351,11 @@ def rec named_plan_max_slots ems cur plan =
   | <"call" | _, extras> ->
       let a = list_max_slots ems cur extras in
       let b = cur + list_len extras in
-      max2 (max2 a b) (cur + 8)
+      max2 (max2 a b) (cur + 10)
   | <"callseq" | _, extras, _, rest> ->
       let k = list_len extras in
       let a = max2 (list_max_slots ems cur extras) (cur + k) in
-      let a2 = max2 a (cur + 8) in
+      let a2 = max2 a (cur + 10) in
       let b = ems (cur + 1) rest in
       max2 a2 (max2 (cur + 1) b)
   | <"inert" | expr> -> ems cur expr
@@ -3545,6 +3545,57 @@ def emit_scalar_chain_target emit_e ctx env2 lfns leaf_base types next_slot fb_l
        | _ -> <x_jmp fb_lbl :: acc, lid, target_ty>)
   | _ -> <x_jmp fb_lbl :: acc, lid, target_ty>
 
+def scalar_chain_lbl_prefix cur_id = "_ac_" ++ int_to_bytes cur_id ++ "_"
+
+def emit_scalar_chain_branch_body emit_e ctx env3 lfns leaf_base types ns3 fb_lbl val outer_param abody a_grd l3 target_ty =
+  match collect_app abody with
+  | <"call" | inner, call_args> ->
+      (match call_args with
+       | first :: iargs ->
+           (match first with
+            | <"e_var" | v> ->
+                if v != outer_param then <x_jmp fb_lbl :: a_grd, l3, target_ty>
+                else emit_scalar_chain_target emit_e ctx env3 lfns leaf_base types ns3 fb_lbl val inner iargs a_grd l3 target_ty
+            | _ -> <x_jmp fb_lbl :: a_grd, l3, target_ty>)
+       | [] -> <x_jmp fb_lbl :: a_grd, l3, target_ty>)
+  | _ -> emit_e ctx env3 lfns ns3 false abody a_grd l3
+
+def emit_scalar_chain_branch emit_e args =
+  let <ctx, env2, lfns, leaf_base, types, next_slot, fb_lbl, val, outer_param, arm_body, acc, lid, target_ty> = args in
+  let <_, cur_id, _, _, _, _, lit_tbl, _, _, _> = ctx in
+  match arm_body with
+  | <"e_match" | scrut, arms> ->
+      let <a1, l1, ts> = emit_e ctx env2 lfns next_slot false scrut acc lid in
+      let scrut_slot = next_slot in
+      let a2 = x_store_disp rbp (slot_disp scrut_slot) rax :: a1 in
+      let lbl_prefix = scalar_chain_lbl_prefix cur_id in
+      let end_lbl = scalar_helper_arm_lbl lbl_prefix (l1 + 1) in
+      let rec go xs a l =
+        match xs with
+        | [] -> <rev_prepend [x_jmp fb_lbl; x_label end_lbl] a, l, target_ty>
+        | <"arm" | pat, guard, abody> :: rest ->
+            let next_lbl = scalar_helper_arm_lbl lbl_prefix l in
+            let <env3, ns3, a_pat, l2> =
+              emit_pat lit_tbl fb_lbl pat scrut_slot ts env2 (next_slot + 1) next_lbl a (l + 1)
+            in
+            let <a_grd, l3> =
+              plan_guard_code emit_e ctx env3 lfns ns3 next_lbl guard a_pat l2
+            in
+            let <a_body, l4, tb> =
+              emit_scalar_chain_branch_body emit_e ctx env3 lfns leaf_base types ns3 fb_lbl val outer_param abody a_grd l3 target_ty
+            in
+            let a_bodyc = emit_coerce tb target_ty fb_lbl a_body in
+            let irref = is_irrefutable_pat pat && (match guard with | <> -> true | _ -> false) in
+            if irref then
+              <x_label end_lbl :: a_bodyc, l4, target_ty>
+            else
+              let a_next = rev_prepend [x_jmp end_lbl; x_label next_lbl] a_bodyc in
+              go rest a_next l4
+        | _ -> <rev_prepend [x_jmp fb_lbl; x_label end_lbl] a, l, target_ty>
+      in
+      go arms a2 (l1 + 2)
+  | _ -> <x_jmp fb_lbl :: acc, lid, target_ty>
+
 def emit_scalar_chain_arm emit_e args =
   let <ctx, env2, lfns, leaf_base, types, next_slot, fb_lbl, val, outer_param, arm_body, acc, lid, target_ty> = args in
   match collect_app arm_body with
@@ -3558,7 +3609,11 @@ def emit_scalar_chain_arm emit_e args =
                   emit_scalar_chain_target emit_e ctx env2 lfns leaf_base types next_slot fb_lbl val inner iargs acc lid target_ty
             | _ -> <x_jmp fb_lbl :: acc, lid, target_ty>)
        | [] -> <x_jmp fb_lbl :: acc, lid, target_ty>)
-  | _ -> emit_e ctx env2 lfns next_slot false arm_body acc lid
+  | _ ->
+      (match arm_body with
+       | <"e_match" | _, _> ->
+           emit_scalar_chain_branch emit_e args
+       | _ -> emit_e ctx env2 lfns next_slot false arm_body acc lid)
 
 def emit_scalar_outer_helper_body emit_e ctx env_extra lfns leaf_base types next_slot fb_lbl val params body acc lid target_ty =
   let <_, cur_id, _, _, _, _, _, _, _, _> = ctx in

@@ -229,14 +229,18 @@ Closed (previously open):
   actor/mailbox, non-handle-meta, arena-bounds, and lazy-bit model laws, plus
   the deterministic refinement checker `examples/memory_refinement_check.py`
   invoked by `test-memory-proofs`. The checker validates the emitted x86-64
-  instruction-list contracts (1244 ordered/absence checks total, including GC
+  instruction-list contracts (1351 ordered/absence checks total, including GC
   and certificate/AOT contracts for flat and bounded 2-hop scalar-helper
   certificate predicates with bounded local scalar bindings and scalar-pure
   conditional/nested-match branch and guard expressions, inline helper/
-  chain emission/extras/guards/arms, scalar branch result-type estimation
+  chain emission/extras/guards/arms, branching helper-call arm dispatch into
+  flat inner helpers (`mc_chain_call_target_allowed`/
+  `mc_chain_branch_arm_region_ok`/`emit_scalar_chain_branch` with branch-chain
+  summary keys), scalar branch result-type estimation
   (`quick_expr_ty`/`quick_arms_target_ty` peeling scalar lets/conditionals to
   avoid boxing immediate results), callseq slot sizing including outer plus
-  inner chain extra slots and local scalar-binding slots, and absence
+  inner chain extra slots, branch-call extra/temp slots, and local
+  scalar-binding slots, and absence
   of heap/region/call-window instructions in the scalar inline path) in
   `core_tcvm_heap_x64`, `core_tcvm_vm_x64`, and `core_tcvm_rim_x64`:
   - `_gc_remap_one` reserved/live/stale bounds, forwarding shift/store, tag_ext
@@ -372,10 +376,12 @@ composition fallback laws in
 `examples/memory_scalar_nested_loop_call_obligations.tpf`, bounded 2-hop
 scalar-inline laws in `examples/memory_scalar_chain2_obligations.tpf`, and
 helper local scalar-binding laws in
-`examples/memory_scalar_helper_let_obligations.tpf`, and helper conditional/
+`examples/memory_scalar_helper_let_obligations.tpf`, helper conditional/
 branch/nested-match/guard-let laws in
-`examples/memory_scalar_helper_branch_obligations.tpf`) currently has
-**259 proved / 0 open** laws: nested leaf-slot order and immediate integer sum value preservation;
+`examples/memory_scalar_helper_branch_obligations.tpf`, and branching
+helper-call composition laws in
+`examples/memory_scalar_helper_branch_call_obligations.tpf`) currently has
+**277 proved / 0 open** laws: nested leaf-slot order and immediate integer sum value preservation;
 fixed-length `p_list` length/order/projections and slot writes; `p_num`
 multi-arm dispatch and mismatch fallback; unboxed local/arithmetic integer-leaf
 sums and heap/region preservation; guarded scalar arm dispatch (true guard,
@@ -400,14 +406,18 @@ scalar-compatible chains including guarded inner arms, callseq, local-loop and
 nested-loop mixed flat/chain sites, helper arms with up to four local
 scalar bindings, scalar-pure conditional branches (`if`/match) with local
 bindings in arms, scalar-pure guards with local scalar bindings, nested
-scalar-pure matches (with non-shadowing binders), and chain/loop-callseq branch
-helpers (no heap constructors, closures, calls, escapes, stores, or pattern/
-extra/plan/temp shadowing) are scalar-inlined with no region-node write, no
+scalar-pure matches (with non-shadowing binders), chain/loop-callseq branch
+helpers, and outer helper arms whose scalar-pure conditional/match branch arms
+directly call flat inner scalar helpers (or use pure scalar arms) (no heap
+constructors, closures, non-inner calls, escapes, stores, or pattern/extra/
+plan/temp shadowing) are scalar-inlined with no region-node write, no
 call-depth window, preserved heap/region and direct leaf-slot writes with
-helper binding temp slots; local pattern/binder/plan/temp shadowing and
-binding-budget overflow fall back to the certified region call window, while
-extra-param/helper shadowing, heap constructors, closures, calls, escapes,
-stores, and missing/tampered witnesses fall back to GC;
+helper binding/branch-call temp slots; local pattern/binder/plan/temp
+shadowing, inner scalar-binding budget overflow, and shape-incompatible inner
+patterns fall back to the certified region call window, while extra-param/
+helper shadowing, heap constructors, closures, unknown/recursive/impure/
+escaping inner helpers or branch calls, escapes, stores, and missing/tampered
+(branch-chain keyed) witnesses fall back to GC;
 impure/escaping/capturing/store/shadow/recursive helpers and extra-arg
 escape/store/capture/shadow or arity mismatches fall back to GC/region;
 over-2-hop chains and shape-incompatible chain patterns fall back to the
@@ -581,8 +591,15 @@ production runtime heap, which is bump-allocation plus copying GC.
      storing, closure-capturing, higher-order, nested-call, unknown, mismatched,
      impure/escaping/capturing/shadowing-guard or extra-arg, arity mismatch/
      over-arity, helper extra-param/pattern/plan-bound shadow, recursive or
-     over-2-hop chains, and missing/tampered-summary, inner-chain, or guard-key
-     callees force GC. The AOT region call window builds the argument in the
+     over-2-hop chains, and missing/tampered-summary, inner-chain, branch-chain,
+     or guard-key callees force GC. Outer helper arms may also be a scalar-pure
+     conditional/match branch (non-binding leaf/bool/num patterns, scalar-pure
+     scrutinee/guards, one branch level) whose arms either evaluate pure scalar
+     expressions or directly call a flat inner helper on the outer matched
+     parameter with pure scalar extra arguments; region validation accepts
+     matching inner shapes via `mc_chain_branch_matches_val`, scalar validation
+     additionally requires scalar-compatible inner bodies/shapes, and chain
+     summary keys record per-branch `<"chain-call">`/`<"pure-arm">` entries. The AOT region call window builds the argument in the
      caller-scoped region, calls the pure helper, and rolls the region base back
      after return, preserving persistent allocations made before the window.
      For the scalar path, shadow-aware `mc_plan_scalar_ok` and
@@ -595,10 +612,12 @@ production runtime heap, which is bump-allocation plus copying GC.
      2-hop chain helpers are scalar-inlined by
      `emit_scalar_helper_extras`/`emit_scalar_helper_body` plus
      `emit_scalar_chain_target`/`emit_scalar_chain_arm`/`emit_scalar_outer_helper_body`
-     (direct result coercion, or result slot plus continuation for callseq)
-     with no region node, no call-depth window, and no rollback, while local
-     pattern/temp-shadowing or budget-overflow bindings and
-     over-2-hop/shape-incompatible chains remain on the region window and
+     and `emit_scalar_chain_branch_body`/`emit_scalar_chain_branch` for
+     branching inner calls (direct result coercion, or result slot plus
+     continuation for callseq) with no region node, no call-depth window, and
+     no rollback, while local pattern/temp-shadowing or budget-overflow
+     bindings, inner shape/budget mismatches, and over-2-hop/shape-incompatible
+     chains remain on the region window and
      extra-param/helper shadowing, heap constructors, closures, calls, escapes,
      stores, impure/escaping/capturing/recursive/extra-arg-unsafe helpers, and
      missing/tampered witnesses fall back to region or GC.
@@ -622,8 +641,9 @@ production runtime heap, which is bump-allocation plus copying GC.
      leaves stay unboxed instead of being boxed into heap `ext_int` nodes.
    - Extended scalar patterns to fixed-length `p_list` destructuring, no-
      allocation refutable `p_num`/`p_bool`/`p_leaf` leaf checks, multi-arm
-     named matches, and scalar-pure guarded arms; guards containing calls/lets/
-     constructors stay on the region path.
+     named matches, and scalar-pure guarded arms; guards containing calls/
+     constructors stay on the region path (local scalar lets, conditionals, and
+     scalar matches are permitted).
    - The trusted checker boundary emits `#scalar` certificates with
      `scalar-pattern`, `leaf-plan`, `int-leaf-plan`, `scalar-body`,
      `scalar-guards`, `branch-flow`, conditional switch `match-flow`, and
@@ -637,11 +657,12 @@ production runtime heap, which is bump-allocation plus copying GC.
      switch calls, callseq result bindings in top-level/local/nested loops
      including mixed flat/chain sites, and up to four local scalar bindings in
      helper arms, including scalar-pure conditional branches, nested scalar
-     matches with non-shadowing binders, and scalar-pure guards with local
-     scalar bindings) are scalar-inlined with no region node, no call-depth
-     window, and no rollback, while local pattern/binder/plan/temp-shadowing or
-     budget-overflow bindings and over-2-hop/shape-incompatible chains stay on
-     the certified
+     matches with non-shadowing binders, scalar-pure guards with local scalar
+     bindings, and outer helper branch arms directly calling flat inner helpers
+     with branch-chain summary keys) are scalar-inlined with no region node, no
+     call-depth window, and no rollback, while local pattern/binder/plan/temp-
+     shadowing or budget-overflow bindings, inner shape/budget mismatches, and
+     over-2-hop/shape-incompatible chains stay on the certified
      region call window (or loop-region reset for loop callseq), and
      impure/escaping/capturing/store/recursive/extra-arg-unsafe helpers and
      missing/tampered witnesses fall back to region or GC; scalar-inlined loop
@@ -665,13 +686,13 @@ production runtime heap, which is bump-allocation plus copying GC.
      over-2-hop, outer extra-arg escape, and missing/tampered nested witnesses
      disable reset.
    - Kernel-checked scalar registry
-     (`examples/memory_scalar_obligations.tpf`/`.tsv`, **259 proved / 0 open**),
+     (`examples/memory_scalar_obligations.tpf`/`.tsv`, **277 proved / 0 open**),
      conformance, VM/AOT GC-stress parity, and three-way baseline/region/scalar
      benchmark (GC events 2/1/0, deterministic allocation operations
      4.4M/2.2M/0, scalar wall-time speedup) plus zero-region-write helper/chain
      inline benchmarks (`guard_call_benchmark`, `helper_let_call_benchmark`,
-     `cond_let_call_benchmark`, `multi_arity_call_benchmark`,
-     `chain_call_benchmark`,
+     `cond_let_call_benchmark`, `branch_call_call_benchmark`,
+     `multi_arity_call_benchmark`, `chain_call_benchmark`,
      `loop_call_benchmark`, `local_loop_call_benchmark`,
      `nested_loop_call_benchmark`, `local_nested_loop_call_benchmark` all
      reporting `region_writes=0`, `gc_events=0`, `allocs=0`) are wired into
@@ -686,12 +707,15 @@ production runtime heap, which is bump-allocation plus copying GC.
      with up to four local scalar bindings per arm (no heap constructors/
      closures/calls/escapes/stores or pattern/extra/plan/temp shadowing),
      bounded 2-hop chains whose outer and inner helpers are both
-     scalar-compatible, and caller-shape-compatible
+     scalar-compatible, branching outer helper arm bodies with one branch level
+     of pure scalar expressions or direct flat-inner calls (non-binding branch
+     patterns, pure scalar scrutinee/guards), and caller-shape-compatible
      patterns in shared plan positions (direct/branch/switch/callseq);
      bindings over the four-slot bound or shadowing pattern/plan/temp names
-     stay region, while helper-body constructors/closures/calls, chains deeper
-     than 2 hops, shape-incompatible chain patterns, and arbitrary
-     call-expression inlining stay region/GC; unboxing covers
+     stay region, while inner-helper-body constructors/closures/calls, chains
+     deeper than 2 hops, shape-incompatible chain patterns, nested branch-call
+     expressions beyond one branch level, and arbitrary call-expression
+     inlining stay region/GC; unboxing covers
      leaves already represented by the AOT type (not general aggregate/unboxed
      layouts); benchmark allocation counts are deterministic emitted-path
      operation counts validated against GC events and source contracts rather

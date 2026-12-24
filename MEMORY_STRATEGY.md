@@ -154,7 +154,16 @@ Scalar obligations:
   budgeted subexpressions), impure/escaping/capturing helpers, recursion,
   shadowing, or missing/tampered `callee-summary` witnesses reject scalar and
   fall back through the region certificate (for local pattern/binder/plan/temp
-  shadowing or binding-budget overflow) or to GC.
+  shadowing, inner shape/budget mismatch, or binding-budget overflow) or to GC.
+  Outer helper arm bodies may also be a bounded one-level scalar-pure
+  conditional/match branch (non-binding leaf/bool/num/num patterns, scalar-pure
+  scrutinee/guards) whose arms either contain pure scalar expressions or
+  directly call a flat inner scalar-compatible helper on the outer matched
+  parameter with pure scalar extra arguments; branch-chain summary keys record
+  each call/pure arm, region validation checks matching inner shapes, and
+  unknown/recursive/impure/escaping inner helpers, bad extra arguments, branch
+  scrutinee/guard/extra-param shadowing, and missing/tampered witnesses fall
+  back to GC.
 
 `leaf-plan` records leaf count plus immediate integer/scalar counts;
 `int-leaf-plan` records leaf count, immediate integer count, and syntactic
@@ -342,14 +351,21 @@ extended with the fresh result binder (not helper parameter names), and `rest`
 is emitted from the next slot with the caller's `is_tail` flag, so a tail
 self-call loops through the certified loop reset without allocating a region
 node or opening a call window. `named_plan_max_slots` reserves the extra-call
-sequence slots (conservatively reserving eight slots for up to four outer plus
-inner chain extra arguments and up to four local scalar-binding temp slots).
+sequence slots (conservatively reserving ten slots for up to four outer plus
+inner chain extra arguments, up to four local scalar-binding temp slots, and a
+branch-call scrutinee slot).
 Local scalar `let` bindings, conditional branches, and nested scalar-pure
 matches in a helper arm (and scalar-pure guards with local bindings) are
 emitted by the normal `emit_e` scalar `e_let`/`e_match`/branch path into
 sequential frame slots with no heap/region/call instructions and no leaf-slot
-clobber; bindings over the four-slot bound or shadowing pattern/binder/plan/
-temp names fall back to the region call window. Over-2-hop chains,
+clobber; outer chain arm branch bodies with direct inner helper calls are
+emitted by `emit_scalar_chain_branch_body`/`emit_scalar_chain_branch`, which
+evaluates the scalar-pure scrutinee into a frame slot, dispatches non-binding
+leaf/bool/num patterns with `emit_pat`/`plan_guard_code`, inlines the selected
+flat inner helper via `emit_scalar_chain_target`, and emits pure scalar arms
+with `emit_e`; bindings over the four-slot bound or shadowing
+pattern/binder/plan/temp names, and shape/budget-incompatible inner helpers,
+fall back to the region call window. Over-2-hop chains,
 shape-incompatible chain patterns, helper bodies with heap constructors/
 closures/calls or more than four local scalar bindings, impure or escaping
 arms, plan-bound/environment shadowing, recursion, and missing/tampered
@@ -376,7 +392,14 @@ outer return; when both outer and inner helpers are flat scalar-compatible and
 the caller shape matches the inner patterns, the scalar path inlines both
 helpers using `emit_scalar_chain_arm`/`emit_scalar_chain_target` with no region
 node writes and no call window. Inner helpers may also contain up to four local
-scalar bindings; outer chain arms remain direct sole calls to the inner helper.
+scalar bindings. An outer chain arm may be a direct sole call to the inner
+helper or a bounded one-level scalar-pure conditional/match branch whose arms
+are direct calls to (possibly different) flat inner helpers or pure scalar
+expressions; the selected branch arm's inner helper is inlined by the same
+`emit_scalar_chain_target` loop with no region node or call window, and
+branch-chain summary keys record per-arm `<"chain-call">`/`<"pure-arm">`
+entries. Unsupported nested branch-call expressions, inner-helper calls inside
+inner helper bodies, and branch-call shape/budget mismatches remain region/GC.
 
 A helper call-sequence plan node `<"callseq" | fname, extras, result-name, rest>`
 is decoded from `let r = f(x, e1, ..., ek) in rest` when `f` consumes the bound
@@ -698,8 +721,10 @@ Three registries are wired into `test-memory-proofs`:
    pure-helper local scalar-binding laws in
    `examples/memory_scalar_helper_let_obligations.tpf`, and helper conditional/
    branch/nested-match/guard-let laws in
-   `examples/memory_scalar_helper_branch_obligations.tpf`) —
-   **259 proved / 0 open** scalar-replacement / unboxed-leaf / guarded-arm /
+   `examples/memory_scalar_helper_branch_obligations.tpf`, and branching
+   helper-call composition laws in
+   `examples/memory_scalar_helper_branch_call_obligations.tpf`) —
+   **277 proved / 0 open** scalar-replacement / unboxed-leaf / guarded-arm /
    multi-statement-block / branch-flow / switch-flow / scalar-helper-inline /
    helper-chain-fallback / loop-reset obligations:
    - nested constructor trees destructure into exact ordered leaf slots and
@@ -736,8 +761,9 @@ Three registries are wired into `test-memory-proofs`:
      loop flat-helper callseq, and helper arms with up to four local scalar
      bindings, scalar-pure conditional branches with local bindings,
      scalar-pure guards with local scalar bindings, nested scalar-pure matches
-     with non-shadowing binders, and chain/loop-callseq branch helpers) are
-     scalar-inlined: scalar selection writes no region node,
+     with non-shadowing binders, chain/loop-callseq branch helpers, and outer
+     helper branch arms directly calling flat inner helpers with branch-chain
+     summary keys) are scalar-inlined: scalar selection writes no region node,
      opens no call-depth window, preserves heap/region, writes leaves directly
      to frame slots, and composes with loop reset (flat outer helper and
      bounded 2-hop chain scalar-inlined; >2-hop chains and shape-incompatible
@@ -745,8 +771,8 @@ Three registries are wired into `test-memory-proofs`:
      binders, nested-match binders, or plan/temp names, or exceed the
      four-binding/branch budget, fall back to the certified region call window,
      while extra-parameter/helper shadowing, heap constructors, closures,
-     calls, escapes, stores, missing/tampered witnesses, and impure branches or
-     helpers fall back to GC;
+     non-inner calls, escapes, stores, missing/tampered (including branch-chain
+     keyed) witnesses, and impure branches or helpers fall back to GC;
      escaping/capturing/store/shadow/recursive helpers reject scalar and fall
      back to GC or region as applicable; bounded 2-hop scalar-compatible chains
      (arity 2/3, including local loop and nested loop mixed flat/chain sites)
@@ -780,21 +806,25 @@ Three registries are wired into `test-memory-proofs`:
    - accepted scalar runs preserve heap/region, rejected/malformed runs use GC
      allocation.
 
-`examples/memory_refinement_check.py` additionally performs **1244**
+`examples/memory_refinement_check.py` additionally performs **1351**
 ordered/absence source-contract checks covering the region/scalar checkers
 (obligation replay and all fallback branches), the scalar emitter's absence of
 heap/region allocation operations, the flat/bounded 2-hop scalar-helper
 certificate predicate (`mc_callee_expr_scalar_inline_ok` with its four-binding
 budget, scalar-pure conditional/nested-match branch support, guard local
 bindings, and pattern/extra/plan/temp shadow checks, and shadow-aware
-`mc_plan_scalar_ok`), AOT `find_aot_helper`/`emit_scalar_helper_extras`/
+`mc_plan_scalar_ok`), branching helper-call target/region/plan/key contracts
+(`mc_chain_call_target_allowed`/`mc_chain_branch_arm_region_ok`/
+`branch_scalar_ok`/`mc_chain_branch_arm_keys`/`mc_chain_branch_matches_val`),
+AOT `find_aot_helper`/`emit_scalar_helper_extras`/
 `emit_scalar_helper_body`/`emit_scalar_chain_target`/`emit_scalar_chain_arm`/
+`emit_scalar_chain_branch_body`/`emit_scalar_chain_branch`/
 `emit_scalar_outer_helper_body`/callseq inline emission with no heap/region/
 call-window instructions, scalar branch result-type estimation
 (`quick_expr_ty`/`quick_arms_target_ty` peeling scalar lets/conditionals so
 immediate branch results are not boxed), callseq slot sizing including outer/
-inner chain extra slots and four local scalar-binding slots, and that
-`core_aot_x64`
+inner chain extra slots, branch-call temp slots, and four local scalar-binding
+slots, and that `core_aot_x64`
 selects scalar -> region -> GC baseline with verified certificates at each
 gate. These are deterministic structural checks
 over the emitted Tuna builders/source, not an independent binary proof.
@@ -935,7 +965,9 @@ scalar-pure guarded arms, arity-2/3 helpers, callseq result bindings, scalar
 inline checks returning `#scalar`, valid helper local scalar bindings
 (single/multiple/chain/callseq/loop), scalar-pure helper conditional branches,
 guard local bindings, nested scalar matches/binders, chain and loop-callseq
-branch helpers, pattern/temp/binder/plan-shadow and binding-budget/branch-budget
+branch helpers, branching helper-call arms (if/guard/match/callseq/loop,
+shape/budget region fallback, unknown/impure/shadow/extra-escape/witness GC
+fallback), pattern/temp/binder/plan-shadow and binding-budget/branch-budget
 region fallback, extra-param shadow/constructor/call/impure/escape/witness-
 tamper GC fallback, valid scalar 2-hop chain acceptance,
 shape-incompatible chain region fallback, and rejected scalar shadow/
@@ -1037,6 +1069,10 @@ benchmark (`cond_let_call_benchmark`) runs 2,200,000 iterations whose guarded
 flat helper evaluates a local scalar-binding guard, an if branch with local
 bindings, and a nested scalar match with local bindings; it reports
 `region_writes = 0`, `region_depth = 0`, `gc_events = 0`, `allocs = 0`, and
+identical result `2200000`. A zero-alloc branching scalar helper-call benchmark
+(`branch_call_call_benchmark`) runs 2,200,000 iterations whose guarded outer
+helper arm branches to direct calls of flat inner scalar helpers; it reports
+`region_writes = 0`, `region_depth = 0`, `gc_events = 0`, `allocs = 0`, and
 identical result `2200000`. A bounded multi-arity guarded-helper inline
 benchmark (`multi_arity_call_benchmark`) runs 2,200,000 iterations of an
 arity-3 guarded flat helper call with two extra caller arguments, reporting
@@ -1086,12 +1122,15 @@ first scalar/unboxing performance slice, not the full adaptive memory system:
   matches, calls, closures, recursion, internal subtree bindings, straight-line
   chains deeper than 2 hops, or mutual recursion remain rejected; bounded
   2-hop chains are certified only when the outer arm directly calls a known
-  flat inner helper on the matched parameter with pure scalar extra arguments,
-  while helper/pattern/plan-bound shadowing, extra-arg escape/store/capture/
-  allocation, recursive or over-2-hop inner targets, and missing/tampered
-  witnesses fall back to GC; flat scalar-pure helper calls of arity 1..3 and
-  bounded 2-hop chains whose outer and inner helpers are both scalar-compatible
-  (including scalar-pure guarded inner arms and callseq sites in loops) are
+  flat inner helper on the matched parameter with pure scalar extra arguments
+  or uses a bounded one-level scalar-pure branch whose arms directly call flat
+  inner helpers or pure scalar expressions, while helper/pattern/plan-bound
+  shadowing, extra-arg escape/store/capture/allocation, recursive or over-2-hop
+  inner targets, invalid branch-call shapes/guards, and missing/tampered
+  (including branch-chain keyed) witnesses fall back to GC/region; flat
+  scalar-pure helper calls of arity 1..3 and bounded 2-hop chains whose outer
+  and inner helpers are both scalar-compatible (including scalar-pure guarded
+  inner arms, callseq sites in loops, and branching outer arm inner calls) are
   scalar-inlined only when every helper body is a local match with pure scalar
   guards/arm expressions (including scalar-pure conditionals and nested scalar
   matches), at most four nested local scalar bindings/branch-budgeted
@@ -1099,11 +1138,12 @@ first scalar/unboxing performance slice, not the full adaptive memory system:
   extra/plan/temp shadowing (no heap constructors/closures/calls/escapes/
   stores), and caller-shape-compatible patterns; local bindings over the
   four-slot bound/branch budget or shadowing pattern/binder/plan/temp names,
-  chains deeper than 2 hops, shape-incompatible chain
-  patterns, over-2-hop chains, impure/escaping/capturing/store/recursive calls,
-  and missing/tampered certificates remain on the region or GC fallback; scalar
-  inlining covers only the shared plan positions (direct/branch/switch/callseq)
-  rather than arbitrary call expressions; tail-recursive loop
+  inner shape/budget mismatches, chains deeper than 2 hops, shape-incompatible
+  chain patterns, over-2-hop chains, nested branch-call expressions beyond one
+  branch level, inner-helper-body calls, and missing/tampered certificates
+  remain on the region or GC fallback; scalar inlining covers only the shared
+  plan positions (direct/branch/switch/callseq) rather than arbitrary call
+  expressions; tail-recursive loop
   region reset is certified for self-tail-recursive loop bodies (top-level
   `def rec` and local `let rec`) with a certified region named site consumed by
   a match/branch/switch/pure helper plan, allocation-free loop/tail
@@ -1127,11 +1167,14 @@ first scalar/unboxing performance slice, not the full adaptive memory system:
 - scalar replacement is intentionally conservative: patterns cover irrefutable
   binders, fixed-length `p_list`, and no-allocation refutable
   `p_num`/`p_bool`/`p_leaf` leaves; named scalar promotion covers multi-arm
-  matches with scalar-pure guards (guards with calls/lets/constructors remain
-  region-only), and flat scalar-pure helper calls of arity 1..3 (including
-  scalar-pure guarded arms and callseq result bindings) are scalar-inlined with
-  no region node/call window when the helper body is a flat pure local-match
-  expression over pattern binders and extra parameters, with scalar-compatible
+  matches with scalar-pure guards (local scalar lets, conditionals, and scalar
+  matches are allowed; calls/constructors remain region-only), and flat
+  scalar-pure helper calls of arity 1..3 (including scalar-pure guarded arms,
+  branching outer-arm calls to flat inner helpers, and callseq result bindings)
+  are scalar-inlined with no region node/call window when the helper body is a
+  flat pure local-match expression over pattern binders and extra parameters
+  (with scalar-compatible inner calls bounded to one branch level), with
+  scalar-compatible
   patterns and no plan/environment shadowing; bounded 2-hop chains whose outer
   and inner helpers are both scalar-compatible are also scalar-inlined, while
   helper bodies containing `e_let`/calls/constructors/closures, chains deeper
@@ -1162,8 +1205,9 @@ first scalar/unboxing performance slice, not the full adaptive memory system:
   `examples/memory_scalar_loop_call_obligations.tpf`,
   `examples/memory_scalar_nested_loop_call_obligations.tpf`,
   `examples/memory_scalar_chain2_obligations.tpf`,
-  `examples/memory_scalar_helper_let_obligations.tpf`, and
-  `examples/memory_scalar_helper_branch_obligations.tpf`; a formal refinement proof that the
+  `examples/memory_scalar_helper_let_obligations.tpf`,
+  `examples/memory_scalar_helper_branch_obligations.tpf`, and
+  `examples/memory_scalar_helper_branch_call_obligations.tpf`; a formal refinement proof that the
   checker and emitters equal their abstract models remains future work
   (currently bridged by package spec cases, conformance workloads, and
   deterministic source contract checks); the helper summary is passed as a
