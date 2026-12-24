@@ -599,20 +599,7 @@ def flashcards_sigs = [
   <"tcvm_pp_flashcards_fsrs_schedule", mono (ty_fun ty_tree (ty_fun ty_string (ty_fun ty_nat (ty_fun ty_nat (ty_fun ty_nat ty_tree)))))>;
   <"tcvm_pp_flashcards_journal_fold", mono (ty_fun (ty_list ty_tree) (ty_list ty_tree))>;
   <"tcvm_pp_flashcards_journal_fold_from", mono (ty_fun (ty_list ty_tree) (ty_fun (ty_list ty_tree) (ty_list ty_tree)))>;
-  <"tcvm_pp_flashcards_record_review", mono (ty_fun ty_tree (ty_fun (ty_list ty_tree) (ty_fun (ty_list ty_tree) (ty_fun ty_tree (ty_fun ty_string (ty_fun ty_nat (ty_fun ty_string ty_tree)))))))>;
-  <"tcvm_pp_flashcards_replay_journal", mono (ty_fun (ty_list ty_tree) (ty_fun (ty_list ty_tree) (ty_fun (ty_list ty_tree) ty_tree)))>;
-  <"tcvm_pp_flashcards_review", mono (ty_fun ty_tree (ty_fun ty_tree (ty_fun ty_string (ty_fun ty_nat ty_tree))))>;
-  <"tcvm_pp_flashcards_sm2_schedule", mono (ty_fun ty_tree (ty_fun ty_string (ty_fun ty_nat (ty_fun ty_nat (ty_fun ty_string ty_tree)))))>;
-  <"tcvm_pp_flashcards_smoke", poly1 (ty_fun ta ty_tree)>;
-  <"tcvm_pp_flashcards_stats", mono (ty_fun (ty_list ty_tree) (ty_fun (ty_list ty_tree) (ty_fun ty_nat ty_tree)))>;
-  <"tcvm_pp_flashcards_store_commit", poly2 (ty_fun ty_string (ty_fun ty_string (ty_fun ta (ty_fun (ty_list ty_tree) (ty_fun tb ty_tree)))))>;
-  <"tcvm_pp_flashcards_store_ensure", mono (ty_fun ty_string ty_tree)>;
-  <"tcvm_pp_flashcards_store_load", mono (ty_fun ty_string ty_tree)>;
-  <"tcvm_pp_flashcards_suspend", mono (ty_fun ty_tree ty_tree)>;
-  <"tcvm_pp_flashcards_sync_extracted", mono (ty_fun (ty_list ty_tree) (ty_fun (ty_list ty_tree) (ty_fun ty_string (ty_fun ty_nat ty_tree))))>;
-  <"tcvm_pp_flashcards_unsuspend", mono (ty_fun ty_tree ty_tree)>;
-  <"tcvm_pp_flashcards_version", poly1 (ty_fun ta ty_nat)>
-]
+
 
 export def core_pkg_sigs pkg =
   match pkg with
