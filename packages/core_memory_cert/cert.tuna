@@ -1241,7 +1241,7 @@ export def rec mc_arms_scalar_ok val arms =
       ok && mc_arms_scalar_ok val rest
   | _ :: rest -> mc_arms_scalar_ok val rest
 
-export def rec mc_callee_expr_scalar_inline_ok pvars extras expr =
+export def rec mc_callee_expr_scalar_inline_ok pvars extras forbidden budget expr =
   match expr with
   | <"e_num" | _> -> true
   | <"e_bool" | _> -> true
@@ -1249,15 +1249,25 @@ export def rec mc_callee_expr_scalar_inline_ok pvars extras expr =
   | <"e_str" | _> -> true
   | <"e_kw" | _> -> true
   | <"e_var" | v> -> mc_name_in v pvars || mc_name_in v extras
-  | <"e_neg" | a> -> mc_callee_expr_scalar_inline_ok pvars extras a
-  | <"e_not" | a> -> mc_callee_expr_scalar_inline_ok pvars extras a
+  | <"e_neg" | a> ->
+      mc_callee_expr_scalar_inline_ok pvars extras forbidden budget a
+  | <"e_not" | a> ->
+      mc_callee_expr_scalar_inline_ok pvars extras forbidden budget a
   | <"e_binop" | op, a, b> ->
       mc_callee_op_pure op
-      && mc_callee_expr_scalar_inline_ok pvars extras a
-      && mc_callee_expr_scalar_inline_ok pvars extras b
+      && mc_callee_expr_scalar_inline_ok pvars extras forbidden budget a
+      && mc_callee_expr_scalar_inline_ok pvars extras forbidden budget b
+  | <"e_let" | bname, false, [], rhs, body> ->
+      budget > 0
+      && not (mc_name_in bname pvars)
+      && not (mc_name_in bname extras)
+      && not (mc_name_in bname forbidden)
+      && mc_callee_expr_scalar_inline_ok pvars extras forbidden (budget - 1) rhs
+      && mc_callee_expr_scalar_inline_ok (bname :: pvars) extras forbidden (budget - 1) body
   | _ -> false
 
 def rec mc_plan_scalar_ok helpers name val shadows plan =
+  let forbidden = name :: shadows in
   let inner_body_scalar_ok iparams ibody =
     match iparams with
     | [] -> false
@@ -1273,7 +1283,7 @@ def rec mc_plan_scalar_ok helpers name val shadows plan =
                      mc_pat_scalar_safe ipat
                      && mc_scalar_shape_ok val ipat
                      && mc_callee_expr_scalar_inline_ok
-                          (mc_pat_var_names ipat) iextras iabody
+                          (mc_pat_var_names ipat) iextras forbidden 4 iabody
                      && go rest
                  | _ :: _ -> false
                in
@@ -1284,7 +1294,8 @@ def rec mc_plan_scalar_ok helpers name val shadows plan =
     if not (mc_pat_scalar_safe pat) then false
     else if not (mc_scalar_shape_ok val pat) then false
     else if mc_callee_arm_ok_params fname params pat guard abody then
-      mc_callee_expr_scalar_inline_ok (mc_pat_var_names pat) pextras abody
+      mc_callee_expr_scalar_inline_ok
+        (mc_pat_var_names pat) pextras forbidden 4 abody
     else
       (match mc_chain_arm_target helpers fname params pat guard abody with
        | <"ok" | _inner, iparams, ibody> ->

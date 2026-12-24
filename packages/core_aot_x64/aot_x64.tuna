@@ -1351,11 +1351,11 @@ def rec named_plan_max_slots ems cur plan =
   | <"call" | _, extras> ->
       let a = list_max_slots ems cur extras in
       let b = cur + list_len extras in
-      max2 (max2 a b) (cur + 4)
+      max2 (max2 a b) (cur + 8)
   | <"callseq" | _, extras, _, rest> ->
       let k = list_len extras in
       let a = max2 (list_max_slots ems cur extras) (cur + k) in
-      let a2 = max2 a (cur + 4) in
+      let a2 = max2 a (cur + 8) in
       let b = ems (cur + 1) rest in
       max2 a2 (max2 (cur + 1) b)
   | <"inert" | expr> -> ems cur expr

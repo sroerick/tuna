@@ -1558,6 +1558,174 @@ export def main mode =
     let sc = mc_emit_named_scalar_cert_helpers helpers "itmp" val body in
     if mc_verify_named_scalar_helpers helpers "itmp" val body sc == #scalar
        then "scalar" else "bad"
+  else if mode == "call_helper_let_scalar" then
+    let hp = <"p_fork" | <"p_var" | "a">, <"p_var" | "b">> in
+    let rhs = <"e_binop" | "+", <"e_var" | "a">, <"e_var" | "b">> in
+    let abody = <"e_let" | "x", false, [], rhs,
+      <"e_binop" | "*", <"e_var" | "x">, <"e_num" | 2>>> in
+    let hbody = <"e_match" | <"e_var" | "p">,
+      [<"arm" | hp, <>, abody>]> in
+    let helpers = [<"helper" | "let_sum", "p", hbody>] in
+    let call = <"e_app" | <"e_var" | "let_sum">, <"e_var" | "tmp">> in
+    let sc = mc_emit_named_scalar_cert_helpers helpers "tmp" nval call in
+    let rc = mc_emit_named_cert_helpers helpers "tmp" nval call in
+    if mc_verify_named_scalar_helpers helpers "tmp" nval call sc == #scalar
+       && mc_verify_named_helpers helpers "tmp" nval call rc == #region
+       then "scalar" else "bad"
+  else if mode == "call_helper_let_multi_scalar" then
+    let hp = <"p_fork" | <"p_var" | "a">, <"p_var" | "b">> in
+    let rhs1 = <"e_binop" | "+", <"e_var" | "a">, <"e_var" | "b">> in
+    let rhs2 = <"e_binop" | "+", <"e_var" | "x">, <"e_num" | 1>> in
+    let inner = <"e_binop" | "*", <"e_var" | "y">, <"e_num" | 2>> in
+    let abody = <"e_let" | "x", false, [], rhs1,
+      <"e_let" | "y", false, [], rhs2, inner>> in
+    let hbody = <"e_match" | <"e_var" | "p">,
+      [<"arm" | hp, <>, abody>]> in
+    let helpers = [<"helper" | "let_multi", "p", hbody>] in
+    let call = <"e_app" | <"e_var" | "let_multi">, <"e_var" | "tmp">> in
+    let sc = mc_emit_named_scalar_cert_helpers helpers "tmp" nval call in
+    if mc_verify_named_scalar_helpers helpers "tmp" nval call sc == #scalar
+       then "scalar" else "bad"
+  else if mode == "call_helper_let_chain_scalar" then
+    let hp = <"p_fork" | <"p_var" | "a">, <"p_var" | "b">> in
+    let rhs = <"e_binop" | "+", <"e_var" | "a">, <"e_var" | "b">> in
+    let abody = <"e_let" | "x", false, [], rhs, <"e_var" | "x">> in
+    let inner = <"e_match" | <"e_var" | "p">,
+      [<"arm" | hp, <>, abody>]> in
+    let call_in = mk_call2 "inner2" <"e_var" | "p"> <"e_var" | "k"> in
+    let outer = <"e_match" | <"e_var" | "p">,
+      [<"arm" | hp, <>, call_in>]> in
+    let helpers = [<"helper2" | "inner2", "p", "k", inner>;
+                   <"helper2" | "outer2", "p", "k", outer>] in
+    let call = mk_call2 "outer2" <"e_var" | "tmp"> <"e_var" | "k"> in
+    let sc = mc_emit_named_scalar_cert_helpers helpers "tmp" nval call in
+    if mc_verify_named_scalar_helpers helpers "tmp" nval call sc == #scalar
+       then "scalar" else "bad"
+  else if mode == "call_helper_let_pattern_shadow_region" then
+    let hp = <"p_fork" | <"p_var" | "a">, <"p_var" | "b">> in
+    let rhs = <"e_binop" | "+", <"e_var" | "a">, <"e_num" | 1>> in
+    let abody = <"e_let" | "a", false, [], rhs,
+      <"e_binop" | "+", <"e_var" | "a">, <"e_var" | "b">>> in
+    let hbody = <"e_match" | <"e_var" | "p">,
+      [<"arm" | hp, <>, abody>]> in
+    let helpers = [<"helper" | "let_sh", "p", hbody>] in
+    let call = <"e_app" | <"e_var" | "let_sh">, <"e_var" | "tmp">> in
+    let sc = mc_emit_named_scalar_cert_helpers helpers "tmp" nval call in
+    let rc = mc_emit_named_cert_helpers helpers "tmp" nval call in
+    if mc_verify_named_scalar_helpers helpers "tmp" nval call sc == #gc
+       && mc_verify_named_helpers helpers "tmp" nval call rc == #region
+       then "region" else "bad"
+  else if mode == "call_helper_let_temp_shadow_region" then
+    let hp = <"p_fork" | <"p_var" | "a">, <"p_var" | "b">> in
+    let rhs = <"e_binop" | "+", <"e_var" | "a">, <"e_var" | "b">> in
+    let abody = <"e_let" | "tmp", false, [], rhs, <"e_var" | "tmp">> in
+    let hbody = <"e_match" | <"e_var" | "p">,
+      [<"arm" | hp, <>, abody>]> in
+    let helpers = [<"helper" | "let_tmp_sh", "p", hbody>] in
+    let call = <"e_app" | <"e_var" | "let_tmp_sh">, <"e_var" | "tmp">> in
+    let sc = mc_emit_named_scalar_cert_helpers helpers "tmp" nval call in
+    let rc = mc_emit_named_cert_helpers helpers "tmp" nval call in
+    if mc_verify_named_scalar_helpers helpers "tmp" nval call sc == #gc
+       && mc_verify_named_helpers helpers "tmp" nval call rc == #region
+       then "region" else "bad"
+  else if mode == "call_helper_let_extra_shadow_gc" then
+    let hp = <"p_fork" | <"p_var" | "a">, <"p_var" | "b">> in
+    let rhs = <"e_binop" | "+", <"e_var" | "a">, <"e_var" | "b">> in
+    let abody = <"e_let" | "k", false, [], rhs, <"e_var" | "k">> in
+    let hbody = <"e_match" | <"e_var" | "p">,
+      [<"arm" | hp, <>, abody>]> in
+    let helpers = [<"helper2" | "let_extra_sh", "p", "k", hbody>] in
+    let call = mk_call2 "let_extra_sh" <"e_var" | "tmp"> <"e_var" | "k"> in
+    let sc = mc_emit_named_scalar_cert_helpers helpers "tmp" nval call in
+    let rc = mc_emit_named_cert_helpers helpers "tmp" nval call in
+    if mc_verify_named_scalar_helpers helpers "tmp" nval call sc == #gc
+       && mc_verify_named_helpers helpers "tmp" nval call rc == #gc
+       then "gc" else "bad"
+  else if mode == "call_helper_let_constructor_impure_gc" then
+    let hp = <"p_fork" | <"p_var" | "a">, <"p_var" | "b">> in
+    let cons = <"e_let" | "x", false, [],
+      <"e_fork" | <"e_var" | "a">, <"e_var" | "b">>,
+      <"e_binop" | "+", <"e_var" | "a">, <"e_var" | "b">>> in
+    let cons_body = <"e_match" | <"e_var" | "p">,
+      [<"arm" | hp, <>, cons>]> in
+    let hcons = [<"helper" | "let_cons", "p", cons_body>] in
+    let call_cons = <"e_app" | <"e_var" | "let_cons">, <"e_var" | "tmp">> in
+    let sc_cons = mc_emit_named_scalar_cert_helpers hcons "tmp" nval call_cons in
+    let rc_cons = mc_emit_named_cert_helpers hcons "tmp" nval call_cons in
+    let imp = <"e_let" | "x", false, [],
+      <"e_app" | <"e_var" | "f">, <"e_var" | "a">>,
+      <"e_binop" | "+", <"e_var" | "a">, <"e_var" | "b">>> in
+    let imp_body = <"e_match" | <"e_var" | "p">,
+      [<"arm" | hp, <>, imp>]> in
+    let himp = [<"helper" | "let_imp", "p", imp_body>] in
+    let call_imp = <"e_app" | <"e_var" | "let_imp">, <"e_var" | "tmp">> in
+    let sc_imp = mc_emit_named_scalar_cert_helpers himp "tmp" nval call_imp in
+    let rc_imp = mc_emit_named_cert_helpers himp "tmp" nval call_imp in
+    if mc_verify_named_scalar_helpers hcons "tmp" nval call_cons sc_cons == #gc
+       && mc_verify_named_helpers hcons "tmp" nval call_cons rc_cons == #gc
+       && mc_verify_named_scalar_helpers himp "tmp" nval call_imp sc_imp == #gc
+       && mc_verify_named_helpers himp "tmp" nval call_imp rc_imp == #gc
+       then "gc" else "bad"
+  else if mode == "call_helper_let_budget_region" then
+    let hp = <"p_fork" | <"p_var" | "a">, <"p_var" | "b">> in
+    let base = <"e_binop" | "+", <"e_var" | "a">, <"e_var" | "b">> in
+    let n1 = <"e_let" | "l5", false, [], <"e_num" | 1>, base> in
+    let n2 = <"e_let" | "l4", false, [], <"e_num" | 1>, n1> in
+    let n3 = <"e_let" | "l3", false, [], <"e_num" | 1>, n2> in
+    let n4 = <"e_let" | "l2", false, [], <"e_num" | 1>, n3> in
+    let abody = <"e_let" | "l1", false, [], <"e_num" | 1>, n4> in
+    let hbody = <"e_match" | <"e_var" | "p">,
+      [<"arm" | hp, <>, abody>]> in
+    let helpers = [<"helper" | "let_budget", "p", hbody>] in
+    let call = <"e_app" | <"e_var" | "let_budget">, <"e_var" | "tmp">> in
+    let sc = mc_emit_named_scalar_cert_helpers helpers "tmp" nval call in
+    let rc = mc_emit_named_cert_helpers helpers "tmp" nval call in
+    if mc_verify_named_scalar_helpers helpers "tmp" nval call sc == #gc
+       && mc_verify_named_helpers helpers "tmp" nval call rc == #region
+       then "region" else "bad"
+  else if mode == "call_helper_let_witness_gc" then
+    let hp = <"p_fork" | <"p_var" | "a">, <"p_var" | "b">> in
+    let rhs = <"e_binop" | "+", <"e_var" | "a">, <"e_var" | "b">> in
+    let abody = <"e_let" | "x", false, [], rhs, <"e_var" | "x">> in
+    let hbody = <"e_match" | <"e_var" | "p">,
+      [<"arm" | hp, <>, abody>]> in
+    let helpers = [<"helper" | "let_w", "p", hbody>] in
+    let call = <"e_app" | <"e_var" | "let_w">, <"e_var" | "tmp">> in
+    let sc = mc_emit_named_scalar_cert_helpers helpers "tmp" nval call in
+    let miss = cert_with_obs sc
+      (drop_obl_entry "callee-summary" (cert_obs sc)) in
+    let tamp = cert_with_obs sc
+      (replace_obl_witness "callee-summary" <"tampered" |> (cert_obs sc)) in
+    if mc_verify_named_scalar_helpers helpers "tmp" nval call miss == #gc
+       && mc_verify_named_scalar_helpers helpers "tmp" nval call tamp == #gc
+       then "gc" else "bad"
+  else if mode == "call_helper_let_callseq_scalar" then
+    let hp = <"p_fork" | <"p_var" | "a">, <"p_var" | "b">> in
+    let rhs = <"e_binop" | "+", <"e_var" | "a">, <"e_var" | "b">> in
+    let abody = <"e_let" | "x", false, [], rhs, <"e_var" | "x">> in
+    let hbody = <"e_match" | <"e_var" | "p">,
+      [<"arm" | hp, <>, abody>]> in
+    let helpers = [<"helper" | "let_seq", "p", hbody>] in
+    let call = <"e_app" | <"e_var" | "let_seq">, <"e_var" | "tmp">> in
+    let body = <"e_let" | "r", false, [], call,
+      <"e_binop" | "+", <"e_var" | "r">, <"e_num" | 1>>> in
+    let sc = mc_emit_named_scalar_cert_helpers helpers "tmp" nval body in
+    if mc_verify_named_scalar_helpers helpers "tmp" nval body sc == #scalar
+       then "scalar" else "bad"
+  else if mode == "loop_helper_let_scalar_inline" then
+    let hp = <"p_fork" | <"p_var" | "a">, <"p_var" | "b">> in
+    let rhs = <"e_binop" | "+", <"e_var" | "a">, <"e_var" | "b">> in
+    let abody = <"e_let" | "x", false, [], rhs, <"e_var" | "x">> in
+    let hbody = <"e_match" | <"e_var" | "p">,
+      [<"arm" | hp, <>, abody>]> in
+    let helpers = [<"helper2" | "let_loop", "p", "k", hbody>] in
+    let call = mk_call2 "let_loop" <"e_var" | "tmp"> <"e_var" | "root"> in
+    let plan_body = <"e_let" | "r", false, [], call, callseq_tail> in
+    let sc = mc_emit_named_scalar_cert_helpers helpers "tmp" loop_val plan_body in
+    let rc = mc_emit_named_cert_helpers helpers "tmp" loop_val plan_body in
+    if mc_verify_named_scalar_helpers helpers "tmp" loop_val plan_body sc == #scalar
+       && mc_verify_named_helpers helpers "tmp" loop_val plan_body rc == #region
+       then "scalar" else "bad"
   else if mode == "loop_carried_escape" then
     let bad_tail = mk_call3 "spin"
       <"e_binop" | "-", <"e_var" | "n">, <"e_num" | 1>>
