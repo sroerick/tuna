@@ -229,10 +229,13 @@ Closed (previously open):
   actor/mailbox, non-handle-meta, arena-bounds, and lazy-bit model laws, plus
   the deterministic refinement checker `examples/memory_refinement_check.py`
   invoked by `test-memory-proofs`. The checker validates the emitted x86-64
-  instruction-list contracts (1185 ordered/absence checks total, including GC
+  instruction-list contracts (1244 ordered/absence checks total, including GC
   and certificate/AOT contracts for flat and bounded 2-hop scalar-helper
-  certificate predicates with bounded local scalar bindings, inline helper/
-  chain emission/extras/guards/arms, callseq slot sizing including outer plus
+  certificate predicates with bounded local scalar bindings and scalar-pure
+  conditional/nested-match branch and guard expressions, inline helper/
+  chain emission/extras/guards/arms, scalar branch result-type estimation
+  (`quick_expr_ty`/`quick_arms_target_ty` peeling scalar lets/conditionals to
+  avoid boxing immediate results), callseq slot sizing including outer plus
   inner chain extra slots and local scalar-binding slots, and absence
   of heap/region/call-window instructions in the scalar inline path) in
   `core_tcvm_heap_x64`, `core_tcvm_vm_x64`, and `core_tcvm_rim_x64`:
@@ -369,8 +372,10 @@ composition fallback laws in
 `examples/memory_scalar_nested_loop_call_obligations.tpf`, bounded 2-hop
 scalar-inline laws in `examples/memory_scalar_chain2_obligations.tpf`, and
 helper local scalar-binding laws in
-`examples/memory_scalar_helper_let_obligations.tpf`) currently has
-**242 proved / 0 open** laws: nested leaf-slot order and immediate integer sum value preservation;
+`examples/memory_scalar_helper_let_obligations.tpf`, and helper conditional/
+branch/nested-match/guard-let laws in
+`examples/memory_scalar_helper_branch_obligations.tpf`) currently has
+**259 proved / 0 open** laws: nested leaf-slot order and immediate integer sum value preservation;
 fixed-length `p_list` length/order/projections and slot writes; `p_num`
 multi-arm dispatch and mismatch fallback; unboxed local/arithmetic integer-leaf
 sums and heap/region preservation; guarded scalar arm dispatch (true guard,
@@ -392,11 +397,14 @@ allocation), and single-hop/bounded 2-hop helper calls (flat scalar-pure
 arity-1..3 helpers, scalar-pure guarded arms, callseq result bindings,
 top-level/local loop callseq, nested flat-helper callseq, and bounded 2-hop
 scalar-compatible chains including guarded inner arms, callseq, local-loop and
-nested-loop mixed flat/chain sites, and helper arms with up to four local
-scalar bindings (no heap constructors, closures, calls, escapes, stores, or
-pattern/extra/plan/temp shadowing) are scalar-inlined with no region-node
-write, no call-depth window, preserved heap/region and direct leaf-slot writes
-with helper binding temp slots; local pattern/temp shadowing and
+nested-loop mixed flat/chain sites, helper arms with up to four local
+scalar bindings, scalar-pure conditional branches (`if`/match) with local
+bindings in arms, scalar-pure guards with local scalar bindings, nested
+scalar-pure matches (with non-shadowing binders), and chain/loop-callseq branch
+helpers (no heap constructors, closures, calls, escapes, stores, or pattern/
+extra/plan/temp shadowing) are scalar-inlined with no region-node write, no
+call-depth window, preserved heap/region and direct leaf-slot writes with
+helper binding temp slots; local pattern/binder/plan/temp shadowing and
 binding-budget overflow fall back to the certified region call window, while
 extra-param/helper shadowing, heap constructors, closures, calls, escapes,
 stores, and missing/tampered witnesses fall back to GC;
@@ -628,9 +636,12 @@ production runtime heap, which is bump-allocation plus copying GC.
      scalar-compatible 2-hop chains (scalar-pure guarded arms, direct/branch/
      switch calls, callseq result bindings in top-level/local/nested loops
      including mixed flat/chain sites, and up to four local scalar bindings in
-     helper arms) are scalar-inlined with no region node, no call-depth window,
-     and no rollback, while local pattern/temp-shadowing or budget-overflow
-     bindings and over-2-hop/shape-incompatible chains stay on the certified
+     helper arms, including scalar-pure conditional branches, nested scalar
+     matches with non-shadowing binders, and scalar-pure guards with local
+     scalar bindings) are scalar-inlined with no region node, no call-depth
+     window, and no rollback, while local pattern/binder/plan/temp-shadowing or
+     budget-overflow bindings and over-2-hop/shape-incompatible chains stay on
+     the certified
      region call window (or loop-region reset for loop callseq), and
      impure/escaping/capturing/store/recursive/extra-arg-unsafe helpers and
      missing/tampered witnesses fall back to region or GC; scalar-inlined loop
@@ -654,25 +665,28 @@ production runtime heap, which is bump-allocation plus copying GC.
      over-2-hop, outer extra-arg escape, and missing/tampered nested witnesses
      disable reset.
    - Kernel-checked scalar registry
-     (`examples/memory_scalar_obligations.tpf`/`.tsv`, **242 proved / 0 open**),
+     (`examples/memory_scalar_obligations.tpf`/`.tsv`, **259 proved / 0 open**),
      conformance, VM/AOT GC-stress parity, and three-way baseline/region/scalar
      benchmark (GC events 2/1/0, deterministic allocation operations
      4.4M/2.2M/0, scalar wall-time speedup) plus zero-region-write helper/chain
      inline benchmarks (`guard_call_benchmark`, `helper_let_call_benchmark`,
-     `multi_arity_call_benchmark`, `chain_call_benchmark`,
+     `cond_let_call_benchmark`, `multi_arity_call_benchmark`,
+     `chain_call_benchmark`,
      `loop_call_benchmark`, `local_loop_call_benchmark`,
      `nested_loop_call_benchmark`, `local_nested_loop_call_benchmark` all
      reporting `region_writes=0`, `gc_events=0`, `allocs=0`) are wired into
      `test-memory-proofs` and `test-memory-strategy`.
    - Honest limits: scalar guards are restricted to scalar-pure expressions
-     (calls/lets/constructors remain region-only); scalar patterns cover
-     fixed-length lists and no-allocation refutable literals but not
-     variable-length lists or string/rose literal patterns; flat scalar-pure
-     helper calls are inlined only for arity 1..3, local-match bodies with pure
-     scalar guards/arm expressions with up to four local scalar bindings per
-     arm (no heap constructors/closures/calls/escapes/stores or
-     pattern/extra/plan/temp shadowing), bounded 2-hop chains whose outer and
-     inner helpers are both scalar-compatible, and caller-shape-compatible
+     (local scalar lets, conditionals, and scalar matches are allowed; calls/
+     constructors remain region/GC); scalar patterns cover fixed-length lists
+     and no-allocation refutable literals but not variable-length lists or
+     string/rose literal patterns; flat scalar-pure helper calls are inlined
+     only for arity 1..3, local-match bodies with pure scalar guards/arm
+     expressions (including scalar-pure conditionals and nested scalar matches)
+     with up to four local scalar bindings per arm (no heap constructors/
+     closures/calls/escapes/stores or pattern/extra/plan/temp shadowing),
+     bounded 2-hop chains whose outer and inner helpers are both
+     scalar-compatible, and caller-shape-compatible
      patterns in shared plan positions (direct/branch/switch/callseq);
      bindings over the four-slot bound or shadowing pattern/plan/temp names
      stay region, while helper-body constructors/closures/calls, chains deeper

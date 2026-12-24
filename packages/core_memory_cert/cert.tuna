@@ -572,6 +572,36 @@ export def rec mc_callee_expr_pure allowed expr =
   | <"e_let" | bname, false, [], rhs, body> ->
       mc_callee_expr_pure allowed rhs
       && mc_callee_expr_pure (bname :: allowed) body
+  | <"e_match" | scrut, arms> ->
+      if not (mc_callee_expr_pure allowed scrut) then false
+      else if list_len arms == 0 then false
+      else
+        let rec go xs =
+          match xs with
+          | [] -> true
+          | <"arm" | pat, guard, body> :: rest ->
+              let pat_ok =
+                match pat with
+                | <"p_wild" |> -> true
+                | <"p_var" | _> -> true
+                | <"p_bool" | _> -> true
+                | <"p_num" | _> -> true
+                | <"p_leaf" |> -> true
+                | _ -> false
+              in
+              let allowed2 = list_concat [mc_pat_var_names pat; allowed] in
+              let gok =
+                match guard with
+                | <> -> true
+                | <g> -> mc_callee_expr_pure allowed2 g
+                | _ -> false
+              in
+              pat_ok && gok
+              && mc_callee_expr_pure allowed2 body
+              && go rest
+          | _ :: _ -> false
+        in
+        go arms
   | _ -> false
 
 export def rec mc_scalar_guard_ok expr =
@@ -587,6 +617,35 @@ export def rec mc_scalar_guard_ok expr =
        || op == ">" || op == ">=" || op == "+" || op == "-"
        || op == "*" || op == "/" || op == "%" || op == "&&" || op == "||")
       && mc_scalar_guard_ok a && mc_scalar_guard_ok b
+  | <"e_let" | _, false, [], rhs, body> ->
+      mc_scalar_guard_ok rhs && mc_scalar_guard_ok body
+  | <"e_match" | scrut, arms> ->
+      if not (mc_scalar_guard_ok scrut) then false
+      else if list_len arms == 0 then false
+      else
+        let rec go xs =
+          match xs with
+          | [] -> true
+          | <"arm" | pat, guard, body> :: rest ->
+              let pat_ok =
+                match pat with
+                | <"p_wild" |> -> true
+                | <"p_var" | _> -> true
+                | <"p_bool" | _> -> true
+                | <"p_num" | _> -> true
+                | <"p_leaf" |> -> true
+                | _ -> false
+              in
+              let gok =
+                match guard with
+                | <> -> true
+                | <g> -> mc_scalar_guard_ok g
+                | _ -> false
+              in
+              pat_ok && gok && mc_scalar_guard_ok body && go rest
+          | _ :: _ -> false
+        in
+        go arms
   | _ -> false
 
 export def mc_guard_option_scalar_ok guard =
@@ -1262,8 +1321,51 @@ export def rec mc_callee_expr_scalar_inline_ok pvars extras forbidden budget exp
       && not (mc_name_in bname pvars)
       && not (mc_name_in bname extras)
       && not (mc_name_in bname forbidden)
-      && mc_callee_expr_scalar_inline_ok pvars extras forbidden (budget - 1) rhs
+      && mc_callee_expr_scalar_inline_ok pvars extras forbidden budget rhs
       && mc_callee_expr_scalar_inline_ok (bname :: pvars) extras forbidden (budget - 1) body
+  | <"e_match" | scrut, arms> ->
+      if budget <= 0 then false
+      else if not (mc_callee_expr_scalar_inline_ok pvars extras forbidden budget scrut) then false
+      else if list_len arms == 0 then false
+      else
+        let rec go xs =
+          match xs with
+          | [] -> true
+          | <"arm" | pat, guard, body> :: rest ->
+              let pat_ok =
+                match pat with
+                | <"p_wild" |> -> true
+                | <"p_bool" | _> -> true
+                | <"p_num" | _> -> true
+                | <"p_leaf" |> -> true
+                | <"p_var" | v> ->
+                    not (mc_name_in v pvars)
+                    && not (mc_name_in v extras)
+                    && not (mc_name_in v forbidden)
+                | _ -> false
+              in
+              let extra_slot =
+                match pat with | <"p_var" | _> -> 1 | _ -> 0
+              in
+              let pvars2 =
+                match pat with | <"p_var" | v> -> v :: pvars | _ -> pvars
+              in
+              let rem = budget - 1 - extra_slot in
+              let gok =
+                match guard with
+                | <> -> true
+                | <g> ->
+                    mc_callee_expr_scalar_inline_ok
+                      pvars2 extras forbidden rem g
+                | _ -> false
+              in
+              pat_ok && rem >= 0 && gok
+              && mc_callee_expr_scalar_inline_ok
+                   pvars2 extras forbidden rem body
+              && go rest
+          | _ :: _ -> false
+        in
+        go arms
   | _ -> false
 
 def rec mc_plan_scalar_ok helpers name val shadows plan =
@@ -1279,8 +1381,17 @@ def rec mc_plan_scalar_ok helpers name val shadows plan =
                let rec go xs =
                  match xs with
                  | [] -> true
-                 | <"arm" | ipat, _iguard, iabody> :: rest ->
-                     mc_pat_scalar_safe ipat
+                 | <"arm" | ipat, iguard, iabody> :: rest ->
+                     let gok =
+                       match iguard with
+                       | <> -> true
+                       | <g> ->
+                           mc_callee_expr_scalar_inline_ok
+                             (mc_pat_var_names ipat) iextras forbidden 4 g
+                       | _ -> false
+                     in
+                     gok
+                     && mc_pat_scalar_safe ipat
                      && mc_scalar_shape_ok val ipat
                      && mc_callee_expr_scalar_inline_ok
                           (mc_pat_var_names ipat) iextras forbidden 4 iabody
@@ -1291,7 +1402,16 @@ def rec mc_plan_scalar_ok helpers name val shadows plan =
          | _ -> false)
   in
   let arm_scalar_ok fname params pextras pat guard abody =
-    if not (mc_pat_scalar_safe pat) then false
+    let gok =
+      match guard with
+      | <> -> true
+      | <g> ->
+          mc_callee_expr_scalar_inline_ok
+            (mc_pat_var_names pat) pextras forbidden 4 g
+      | _ -> false
+    in
+    if not gok then false
+    else if not (mc_pat_scalar_safe pat) then false
     else if not (mc_scalar_shape_ok val pat) then false
     else if mc_callee_arm_ok_params fname params pat guard abody then
       mc_callee_expr_scalar_inline_ok

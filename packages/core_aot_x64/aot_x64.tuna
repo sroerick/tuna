@@ -2910,21 +2910,59 @@ def emit_call emit_e ctx env lfns next_slot is_tail fname args acc lid =
             | <"some" | cname> -> emit_std_call emit_e ctx env lfns next_slot cname args acc lid
             | _ -> <x_jmp fb_lbl :: acc, lid, #tree>))
 
--- O(1) shallow return-rep estimator (never recurses into nested matches/lets)
-def quick_expr_ty consts std_map env sigs expr =
+def quick_merge_ty cur tb =
+  match cur with
+  | <"none" |> -> <"some" | tb>
+  | <"some" | c> -> <"some" | unify_rep c tb>
+  | _ -> <"some" | #tree>
+
+def quick_ty_from_opt cur =
+  match cur with | <"some" | t> -> t | _ -> #tree
+
+def quick_var_ty consts env v =
+  match kv_get v env with
+  | <"some" | <_, ty>> -> ty
+  | _ ->
+      (match kv_get v consts with
+       | <"some" | <"c_int" | _>> -> #int
+       | <"some" | <"c_bool" | _>> -> #bool
+       | _ -> #tree)
+
+def quick_app_ty consts std_map sigs expr =
+  match collect_app expr with
+  | <"call" | fname, _> ->
+      (match kv_get fname sigs with
+       | <"some" | <"sig" | _, rty>> -> rty
+       | _ ->
+           (match kv_get fname std_map with
+            | <"some" | cname> ->
+                (match std_fn_sig cname with | <"ok" | _, rty> -> rty | _ -> #tree)
+            | _ -> #tree))
+  | _ -> #tree
+
+-- Shallow return-rep estimator; peels scalar let bindings and conditional
+-- match arms so scalar-inlined branch helpers do not box immediate results.
+def rec quick_expr_ty consts std_map env sigs expr =
   match expr with
   | <"e_num" | _> -> #int
   | <"e_neg" | _> -> #int
   | <"e_bool" | _> -> #bool
   | <"e_not" | _> -> #bool
-  | <"e_var" | v> ->
-      (match kv_get v env with
-       | <"some" | <_, ty>> -> ty
-       | _ ->
-           (match kv_get v consts with
-            | <"some" | <"c_int" | _>> -> #int
-            | <"some" | <"c_bool" | _>> -> #bool
-            | _ -> #tree))
+  | <"e_let" | bname, false, [], rhs, body> ->
+      let tr = quick_expr_ty consts std_map env sigs rhs in
+      quick_expr_ty consts std_map (map_put bname (<0, tr>) env) sigs body
+  | <"e_match" | _, arms> ->
+      let rec go xs cur =
+        match xs with
+        | [] -> quick_ty_from_opt cur
+        | <"arm" | _, _, body> :: rest ->
+            let tb = quick_expr_ty consts std_map env sigs body in
+            let nc = quick_merge_ty cur tb in
+            if nc == <"some" | #tree> then #tree else go rest nc
+        | _ :: rest -> go rest cur
+      in
+      go arms (<"none" |>)
+  | <"e_var" | v> -> quick_var_ty consts env v
   | <"e_binop" | op, _, _> ->
       cond
       | is_int_arith_op op -> #int
@@ -2935,35 +2973,11 @@ def quick_expr_ty consts std_map env sigs expr =
       | is_int_prim2 pname || pname == "int.bnot" || pname == "bytes.len" || pname == "bytes.at" || pname == "tree.size" -> #int
       | pname == "bytes.eq" || pname == "tree.eq" -> #bool
       | _ -> #tree
-  | <"e_app" | _, _> ->
-      (match collect_app expr with
-       | <"call" | fname, _> ->
-           (match kv_get fname sigs with
-            | <"some" | <"sig" | _, rty>> -> rty
-            | _ ->
-                (match kv_get fname std_map with
-                 | <"some" | cname> ->
-                     (match std_fn_sig cname with | <"ok" | _, rty> -> rty | _ -> #tree)
-                 | _ -> #tree))
-       | _ -> #tree)
+  | <"e_app" | _, _> -> quick_app_ty consts std_map sigs expr
   | _ -> #tree
 
 def quick_arms_target_ty consts std_map env sigs arms =
-  let rec go xs cur =
-    match xs with
-    | [] -> (match cur with | <"some" | t> -> t | _ -> #tree)
-    | <"arm" | _, _, body> :: rest ->
-        let tb = quick_expr_ty consts std_map env sigs body in
-        let nc =
-          match cur with
-          | <"none" |> -> <"some" | tb>
-          | <"some" | c> -> <"some" | unify_rep c tb>
-          | _ -> <"some" | #tree>
-        in
-        if nc == <"some" | #tree> then #tree else go rest nc
-    | _ :: rest -> go rest cur
-  in
-  go arms (<"none" |>)
+  quick_expr_ty consts std_map env sigs <"e_match" | <"e_leaf" |>, arms>
 
 def rec quick_plan_target_ty consts std_map env sigs plan =
   match plan with

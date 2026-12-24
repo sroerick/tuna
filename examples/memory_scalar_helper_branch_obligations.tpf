@@ -1,0 +1,348 @@
+;; Kernel-checked scalar-model helper conditional/branch obligations.
+;; Selection order is #scalar -> #region -> #gc.  Pure helper arms containing
+;; scalar-pure conditional branches (boolean if / nested scalar-pure matches),
+;; scalar-pure guards with local scalar bindings, and local scalar bindings in
+;; branches (bounded <=4 temp slots) write no region node and open no call
+;; window; pattern/plan/temp shadowing, nested binders shadowing outer params,
+;; and binding-budget overflow fall back to the certified region window, while
+;; impure/escaping/constructor/closure/call branches, extra-param/helper
+;; shadowing, and missing/tampered witnesses fall back to GC.
+
+(defn mc-and (a b)
+  (match a
+    (leaf leaf)
+    (stem u b)
+    (fork x y leaf)))
+
+(defn rec iteq (a b)
+  (match a
+    (leaf
+      (match b
+        (leaf (stem leaf))
+        (stem x leaf)
+        (fork x y leaf)))
+    (stem a1
+      (match b
+        (leaf leaf)
+        (stem b1 (iteq a1 b1))
+        (fork x y leaf)))
+    (fork a1 a2
+      (match b
+        (leaf leaf)
+        (stem x leaf)
+        (fork b1 b2 (mc-and (iteq a1 b1) (iteq a2 b2)))))))
+
+(defn rec sadd (a b)
+  (match a
+    (leaf b)
+    (stem a1 (stem (sadd a1 b)))
+    (fork x y leaf)))
+
+(defn rec sappend (xs ys)
+  (match xs
+    (leaf ys)
+    (stem x (stem (sappend x ys)))
+    (fork h t (fork h (sappend t ys)))))
+
+(defn rec sleaves (t)
+  (match t
+    (leaf (fork leaf leaf))
+    (stem x (fork (stem x) leaf))
+    (fork a b (sappend (sleaves a) (sleaves b)))))
+
+;; State = (heap, region, slots, call_window_depth)
+(defn sl3-state (heap region slots calls)
+  (fork heap (fork region (fork slots calls))))
+
+(defn sl3-heap (s)
+  (match s
+    (leaf leaf)
+    (stem x leaf)
+    (fork heap rest heap)))
+
+(defn sl3-region (s)
+  (match s
+    (leaf leaf)
+    (stem x leaf)
+    (fork heap rest
+      (match rest
+        (leaf leaf)
+        (stem x leaf)
+        (fork region rest2 region)))))
+
+(defn sl3-slots (s)
+  (match s
+    (leaf leaf)
+    (stem x leaf)
+    (fork heap rest
+      (match rest
+        (leaf leaf)
+        (stem x leaf)
+        (fork region rest2
+          (match rest2
+            (leaf leaf)
+            (stem x leaf)
+            (fork slots calls slots)))))))
+
+(defn sl3-calls (s)
+  (match s
+    (leaf leaf)
+    (stem x leaf)
+    (fork heap rest
+      (match rest
+        (leaf leaf)
+        (stem x leaf)
+        (fork region rest2
+          (match rest2
+            (leaf leaf)
+            (stem x leaf)
+            (fork slots calls calls)))))))
+
+(defn sl3-gc-alloc (s tree)
+  (match s
+    (leaf leaf)
+    (stem x leaf)
+    (fork heap rest
+      (match rest
+        (leaf leaf)
+        (stem x leaf)
+        (fork region rest2
+          (match rest2
+            (leaf leaf)
+            (stem x leaf)
+            (fork slots calls
+              (fork (fork tree heap) (fork region (fork slots calls))))))))))
+
+(defn sl3-region-call (s tree)
+  (match s
+    (leaf leaf)
+    (stem x leaf)
+    (fork heap rest
+      (match rest
+        (leaf leaf)
+        (stem x leaf)
+        (fork region rest2
+          (match rest2
+            (leaf leaf)
+            (stem x leaf)
+            (fork slots calls
+              (fork heap
+                (fork (fork tree region)
+                  (fork slots (stem calls)))))))))))
+
+(defn sl3-scalar-run (s tree)
+  (match s
+    (leaf leaf)
+    (stem x leaf)
+    (fork heap rest
+      (match rest
+        (leaf leaf)
+        (stem x leaf)
+        (fork region rest2
+          (match rest2
+            (leaf leaf)
+            (stem x leaf)
+            (fork slots calls
+              (fork heap (fork region (fork (sleaves tree) calls))))))))))
+
+
+
+;; Scalar-eligible helper conditional/branch shape encodings: stem depth 0..4
+;; covers if-branch with local bindings, guard with local binding, nested
+;; scalar match (+ binder), chain inner branch, and loop callseq branch.
+(defn sl3-shape-ok (shape)
+  (match shape
+    (leaf (stem leaf))
+    (stem a
+      (match a
+        (leaf (stem leaf))
+        (stem b
+          (match b
+            (leaf (stem leaf))
+            (stem c
+              (match c
+                (leaf (stem leaf))
+                (stem d
+                  (match d
+                    (leaf (stem leaf))
+                    (stem e
+                      (match e
+                        (leaf (stem leaf))
+                        (stem f leaf)
+                        (fork x y leaf)))
+                    (fork x y leaf)))
+                (fork x y leaf)))
+            (fork x y leaf)))
+        (fork x y leaf)))
+    (fork x y leaf)))
+
+;; Pattern-shadow, binder/plan/temp shadow, and branch-budget overflow fall
+;; back to the certified caller-scoped region call window.
+(defn sl3-region-ok (shape)
+  (match shape
+    (leaf leaf)
+    (stem x leaf)
+    (fork a b
+      (match a
+        (leaf
+          (match b
+            (leaf (stem leaf))
+            (stem x (stem leaf))
+            (fork x y leaf)))
+        (stem x leaf)
+        (fork x y leaf)))))
+
+(defn sl3-witness (shape)
+  (fork (stem leaf) shape))
+
+(defn sl3-verify-scalar (shape w)
+  (mc-and (sl3-shape-ok shape)
+          (iteq w (sl3-witness shape))))
+
+(defn sl3-verify-region (shape w)
+  (mc-and (sl3-region-ok shape)
+          (iteq w (sl3-witness shape))))
+
+(defn sl3-verdict (shape w)
+  (match (sl3-verify-scalar shape w)
+    (leaf
+      (match (sl3-verify-region shape w)
+        (leaf leaf)
+        (stem u (stem leaf))
+        (fork x y leaf)))
+    (stem u (stem (stem leaf)))
+    (fork x y leaf)))
+
+(defn sl3-scalar-run (s tree)
+  (match s
+    (leaf leaf)
+    (stem x leaf)
+    (fork heap rest
+      (match rest
+        (leaf leaf)
+        (stem x leaf)
+        (fork region rest2
+          (match rest2
+            (leaf leaf)
+            (stem x leaf)
+            (fork slots calls
+              (fork heap (fork region (fork (fork (sleaves tree) (fork leaf leaf)) calls))))))))))
+
+(defn sl3-run (verdict s tree)
+  (match verdict
+    (leaf (sl3-gc-alloc s tree))
+    (stem u
+      (match u
+        (leaf (sl3-region-call s tree))
+        (stem v
+          (match v
+            (leaf (sl3-scalar-run s tree))
+            (stem x (sl3-gc-alloc s tree))
+            (fork x y (sl3-gc-alloc s tree))))
+        (fork x y (sl3-gc-alloc s tree))))
+    (fork x y (sl3-gc-alloc s tree))))
+
+;; --- Positive scalar-inline selection laws for branches/guards/matches ---
+
+(theorem scalar-helper-branch-if-selects-scalar
+  (= (sl3-verdict leaf (sl3-witness leaf)) (stem (stem leaf)))
+  (reduce))
+
+(theorem scalar-helper-branch-guard-let-selects-scalar
+  (= (sl3-verdict (stem leaf) (sl3-witness (stem leaf)))
+     (stem (stem leaf)))
+  (reduce))
+
+(theorem scalar-helper-branch-nested-match-selects-scalar
+  (= (sl3-verdict (stem (stem leaf))
+       (sl3-witness (stem (stem leaf))))
+     (stem (stem leaf)))
+  (reduce))
+
+(theorem scalar-helper-branch-nested-bind-selects-scalar
+  (= (sl3-verdict (stem (stem (stem leaf)))
+       (sl3-witness (stem (stem (stem leaf)))))
+     (stem (stem leaf)))
+  (reduce))
+
+(theorem scalar-helper-branch-chain-selects-scalar
+  (= (sl3-verdict (stem (stem (stem (stem leaf))))
+       (sl3-witness (stem (stem (stem (stem leaf))))))
+     (stem (stem leaf)))
+  (reduce))
+
+(theorem scalar-helper-branch-loop-callseq-selects-scalar
+  (= (sl3-verdict (stem (stem (stem (stem (stem leaf)))))
+       (sl3-witness (stem (stem (stem (stem (stem leaf)))))))
+     (stem (stem leaf)))
+  (reduce))
+
+;; --- Fallbacks: shadow/budget region, unsafe/tampered GC ---
+
+(theorem scalar-helper-branch-pattern-shadow-falls-back-region
+  (= (sl3-verdict (fork leaf leaf)
+       (sl3-witness (fork leaf leaf)))
+     (stem leaf))
+  (reduce))
+
+(theorem scalar-helper-branch-binder-plan-budget-falls-back-region
+  (= (sl3-verdict (fork leaf (stem leaf))
+       (sl3-witness (fork leaf (stem leaf))))
+     (stem leaf))
+  (reduce))
+
+(theorem scalar-helper-branch-impure-escape-call-falls-back-gc
+  (= (sl3-verdict (fork (stem leaf) leaf)
+       (sl3-witness (fork (stem leaf) leaf)))
+     leaf)
+  (reduce))
+
+(theorem scalar-helper-branch-extra-param-shadow-falls-back-gc
+  (= (sl3-verdict (fork (stem (stem leaf)) leaf)
+       (sl3-witness (fork (stem (stem leaf)) leaf)))
+     leaf)
+  (reduce))
+
+(theorem scalar-helper-branch-missing-witness-falls-back-gc
+  (= (sl3-verdict leaf leaf) leaf)
+  (reduce))
+
+(theorem scalar-helper-branch-tampered-witness-falls-back-gc
+  (= (sl3-verdict leaf (sl3-witness (fork leaf leaf))) leaf)
+  (reduce))
+
+;; --- Scalar-inline run semantics: no heap/region/call-window writes ---
+
+(theorem scalar-helper-branch-preserves-heap
+  (forall (heap region slots calls tree)
+    (= (sl3-heap (sl3-run (stem (stem leaf))
+                  (sl3-state heap region slots calls) tree))
+       heap))
+  (reduce))
+
+(theorem scalar-helper-branch-preserves-region
+  (forall (heap region slots calls tree)
+    (= (sl3-region (sl3-run (stem (stem leaf))
+                    (sl3-state heap region slots calls) tree))
+       region))
+  (reduce))
+
+(theorem scalar-helper-branch-preserves-call-window
+  (forall (heap region slots calls tree)
+    (= (sl3-calls (sl3-run (stem (stem leaf))
+                   (sl3-state heap region slots calls) tree))
+       calls))
+  (reduce))
+
+(theorem scalar-helper-branch-writes-leaves-and-temp-slots
+  (forall (heap region slots calls tree)
+    (= (sl3-slots (sl3-run (stem (stem leaf))
+                   (sl3-state heap region slots calls) tree))
+       (fork (sleaves tree) (fork leaf leaf))))
+  (reduce))
+
+(theorem scalar-helper-branch-rejected-run-uses-gc
+  (forall (heap region slots calls tree)
+    (= (sl3-run leaf (sl3-state heap region slots calls) tree)
+       (sl3-state (fork tree heap) region slots calls)))
+  (reduce))

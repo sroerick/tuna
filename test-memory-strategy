@@ -383,6 +383,23 @@ call_helper_let_budget_region:region
 call_helper_let_witness_gc:gc
 call_helper_let_callseq_scalar:scalar
 loop_helper_let_scalar_inline:scalar
+call_helper_branch_scalar:scalar
+call_helper_guard_let_scalar:scalar
+call_helper_nested_match_scalar:scalar
+call_helper_nested_bind_scalar:scalar
+call_helper_nested_guard_let_scalar:scalar
+call_helper_branch_chain_scalar:scalar
+call_helper_branch_callseq_scalar:scalar
+loop_helper_branch_scalar_inline:scalar
+call_helper_branch_pattern_shadow_region:region
+call_helper_branch_temp_shadow_region:region
+call_helper_branch_plan_shadow_region:region
+call_helper_branch_binder_shadow_region:region
+call_helper_branch_budget_region:region
+call_helper_branch_impure_gc:gc
+call_helper_branch_escape_gc:gc
+call_helper_branch_extra_shadow_gc:gc
+call_helper_branch_witness_gc:gc
 loop_valid:region
 loop_valid_branch:region
 loop_valid_switch:region
@@ -536,9 +553,31 @@ def rec helper_let_bench_work i acc root =
     let r = helper_let_bench_pair tmp root in
     helper_let_bench_work (i - 1) (acc + r) root
 
+def cond_let_bench_helper p k =
+  match p with
+  | <a, b> when (let g = a == k in g) ->
+      if 1 == 1 then
+        match 1 with
+        | 1 -> let x = 1 in x
+        | _ -> let y = 2 in y
+      else
+        let z = 3 in z
+  | <a, b> ->
+      match 1 with
+      | 1 -> let w = 2 in w
+      | _ -> 3
+
+def rec cond_let_bench_work i acc root =
+  if i <= 0 then acc
+  else
+    let tmp = <root, root> in
+    let r = cond_let_bench_helper tmp root in
+    cond_let_bench_work (i - 1) (acc + r) root
+
 def chain_bench_inner p k =
   match p with
-  | <a, b> when a == k -> let x = 1 in x
+  | <a, b> when a == k ->
+      if 1 == 1 then let x = 1 in x else let y = 2 in y
   | <a, b> -> let y = 2 in y
 
 def chain_bench_outer p k =
@@ -651,9 +690,12 @@ def nested_call_bench_inner p k =
 def nested_call_bench_inner_flat p k =
   match p with
   | <a, b> when a == k ->
-      let x = 1 in
-      let y = x in
-      y
+      if 1 == 1 then
+        let x = 1 in
+        let y = x in
+        y
+      else
+        let z = 2 in z
   | <a, b> -> let z = 2 in z
 
 def nested_call_bench_inner_chain p k =
@@ -765,6 +807,7 @@ export def main mode =
   else if mode == "multi_arity" then multi_arity_work 2200000 0 ["a"; "b"]
   else if mode == "chain_call" then chain_bench_work 2200000 0 ["a"; "b"]
   else if mode == "helper_let" then helper_let_bench_work 2200000 0 ["a"; "b"]
+  else if mode == "cond_let" then cond_let_bench_work 2200000 0 ["a"; "b"]
   else if mode == "loop_call" then loop_call_bench_work 2200000 0 ["a"; "b"]
   else if mode == "local_loop_call" then local_loop_call_bench_work 2200000 0 ["a"; "b"]
   else if mode == "nested_call" then nested_call_bench_work 1100000 0 ["a"; "b"]
@@ -922,6 +965,22 @@ for _ in 1 2 3; do
   ms=$(( (end - start) / 1000000 ))
   if (( ms < helper_let_ms )); then helper_let_ms=$ms; fi
 done
+# Zero-alloc scalar conditional/branch helper benchmark: 2,200,000 iterations
+# each invoke a helper with a scalar local-binding guard, an if branch with
+# local bindings, and a nested scalar match with local bindings; every path is
+# scalar-inlined with zero region writes, no call window, and zero GC allocs.
+env -i TCVM_GC_STATS=1 "$work/bench" cond_let > "$work/cond_let.out" 2> "$work/cond_let.err"
+[[ $(cat "$work/cond_let.out") == 2200000 ]]
+cond_let_gc_events=$(grep -c '^gc ' "$work/cond_let.err" || true)
+[[ $cond_let_gc_events == 0 ]]
+cond_let_ms=999999999
+for _ in 1 2 3; do
+  start=$(date +%s%N)
+  env -i "$work/bench" cond_let > /dev/null
+  end=$(date +%s%N)
+  ms=$(( (end - start) / 1000000 ))
+  if (( ms < cond_let_ms )); then cond_let_ms=$ms; fi
+done
 # Bounded 2-hop scalar-inlined helper-to-helper chain benchmark: 2,200,000
 # iterations each create a temporary scalar pair and call the outer certified
 # helper, which tail-calls the inner flat scalar-pure helper on the matched
@@ -998,4 +1057,4 @@ for _ in 1 2 3; do
   ms=$(( (end - start) / 1000000 ))
   if (( ms < local_nested_call_ms )); then local_nested_call_ms=$ms; fi
 done
-echo "memory strategy conformance passed; benchmark gc_events(gc=${gc_events[gc]},region=${gc_events[region]},scalar=0) allocs(gc=${alloc_ops[gc]},region=${alloc_ops[region]},scalar=0) region_writes(gc=0,region=${region_writes[region]},scalar=0) ms(gc=${best_ms[gc]},region=${best_ms[region]},scalar=${best_ms[scalar]}) speedup=${speedup}x; loop_benchmark iterations=2200000 region_writes=2200000 region_depth=1 gc_events=${loop_gc_events} allocs=0 ms=${loop_ms}; local_loop_benchmark iterations=2200000 region_writes=2200000 region_depth=1 gc_events=${local_loop_gc_events} allocs=0 ms=${local_loop_ms}; multisite_loop_benchmark iterations=2200000 region_writes=4400000 region_depth=1 gc_events=0 allocs=0 ms=${ms_ms}; local_multisite_loop_benchmark iterations=2200000 region_writes=4400000 region_depth=1 gc_events=0 allocs=0 ms=${lms_ms}; nested_loop_benchmark iterations=3300000 region_writes=3300000 region_depth=1 gc_events=0 allocs=0 ms=${nms_top}; local_nested_loop_benchmark iterations=3300000 region_writes=3300000 region_depth=1 gc_events=0 allocs=0 ms=${nms_local}; guard_call_benchmark iterations=2200000 region_writes=0 region_depth=0 gc_events=${guard_gc_events} allocs=0 ms=${guard_ms}; multi_arity_call_benchmark iterations=2200000 region_writes=0 region_depth=0 gc_events=${multi_gc_events} allocs=0 ms=${multi_ms}; helper_let_call_benchmark iterations=2200000 region_writes=0 region_depth=0 gc_events=${helper_let_gc_events} allocs=0 ms=${helper_let_ms}; chain_call_benchmark iterations=2200000 region_writes=0 region_depth=0 gc_events=${chain_gc_events} allocs=0 ms=${chain_ms}; loop_call_benchmark iterations=2200000 region_writes=0 region_depth=0 gc_events=${loop_call_gc_events} allocs=0 ms=${loop_call_ms}; local_loop_call_benchmark iterations=2200000 region_writes=0 region_depth=0 gc_events=${local_loop_call_gc_events} allocs=0 ms=${local_loop_call_ms}; nested_loop_call_benchmark iterations=3300000 region_writes=0 region_depth=0 gc_events=${nested_call_gc_events} allocs=0 ms=${nested_call_ms}; local_nested_loop_call_benchmark iterations=3300000 region_writes=0 region_depth=0 gc_events=${local_nested_call_gc_events} allocs=0 ms=${local_nested_call_ms}"
+echo "memory strategy conformance passed; benchmark gc_events(gc=${gc_events[gc]},region=${gc_events[region]},scalar=0) allocs(gc=${alloc_ops[gc]},region=${alloc_ops[region]},scalar=0) region_writes(gc=0,region=${region_writes[region]},scalar=0) ms(gc=${best_ms[gc]},region=${best_ms[region]},scalar=${best_ms[scalar]}) speedup=${speedup}x; loop_benchmark iterations=2200000 region_writes=2200000 region_depth=1 gc_events=${loop_gc_events} allocs=0 ms=${loop_ms}; local_loop_benchmark iterations=2200000 region_writes=2200000 region_depth=1 gc_events=${local_loop_gc_events} allocs=0 ms=${local_loop_ms}; multisite_loop_benchmark iterations=2200000 region_writes=4400000 region_depth=1 gc_events=0 allocs=0 ms=${ms_ms}; local_multisite_loop_benchmark iterations=2200000 region_writes=4400000 region_depth=1 gc_events=0 allocs=0 ms=${lms_ms}; nested_loop_benchmark iterations=3300000 region_writes=3300000 region_depth=1 gc_events=0 allocs=0 ms=${nms_top}; local_nested_loop_benchmark iterations=3300000 region_writes=3300000 region_depth=1 gc_events=0 allocs=0 ms=${nms_local}; guard_call_benchmark iterations=2200000 region_writes=0 region_depth=0 gc_events=${guard_gc_events} allocs=0 ms=${guard_ms}; multi_arity_call_benchmark iterations=2200000 region_writes=0 region_depth=0 gc_events=${multi_gc_events} allocs=0 ms=${multi_ms}; helper_let_call_benchmark iterations=2200000 region_writes=0 region_depth=0 gc_events=${helper_let_gc_events} allocs=0 ms=${helper_let_ms}; cond_let_call_benchmark iterations=2200000 region_writes=0 region_depth=0 gc_events=${cond_let_gc_events} allocs=0 ms=${cond_let_ms}; chain_call_benchmark iterations=2200000 region_writes=0 region_depth=0 gc_events=${chain_gc_events} allocs=0 ms=${chain_ms}; loop_call_benchmark iterations=2200000 region_writes=0 region_depth=0 gc_events=${loop_call_gc_events} allocs=0 ms=${loop_call_ms}; local_loop_call_benchmark iterations=2200000 region_writes=0 region_depth=0 gc_events=${local_loop_call_gc_events} allocs=0 ms=${local_loop_call_ms}; nested_loop_call_benchmark iterations=3300000 region_writes=0 region_depth=0 gc_events=${nested_call_gc_events} allocs=0 ms=${nested_call_ms}; local_nested_loop_call_benchmark iterations=3300000 region_writes=0 region_depth=0 gc_events=${local_nested_call_gc_events} allocs=0 ms=${local_nested_call_ms}"
