@@ -665,6 +665,85 @@ def local_loop_mutual n acc root =
   in
   go n acc root
 
+def rec loop_multisite n acc root =
+  if n <= 0 then acc
+  else
+    let tmp1 = <root, root> in
+    (match tmp1 with
+     | <a, b> when root == "never" ->
+         let tmp2 = <root, root> in
+         (match tmp2 with
+          | <c, d> when root == "never" -> loop_multisite (n - 1) (acc + 1) root
+          | <c, d> -> loop_multisite (n - 1) (acc + 1) root)
+     | <a, b> ->
+         let tmp2 = <root, root> in
+         (match tmp2 with
+          | <c, d> when root == "never" -> loop_multisite (n - 1) (acc + 2) root
+          | <c, d> -> loop_multisite (n - 1) (acc + 2) root))
+
+def local_loop_multisite n acc root =
+  let rec go i a r =
+    if i <= 0 then a
+    else
+      let tmp1 = <r, r> in
+      (match tmp1 with
+       | <x, y> when r == "never" ->
+           let tmp2 = <r, r> in
+           (match tmp2 with
+            | <u, v> when r == "never" -> go (i - 1) (a + 1) r
+            | <u, v> -> go (i - 1) (a + 1) r)
+       | <x, y> ->
+           let tmp2 = <r, r> in
+           (match tmp2 with
+            | <u, v> when r == "never" -> go (i - 1) (a + 2) r
+            | <u, v> -> go (i - 1) (a + 2) r))
+  in
+  go n acc root
+
+def rec loop_multisite_escape n acc root =
+  if n <= 0 then acc
+  else
+    let tmp1 = <root, root> in
+    (match tmp1 with
+     | <a, b> ->
+         let tmp2 = <root, root> in
+         (match tmp2 with
+          | <c, d> -> loop_multisite_escape (n - 1) acc a))
+
+def rec loop_multisite_store n acc root =
+  if n <= 0 then acc
+  else
+    let tmp1 = <root, root> in
+    (match tmp1 with
+     | <a, b> ->
+         let tmp2 = <root, root> in
+         (match tmp2 with
+          | <c, d> ->
+              let hold = <c, d> in
+              loop_multisite_store (n - 1) (acc + 1) root))
+
+def rec loop_multisite_capture n acc root =
+  if n <= 0 then acc
+  else
+    let tmp1 = <root, root> in
+    (match tmp1 with
+     | <a, b> ->
+         let tmp2 = <root, root> in
+         (match tmp2 with
+          | <c, d> ->
+              let f = fn q -> c in
+              loop_multisite_capture (n - 1) (acc + 1) root))
+
+def rec loop_multisite_shadow n acc root =
+  if n <= 0 then acc
+  else
+    let tmp1 = <root, root> in
+    (match tmp1 with
+     | <a, b> ->
+         let tmp2 = <root, root> in
+         (match tmp2 with
+          | <a, d> -> loop_multisite_shadow (n - 1) (acc + 1) root))
+
 export def main mode =
   if mode == "stack" then
     "stack:" ++ prim("int.to_bytes", stack_pairs 40 0 ["a"; "b"])
@@ -875,6 +954,18 @@ export def main mode =
     "local_alloc:" ++ prim("int.to_bytes", local_loop_alloc 10 0 (<"r", "s">))
   else if mode == "local_mutual" then
     "local_mutual:" ++ prim("int.to_bytes", local_loop_mutual 20 0 (<"r", "s">))
+  else if mode == "multisite" then
+    "multisite:" ++ prim("int.to_bytes", loop_multisite 20 0 (<"r", "s">))
+  else if mode == "local_multisite" then
+    "local_multisite:" ++ prim("int.to_bytes", local_loop_multisite 20 0 (<"r", "s">))
+  else if mode == "multisite_escape" then
+    "multisite_escape:" ++ prim("int.to_bytes", loop_multisite_escape 20 0 (<"r", "s">))
+  else if mode == "multisite_store" then
+    "multisite_store:" ++ prim("int.to_bytes", loop_multisite_store 20 0 (<"r", "s">))
+  else if mode == "multisite_capture" then
+    "multisite_capture:" ++ prim("int.to_bytes", loop_multisite_capture 10 0 (<"r", "s">))
+  else if mode == "multisite_shadow" then
+    "multisite_shadow:" ++ prim("int.to_bytes", loop_multisite_shadow 20 0 (<"r", "s">))
   else if mode == "literal" then
     let <"tag", x> = <"tag", "ok"> in
     "literal:" ++ x

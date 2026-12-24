@@ -1,3 +1,4 @@
+import "core/std" [list_len]
 -- End-to-end conformance workload for Roadmap Step 4 proof-carrying memory
 -- certificates.  Uses the same trusted checker that core_aot_x64 calls before
 -- scoped region emission; every malformed/tampered/unsafe certificate must
@@ -13,7 +14,7 @@ import "core/memory_cert" [
   mc_callee_summary, mc_verify_callee_summary,
   mc_emit_loop_cert, mc_emit_loop_cert_helpers, mc_verify_loop,
   mc_verify_loop_helpers, mc_loop_body_ok, mc_loop_body_ok_helpers,
-  mc_loop_cert_with_obs, mc_emit_local_loop_cert,
+  mc_loop_cert_with_obs, mc_loop_site_keys, mc_emit_local_loop_cert,
   mc_emit_local_loop_cert_helpers, mc_verify_local_loop,
   mc_verify_local_loop_helpers, mc_local_loop_ok,
   mc_local_loop_outer_ok, mc_local_loop_cert_with_obs
@@ -111,6 +112,7 @@ def mk_call4 fname a b c d =
 
 def loop_params = ["n"; "acc"; "root"]
 def loop_pat = <"p_fork" | <"p_var" | "a">, <"p_var" | "b">>
+def loop_pat2 = <"p_fork" | <"p_var" | "c">, <"p_var" | "d">>
 def loop_val = <"e_fork" | <"e_var" | "root">, <"e_var" | "root">>
 def loop_tail =
   mk_call3 "spin"
@@ -134,6 +136,16 @@ def loop_body =
 
 def loop_outer_call =
   mk_call3 "spin" <"e_var" | "n"> <"e_var" | "acc"> <"e_var" | "root">
+
+def loop_consume_at lname pat body =
+  <"e_match" | <"e_var" | lname>, [<"arm" | pat, <>, body>]>
+
+def loop_site_at lname pat body =
+  <"e_let" | lname, false, [], loop_val, loop_consume_at lname pat body>
+
+def multi_site_body inner_tail =
+  loop_shell (loop_site_at "tmp1" loop_pat
+    (loop_site_at "tmp2" loop_pat2 inner_tail))
 
 def cert_claims c =
   match c with
@@ -857,6 +869,68 @@ export def main mode =
       (drop_obl_entry "loop-handle" (cert_obs c)) in
     if mc_verify_local_loop "spin" loop_params loop_body loop_outer_call bad == #gc
        then "gc" else "bad"
+  else if mode == "loop_sites_missing" then
+    let c = mc_emit_loop_cert "spin" loop_params loop_body in
+    let bad = mc_loop_cert_with_obs c
+      (drop_obl_entry "loop-sites" (cert_obs c)) in
+    if mc_verify_loop "spin" loop_params loop_body bad == #gc then "gc" else "bad"
+  else if mode == "loop_sites_tampered" then
+    let c = mc_emit_loop_cert "spin" loop_params loop_body in
+    let bad = mc_loop_cert_with_obs c
+      (replace_obl_witness "loop-sites" <"tampered" |> (cert_obs c)) in
+    if mc_verify_loop "spin" loop_params loop_body bad == #gc then "gc" else "bad"
+  else if mode == "local_loop_sites_tampered" then
+    let c = mc_emit_local_loop_cert "spin" loop_params loop_body loop_outer_call in
+    let bad = mc_local_loop_cert_with_obs c
+      (replace_obl_witness "loop-sites" <"tampered" |> (cert_obs c)) in
+    if mc_verify_local_loop "spin" loop_params loop_body loop_outer_call bad == #gc
+       then "gc" else "bad"
+  else if mode == "multi_site_loop_valid" then
+    let body = multi_site_body loop_tail in
+    let c = mc_emit_loop_cert "spin" loop_params body in
+    let lc = mc_emit_local_loop_cert "spin" loop_params body loop_outer_call in
+    if mc_verify_loop "spin" loop_params body c == #region
+       && mc_verify_local_loop "spin" loop_params body loop_outer_call lc == #region
+       && list_len (mc_loop_site_keys [] body) == 2
+       then "region" else "gc"
+  else if mode == "multi_site_cross_escape" then
+    let bad_tail = mk_call3 "spin"
+      <"e_binop" | "-", <"e_var" | "n">, <"e_num" | 1>>
+      <"e_var" | "a"> <"e_var" | "root"> in
+    let body = multi_site_body bad_tail in
+    let c = mc_emit_loop_cert "spin" loop_params body in
+    let lc = mc_emit_local_loop_cert "spin" loop_params body loop_outer_call in
+    if mc_verify_loop "spin" loop_params body c == #gc
+       && mc_verify_local_loop "spin" loop_params body loop_outer_call lc == #gc
+       then "gc" else "bad"
+  else if mode == "multi_site_shadow_site" then
+    let body = loop_shell (loop_site_at "tmp1" loop_pat
+      (loop_site_at "tmp1" loop_pat loop_tail)) in
+    let c = mc_emit_loop_cert "spin" loop_params body in
+    if mc_verify_loop "spin" loop_params body c == #gc then "gc" else "bad"
+  else if mode == "multi_site_shadow_binder" then
+    let ipat = <"p_fork" | <"p_var" | "a">, <"p_var" | "d">> in
+    let body = loop_shell (loop_site_at "tmp1" loop_pat
+      (loop_site_at "tmp2" ipat loop_tail)) in
+    let c = mc_emit_loop_cert "spin" loop_params body in
+    if mc_verify_loop "spin" loop_params body c == #gc then "gc" else "bad"
+  else if mode == "multi_site_store" then
+    let letv = mk_let_body "hold"
+      <"e_fork" | <"e_var" | "a">, <"e_var" | "b">> loop_tail in
+    let body = multi_site_body letv in
+    let c = mc_emit_loop_cert "spin" loop_params body in
+    if mc_verify_loop "spin" loop_params body c == #gc then "gc" else "bad"
+  else if mode == "multi_site_capture" then
+    let fnv = <"e_fn" | ["q"], <"e_var" | "a">> in
+    let letv = mk_let_body "f" fnv loop_tail in
+    let body = multi_site_body letv in
+    let c = mc_emit_loop_cert "spin" loop_params body in
+    if mc_verify_loop "spin" loop_params body c == #gc then "gc" else "bad"
+  else if mode == "multi_site_nontail" then
+    let bad = <"e_binop" | "+", <"e_var" | "acc">, loop_tail> in
+    let body = multi_site_body bad in
+    let c = mc_emit_loop_cert "spin" loop_params body in
+    if mc_verify_loop "spin" loop_params body c == #gc then "gc" else "bad"
   else if mode == "reject_direct_pat" then
     let c = mc_emit_direct_cert dval <"p_str" | "literal"> in
     if mc_verify_direct dval <"p_str" | "literal"> c == #gc then "gc" else "region"

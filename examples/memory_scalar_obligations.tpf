@@ -1211,3 +1211,98 @@
          (sstate heap region slots) tree)
        (sstate (fork tree heap) region slots)))
   (reduce))
+
+;; --- Multi-site loop bodies sharing one O(1) entry-base reset (scalar model) ---
+
+(defn ssm-shape-ok (shape)
+  (match shape
+    (leaf (stem leaf))
+    (stem s
+      (match s
+        (leaf (stem leaf))
+        (stem u leaf)
+        (fork x y leaf)))
+    (fork x y leaf)))
+
+(defn ssm-sites (shape)
+  (fork (stem leaf) (stem shape)))
+
+(defn ssm-witness (shape)
+  (fork (stem leaf) (fork (stem shape) (ssm-sites shape))))
+
+(defn ssm-verify (shape w)
+  (mc-and (ssm-shape-ok shape)
+          (iteq w (ssm-witness shape))))
+
+(defn ssm-verdict (shape w)
+  (match (ssm-verify shape w)
+    (leaf leaf)
+    (stem u (stem (stem leaf)))
+    (fork x y leaf)))
+
+(defn ssm-run (shape w s tree)
+  (match (ssm-verdict shape w)
+    (leaf (gc-alloc-node s tree))
+    (stem u
+      (match u
+        (leaf (region-alloc-node s tree))
+        (stem v
+          (match v
+            (leaf s)
+            (stem x (gc-alloc-node s tree))
+            (fork x y (gc-alloc-node s tree))))
+        (fork x y (gc-alloc-node s tree))))
+    (fork x y (gc-alloc-node s tree))))
+
+(theorem scalar-multisite-top-valid-selects-loop-region
+  (= (ssm-verdict leaf (ssm-witness leaf)) (stem (stem leaf)))
+  (reduce))
+
+(theorem scalar-multisite-local-valid-selects-loop-region
+  (= (ssm-verdict (stem leaf) (ssm-witness (stem leaf)))
+     (stem (stem leaf)))
+  (reduce))
+
+(theorem scalar-multisite-cross-escape-falls-back-gc
+  (= (ssm-verdict (fork leaf leaf) (ssm-witness (fork leaf leaf))) leaf)
+  (reduce))
+
+(theorem scalar-multisite-store-capture-shadow-falls-back-gc
+  (= (ssm-verdict (fork (stem leaf) leaf)
+       (ssm-witness (fork (stem leaf) leaf)))
+     leaf)
+  (reduce))
+
+(theorem scalar-multisite-allocating-nontail-falls-back-gc
+  (= (ssm-verdict (fork (stem (stem leaf)) leaf)
+       (ssm-witness (fork (stem (stem leaf)) leaf)))
+     leaf)
+  (reduce))
+
+(theorem scalar-multisite-missing-sites-witness-falls-back-gc
+  (= (ssm-verdict leaf (fork (stem leaf) (stem leaf))) leaf)
+  (reduce))
+
+(theorem scalar-multisite-tampered-sites-witness-falls-back-gc
+  (= (ssm-verdict leaf (ssm-witness (stem leaf))) leaf)
+  (reduce))
+
+(theorem scalar-multisite-accepted-preserves-heap
+  (forall (heap region slots tree)
+    (= (sheap (ssm-run leaf (ssm-witness leaf)
+               (sstate heap region slots) tree))
+       heap))
+  (reduce))
+
+(theorem scalar-multisite-accepted-restores-state
+  (forall (heap region slots tree)
+    (= (ssm-run leaf (ssm-witness leaf) (sstate heap region slots) tree)
+       (sstate heap region slots)))
+  (reduce))
+
+(theorem scalar-multisite-rejected-run-uses-gc
+  (forall (heap region slots tree)
+    (= (ssm-run (fork leaf leaf) (ssm-witness (fork leaf leaf))
+         (sstate heap region slots) tree)
+       (sstate (fork tree heap) region slots)))
+  (reduce))

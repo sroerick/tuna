@@ -1182,3 +1182,105 @@
          (rstate heap region) node)
        (rstate (fork node heap) region)))
   (reduce))
+
+;; --- Multi-site loop bodies sharing one O(1) entry-base reset ---
+
+(defn ms-shape-ok (shape)
+  (match shape
+    (leaf (stem leaf))
+    (stem s
+      (match s
+        (leaf (stem leaf))
+        (stem u leaf)
+        (fork x y leaf)))
+    (fork x y leaf)))
+
+(defn ms-sites (shape)
+  (fork (stem leaf) (stem shape)))
+
+(defn ms-witness (shape)
+  (fork (stem leaf) (fork (stem shape) (ms-sites shape))))
+
+(defn ms-verify (shape w)
+  (mc-and (ms-shape-ok shape)
+          (iteq w (ms-witness shape))))
+
+(defn ms-verdict (shape w)
+  (match (ms-verify shape w)
+    (leaf leaf)
+    (stem u (stem (stem leaf)))
+    (fork x y leaf)))
+
+(defn ms-run (shape w s node)
+  (match (ms-verdict shape w)
+    (leaf (gc-alloc s node))
+    (stem u
+      (match u
+        (leaf (region-alloc s node))
+        (stem v
+          (match v
+            (leaf (ml-reset-run s node))
+            (stem x (gc-alloc s node))
+            (fork x y (gc-alloc s node))))
+        (fork x y (gc-alloc s node))))
+    (fork x y (gc-alloc s node))))
+
+(theorem mc-multisite-top-valid-selects-loop-region
+  (= (ms-verdict leaf (ms-witness leaf)) (stem (stem leaf)))
+  (reduce))
+
+(theorem mc-multisite-local-valid-selects-loop-region
+  (= (ms-verdict (stem leaf) (ms-witness (stem leaf)))
+     (stem (stem leaf)))
+  (reduce))
+
+(theorem mc-multisite-cross-escape-falls-back-gc
+  (= (ms-verdict (fork leaf leaf) (ms-witness (fork leaf leaf))) leaf)
+  (reduce))
+
+(theorem mc-multisite-store-capture-shadow-falls-back-gc
+  (= (ms-verdict (fork (stem leaf) leaf)
+       (ms-witness (fork (stem leaf) leaf)))
+     leaf)
+  (reduce))
+
+(theorem mc-multisite-allocating-nontail-falls-back-gc
+  (= (ms-verdict (fork (stem (stem leaf)) leaf)
+       (ms-witness (fork (stem (stem leaf)) leaf)))
+     leaf)
+  (reduce))
+
+(theorem mc-multisite-missing-sites-witness-falls-back-gc
+  (= (ms-verdict leaf (fork (stem leaf) (stem leaf))) leaf)
+  (reduce))
+
+(theorem mc-multisite-tampered-sites-witness-falls-back-gc
+  (= (ms-verdict leaf (ms-witness (stem leaf))) leaf)
+  (reduce))
+
+(theorem mc-multisite-accepted-preserves-heap
+  (forall (heap region node)
+    (= (rheap (ms-run leaf (ms-witness leaf)
+               (rstate heap region) node))
+       heap))
+  (reduce))
+
+(theorem mc-multisite-accepted-resets-shared-entry-base
+  (forall (heap region node)
+    (= (rregion (ms-run leaf (ms-witness leaf)
+                  (rstate heap region) node))
+       region))
+  (reduce))
+
+(theorem mc-multisite-accepted-run-is-identity-state
+  (forall (heap region node)
+    (= (ms-run leaf (ms-witness leaf) (rstate heap region) node)
+       (rstate heap region)))
+  (reduce))
+
+(theorem mc-multisite-rejected-run-uses-gc
+  (forall (heap region node)
+    (= (ms-run (fork leaf leaf) (ms-witness (fork leaf leaf))
+         (rstate heap region) node)
+       (rstate (fork node heap) region)))
+  (reduce))

@@ -14,7 +14,7 @@ check_parity() {
   local label=$1
   shift
   local mode a b
-  for mode in stack gc named named_ints scalar_ints stem nested chained ints list_ints list_num num_leaf arith_leaf guard_region guard_scalar guard_next multi_scalar multi_scalar_shadow multi_region multi_escape multi_shadow branch_scalar_t branch_scalar_f branch_scalar_inert_t branch_scalar_inert_f branch_scalar_shadow_t branch_scalar_shadow_f branch_region_t branch_region_f branch_region_inert_t branch_region_inert_f branch_escape_t branch_capture_t branch_shadow_f branch_cond_escape branch_nested_tt branch_nested_tf branch_nested_f branch_scalar_alloc_t branch_scalar_alloc_f branch_region_alloc_t branch_region_alloc_f call_sum call_big call_preserve_t call_preserve_f call_branch call_switch_1 call_switch_2 call_switch_inert call_escape call_store call_capture call_nested loop_region loop_branch loop_switch loop_helper loop_helper_base loop_escape loop_store loop_capture loop_shadow loop_nontail local_region local_branch local_switch local_helper local_helper_base local_escape local_store local_capture local_capture_helper local_shadow local_nontail local_alloc local_mutual literal fallback store escape; do
+  for mode in stack gc named named_ints scalar_ints stem nested chained ints list_ints list_num num_leaf arith_leaf guard_region guard_scalar guard_next multi_scalar multi_scalar_shadow multi_region multi_escape multi_shadow branch_scalar_t branch_scalar_f branch_scalar_inert_t branch_scalar_inert_f branch_scalar_shadow_t branch_scalar_shadow_f branch_region_t branch_region_f branch_region_inert_t branch_region_inert_f branch_escape_t branch_capture_t branch_shadow_f branch_cond_escape branch_nested_tt branch_nested_tf branch_nested_f branch_scalar_alloc_t branch_scalar_alloc_f branch_region_alloc_t branch_region_alloc_f call_sum call_big call_preserve_t call_preserve_f call_branch call_switch_1 call_switch_2 call_switch_inert call_escape call_store call_capture call_nested loop_region loop_branch loop_switch loop_helper loop_helper_base loop_escape loop_store loop_capture loop_shadow loop_nontail local_region local_branch local_switch local_helper local_helper_base local_escape local_store local_capture local_capture_helper local_shadow local_nontail local_alloc local_mutual multisite local_multisite multisite_escape multisite_store multisite_capture multisite_shadow literal fallback store escape; do
     a=$(env -i "$@" "$work/aot" "$mode")
     b=$(env -i "$@" "$work/vm" "$mode")
     [[ $a == "$b" ]] || {
@@ -115,6 +115,12 @@ check_parity() {
       local_nontail) [[ $a == local_nontail:20 ]] ;;
       local_alloc) [[ $a == local_alloc:10 ]] ;;
       local_mutual) [[ $a == local_mutual:0 ]] ;;
+      multisite) [[ $a == multisite:40 ]] ;;
+      local_multisite) [[ $a == local_multisite:40 ]] ;;
+      multisite_escape) [[ $a == multisite_escape:0 ]] ;;
+      multisite_store) [[ $a == multisite_store:20 ]] ;;
+      multisite_capture) [[ $a == multisite_capture:10 ]] ;;
+      multisite_shadow) [[ $a == multisite_shadow:20 ]] ;;
       literal) [[ $a == literal:ok ]] ;;
       fallback) [[ $a == fallback:b ]] ;;
     esac
@@ -230,6 +236,16 @@ loop_tail_arity:gc
 loop_no_site:gc
 loop_tampered_reset:gc
 loop_missing_reset:gc
+loop_sites_missing:gc
+loop_sites_tampered:gc
+local_loop_sites_tampered:gc
+multi_site_loop_valid:region
+multi_site_cross_escape:gc
+multi_site_shadow_site:gc
+multi_site_shadow_binder:gc
+multi_site_store:gc
+multi_site_capture:gc
+multi_site_nontail:gc
 local_loop_valid:region
 local_loop_valid_branch:region
 local_loop_valid_switch:region
@@ -318,12 +334,41 @@ def local_loop_work i acc root =
   in
   go i acc root
 
+def rec multisite_work i acc root =
+  if i <= 0 then acc
+  else
+    let tmp1 = <root, root> in
+    (match tmp1 with
+     | <x, y> when root == "never" -> multisite_work (i - 1) acc root
+     | <x, y> ->
+         let tmp2 = <root, root> in
+         (match tmp2 with
+          | <u, v> when root == "never" -> multisite_work (i - 1) (acc + 1) root
+          | <u, v> -> multisite_work (i - 1) (acc + 1) root))
+
+def local_multisite_work i acc root =
+  let rec go j a r =
+    if j <= 0 then a
+    else
+      let tmp1 = <r, r> in
+      (match tmp1 with
+       | <x, y> when r == "never" -> go (j - 1) a r
+       | <x, y> ->
+           let tmp2 = <r, r> in
+           (match tmp2 with
+            | <u, v> when r == "never" -> go (j - 1) (a + 1) r
+            | <u, v> -> go (j - 1) (a + 1) r))
+  in
+  go i acc root
+
 export def main mode =
   if mode == "gc" then gc_work 2200000 0 ["a"; "b"]
   else if mode == "region" then region_work 2200000 0 ["a"; "b"]
   else if mode == "scalar" then scalar_work 2200000 0 ["a"; "b"]
   else if mode == "loop" then loop_work 2200000 0 ["a"; "b"]
-  else local_loop_work 2200000 0 ["a"; "b"]
+  else if mode == "local_loop" then local_loop_work 2200000 0 ["a"; "b"]
+  else if mode == "multisite_loop" then multisite_work 2200000 0 ["a"; "b"]
+  else local_multisite_work 2200000 0 ["a"; "b"]
 TUNA
 bin/tuna build --aot "$work/bench.tuna" "$work/bench" >/dev/null
 
@@ -390,4 +435,22 @@ for _ in 1 2 3; do
   ms=$(( (end - start) / 1000000 ))
   if (( ms < local_loop_ms )); then local_loop_ms=$ms; fi
 done
-echo "memory strategy conformance passed; benchmark gc_events(gc=${gc_events[gc]},region=${gc_events[region]},scalar=0) allocs(gc=${alloc_ops[gc]},region=${alloc_ops[region]},scalar=0) region_writes(gc=0,region=${region_writes[region]},scalar=0) ms(gc=${best_ms[gc]},region=${best_ms[region]},scalar=${best_ms[scalar]}) speedup=${speedup}x; loop_benchmark iterations=2200000 region_writes=2200000 region_depth=1 gc_events=${loop_gc_events} allocs=0 ms=${loop_ms}; local_loop_benchmark iterations=2200000 region_writes=2200000 region_depth=1 gc_events=${local_loop_gc_events} allocs=0 ms=${local_loop_ms}"
+# Multi-site loop benchmark: two sequential certified region sites per
+# iteration, both reset by the shared O(1) loop entry base (2 region writes
+# per iteration => 4,400,000 total), with zero persistent allocations/GC.
+for lmode in multisite_loop local_multisite_loop; do
+  env -i TCVM_GC_STATS=1 "$work/bench" "$lmode" > "$work/$lmode.out" 2> "$work/$lmode.err"
+  [[ $(cat "$work/$lmode.out") == 2200000 ]]
+  mgc=$(grep -c '^gc ' "$work/$lmode.err" || true)
+  [[ $mgc == 0 ]]
+  mms=999999999
+  for _ in 1 2 3; do
+    start=$(date +%s%N)
+    env -i "$work/bench" "$lmode" > /dev/null
+    end=$(date +%s%N)
+    ms=$(( (end - start) / 1000000 ))
+    if (( ms < mms )); then mms=$ms; fi
+  done
+  if [[ $lmode == multisite_loop ]]; then ms_ms=$mms; else lms_ms=$mms; fi
+done
+echo "memory strategy conformance passed; benchmark gc_events(gc=${gc_events[gc]},region=${gc_events[region]},scalar=0) allocs(gc=${alloc_ops[gc]},region=${alloc_ops[region]},scalar=0) region_writes(gc=0,region=${region_writes[region]},scalar=0) ms(gc=${best_ms[gc]},region=${best_ms[region]},scalar=${best_ms[scalar]}) speedup=${speedup}x; loop_benchmark iterations=2200000 region_writes=2200000 region_depth=1 gc_events=${loop_gc_events} allocs=0 ms=${loop_ms}; local_loop_benchmark iterations=2200000 region_writes=2200000 region_depth=1 gc_events=${local_loop_gc_events} allocs=0 ms=${local_loop_ms}; multisite_loop_benchmark iterations=2200000 region_writes=4400000 region_depth=1 gc_events=0 allocs=0 ms=${ms_ms}; local_multisite_loop_benchmark iterations=2200000 region_writes=4400000 region_depth=1 gc_events=0 allocs=0 ms=${lms_ms}"
