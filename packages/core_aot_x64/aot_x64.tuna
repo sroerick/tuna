@@ -1350,12 +1350,14 @@ def rec named_plan_max_slots ems cur plan =
       max2 a (go arms cur)
   | <"call" | _, extras> ->
       let a = list_max_slots ems cur extras in
-      max2 a (cur + list_len extras)
+      let b = cur + list_len extras in
+      max2 (max2 a b) (cur + 4)
   | <"callseq" | _, extras, _, rest> ->
       let k = list_len extras in
       let a = max2 (list_max_slots ems cur extras) (cur + k) in
+      let a2 = max2 a (cur + 4) in
       let b = ems (cur + 1) rest in
-      max2 a (max2 (cur + 1) b)
+      max2 a2 (max2 (cur + 1) b)
   | <"inert" | expr> -> ems cur expr
   | _ -> cur
 
@@ -3513,6 +3515,75 @@ def emit_scalar_helper_body emit_e ctx env_extra lfns leaf_base types next_slot 
        | [] -> <x_jmp fb_lbl :: acc, lid, #tree>)
   | _ -> <x_jmp fb_lbl :: acc, lid, #tree>
 
+def emit_scalar_chain_target emit_e ctx env2 lfns leaf_base types next_slot fb_lbl val inner iargs acc lid target_ty =
+  let <_, _, _, _, sigs, _, _, consts, _, _> = ctx in
+  match find_aot_helper (named_helpers consts) inner with
+  | <"some" | iparams, ibody> ->
+      (match kv_get inner sigs with
+       | <"some" | <"sig" | _, rty>> ->
+           (match iparams with
+            | _ip0 :: ipextras ->
+                let <env_in, slot_in, a_ext, l_ext> =
+                  emit_scalar_helper_extras emit_e ctx env2 lfns next_slot iargs ipextras acc lid
+                in
+                emit_scalar_helper_body emit_e ctx env_in lfns leaf_base types slot_in fb_lbl val iparams ibody a_ext l_ext rty
+            | [] -> <x_jmp fb_lbl :: acc, lid, target_ty>)
+       | _ -> <x_jmp fb_lbl :: acc, lid, target_ty>)
+  | _ -> <x_jmp fb_lbl :: acc, lid, target_ty>
+
+def emit_scalar_chain_arm emit_e args =
+  let <ctx, env2, lfns, leaf_base, types, next_slot, fb_lbl, val, outer_param, arm_body, acc, lid, target_ty> = args in
+  match collect_app arm_body with
+  | <"call" | inner, call_args> ->
+      (match call_args with
+       | first :: iargs ->
+           (match first with
+            | <"e_var" | v> ->
+                if v != outer_param then <x_jmp fb_lbl :: acc, lid, target_ty>
+                else
+                  emit_scalar_chain_target emit_e ctx env2 lfns leaf_base types next_slot fb_lbl val inner iargs acc lid target_ty
+            | _ -> <x_jmp fb_lbl :: acc, lid, target_ty>)
+       | [] -> <x_jmp fb_lbl :: acc, lid, target_ty>)
+  | _ -> emit_e ctx env2 lfns next_slot false arm_body acc lid
+
+def emit_scalar_outer_helper_body emit_e ctx env_extra lfns leaf_base types next_slot fb_lbl val params body acc lid target_ty =
+  let <_, cur_id, _, _, _, _, _, _, _, _> = ctx in
+  match body with
+  | <"e_match" | <"e_var" | v>, arms> ->
+      (match params with
+       | param :: _ ->
+           if v != param || list_len arms == 0 then
+             <x_jmp fb_lbl :: acc, lid, #tree>
+           else
+             let lbl_prefix = scalar_helper_lbl_prefix cur_id in
+             let end_lbl = scalar_helper_arm_lbl lbl_prefix (lid + 1) in
+             let rec go xs a l =
+               match xs with
+               | [] -> <rev_prepend [x_jmp fb_lbl; x_label end_lbl] a, l, target_ty>
+               | <"arm" | pat, guard, arm_body> :: rest ->
+                   let next_lbl = scalar_helper_arm_lbl lbl_prefix l in
+                   let <env2, _, _, a_bind, l1> =
+                     scalar_bind_tree next_lbl val pat leaf_base types env_extra a (l + 1)
+                   in
+                   let <a_grd, l2> =
+                     plan_guard_code emit_e ctx env2 lfns next_slot next_lbl guard a_bind l1
+                   in
+                   let <a_body, l3, tb> =
+                     emit_scalar_chain_arm emit_e (<ctx, env2, lfns, leaf_base, types, next_slot, fb_lbl, val, param, arm_body, a_grd, l2, target_ty>)
+                   in
+                   let a_bodyc = emit_coerce tb target_ty fb_lbl a_body in
+                   let irref = plan_arm_irrefutable pat guard in
+                   if irref then
+                     <x_label end_lbl :: a_bodyc, l3, target_ty>
+                   else
+                     let a_next = rev_prepend [x_jmp end_lbl; x_label next_lbl] a_bodyc in
+                     go rest a_next l3
+               | _ -> <rev_prepend [x_jmp fb_lbl; x_label end_lbl] a, l, target_ty>
+             in
+             go arms acc (lid + 2)
+       | [] -> <x_jmp fb_lbl :: acc, lid, #tree>)
+  | _ -> <x_jmp fb_lbl :: acc, lid, #tree>
+
 def emit_scalar_inline_call emit_e args =
   let <ctx, env, lfns, leaf_base, types, next_slot, fb_lbl, val, target_ty, is_tail, fname, extras, bname, rest, is_seq, acc, lid> = args in
   let <_, _, _, _, sigs, _, _, consts, _, _> = ctx in
@@ -3527,7 +3598,7 @@ def emit_scalar_inline_call emit_e args =
                     extras pextras acc lid
                 in
                 let <a_body, l_body, _> =
-                  emit_scalar_helper_body emit_e ctx env_extra lfns leaf_base
+                  emit_scalar_outer_helper_body emit_e ctx env_extra lfns leaf_base
                     types env_slot fb_lbl val params hbody a_ext l_ext rty
                 in
                 if is_seq then
