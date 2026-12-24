@@ -416,6 +416,77 @@ def auth_sigs = [
   <"list_identities_ordered", mono (fn1 ta (ty_list ty_tree))>
 ]
 
+def onetree_sigs = [
+  <"tcvm_pp_onetree_as_of_gen", mono (ty_fun (ty_tree) (ty_fun (ty_string) (ty_fun (ty_nat) (ty_tree))))>;
+  <"tcvm_pp_onetree_check_grant", mono (ty_fun (ty_tree) (ty_fun (ty_string) (ty_fun (ty_string) (ty_tree))))>;
+  <"tcvm_pp_onetree_commit_cas", mono (ty_fun (ty_string) (ty_fun (ty_tree) (ty_tree)))>;
+  <"tcvm_pp_onetree_delete_node", mono (ty_fun (ty_tree) (ty_fun (ty_string) (ty_tree)))>;
+  <"tcvm_pp_onetree_diff_gens", mono (ty_fun (ty_tree) (ty_fun (ty_nat) (ty_fun (ty_nat) (ty_tree))))>;
+  <"tcvm_pp_onetree_empty_root", poly1 (ty_fun (ta) (ty_tree))>;
+  <"tcvm_pp_onetree_fork_lens", mono (ty_fun (ty_tree) (ty_fun (ty_string) (ty_fun (ty_string) (ty_fun (ty_list (ty_string)) (ty_tree)))))>;
+  <"tcvm_pp_onetree_get_node", mono (ty_fun (ty_tree) (ty_fun (ty_string) (ty_tree)))>;
+  <"tcvm_pp_onetree_list_children", mono (ty_fun (ty_tree) (ty_fun (ty_string) (ty_tree)))>;
+  <"tcvm_pp_onetree_merge_lens", mono (ty_fun (ty_tree) (ty_fun (ty_string) (ty_fun (ty_string) (ty_fun (ty_list (ty_string)) (ty_tree)))))>;
+  <"tcvm_pp_onetree_node_hash", mono (ty_fun (ty_tree) (ty_string))>;
+  <"tcvm_pp_onetree_node_new", mono (ty_fun (ty_string) (ty_fun (ty_string) (ty_fun (ty_string) (ty_fun (ty_string) (ty_fun (ty_string) (ty_fun (ty_list (ty_string)) (ty_tree)))))))>;
+  <"tcvm_pp_onetree_parse_path", mono (ty_fun (ty_string) (ty_tree))>;
+  <"tcvm_pp_onetree_put_node", mono (ty_fun (ty_tree) (ty_fun (ty_tree) (ty_tree)))>;
+  <"tcvm_pp_onetree_rewind_head", mono (ty_fun (ty_tree) (ty_fun (ty_nat) (ty_tree)))>;
+  <"tcvm_pp_onetree_root_hash", mono (ty_fun (ty_tree) (ty_string))>;
+  <"tcvm_pp_onetree_smoke", poly1 (ty_fun (ta) (ty_tree))>;
+  <"tcvm_pp_onetree_store_ensure", poly1 (ty_fun (ta) (ty_tree))>;
+  <"tcvm_pp_onetree_sweep_plan", mono (ty_fun (ty_tree) (ty_fun (ty_string) (ty_fun (ty_list (ty_string)) (ty_tree))))>;
+  <"tcvm_pp_onetree_verify_hash", mono (ty_fun (ty_tree) (ty_fun (ty_string) (ty_tree)))>;
+  <"tcvm_pp_onetree_version", poly1 (ty_fun (ta) (ty_nat))>;
+  <"tcvm_pp_onetree_write_then_sweep", mono (ty_fun (ty_tree) (ty_fun (ty_list (ty_tree)) (ty_fun (ty_string) (ty_tree))))>;
+]
+
+def notes_sigs = [
+  <"tcvm_pp_notes_apply_struct_op", mono (ty_fun (ty_list (ty_string)) (ty_fun (ty_tree) (ty_fun (ty_tree) (ty_tree))))>;
+  <"tcvm_pp_notes_backlinks", mono (ty_fun (ty_list (ty_tree)) (ty_fun (ty_string) (ty_tree)))>;
+  <"tcvm_pp_notes_board_update_index", mono (ty_fun (ty_list (ty_tree)) (ty_fun (ty_string) (ty_fun (ty_tree) (ty_tree))))>;
+  <"tcvm_pp_notes_board_window", mono (ty_fun (ty_list (ty_tree)) (ty_fun (ty_string) (ty_fun (ty_string) (ty_fun (ty_string) (ty_fun (ty_nat) (ty_fun (ty_nat) (ty_tree)))))))>;
+  <"tcvm_pp_notes_body_get_blob", mono (ty_fun (ty_string) (ty_fun (ty_string) (ty_tree)))>;
+  <"tcvm_pp_notes_body_put_blob", mono (ty_fun (ty_string) (ty_fun (ty_string) (ty_tree)))>;
+  <"tcvm_pp_notes_card_check", mono (ty_fun (ty_tree) (ty_fun (ty_list (ty_tree)) (ty_fun (ty_string) (ty_tree))))>;
+  <"tcvm_pp_notes_card_progress", mono (ty_fun (ty_tree) (ty_fun (ty_list (ty_tree)) (ty_fun (ty_string) (ty_tree))))>;
+  <"tcvm_pp_notes_check_dep_cycles", mono (ty_fun (ty_list (ty_tree)) (ty_tree))>;
+  <"tcvm_pp_notes_doc_add_node", poly1 (ty_fun (ty_string) (ty_fun (ty_string) (ty_fun (ta) (ty_fun (ty_string) (ty_fun (ty_string) (ty_fun (ty_string) (ty_fun (ty_string) (ty_fun (ty_list (ty_string)) (ty_tree)))))))))>;
+  <"tcvm_pp_notes_doc_apply", mono (ty_fun (ty_string) (ty_fun (ty_string) (ty_fun (ty_tree) (ty_tree))))>;
+  <"tcvm_pp_notes_doc_create", poly1 (ty_fun (ty_string) (ty_fun (ty_string) (ty_fun (ta) (ty_tree))))>;
+  <"tcvm_pp_notes_doc_ext_of", poly1 (ty_fun (ty_tree) (ty_list (ta)))>;
+  <"tcvm_pp_notes_doc_flip_state", poly2 (ty_fun (ty_string) (ty_fun (ty_string) (ty_fun (ta) (ty_fun (tb) (ty_fun (ty_tree) (ty_tree))))))>;
+  <"tcvm_pp_notes_doc_get", mono (ty_fun (ty_string) (ty_fun (ty_string) (ty_tree)))>;
+  <"tcvm_pp_notes_doc_remove_node", mono (ty_fun (ty_string) (ty_fun (ty_string) (ty_fun (ty_string) (ty_tree))))>;
+  <"tcvm_pp_notes_doc_root_of", mono (ty_fun (ty_tree) (ty_tree))>;
+  <"tcvm_pp_notes_doc_save", poly1 (ty_fun (ty_string) (ty_fun (ty_string) (ty_fun (ta) (ty_fun (ty_tree) (ty_tree)))))>;
+  <"tcvm_pp_notes_doc_states_of", poly1 (ty_fun (ty_tree) (ty_list (ta)))>;
+  <"tcvm_pp_notes_docs_add", mono (ty_fun (ty_string) (ty_fun (ty_string) (ty_tree)))>;
+  <"tcvm_pp_notes_docs_list", mono (ty_fun (ty_string) (ty_tree))>;
+  <"tcvm_pp_notes_error_tag", mono (ty_fun (ty_nat) (ty_string))>;
+  <"tcvm_pp_notes_fold_view_hash_check", poly1 (ty_fun (ty_tree) (ty_fun (ty_list (ta)) (ty_tree)))>;
+  <"tcvm_pp_notes_node_body", mono (ty_fun (ty_tree) (ty_tree))>;
+  <"tcvm_pp_notes_node_hash", mono (ty_fun (ty_tree) (ty_string))>;
+  <"tcvm_pp_notes_node_id", mono (ty_fun (ty_tree) (ty_string))>;
+  <"tcvm_pp_notes_node_kids", poly1 (ty_fun (ty_tree) (ty_list (ta)))>;
+  <"tcvm_pp_notes_node_new", poly1 (ty_fun (ty_string) (ty_fun (ty_string) (ty_fun (ty_string) (ty_fun (ty_string) (ty_fun (ty_list (ty_string)) (ty_fun (ta) (ty_tree)))))))>;
+  <"tcvm_pp_notes_node_state", mono (ty_fun (ty_tree) (ty_string))>;
+  <"tcvm_pp_notes_node_tags", poly1 (ty_fun (ty_tree) (ty_list (ta)))>;
+  <"tcvm_pp_notes_node_title", mono (ty_fun (ty_tree) (ty_string))>;
+  <"tcvm_pp_notes_outbound_links", mono (ty_fun (ty_list (ty_tree)) (ty_fun (ty_string) (ty_tree)))>;
+  <"tcvm_pp_notes_parse_links", poly1 (ty_fun (ty_string) (ty_fun (ta) (ty_fun (ty_string) (ty_tree))))>;
+  <"tcvm_pp_notes_receipt_append", mono (ty_fun (ty_list (ty_tree)) (ty_fun (ty_string) (ty_fun (ty_string) (ty_fun (ty_string) (ty_fun (ty_string) (ty_fun (ty_string) (ty_fun (ty_string) (ty_fun (ty_string) (ty_fun (ty_string) (ty_fun (ty_string) (ty_fun (ty_string) (ty_fun (ty_string) (ty_fun (ty_string) (ty_tree))))))))))))))>;
+  <"tcvm_pp_notes_receipt_key", mono (ty_fun (ty_string) (ty_fun (ty_string) (ty_fun (ty_string) (ty_fun (ty_string) (ty_fun (ty_string) (ty_fun (ty_string) (ty_tree)))))))>;
+  <"tcvm_pp_notes_receipt_lookup", mono (ty_fun (ty_list (ty_tree)) (ty_fun (ty_string) (ty_fun (ty_string) (ty_fun (ty_string) (ty_fun (ty_string) (ty_fun (ty_string) (ty_fun (ty_string) (ty_fun (ty_string) (ty_tree)))))))))>;
+  <"tcvm_pp_notes_receipt_verify_card", mono (ty_fun (ty_list (ty_tree)) (ty_fun (ty_string) (ty_tree)))>;
+  <"tcvm_pp_notes_receipt_verify_global", mono (ty_fun (ty_list (ty_tree)) (ty_fun (ty_list (ty_string)) (ty_tree)))>;
+  <"tcvm_pp_notes_reindex_links", mono (ty_fun (ty_list (ty_tree)) (ty_tree))>;
+  <"tcvm_pp_notes_smoke", poly1 (ty_fun (ta) (ty_tree))>;
+  <"tcvm_pp_notes_sweep_plan", mono (ty_fun (ty_list (ty_string)) (ty_fun (ty_list (ty_string)) (ty_fun (ty_string) (ty_tree))))>;
+  <"tcvm_pp_notes_validate_doc", mono (ty_fun (ty_tree) (ty_tree))>;
+  <"tcvm_pp_notes_validate_node", mono (ty_fun (ty_list (ty_string)) (ty_fun (ty_tree) (ty_tree)))>;
+]
+
 export def core_pkg_sigs pkg =
   match pkg with
   | "core/std" ->
@@ -432,6 +503,8 @@ export def core_pkg_sigs pkg =
   | "core/prover" -> <"some" | proof_sigs>
   | "core/tpf" -> <"some" | proof_sigs>
   | "core/typing" -> <"some" | typing_pkg_sigs>
+  | "pkg/tcvm_pp_onetree" -> <"some" | onetree_sigs>
+  | "pkg/tcvm_pp_notes" -> <"some" | notes_sigs>
   | _ -> <"none" |>
 
 -- Primitive descriptors: <"some" | arity, helper_var_name, return_ty>
