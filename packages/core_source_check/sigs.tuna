@@ -531,6 +531,33 @@ def pads_sigs = [
   <"tcvm_pp_pads_apply_ops", mono (fn2 ty_tree (ty_list ty_tree) ty_tree)>
 ]
 
+def filmstrip_sigs = [
+  <"tcvm_pp_filmstrip_ws_empty", mono (fn1 ty_string ty_tree)>;
+  <"tcvm_pp_filmstrip_ws_hash", mono (fn1 ty_tree ty_nat)>;
+  <"tcvm_pp_filmstrip_ws_load", mono (fn1 ty_string ty_tree)>;
+  <"tcvm_pp_filmstrip_focus_pane", mono (fn2 ty_tree ty_nat ty_tree)>;
+  <"tcvm_pp_filmstrip_single", mono (fn1 ty_tree ty_tree)>;
+  <"tcvm_pp_filmstrip_set_width", mono (fn3 ty_tree ty_nat ty_string ty_tree)>;
+  <"tcvm_pp_filmstrip_close_pane", mono (fn2 ty_tree ty_nat ty_tree)>;
+  <"tcvm_pp_filmstrip_destroy_pane", mono (fn2 ty_tree ty_nat ty_tree)>;
+  <"tcvm_pp_filmstrip_restore_pane", mono (fn2 ty_tree ty_nat ty_tree)>;
+  <"tcvm_pp_filmstrip_set_desktop", mono (fn2 ty_tree ty_nat ty_tree)>;
+  <"tcvm_pp_filmstrip_render_pane_lazy", mono (fn2 ty_tree ty_nat ty_tree)>;
+  <"tcvm_pp_filmstrip_smoke", poly1 (fn1 ta ty_tree)>;
+  <"tcvm_pp_filmstrip_open_pane_w", mono (fn4 ty_tree ty_string ty_string ty_string ty_tree)>;
+  <"tcvm_pp_filmstrip_pin_pane", mono (fn2 ty_tree ty_nat ty_tree)>;
+  <"tcvm_pp_filmstrip_move_to_desktop", mono (fn3 ty_tree ty_nat ty_nat ty_tree)>;
+  <"tcvm_pp_filmstrip_rail_dismiss_notif", mono (fn2 ty_tree ty_string ty_tree)>;
+  <"tcvm_pp_filmstrip_render_oob_coltabs", mono (fn1 ty_tree ty_tree)>;
+  <"tcvm_pp_filmstrip_ws_validate", mono (fn1 ty_tree ty_tree)>;
+  <"tcvm_pp_filmstrip_ws_save", poly1 (fn2 ty_tree ta ty_tree)>;
+  <"tcvm_pp_filmstrip_open_pane", mono (fn3 ty_tree ty_string ty_string ty_tree)>;
+  <"tcvm_pp_filmstrip_move_pane", mono (fn3 ty_tree ty_nat ty_string ty_tree)>;
+  <"tcvm_pp_filmstrip_rail_select", mono (fn3 ty_tree ty_string ty_string ty_tree)>;
+  <"tcvm_pp_filmstrip_render_shell", mono (fn1 ty_tree ty_tree)>;
+  <"tcvm_pp_filmstrip_handle_hotkey", mono (fn2 ty_tree ty_string ty_tree)>
+]
+
 export def core_pkg_sigs pkg =
   match pkg with
   | "core/std" ->
@@ -550,6 +577,7 @@ export def core_pkg_sigs pkg =
   | "pkg/tcvm_pp_onetree" -> <"some" | onetree_sigs>
   | "pkg/tcvm_pp_notes" -> <"some" | notes_sigs>
   | "pkg/tcvm_pp_pads" -> <"some" | pads_sigs>
+  | "pkg/tcvm_pp_filmstrip" -> <"some" | filmstrip_sigs>
   | _ -> <"none" |>
 
 -- Primitive descriptors: <"some" | arity, helper_var_name, return_ty>
