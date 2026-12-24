@@ -418,25 +418,44 @@ def mc_switch_guard_ok name guard =
       else <"ok" | <g>>
   | _ -> <"bad" | "guard-malformed">
 
+def mc_callseq_parts name bname rhs rest =
+  match mc_call_collect_app rhs with
+  | <"call" | fname, args> ->
+      (match args with
+       | <"e_var" | v> :: extras ->
+           if v == name
+              && bname != name
+              && fname != name
+              && list_len args <= 3
+              && not (mc_expr_refs_name name rest)
+              && not (mc_expr_binds_name name rest)
+           then <"some" | <"callseq" | fname, extras, bname, rest>>
+           else <"none" |>
+       | _ -> <"none" |>)
+  | _ -> <"none" |>
+
 export def rec mc_decode_plan name allow_inert body =
   match body with
   | <"e_let" | bname, false, [], rhs, rest> ->
-      if bname == name then <"bad" | "intervening-shadow">
-      else if mc_expr_refs_name name rhs then <"bad" | "intervening-escape">
-      else if mc_expr_binds_name name rhs then <"bad" | "intervening-shadow">
-      else
-        let d = mc_decode_plan name allow_inert rest in
-        (match d with
-         | <"bad" | r> -> <"bad" | r>
-         | <"ok" | plan> ->
-             let plan2 =
-               match plan with
-               | <"lets" | lets, tail> ->
-                   <"lets" | <"letbind" | bname, rhs> :: lets, tail>
-               | _ -> <"lets" | [<"letbind" | bname, rhs>], plan>
-             in
-             <"ok" | plan2>
-         | _ -> <"bad" | "malformed-block">)
+      (match mc_callseq_parts name bname rhs rest with
+       | <"some" | node> -> <"ok" | node>
+       | _ ->
+           if bname == name then <"bad" | "intervening-shadow">
+           else if mc_expr_refs_name name rhs then <"bad" | "intervening-escape">
+           else if mc_expr_binds_name name rhs then <"bad" | "intervening-shadow">
+           else
+             let d = mc_decode_plan name allow_inert rest in
+             (match d with
+              | <"bad" | r> -> <"bad" | r>
+              | <"ok" | plan> ->
+                  let plan2 =
+                    match plan with
+                    | <"lets" | lets, tail> ->
+                        <"lets" | <"letbind" | bname, rhs> :: lets, tail>
+                    | _ -> <"lets" | [<"letbind" | bname, rhs>], plan>
+                  in
+                  <"ok" | plan2>
+              | _ -> <"bad" | "malformed-block">))
   | <"e_let" | _, true, _, _, _> -> <"bad" | "intervening-rec">
   | <"e_let" | _, _, _, _, _> -> <"bad" | "intervening-fn">
   | <"e_let_pat" | _, _, _> -> <"bad" | "intervening-let-pat">
@@ -959,6 +978,7 @@ def rec mc_plan_bound_names plan =
       list_concat [mc_plan_let_names lets; mc_plan_bound_names next]
   | <"branch" | _, tp, ep> ->
       list_concat [mc_plan_bound_names tp; mc_plan_bound_names ep]
+  | <"callseq" | _, _, bname, _> -> [bname]
   | <"switch" | _, arms> ->
       let rec go xs =
         match xs with
@@ -1008,6 +1028,12 @@ def rec mc_plan_region_ok_shadows helpers name val shadows plan =
   | <"call" | fname, extras> ->
       not (mc_name_in fname shadows)
       && mc_plan_call_region_ok helpers name val fname extras
+  | <"callseq" | fname, extras, bname, rest> ->
+      not (mc_name_in fname shadows)
+      && bname != name
+      && not (mc_expr_refs_name name rest)
+      && not (mc_expr_binds_name name rest)
+      && mc_plan_call_region_ok helpers name val fname extras
   | <"inert" | expr> ->
       not (mc_expr_refs_name name expr)
       && not (mc_expr_binds_name name expr)
@@ -1051,6 +1077,10 @@ def rec mc_plan_region_candidate name val plan =
       && list_len arms > 0
       && go arms
   | <"call" | fname, _> -> fname != name && mc_region_node_expr val
+  | <"callseq" | fname, _, bname, rest> ->
+      fname != name && bname != name && mc_region_node_expr val
+      && not (mc_expr_refs_name name rest)
+      && not (mc_expr_binds_name name rest)
   | <"inert" | expr> ->
       not (mc_expr_refs_name name expr)
       && not (mc_expr_binds_name name expr)
@@ -1546,7 +1576,7 @@ export def rec mc_loop_no_shadow names expr =
   | _ -> false
 
 def rec mc_loop_expr_safe_l helpers fname prot names locals is_tail under_site expr =
-  let rec check_plan plan shadow_names names is_tail under_site =
+  let rec check_plan plan shadow_names names is_tail under_site site_name site_val =
     match plan with
     | <"lets" | lets, next> ->
         let rec check_lets ls =
@@ -1566,7 +1596,7 @@ def rec mc_loop_expr_safe_l helpers fname prot names locals is_tail under_site e
         in
         (match check_lets lets with
          | <"ok" | hl> ->
-             (match check_plan next shadow_names names is_tail under_site with
+             (match check_plan next shadow_names names is_tail under_site site_name site_val with
               | <"ok" | hn> -> <"ok" | hl || hn>
               | other -> other)
          | other -> other)
@@ -1603,9 +1633,9 @@ def rec mc_loop_expr_safe_l helpers fname prot names locals is_tail under_site e
     | <"branch" | cond, tp, ep> ->
         (match mc_loop_expr_safe_l helpers fname prot names locals false under_site cond with
          | <"ok" | hc> ->
-             (match check_plan tp shadow_names names is_tail under_site with
+             (match check_plan tp shadow_names names is_tail under_site site_name site_val with
               | <"ok" | ht> ->
-                  (match check_plan ep shadow_names names is_tail under_site with
+                  (match check_plan ep shadow_names names is_tail under_site site_name site_val with
                    | <"ok" | he> -> <"ok" | hc || ht || he>
                    | other -> other)
               | other -> other)
@@ -1629,7 +1659,7 @@ def rec mc_loop_expr_safe_l helpers fname prot names locals is_tail under_site e
                      in
                      (match gok with
                       | <"ok" | hg> ->
-                          (match check_plan bp shadow_names names is_tail under_site with
+                          (match check_plan bp shadow_names names is_tail under_site site_name site_val with
                            | <"ok" | hb> ->
                                (match go rest with
                                 | <"ok" | hr> -> <"ok" | hg || hb || hr>
@@ -1644,14 +1674,45 @@ def rec mc_loop_expr_safe_l helpers fname prot names locals is_tail under_site e
          | other -> other)
     | <"call" | callee, extras> ->
         if callee == fname then <"bad" | "non-tail-recursion">
+        else if mc_name_in callee prot || mc_name_in callee names then
+          <"bad" | "loop-call-shadow">
+        else if not (mc_plan_call_region_ok helpers site_name site_val
+                       callee extras) then
+          <"bad" | "loop-call-summary">
         else
           let rec go_args xs =
             match xs with
             | [] -> true
-            | a :: rest -> mc_loop_arg_safe fname names a && go_args rest
+            | a :: rest ->
+                mc_loop_arg_safe fname names a
+                && not (mc_loop_refs_any names a)
+                && go_args rest
           in
           if go_args extras then <"ok" | false>
           else <"bad" | "loop-carried-escape-or-unsafe-arg">
+    | <"callseq" | callee, extras, bname, rest> ->
+        if callee == fname then <"bad" | "non-tail-recursion">
+        else if mc_name_in callee prot || mc_name_in callee names then
+          <"bad" | "loop-call-shadow">
+        else if mc_name_in bname prot || mc_name_in bname names then
+          <"bad" | "loop-shadow">
+        else if not (mc_plan_call_region_ok helpers site_name site_val
+                       callee extras) then
+          <"bad" | "loop-call-summary">
+        else
+          let rec go_args xs =
+            match xs with
+            | [] -> true
+            | a :: rest ->
+                mc_loop_arg_safe fname names a
+                && not (mc_loop_refs_any names a)
+                && go_args rest
+          in
+          if not (go_args extras) then
+            <"bad" | "loop-carried-escape-or-unsafe-arg">
+          else
+            mc_loop_expr_safe_l helpers fname prot names locals
+              is_tail under_site rest
     | <"inert" | iexpr> ->
         mc_loop_expr_safe_l helpers fname prot names locals is_tail under_site iexpr
     | _ -> <"bad" | "loop-plan-malformed">
@@ -1738,7 +1799,7 @@ def rec mc_loop_expr_safe_l helpers fname prot names locals is_tail under_site e
                  let names2 =
                    list_concat [names; [name]; mc_loop_plan_derived_names plan]
                  in
-                 check_plan plan names names2 is_tail true)
+                 check_plan plan names names2 is_tail true name val)
       else
         (match mc_loop_expr_safe_l helpers fname prot names locals false under_site val with
          | <"ok" | hv> ->
@@ -2060,6 +2121,13 @@ def rec mc_plan_key plan =
         | a :: rest -> mc_expr_key a :: go rest
       in
       <"plan-call" | fname, go extras>
+  | <"callseq" | fname, extras, bname, rest> ->
+      let rec go xs =
+        match xs with
+        | [] -> []
+        | a :: rest -> mc_expr_key a :: go rest
+      in
+      <"plan-callseq" | fname, go extras, bname, mc_expr_key rest>
   | <"inert" | expr> -> <"plan-inert" | mc_expr_key expr>
   | <"bad-plan" | r> -> <"plan-bad" | r>
   | _ -> <"plan-bad" | "malformed">
@@ -2087,6 +2155,7 @@ def rec mc_plan_has_call plan =
       in
       go arms
   | <"call" | _, _> -> true
+  | <"callseq" | _, _, _, _> -> true
   | _ -> false
 
 def mc_call_summary_entry helpers fname extras =
@@ -2117,6 +2186,8 @@ def rec mc_plan_call_summaries helpers plan =
       in
       go arms
   | <"call" | fname, extras> -> [mc_call_summary_entry helpers fname extras]
+  | <"callseq" | fname, extras, _, _> ->
+      [mc_call_summary_entry helpers fname extras]
   | _ -> []
 
 def mc_callee_summary_witness helpers name body =
@@ -2331,8 +2402,9 @@ export def mc_verify_named name val body cert =
 def mc_loop_site_entry_key helpers name val body =
   if mc_region_node_expr val
      && mc_named_let_region_ok_helpers helpers name val body then
+    let plan = mc_named_block_plan name body in
     [<"site" | name, mc_expr_key val,
-      mc_plan_key (mc_named_block_plan name body)>]
+      mc_plan_key plan, mc_plan_call_summaries helpers plan>]
   else []
 
 export def rec mc_loop_site_keys helpers expr =
@@ -2402,6 +2474,13 @@ export def rec mc_loop_site_keys helpers expr =
       list_concat [mc_loop_site_keys helpers scrut; go_arms arms]
   | <"e_fn" | _, body> -> mc_loop_site_keys helpers body
   | _ -> []
+
+def rec mc_site_keys_calls ks =
+  match ks with
+  | [] -> []
+  | <"site" | _, _, _, calls> :: rest ->
+      list_concat [calls; mc_site_keys_calls rest]
+  | _ :: rest -> mc_site_keys_calls rest
 
 def mc_loop_nested_entry_key helpers name params val body =
   if list_len params > 0
@@ -2485,6 +2564,7 @@ def mc_loop_id_known id =
   || id == "loop-reset"
   || id == "no-loop-carried-escape"
   || id == "loop-nested"
+  || id == "callee-summary"
 
 def rec mc_loop_obs_shape_ok obs =
   match obs with
@@ -2501,9 +2581,18 @@ def mc_loop_tail_witness fname params body =
 def mc_loop_site_witness fname params body =
   <"loop-site" | fname, list_len params, mc_node_key body>
 
+def mc_loop_sites_witness_keys fname params keys =
+  <"loop-sites" | fname, list_len params, keys>
+
+def mc_loop_calls_witness_keys fname params keys =
+  <"loop-callee-summary" | fname, list_len params,
+    mc_site_keys_calls keys>
+
 def mc_loop_sites_witness helpers fname params body =
-  <"loop-sites" | fname, list_len params,
-    mc_loop_site_keys helpers body>
+  mc_loop_sites_witness_keys fname params (mc_loop_site_keys helpers body)
+
+def mc_loop_calls_witness helpers fname params body =
+  mc_loop_calls_witness_keys fname params (mc_loop_site_keys helpers body)
 
 def mc_loop_nested_witness helpers fname params body =
   <"loop-nested" | fname, list_len params,
@@ -2515,17 +2604,28 @@ def mc_loop_reset_witness fname params body =
 def mc_loop_carry_witness fname params body =
   <"no-loop-carried-escape" | fname, list_len params, mc_node_key body>
 
-def mc_loop_obligations helpers fname params body = [
-  <"obligation" | "loop-tail", mc_loop_tail_witness fname params body>;
-  <"obligation" | "loop-site", mc_loop_site_witness fname params body>;
-  <"obligation" | "loop-sites",
-    mc_loop_sites_witness helpers fname params body>;
-  <"obligation" | "loop-nested",
-    mc_loop_nested_witness helpers fname params body>;
-  <"obligation" | "loop-reset", mc_loop_reset_witness fname params body>;
-  <"obligation" | "no-loop-carried-escape",
-    mc_loop_carry_witness fname params body>
-]
+def mc_loop_obligations helpers fname params body =
+  let keys = mc_loop_site_keys helpers body in
+  [
+    <"obligation" | "loop-tail", mc_loop_tail_witness fname params body>;
+    <"obligation" | "loop-site", mc_loop_site_witness fname params body>;
+    <"obligation" | "loop-sites",
+      mc_loop_sites_witness_keys fname params keys>;
+    <"obligation" | "callee-summary",
+      mc_loop_calls_witness_keys fname params keys>;
+    <"obligation" | "loop-nested",
+      mc_loop_nested_witness helpers fname params body>;
+    <"obligation" | "loop-reset", mc_loop_reset_witness fname params body>;
+    <"obligation" | "no-loop-carried-escape",
+      mc_loop_carry_witness fname params body>
+  ]
+
+def mc_loop_require_site_summaries helpers fname params body obs =
+  let keys = mc_loop_site_keys helpers body in
+  mc_require_obl "loop-sites"
+    (mc_loop_sites_witness_keys fname params keys) obs
+  && mc_require_obl "callee-summary"
+    (mc_loop_calls_witness_keys fname params keys) obs
 
 export def mc_loop_cert_with_obs cert obs =
   match cert with
@@ -2555,8 +2655,7 @@ export def mc_verify_loop_helpers helpers fname params body cert =
               (mc_loop_tail_witness fname params body) obs
          && mc_require_obl "loop-site"
               (mc_loop_site_witness fname params body) obs
-         && mc_require_obl "loop-sites"
-              (mc_loop_sites_witness helpers fname params body) obs
+         && mc_loop_require_site_summaries helpers fname params body obs
          && mc_require_obl "loop-nested"
               (mc_loop_nested_witness helpers fname params body) obs
          && mc_require_obl "loop-reset"
@@ -2577,6 +2676,7 @@ def mc_local_loop_id_known id =
   id == "loop-tail"
   || id == "loop-site"
   || id == "loop-sites"
+  || id == "callee-summary"
   || id == "loop-nested"
   || id == "loop-reset"
   || id == "no-loop-carried-escape"
@@ -2599,9 +2699,20 @@ def mc_local_loop_site_witness fname params fbody outer =
   <"local-loop-site" | fname, list_len params,
     mc_node_key fbody, mc_node_key outer>
 
+def mc_local_loop_sites_witness_keys fname params keys =
+  <"local-loop-sites" | fname, list_len params, keys>
+
+def mc_local_loop_calls_witness_keys fname params keys =
+  <"local-loop-callee-summary" | fname, list_len params,
+    mc_site_keys_calls keys>
+
 def mc_local_loop_sites_witness helpers fname params fbody outer =
-  <"local-loop-sites" | fname, list_len params,
-    mc_loop_site_keys helpers fbody>
+  mc_local_loop_sites_witness_keys fname params
+    (mc_loop_site_keys helpers fbody)
+
+def mc_local_loop_calls_witness helpers fname params fbody outer =
+  mc_local_loop_calls_witness_keys fname params
+    (mc_loop_site_keys helpers fbody)
 
 def mc_local_loop_nested_witness helpers fname params fbody outer =
   <"local-loop-nested" | fname, list_len params,
@@ -2619,22 +2730,33 @@ def mc_local_loop_handle_witness fname params fbody outer =
   <"local-loop-handle" | fname, list_len params,
     mc_node_key fbody, mc_node_key outer>
 
-def mc_local_loop_obligations helpers fname params fbody outer = [
-  <"obligation" | "loop-tail",
-    mc_local_loop_tail_witness fname params fbody outer>;
-  <"obligation" | "loop-site",
-    mc_local_loop_site_witness fname params fbody outer>;
-  <"obligation" | "loop-sites",
-    mc_local_loop_sites_witness helpers fname params fbody outer>;
-  <"obligation" | "loop-nested",
-    mc_local_loop_nested_witness helpers fname params fbody outer>;
-  <"obligation" | "loop-reset",
-    mc_local_loop_reset_witness fname params fbody outer>;
-  <"obligation" | "no-loop-carried-escape",
-    mc_local_loop_carry_witness fname params fbody outer>;
-  <"obligation" | "loop-handle",
-    mc_local_loop_handle_witness fname params fbody outer>
-]
+def mc_local_loop_obligations helpers fname params fbody outer =
+  let keys = mc_loop_site_keys helpers fbody in
+  [
+    <"obligation" | "loop-tail",
+      mc_local_loop_tail_witness fname params fbody outer>;
+    <"obligation" | "loop-site",
+      mc_local_loop_site_witness fname params fbody outer>;
+    <"obligation" | "loop-sites",
+      mc_local_loop_sites_witness_keys fname params keys>;
+    <"obligation" | "callee-summary",
+      mc_local_loop_calls_witness_keys fname params keys>;
+    <"obligation" | "loop-nested",
+      mc_local_loop_nested_witness helpers fname params fbody outer>;
+    <"obligation" | "loop-reset",
+      mc_local_loop_reset_witness fname params fbody outer>;
+    <"obligation" | "no-loop-carried-escape",
+      mc_local_loop_carry_witness fname params fbody outer>;
+    <"obligation" | "loop-handle",
+      mc_local_loop_handle_witness fname params fbody outer>
+  ]
+
+def mc_local_loop_require_site_summaries helpers fname params fbody outer obs =
+  let keys = mc_loop_site_keys helpers fbody in
+  mc_require_obl "loop-sites"
+    (mc_local_loop_sites_witness_keys fname params keys) obs
+  && mc_require_obl "callee-summary"
+    (mc_local_loop_calls_witness_keys fname params keys) obs
 
 export def mc_local_loop_cert_with_obs cert obs =
   match cert with
@@ -2665,8 +2787,7 @@ export def mc_verify_local_loop_helpers helpers fname params fbody outer cert =
               (mc_local_loop_tail_witness fname params fbody outer) obs
          && mc_require_obl "loop-site"
               (mc_local_loop_site_witness fname params fbody outer) obs
-         && mc_require_obl "loop-sites"
-              (mc_local_loop_sites_witness helpers fname params fbody outer) obs
+         && mc_local_loop_require_site_summaries helpers fname params fbody outer obs
          && mc_require_obl "loop-nested"
               (mc_local_loop_nested_witness helpers fname params fbody outer) obs
          && mc_require_obl "loop-reset"

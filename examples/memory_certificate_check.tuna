@@ -144,6 +144,37 @@ def loop_body =
 def loop_outer_call =
   mk_call3 "spin" <"e_var" | "n"> <"e_var" | "acc"> <"e_var" | "root">
 
+def mk_sum2_helper fname pname kname arg1 arg2 =
+  let hp = <"p_fork" | <"p_var" | arg1>, <"p_var" | arg2>> in
+  let g = <"e_binop" | "==", <"e_var" | arg1>, <"e_var" | kname>> in
+  let bx = <"e_binop" | "+", <"e_var" | arg1>, <"e_var" | arg2>> in
+  let arm = <"arm" | hp, <g>, bx> in
+  <"helper2" | fname, pname, kname,
+    <"e_match" | <"e_var" | pname>, [arm]>>
+
+def mk_sum3_helper fname pname kname mname arg1 arg2 =
+  let hp = <"p_fork" | <"p_var" | arg1>, <"p_var" | arg2>> in
+  let g = <"e_binop" | "&&",
+    <"e_binop" | "==", <"e_var" | arg1>, <"e_var" | kname>>,
+    <"e_binop" | "==", <"e_var" | arg2>, <"e_var" | mname>>> in
+  let bx = <"e_binop" | "+", <"e_var" | arg1>, <"e_var" | arg2>> in
+  let arm = <"arm" | hp, <g>, bx> in
+  <"helper3" | fname, pname, kname, mname,
+    <"e_match" | <"e_var" | pname>, [arm]>>
+
+def callseq_loop_site call rest =
+  <"e_let" | "tmp", false, [], loop_val,
+    <"e_let" | "r", false, [], call, rest>>
+
+def callseq_tail =
+  mk_call3 "spin"
+    <"e_binop" | "-", <"e_var" | "n">, <"e_num" | 1>>
+    <"e_binop" | "+", <"e_var" | "acc">, <"e_var" | "r">>
+    <"e_var" | "root">
+
+def loop_call_body call =
+  loop_shell (callseq_loop_site call callseq_tail)
+
 def loop_consume_at lname pat body =
   <"e_match" | <"e_var" | lname>, [<"arm" | pat, <>, body>]>
 
@@ -1132,6 +1163,137 @@ export def main mode =
        && mc_verify_named_helpers helpers "tmp" loop_val plan nc_ == #region
        && sc_ == <"memcert-not-applicable" | <"named" |>>
        then "region" else "gc"
+  else if mode == "loop_call2_valid" then
+    let h = mk_sum2_helper "sum2" "p" "k" "a" "b" in
+    let body = loop_call_body (mk_call2 "sum2" <"e_var" | "tmp"> <"e_var" | "root">) in
+    let lc = mc_emit_loop_cert_helpers [h] "spin" loop_params body in
+    if mc_verify_loop_helpers [h] "spin" loop_params body lc == #region
+       then "region" else "gc"
+  else if mode == "loop_call3_valid" then
+    let h = mk_sum3_helper "sum3" "p" "k" "m" "a" "b" in
+    let call = mk_call3 "sum3" <"e_var" | "tmp"> <"e_var" | "root"> <"e_var" | "acc"> in
+    let body = loop_call_body call in
+    let lc = mc_emit_loop_cert_helpers [h] "spin" loop_params body in
+    if mc_verify_loop_helpers [h] "spin" loop_params body lc == #region
+       then "region" else "gc"
+  else if mode == "loop_chain_valid" then
+    let inner = mk_sum2_helper "inner2" "p" "k" "a" "b" in
+    let hp = <"p_fork" | <"p_var" | "a">, <"p_var" | "b">> in
+    let call_in = mk_call2 "inner2" <"e_var" | "p"> <"e_var" | "k"> in
+    let outer_body = <"e_match" | <"e_var" | "p">, [<"arm" | hp, <>, call_in>]> in
+    let outer = <"helper2" | "outer2", "p", "k", outer_body> in
+    let call = mk_call2 "outer2" <"e_var" | "tmp"> <"e_var" | "root"> in
+    let body = loop_call_body call in
+    let lc = mc_emit_loop_cert_helpers [inner; outer] "spin" loop_params body in
+    if mc_verify_loop_helpers [inner; outer] "spin" loop_params body lc == #region
+       then "region" else "gc"
+  else if mode == "loop_call_no_helpers_gc" then
+    let body = loop_call_body (mk_call2 "sum2" <"e_var" | "tmp"> <"e_var" | "root">) in
+    let lc = mc_emit_loop_cert_helpers [] "spin" loop_params body in
+    if mc_verify_loop_helpers [] "spin" loop_params body lc == #gc
+       then "gc" else "bad"
+  else if mode == "loop_call_recursion_gc" then
+    let hp = <"p_fork" | <"p_var" | "a">, <"p_var" | "b">> in
+    let rec_call = mk_call2 "rec2" <"e_var" | "p"> <"e_var" | "k"> in
+    let hbody = <"e_match" | <"e_var" | "p">, [<"arm" | hp, <>, rec_call>]> in
+    let h = <"helper2" | "rec2", "p", "k", hbody> in
+    let body = loop_call_body (mk_call2 "rec2" <"e_var" | "tmp"> <"e_var" | "root">) in
+    let lc = mc_emit_loop_cert_helpers [h] "spin" loop_params body in
+    if mc_verify_loop_helpers [h] "spin" loop_params body lc == #gc
+       then "gc" else "bad"
+  else if mode == "loop_call_over2hop_gc" then
+    let inner = mk_sum2_helper "inner2" "p" "k" "a" "b" in
+    let hp = <"p_fork" | <"p_var" | "a">, <"p_var" | "b">> in
+    let call_in = mk_call2 "inner2" <"e_var" | "p"> <"e_var" | "k"> in
+    let mid_body = <"e_match" | <"e_var" | "p">, [<"arm" | hp, <>, call_in>]> in
+    let mid = <"helper2" | "mid2", "p", "k", mid_body> in
+    let call_mid = mk_call2 "mid2" <"e_var" | "p"> <"e_var" | "k"> in
+    let top_body = <"e_match" | <"e_var" | "p">, [<"arm" | hp, <>, call_mid>]> in
+    let top = <"helper2" | "top2", "p", "k", top_body> in
+    let body = loop_call_body (mk_call2 "top2" <"e_var" | "tmp"> <"e_var" | "root">) in
+    let helpers = [inner; mid; top] in
+    let lc = mc_emit_loop_cert_helpers helpers "spin" loop_params body in
+    if mc_verify_loop_helpers helpers "spin" loop_params body lc == #gc
+       then "gc" else "bad"
+  else if mode == "loop_call_extra_escape_gc" then
+    let h = mk_sum2_helper "sum2" "p" "k" "a" "b" in
+    let body = loop_call_body (mk_call2 "sum2" <"e_var" | "tmp"> <"e_var" | "tmp">) in
+    let lc = mc_emit_loop_cert_helpers [h] "spin" loop_params body in
+    if mc_verify_loop_helpers [h] "spin" loop_params body lc == #gc
+       then "gc" else "bad"
+  else if mode == "loop_call_extra_alloc_gc" then
+    let h = mk_sum2_helper "sum2" "p" "k" "a" "b" in
+    let extra = <"e_fork" | <"e_var" | "root">, <"e_var" | "acc">> in
+    let body = loop_call_body (mk_call2 "sum2" <"e_var" | "tmp"> extra) in
+    let lc = mc_emit_loop_cert_helpers [h] "spin" loop_params body in
+    if mc_verify_loop_helpers [h] "spin" loop_params body lc == #gc
+       then "gc" else "bad"
+  else if mode == "loop_call_shadow_param_gc" then
+    let h = mk_sum2_helper "sum2" "p" "k" "a" "b" in
+    let params4 = ["n"; "acc"; "root"; "sum2"] in
+    let body = loop_shell (callseq_loop_site
+      (mk_call2 "sum2" <"e_var" | "tmp"> <"e_var" | "root">)
+      (mk_call3 "spin"
+        <"e_binop" | "-", <"e_var" | "n">, <"e_num" | 1>>
+        <"e_binop" | "+", <"e_var" | "acc">, <"e_var" | "r">>
+        <"e_var" | "root">)) in
+    let lc = mc_emit_loop_cert_helpers [h] "spin" params4 body in
+    if mc_verify_loop_helpers [h] "spin" params4 body lc == #gc
+       then "gc" else "bad"
+  else if mode == "loop_call_rest_escape_gc" then
+    let h = mk_sum2_helper "sum2" "p" "k" "a" "b" in
+    let bad_tail = mk_call3 "spin"
+      <"e_binop" | "-", <"e_var" | "n">, <"e_num" | 1>>
+      <"e_binop" | "+", <"e_var" | "acc">, <"e_var" | "r">>
+      <"e_var" | "tmp"> in
+    let body = loop_shell (callseq_loop_site
+      (mk_call2 "sum2" <"e_var" | "tmp"> <"e_var" | "root">) bad_tail) in
+    let lc = mc_emit_loop_cert_helpers [h] "spin" loop_params body in
+    if mc_verify_loop_helpers [h] "spin" loop_params body lc == #gc
+       then "gc" else "bad"
+  else if mode == "loop_call_missing_summary_gc" then
+    let h = mk_sum2_helper "sum2" "p" "k" "a" "b" in
+    let body = loop_call_body (mk_call2 "sum2" <"e_var" | "tmp"> <"e_var" | "root">) in
+    let lc = mc_emit_loop_cert_helpers [h] "spin" loop_params body in
+    let bad = mc_loop_cert_with_obs lc
+      (drop_obl_entry "callee-summary" (loop_cert_obs lc)) in
+    if mc_verify_loop_helpers [h] "spin" loop_params body bad == #gc
+       then "gc" else "bad"
+  else if mode == "loop_call_tampered_summary_gc" then
+    let h = mk_sum2_helper "sum2" "p" "k" "a" "b" in
+    let body = loop_call_body (mk_call2 "sum2" <"e_var" | "tmp"> <"e_var" | "root">) in
+    let lc = mc_emit_loop_cert_helpers [h] "spin" loop_params body in
+    let bad = mc_loop_cert_with_obs lc
+      (replace_obl_witness "callee-summary" <"tampered" |> (loop_cert_obs lc)) in
+    if mc_verify_loop_helpers [h] "spin" loop_params body bad == #gc
+       then "gc" else "bad"
+  else if mode == "local_loop_call2_valid" then
+    let h = mk_sum2_helper "sum2" "p" "k" "a" "b" in
+    let body = loop_call_body (mk_call2 "sum2" <"e_var" | "tmp"> <"e_var" | "root">) in
+    let lc = mc_emit_local_loop_cert_helpers [h] "spin" loop_params body loop_outer_call in
+    if mc_verify_local_loop_helpers [h] "spin" loop_params body loop_outer_call lc == #region
+       then "region" else "gc"
+  else if mode == "local_loop_chain_valid" then
+    let inner = mk_sum2_helper "inner2" "p" "k" "a" "b" in
+    let hp = <"p_fork" | <"p_var" | "a">, <"p_var" | "b">> in
+    let call_in = mk_call2 "inner2" <"e_var" | "p"> <"e_var" | "k"> in
+    let outer_body = <"e_match" | <"e_var" | "p">, [<"arm" | hp, <>, call_in>]> in
+    let outer = <"helper2" | "outer2", "p", "k", outer_body> in
+    let body = loop_call_body (mk_call2 "outer2" <"e_var" | "tmp"> <"e_var" | "root">) in
+    let lc = mc_emit_local_loop_cert_helpers [inner; outer]
+      "spin" loop_params body loop_outer_call in
+    if mc_verify_local_loop_helpers [inner; outer]
+         "spin" loop_params body loop_outer_call lc == #region
+       then "region" else "gc"
+  else if mode == "loop_call_scalar_fallback" then
+    let h = mk_sum2_helper "sum2" "p" "k" "a" "b" in
+    let call = mk_call2 "sum2" <"e_var" | "tmp"> <"e_var" | "root"> in
+    let plan_body = <"e_let" | "r", false, [], call, callseq_tail> in
+    let sc = mc_emit_named_scalar_cert_helpers [h] "tmp" loop_val plan_body in
+    let rc = mc_emit_named_cert_helpers [h] "tmp" loop_val plan_body in
+    if sc == <"memcert-not-applicable" | <"named" |>>
+       && mc_verify_named_helpers [h] "tmp" loop_val plan_body rc == #region
+       then "gc" else "bad"
   else if mode == "loop_carried_escape" then
     let bad_tail = mk_call3 "spin"
       <"e_binop" | "-", <"e_var" | "n">, <"e_num" | 1>>

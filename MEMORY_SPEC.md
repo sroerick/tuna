@@ -229,7 +229,7 @@ Closed (previously open):
   actor/mailbox, non-handle-meta, arena-bounds, and lazy-bit model laws, plus
   the deterministic refinement checker `examples/memory_refinement_check.py`
   invoked by `test-memory-proofs`. The checker validates the emitted x86-64
-  instruction-list contracts (997 ordered/absence checks total, including GC
+  instruction-list contracts (1054 ordered/absence checks total, including GC
   and certificate/AOT contracts) in
   `core_tcvm_heap_x64`, `core_tcvm_vm_x64`, and `core_tcvm_rim_x64`:
   - `_gc_remap_one` reserved/live/stale bounds, forwarding shift/store, tag_ext
@@ -284,8 +284,9 @@ allocation-operation counts, and wall-time speedup.
 Proof-carrying certificate registry
 (`examples/memory_certificate_obligations.tsv`, with guarded-helper model laws
 in `examples/memory_guard_obligations.tpf`, multi-arity helper laws in
-`examples/memory_multi_arity_obligations.tpf`, and bounded 2-hop chain laws in
-`examples/memory_chain_obligations.tpf`) currently has **146 proved /
+`examples/memory_multi_arity_obligations.tpf`, bounded 2-hop chain laws in
+`examples/memory_chain_obligations.tpf`, and loop/helper-call composition laws
+in `examples/memory_loop_call_obligations.tpf`) currently has **157 proved /
 0 open** laws modelling the trusted checker: valid direct/named certificate
 acceptance, rejected-site and escaping-binding fallback, missing/wrong-witness/
 duplicate/unknown/malformed obligation rejection, false-claim/wrong-strategy/
@@ -313,7 +314,13 @@ arity/argument summary witnesses fall back to GC and GC heap allocation),
 bounded 2-hop pure helper chains (arity 2/3 guarded/plain chains preserve
 caller-scoped region heap/rollback and reject recursion, over-2-hop,
 helper/pattern/plan-bound shadowing, extra-arg escape/store/capture/allocation,
-and missing/tampered inner/outer summary witnesses to GC), and
+and missing/tampered inner/outer summary witnesses to GC), helper
+call-sequence composition with top-level/local self-tail loops (valid arity
+1..3 and bounded 2-hop chain helper calls inside loop call-sequence result
+bindings preserve per-iteration loop-region reset with zero persistent
+allocation; recursion, over-2-hop, extra-arg escape/store/capture/allocation,
+helper/param/plan-bound shadowing, rest escape, and missing/tampered loop
+`callee-summary` witnesses fall back to GC), and
 tail-recursive loop region reset (valid
 simple/plan loops select loop-region reset and restore heap/region state
 exactly with O(1) region and zero persistent allocation; loop-carried escapes,
@@ -342,9 +349,10 @@ replay and AOT verify-before-emit fallback wiring.
 Scalar-replacement / unboxed-leaf registry
 (`examples/memory_scalar_obligations.tsv`, with guarded-helper scalar fallback
 laws in `examples/memory_scalar_guard_obligations.tpf`, multi-arity helper
-fallback laws in `examples/memory_scalar_multi_arity_obligations.tpf`, and
-bounded 2-hop chain fallback laws in
-`examples/memory_scalar_chain_obligations.tpf`) currently has **171 proved /
+fallback laws in `examples/memory_scalar_multi_arity_obligations.tpf`, bounded 2-hop chain
+fallback laws in `examples/memory_scalar_chain_obligations.tpf`, and
+loop/helper-call composition fallback laws in
+`examples/memory_scalar_loop_call_obligations.tpf`) currently has **182 proved /
 0 open** laws: nested leaf-slot order and immediate integer sum value preservation;
 fixed-length `p_list` length/order/projections and slot writes; `p_num`
 multi-arm dispatch and mismatch fallback; unboxed local/arithmetic integer-leaf
@@ -371,7 +379,10 @@ arity mismatches, unknown, higher-order/recursive/nested-call, escaping/
 storing/capturing, and missing/tampered-summary calls fall back to GC and GC
 heap allocation; bounded 2-hop chains fall back to region preserving heap/slots
 while recursive/over-2-hop/shadowed/extra-arg-escaping/tampered-witness chains
-fall back to GC), and
+fall back to GC; loop helper call-sequence compositions fall back to the
+loop-region reset regardless of scalar eligibility, while recursive/over-2-hop/
+shadowed/extra-arg-escaping/missing-tampered loop summary compositions fall
+back to GC), and
 tail-recursive loop reset fallback (valid simple/plan loops restore state with
 O(1) region and zero persistent allocation; loop-carried escapes, stores,
 captures, shadowing, non-tail recursion, missing loop sites, and missing/
@@ -466,11 +477,13 @@ production runtime heap, which is bump-allocation plus copying GC.
      `arms-consume-tree`, `branch-flow`, `match-flow`, `intervening-lets`,
      `callee-summary`, `no-escape`); plus a separate `<"loopcert" |
      <"tail-region" |>, #region, <"claims" | true, true>, obligations>`
-     family with `loop-tail`, `loop-site`, `loop-sites`, `loop-nested`,
+     family with `loop-tail`, `loop-site`, `loop-sites`, `callee-summary`, `loop-nested`,
      `loop-reset`, and `no-loop-carried-escape` obligations, plus `<"loopcert" |
-     <"local-tail-region" |>, ...>` for local self-tail loops with those six
+     <"local-tail-region" |>, ...>` for local self-tail loops with those
      obligations plus `loop-handle`. `loop-sites` is the ordered list of all
-     certified region-site keys in the loop body; `loop-nested` lists ordered
+     certified region-site keys in the loop body (each site key includes its
+     plan key and ordered helper call summaries); `callee-summary` binds the
+     composed per-site helper/chain summary entries; `loop-nested` lists ordered
      descriptors of certified inner local self-tail loops nested inside the
      loop body. Multi-site bodies share one loop entry-base reset while each
      consuming site retains its own rollback window; nested loops save and
@@ -518,7 +531,16 @@ production runtime heap, which is bump-allocation plus copying GC.
      helper, distinct from outer params/pattern binders and any plan-bound
      name, and itself pass the flat `mc_callee_body_ok_params` predicate (so
      3-hop chains and mutual recursion are rejected); chain summaries use
-     `<"pure-chain" | chain-keys>` nesting the inner flat summary. Escaping,
+     `<"pure-chain" | chain-keys>` nesting the inner flat summary. A
+     call-sequence plan node `<"callseq" | fname, extras, result-name, rest>`
+     represents `let r = helper(x, extras) in rest`: the helper call must pass
+     the same flat/chain validation, `rest` must not reference or rebind `x`,
+     and the AOT emitter rolls back the region window, stores `r` in a frame
+     slot, extends the environment, and evaluates `rest`; this composes with
+     loop `loop-tail`/`local-tail-region` reset for per-iteration helper calls
+     (arity 1..3 and 2-hop chains) and rejects loop-param/site/plan shadowing,
+     rest escapes, recursion, extra-arg escape, and missing/tampered
+     `callee-summary` loop witnesses to GC. Escaping,
      storing, closure-capturing, higher-order, nested-call, unknown, mismatched,
      impure/escaping/capturing/shadowing-guard or extra-arg, arity mismatch/
      over-arity, helper extra-param/pattern/plan-bound shadow, recursive or
@@ -533,7 +555,7 @@ production runtime heap, which is bump-allocation plus copying GC.
      malformed, tampered, unsafe, or wrong-kind certificates with mandatory
      `#gc` fallback before region emission.
    - Kernel-checked certificate registry
-     (`examples/memory_certificate_obligations.tpf`/`.tsv`, **146 proved / 0
+     (`examples/memory_certificate_obligations.tpf`/`.tsv`, **157 proved / 0
      open**), conformance (`examples/memory_certificate_check.tuna`), and
      source-contract refinement checks are wired into `test-memory-proofs` and
      `test-memory-strategy` (`MEMORY_STRATEGY.md`).
@@ -562,7 +584,9 @@ production runtime heap, which is bump-allocation plus copying GC.
      only use the certified region call window or GC (scalar-pure guarded
      helper calls and bounded 2-hop chains fall back to region; impure/
      escaping/capturing/shadowing guards, recursive/over-2-hop/shadowed chains,
-     and extra-arg escapes fall back to GC). Tail-recursive loops
+     and extra-arg escapes fall back to GC). Helper call-sequence plans inside
+     loops also fall back to loop-region reset in the scalar model while
+     invalid/tampered compositions fall back to GC. Tail-recursive loops
      with a certified loop-reset certificate reuse a per-iteration region
      base saved at loop entry and restored before the self-tail-call back-edge;
      this is verified in the scalar fallback model as O(1) region reset with
@@ -578,7 +602,7 @@ production runtime heap, which is bump-allocation plus copying GC.
      base slots and an explicit `loop-nested` witness; cross-level escape/
      store/capture/shadow and missing/tampered nested witnesses disable reset.
    - Kernel-checked scalar registry
-     (`examples/memory_scalar_obligations.tpf`/`.tsv`, **171 proved / 0 open**),
+     (`examples/memory_scalar_obligations.tpf`/`.tsv`, **182 proved / 0 open**),
      conformance, VM/AOT GC-stress parity, and three-way baseline/region/scalar
      benchmark (GC events 2/1/0, deterministic allocation operations
      4.4M/2.2M/0, scalar wall-time speedup) are wired into

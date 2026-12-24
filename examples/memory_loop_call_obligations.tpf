@@ -1,0 +1,164 @@
+;; Kernel-checked helper-call composition inside self-tail-recursive loops.
+;; Model laws for core/memory_cert loop-tail / local-tail-region +
+;; callee-summary/call-chain composition and core/aot_x64 per-iteration reset.
+
+(defn mc-and (a b)
+  (match a
+    (leaf leaf)
+    (stem u b)
+    (fork x y leaf)))
+(defn rec iteq (a b)
+  (match a
+    (leaf
+      (match b
+        (leaf (stem leaf))
+        (stem x leaf)
+        (fork x y leaf)))
+    (stem a1
+      (match b
+        (leaf leaf)
+        (stem b1 (iteq a1 b1))
+        (fork x y leaf)))
+    (fork a1 a2
+      (match b
+        (leaf leaf)
+        (stem x leaf)
+        (fork b1 b2 (mc-and (iteq a1 b1) (iteq a2 b2)))))))
+(defn rstate (heap region) (fork heap region))
+(defn rheap (s)
+  (match s
+    (leaf leaf)
+    (stem x leaf)
+    (fork heap region heap)))
+(defn rregion (s)
+  (match s
+    (leaf leaf)
+    (stem x leaf)
+    (fork heap region region)))
+(defn gc-alloc (s node)
+  (match s
+    (leaf leaf)
+    (stem x leaf)
+    (fork heap region (fork (fork node heap) region))))
+(defn region-alloc (s node)
+  (match s
+    (leaf leaf)
+    (stem x leaf)
+    (fork heap region (fork heap (fork node region)))))
+(defn region-reset (s base)
+  (match s
+    (leaf leaf)
+    (stem x leaf)
+    (fork heap region (fork heap base))))
+(defn loop-call-run (verdict s node base)
+  (match verdict
+    (leaf (gc-alloc s node))
+    (stem v1
+      (match v1
+        (leaf (region-reset (region-alloc s node) base))
+        (stem v2
+          (match v2
+            (leaf (region-reset (region-alloc s node) base))
+            (stem x (gc-alloc s node))
+            (fork x y (gc-alloc s node))))
+        (fork x y (gc-alloc s node))))
+    (fork x y (gc-alloc s node))))
+;; --- Loop-tail/local-tail-region + helper/chain summary laws ---
+
+(defn lc-key (shape)
+  (match shape
+    (leaf (fork (stem leaf) (fork (stem (stem leaf)) (stem leaf))))
+    (stem s
+      (match s
+        (leaf (fork (stem (stem leaf)) (stem leaf)))
+        (stem u
+          (match u
+            (leaf (fork (stem (stem (stem leaf))) (stem leaf)))
+            (stem x leaf)
+            (fork x y leaf)))
+        (fork x y leaf)))
+    (fork x y leaf)))
+
+(defn lc-shape-ok (shape)
+  (match shape
+    (leaf (stem leaf))
+    (stem s
+      (match s
+        (leaf (stem leaf))
+        (stem x leaf)
+        (fork x y leaf)))
+    (fork x y leaf)))
+
+(defn lc-witness (shape)
+  (fork (stem leaf) (fork shape (lc-key shape))))
+
+(defn lc-verify (shape w)
+  (mc-and (lc-shape-ok shape)
+          (iteq w (lc-witness shape))))
+
+(defn lc-verdict (shape w)
+  (match (lc-verify shape w)
+    (leaf leaf)
+    (stem u (stem (stem leaf)))
+    (fork x y leaf)))
+
+(theorem mc-loop-call-top-valid-selects-region
+  (= (lc-verdict leaf (lc-witness leaf)) (stem (stem leaf)))
+  (reduce))
+
+(theorem mc-loop-call-local-chain-valid-selects-region
+  (= (lc-verdict (stem leaf) (lc-witness (stem leaf))) (stem (stem leaf)))
+  (reduce))
+
+(theorem mc-loop-call-recursion-falls-back-gc
+  (= (lc-verdict (fork leaf leaf) (lc-witness (fork leaf leaf))) leaf)
+  (reduce))
+
+(theorem mc-loop-call-over2hop-falls-back-gc
+  (= (lc-verdict (fork (stem leaf) leaf)
+       (lc-witness (fork (stem leaf) leaf)))
+     leaf)
+  (reduce))
+
+(theorem mc-loop-call-extra-arg-escape-falls-back-gc
+  (= (lc-verdict (fork (stem (stem leaf)) leaf)
+       (lc-witness (fork (stem (stem leaf)) leaf)))
+     leaf)
+  (reduce))
+
+(theorem mc-loop-call-helper-shadow-falls-back-gc
+  (= (lc-verdict (fork (stem (stem (stem leaf))) leaf)
+       (lc-witness (fork (stem (stem (stem leaf))) leaf)))
+     leaf)
+  (reduce))
+
+(theorem mc-loop-call-missing-summary-witness-falls-back-gc
+  (= (lc-verdict leaf leaf) leaf)
+  (reduce))
+
+(theorem mc-loop-call-tampered-summary-witness-falls-back-gc
+  (= (lc-verdict leaf (lc-witness (stem leaf))) leaf)
+  (reduce))
+
+(theorem mc-loop-call-accepted-preserves-heap
+  (forall (heap region node)
+    (= (rheap
+         (loop-call-run (lc-verdict leaf (lc-witness leaf))
+           (rstate heap region) node region))
+       heap))
+  (reduce))
+
+(theorem mc-loop-call-accepted-resets-region
+  (forall (heap region node)
+    (= (loop-call-run (lc-verdict leaf (lc-witness leaf))
+         (rstate heap region) node region)
+       (rstate heap region)))
+  (reduce))
+
+(theorem mc-loop-call-rejected-run-uses-gc
+  (forall (heap region node)
+    (= (loop-call-run (lc-verdict (fork leaf leaf)
+                         (lc-witness (fork leaf leaf)))
+         (rstate heap region) node region)
+       (rstate (fork node heap) region)))
+  (reduce))

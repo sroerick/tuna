@@ -98,8 +98,8 @@ Certificate shape:
   `scalar-tree`, `scalar-window`); loop-reset certificates use a separate
   `<"loopcert" | <"tail-region" |>, ...>` or `<"loopcert" |
   <"local-tail-region" |>, ...>` family with `loop-tail`, `loop-site`,
-  `loop-sites`, `loop-reset`, `no-loop-carried-escape`, and (local)
-  `loop-handle` obligations;
+  `loop-sites`, `callee-summary`, `loop-nested`, `loop-reset`,
+  `no-loop-carried-escape`, and (local) `loop-handle` obligations;
 - rejected region analysis sites emit `<"memcert-rejected" | kind, reason>`;
 - scalar-ineligible sites emit `<"memcert-not-applicable" | kind>` so the AOT
   selector proceeds to the region certificate; malformed scalar certificates
@@ -111,8 +111,8 @@ Region obligations:
   `region-window`;
 - **named** — `constructor-tree`, `body-match`, `arms-consume-tree`,
   `branch-flow`, `match-flow` (conditional on a multi-arm switch plan),
-  `intervening-lets`, `callee-summary` (conditional on a single-hop helper
-  call plan), `no-escape`, `region-window`.
+  `intervening-lets`, `callee-summary` (conditional on a helper call plan,
+  including call-sequence continuations), `no-escape`, `region-window`.
 
 Scalar obligations:
 
@@ -164,12 +164,12 @@ call node in the plan, either
 none equal to the helper name); `guard-keys` is the ordered arm guard digest
 list (`<"no-guard" |>` or `<"guard" | expr-key(g)>`), making guard contents
 explicit in the witness as well as in `expr-key(body)`. The helper table is
-part of the trusted checker's input (the AOT compiler builds it from eligible
-local top-level arity-1..3 definitions whose bodies pass
-`mc_callee_body_ok_params`, using `<"helper" | name, p0, body>`,
-`<"helper2" | name, p0, p1, body>`, and
-`<"helper3" | name, p0, p1, p2, body>` entries); it is **not** reconstructed
-from the call node or trusted on name alone. A call plan is region-certified
+part of the trusted checker's input (the AOT compiler builds it from all
+eligible local top-level arity-1..3 definitions via `make_aot_helper`, using
+`<"helper" | name, p0, body>`, `<"helper2" | name, p0, p1, body>`, and
+`<"helper3" | name, p0, p1, p2, body>` entries; the checker validates the
+selected helper body itself); it is **not** reconstructed from the call node
+or trusted on name alone. A call plan is region-certified
 only when the helper is known, its arity matches the call's total argument
 count, its body is a local `match` on its first parameter with arm patterns
 that neither shadow any helper parameter/helper name nor bind a helper
@@ -200,12 +200,14 @@ Loop-reset certificate obligations:
   parameter arity/body key), `loop-site` (a certified region named binding in
   tail position), `loop-sites` (ordered list of keys for every certified
   region site in the loop body, supporting sequential multi-site /
-  multi-statement loop bodies), `loop-reset` (matching per-iteration region
-  reset witness), and `no-loop-carried-escape` (no temp/pattern-derived handle
-  crosses a tail-call argument/return, no store/capture/shadow, no non-tail
-  recursion). Missing, duplicate, unknown, malformed, or tampered loop
-  obligations — including missing/tampered `loop-sites` — force `#gc`/disable
-  loop reset.
+  multi-statement loop bodies), `callee-summary` (ordered per-site helper call
+  summary entries composed from the same flat/chain helper table),
+  `loop-reset` (matching per-iteration region reset witness), and
+  `no-loop-carried-escape` (no temp/pattern-derived handle crosses a
+  tail-call argument/return, no store/capture/shadow, no non-tail recursion).
+  Missing, duplicate, unknown, malformed, or tampered loop obligations —
+  including missing/tampered `loop-sites` or `callee-summary` — force
+  `#gc`/disable loop reset.
 
 The trusted loop checker `mc_loop_body_ok_helpers` / `mc_verify_loop_helpers`
 accepts self-tail-recursive `f(params)` loop bodies (used by both top-level
@@ -213,7 +215,12 @@ accepts self-tail-recursive `f(params)` loop bodies (used by both top-level
 reference to `f` is a direct tail-position self-call with exact arity, at
 least one such call is reached through a certified region named-binding site,
 and the site is consumed by any existing certified plan (match/branch/switch/
-pure helper call). Multiple sequential certified region sites are accepted in
+pure helper call/call-sequence). Helper call plans and call-sequence
+continuations are validated with the same helper table, extra-argument,
+pattern-match, shadow, and deterministic summary checks as named certificates
+(callee must not equal the loop function or shadow loop params/site names;
+non-tail callee recursion is rejected); the loop's `callee-summary` obligation
+binds the per-site summaries. Multiple sequential certified region sites are accepted in
 the same loop body (for example nested inside consuming match/branch/switch/
 helper plan arms); each site is independently region-certified and recorded in
 the ordered `loop-sites` witness, while the loop shares one entry-base reset.
@@ -246,7 +253,7 @@ recursion, loop-carried escapes/stores/captures/shadowing, missing loop sites,
 and missing/tampered `loop-reset` or `loop-handle` witnesses all force `#gc`
 (no local-loop-reset activation). The local certificate binds five
 deterministic witnesses (`loop-tail`, `loop-site`, `loop-reset`,
-`no-loop-carried-escape`, `loop-sites`, `loop-handle`) over the function name,
+`no-loop-carried-escape`, `loop-sites`, `callee-summary`, `loop-handle`) over the function name,
 parameter arity, inner body key, inner site keys, and outer continuation key.
 
 `mc_verify_direct`, `mc_verify_named`, `mc_verify_direct_scalar`, and
@@ -308,6 +315,23 @@ summary in `chain-keys`, so missing or tampered inner/outer witnesses force
 GC fallback. The AOT caller-scoped region window invokes the outer compiled
 helper, which calls the inner helper, and rolls back the caller's region base
 once after the outer return.
+
+A helper call-sequence plan node `<"callseq" | fname, extras, result-name, rest>`
+is decoded from `let r = f(x, e1, ..., ek) in rest` when `f` consumes the bound
+constructor-tree variable `x`, the result binder `r` is fresh, `rest` does not
+reference or rebind `x`, and total arity is 1..3. The same `callee-summary`
+helper/chain validation as `<"call">` applies to the call; after the helper
+returns, the AOT emitter rolls back the region window, stores the helper result
+in the result frame slot, extends the environment with `r`, and evaluates
+`rest` (including tail self-calls). A caller-scoped region call sequence
+therefore composes with the self-tail-recursive loop reset: each iteration
+allocates its temporary pair in the region, invokes a certified arity-1..3
+helper or bounded 2-hop chain on it, stores the scalar/leaf-derived result, and
+the loop back-edge resets the entry region base with zero persistent GC
+allocation. `rest` may not reference/rebind the consumed temp and the callee
+may not be shadowed by loop parameters, site/derived names, or any plan-bound
+name; missing/tampered helper/chain witnesses or loop `callee-summary`
+witnesses force GC.
 
 For a certified named multi-statement block (`let x = ctor(...) in let y1 = rhs1
 in ... match x ...` or a branch-flow plan), `emit_scalar_named` evaluates the
@@ -490,9 +514,11 @@ Three registries are wired into `test-memory-proofs`:
 
 2. `examples/memory_certificate_obligations.tpf` / `.tsv` (with focused
    helper-guard laws in `examples/memory_guard_obligations.tpf`, bounded
-   multi-arity helper laws in `examples/memory_multi_arity_obligations.tpf`, and
-   bounded 2-hop chain laws in `examples/memory_chain_obligations.tpf`) —
-   **146 proved / 0 open** proof-carrying certificate obligations modelling the
+   multi-arity helper laws in `examples/memory_multi_arity_obligations.tpf`,
+   bounded 2-hop chain laws in `examples/memory_chain_obligations.tpf`, and
+   loop/helper-call composition laws in
+   `examples/memory_loop_call_obligations.tpf`) —
+   **157 proved / 0 open** proof-carrying certificate obligations modelling the
    trusted checker:
    - valid direct and named certificates select region allocation and preserve
      the persistent heap / roll back exactly;
@@ -535,7 +561,12 @@ Three registries are wired into `test-memory-proofs`:
      persistent heap, while direct/mutual recursion, chain depth >2, helper
      param/pattern/plan-bound shadowing, chain extra-argument escape/store/
      capture/allocation, and missing/tampered inner or outer chain witness
-     values fall back to GC and GC heap allocation;
+     values fall back to GC and GC heap allocation; helper call-sequence plans
+     (`let r = helper tmp ... in rest`) compose with loop-tail/local-tail
+     loops (arity 2/3 and 2-hop chains) to preserve per-iteration region reset
+     while rejecting loop helper recursion, over-2-hop, extra-arg escape/
+     allocation, helper/param/plan-bound shadowing, and missing/tampered loop
+     `callee-summary` witnesses to GC and GC heap allocation;
    - tail-recursive loop region reset: valid simple and plan-consuming loops
      select loop-region reset, preserve the persistent heap, restore the
      per-iteration region window and heap/region state exactly (O(1) region,
@@ -567,9 +598,11 @@ Three registries are wired into `test-memory-proofs`:
 3. `examples/memory_scalar_obligations.tpf` / `.tsv` (with focused guarded
    helper laws in `examples/memory_scalar_guard_obligations.tpf`, bounded
    multi-arity fallback laws in
-   `examples/memory_scalar_multi_arity_obligations.tpf`, and bounded 2-hop
-   chain fallback laws in `examples/memory_scalar_chain_obligations.tpf`) —
-   **171 proved / 0 open** scalar-replacement / unboxed-leaf / guarded-arm /
+   `examples/memory_scalar_multi_arity_obligations.tpf`, bounded 2-hop chain
+   fallback laws in `examples/memory_scalar_chain_obligations.tpf`, and
+   loop/helper-call composition fallback laws in
+   `examples/memory_scalar_loop_call_obligations.tpf`) —
+   **182 proved / 0 open** scalar-replacement / unboxed-leaf / guarded-arm /
    multi-statement-block / branch-flow / switch-flow / helper-call-fallback /
    loop-reset-fallback obligations:
    - nested constructor trees destructure into exact ordered leaf slots and
@@ -614,6 +647,10 @@ Three registries are wired into `test-memory-proofs`:
      heap allocation; bounded 2-hop pure helper chains (arity 2/3) also fall
      back to the region path preserving heap/slots, while recursive, over-2-hop,
      shadowed, extra-arg-escaping, and missing/tampered-witness chains fall
+     back to GC and GC heap allocation; helper call-sequence loop compositions
+     (arity 2/3 and bounded 2-hop chains) fall back to the loop-region reset
+     preserving heap/slots, while recursive, over-2-hop, shadowed, extra-arg-
+     escaping, and missing/tampered loop `callee-summary` compositions fall
      back to GC and GC heap allocation;
    - tail-recursive loop reset fallback: valid simple/plan loops use the
      loop-region reset path and preserve heap/slots and exact state (O(1)
@@ -704,6 +741,15 @@ emitted Tuna builders/source, not an independent binary proof.
   `call_chain_impure`, `call_chain_shadow_t`/`call_chain_shadow_f` exercise
   rejected extra-arg allocation/escape/capture, over-2-hop, direct-recursion,
   impure-guard, and plan-bound helper shadowing fallback with parity;
+  `examples/memory_loop_call_strategy.tuna` exercises top-level/local loop
+  bodies with call-sequence helper result bindings: `loop_call_region`,
+  `loop_call_arity3_region`, `loop_call_chain_region`,
+  `local_loop_call_region`, `local_loop_call_chain_region` call certified
+  arity-1..3/2-hop helpers per iteration with loop-region reset, while
+  negative modes `loop_call_impure`, `loop_call_rec`, `loop_call_capture`,
+  `loop_call_extra_escape`, `loop_call_too_long`, `loop_call_shadow`, and
+  `loop_call_rest_escape` exercise rejected helper/guard/recursion/capture/
+  extra-arg/over-2-hop/shadow/rest-escape composition with VM/AOT parity;
 - `loop_region`, `loop_branch`, `loop_switch`, and `loop_helper`/
   `loop_helper_base` exercise certified top-level tail-recursive loops with
   match/branch/switch/helper consuming plans, guarded scalar-pure region
@@ -763,7 +809,11 @@ escape/allocation/capture/shadow, arity mismatch, helper param shadow, guard
 escape, and missing/tampered summary witnesses, valid 2-hop arity-2/3 chain
 certificates and rejected direct/mutual recursion, over-2-hop, helper/pattern/
 plan-bound shadowing, extra-arg escape/allocation, and missing/tampered chain
-witnesses, scalar fallback of valid chains,
+witnesses, scalar fallback of valid chains, valid top-level/local loop-tail
+certificates composed with arity-2/3 helper and chain call-sequence summaries,
+and rejected loop helper recursion, over-2-hop, missing helpers, extra-arg
+escape/allocation, loop-param callee shadow, rest escape, and missing/tampered
+loop `callee-summary` witnesses,
 valid loop-region/branch/switch/helper loop certificates, loop-carried escape/
 store/capture/shadow/non-tail/arity/no-site rejection, missing/tampered
 `loop-reset` witnesses, valid local loop-region/branch/switch/helper loop
@@ -842,7 +892,14 @@ outer certified helper, which tail-calls the inner flat pure helper on the
 borrowed matched tree parameter plus one extra argument inside one
 caller-scoped call window; it reports `region_writes = 2,200,000`,
 `region_depth = 1`, `gc_events = 0`, `allocs = 0`, and identical result
-`2200000`.
+`2200000`. Certified helper-call loop benchmarks (`loop_call_benchmark` and
+`local_loop_call_benchmark`) run 2,200,000 tail-recursive iterations each:
+every iteration creates a temporary region pair, invokes a certified pure
+helper on it (arity-2 helper for the top-level loop; bounded 2-hop chain for
+the local loop) through a call-sequence plan result binding, and resets the
+loop entry region base before the self-tail back-edge; both report
+`region_writes = 2200000`, `region_depth = 1`, `gc_events = 0`, `allocs = 0`,
+and identical result `2200000`.
 
 ## 6. Honest limits / next work
 
@@ -910,17 +967,20 @@ first scalar/unboxing performance slice, not the full adaptive memory system:
   `examples/memory_guard_obligations.tpf`,
   `examples/memory_multi_arity_obligations.tpf`,
   `examples/memory_chain_obligations.tpf`,
+  `examples/memory_loop_call_obligations.tpf`,
   `examples/memory_scalar_obligations.tpf`,
   `examples/memory_scalar_guard_obligations.tpf`,
-  `examples/memory_scalar_multi_arity_obligations.tpf`, and
-  `examples/memory_scalar_chain_obligations.tpf`; a formal refinement proof that the
+  `examples/memory_scalar_multi_arity_obligations.tpf`,
+  `examples/memory_scalar_chain_obligations.tpf`, and
+  `examples/memory_scalar_loop_call_obligations.tpf`; a formal refinement proof that the
   checker and emitters equal their abstract models remains future work
   (currently bridged by package spec cases, conformance workloads, and
   deterministic source contract checks); the helper summary is passed as a
   trusted input table built by the compiler from its eligible local arity-1..3
   definitions, with the checker itself validating the selected helper/guard/
   chain predicates, and the refinement checks separately verify that table
-  construction, guard-key/chain summary witnesses, plan-bound shadow
+  construction, guard-key/chain summary witnesses, call-sequence plan/result-
+  slot emission and loop callee-summary witnesses, plan-bound shadow
   rejection, caller-scoped allocation/call/rollback ordering, strategy
   selection, loop certificate gating, loop-entry base save, reset-before-
   back-edge ordering, and nested per-level base-slot save/reset separation match

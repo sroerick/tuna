@@ -1337,6 +1337,10 @@ def rec named_plan_max_slots ems cur plan =
   | <"call" | _, extras> ->
       let a = list_max_slots ems cur extras in
       max2 a (cur + list_len extras)
+  | <"callseq" | _, extras, _, rest> ->
+      let a = list_max_slots ems cur extras in
+      let b = ems (cur + 1) rest in
+      max2 a (max2 (cur + 1) b)
   | <"inert" | expr> -> ems cur expr
   | _ -> cur
 
@@ -2975,6 +2979,13 @@ def rec quick_plan_target_ty consts std_map env sigs plan =
       (match kv_get fname sigs with
        | <"some" | <"sig" | _, rty>> -> rty
        | _ -> #tree)
+  | <"callseq" | fname, _, bname, rest> ->
+      let rty =
+        match kv_get fname sigs with
+        | <"some" | <"sig" | _, rt>> -> rt
+        | _ -> #tree
+      in
+      quick_expr_ty consts std_map (map_put bname (<0, rty>) env) sigs rest
   | <"inert" | expr> -> quick_expr_ty consts std_map env sigs expr
   | _ -> #tree
 
@@ -3202,6 +3213,8 @@ def mem_scalar_strategy_direct val pat =
 def rec plan_calls_shadowed env lfns plan =
   match plan with
   | <"call" | fname, _> ->
+      kv_get fname env != <"none" |> || kv_get fname lfns != <"none" |>
+  | <"callseq" | fname, _, _, _> ->
       kv_get fname env != <"none" |> || kv_get fname lfns != <"none" |>
   | <"lets" | _, next> -> plan_calls_shadowed env lfns next
   | <"branch" | _, tp, ep> ->
@@ -3672,6 +3685,22 @@ def rec emit_region_plan emit_e ctx env lfns leaf_base base_slot scrut_slot next
       let a_rb = region_rollback_code base_slot a_call in
       let a_c = emit_coerce rty target_ty fb_lbl a_rb in
       <a_c, l_call, target_ty>
+  | <"callseq" | fname, extras, bname, rest> ->
+      let <a_alloc, l_alloc, _> =
+        emit_region_alloc ctx fb_lbl leaf_base val scrut_slot base_slot acc lid
+      in
+      let <a_call, l_call, rty> =
+        emit_region_call emit_e ctx env lfns fname scrut_slot next_slot
+          extras a_alloc l_alloc
+      in
+      let a_rb = region_rollback_code base_slot a_call in
+      let a_store = x_store_disp rbp (slot_disp next_slot) rax :: a_rb in
+      let env2 = map_put bname (<next_slot, rty>) env in
+      let <a_rest, l_rest, tr> =
+        emit_e ctx env2 lfns (next_slot + 1) is_tail rest a_store l_call
+      in
+      let a_c = emit_coerce tr target_ty fb_lbl a_rest in
+      <a_c, l_rest, target_ty>
   | <"inert" | expr> ->
       let <a1, l1, te> = emit_e ctx env lfns next_slot is_tail expr acc lid in
       let a1c = emit_coerce te target_ty fb_lbl a1 in

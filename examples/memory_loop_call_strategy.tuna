@@ -1,0 +1,166 @@
+def id_bool x = x
+
+def loop_call_pair p k =
+  match p with
+  | <a, b> when a == k -> 1
+  | <a, b> -> 2
+
+def loop_call_pair3 p k m =
+  match p with
+  | <a, b> when a == k && b == m -> 1
+  | <a, b> -> 2
+
+def loop_chain_inner p k =
+  match p with
+  | <a, b> when a == k -> 1
+  | <a, b> -> 2
+
+def loop_chain_outer p k =
+  match p with
+  | <a, b> -> loop_chain_inner p k
+
+def loop_call_impure_helper p k =
+  match p with
+  | <a, b> when id_bool (a == k) -> 1
+  | <a, b> -> 2
+
+def rec loop_call_rec_helper p k =
+  match p with
+  | <a, b> when a == k -> 1
+  | <a, b> -> loop_call_rec_helper p k
+
+def loop_call_capture_helper p k =
+  match p with
+  | <a, b> ->
+      let f = fn q -> p in
+      1
+
+def loop_three_inner p k =
+  match p with
+  | <a, b> when a == k -> 1
+  | <a, b> -> 2
+
+def loop_three_mid p k =
+  match p with
+  | <a, b> -> loop_three_inner p k
+
+def loop_three_top p k =
+  match p with
+  | <a, b> -> loop_three_mid p k
+
+def rec loop_call_region n acc root =
+  if n <= 0 then acc
+  else
+    let tmp = <root, root> in
+    let r = loop_call_pair tmp root in
+    loop_call_region (n - 1) (acc + r) root
+
+def rec loop_call_arity3_region n acc root =
+  if n <= 0 then acc
+  else
+    let tmp = <root, root> in
+    let r = loop_call_pair3 tmp root root in
+    loop_call_arity3_region (n - 1) (acc + r) root
+
+def rec loop_call_chain_region n acc root =
+  if n <= 0 then acc
+  else
+    let tmp = <root, root> in
+    let r = loop_chain_outer tmp root in
+    loop_call_chain_region (n - 1) (acc + r) root
+
+def local_loop_call_region n acc root =
+  let rec go i a r =
+    if i <= 0 then a
+    else
+      let tmp = <r, r> in
+      let q = loop_call_pair tmp r in
+      go (i - 1) (a + q) r
+  in
+  go n acc root
+
+def local_loop_call_chain_region n acc root =
+  let rec go i a r =
+    if i <= 0 then a
+    else
+      let tmp = <r, r> in
+      let q = loop_chain_outer tmp r in
+      go (i - 1) (a + q) r
+  in
+  go n acc root
+
+def rec loop_call_impure_region n acc root =
+  if n <= 0 then acc
+  else
+    let tmp = <root, root> in
+    let r = loop_call_impure_helper tmp root in
+    loop_call_impure_region (n - 1) (acc + r) root
+
+def rec loop_call_rec_region n acc root =
+  if n <= 0 then acc
+  else
+    let tmp = <root, root> in
+    let r = loop_call_rec_helper tmp root in
+    loop_call_rec_region (n - 1) (acc + r) root
+
+def rec loop_call_capture_region n acc root =
+  if n <= 0 then acc
+  else
+    let tmp = <root, root> in
+    let r = loop_call_capture_helper tmp root in
+    loop_call_capture_region (n - 1) (acc + r) root
+
+def rec loop_call_extra_escape_region n acc root =
+  if n <= 0 then acc
+  else
+    let tmp = <root, root> in
+    let r = loop_call_pair tmp tmp in
+    loop_call_extra_escape_region (n - 1) (acc + r) root
+
+def rec loop_call_too_long_region n acc root =
+  if n <= 0 then acc
+  else
+    let tmp = <root, root> in
+    let r = loop_three_top tmp root in
+    loop_call_too_long_region (n - 1) (acc + r) root
+
+def rec loop_call_shadow_region n acc root =
+  if n <= 0 then acc
+  else
+    let tmp = <root, root> in
+    let loop_call_pair = loop_call_pair tmp root in
+    loop_call_shadow_region (n - 1) (acc + loop_call_pair) root
+
+def rec loop_call_rest_escape_region n acc root =
+  if n <= 0 then acc
+  else
+    let tmp = <root, root> in
+    let r = loop_call_pair tmp root in
+    loop_call_rest_escape_region (n - 1) (acc + r) tmp
+
+export def main mode =
+  if mode == "loop_call_region" then
+    "loop_call_region:" ++ prim("int.to_bytes", loop_call_region 20 0 (<"r", "s">))
+  else if mode == "loop_call_arity3_region" then
+    "loop_call_arity3_region:" ++ prim("int.to_bytes", loop_call_arity3_region 20 0 (<"r", "s">))
+  else if mode == "loop_call_chain_region" then
+    "loop_call_chain_region:" ++ prim("int.to_bytes", loop_call_chain_region 20 0 (<"r", "s">))
+  else if mode == "local_loop_call_region" then
+    "local_loop_call_region:" ++ prim("int.to_bytes", local_loop_call_region 20 0 (<"r", "s">))
+  else if mode == "local_loop_call_chain_region" then
+    "local_loop_call_chain_region:" ++ prim("int.to_bytes", local_loop_call_chain_region 20 0 (<"r", "s">))
+  else if mode == "loop_call_impure" then
+    "loop_call_impure:" ++ prim("int.to_bytes", loop_call_impure_region 20 0 (<"r", "s">))
+  else if mode == "loop_call_rec" then
+    "loop_call_rec:" ++ prim("int.to_bytes", loop_call_rec_region 20 0 (<"r", "s">))
+  else if mode == "loop_call_capture" then
+    "loop_call_capture:" ++ prim("int.to_bytes", loop_call_capture_region 20 0 (<"r", "s">))
+  else if mode == "loop_call_extra_escape" then
+    "loop_call_extra_escape:" ++ prim("int.to_bytes", loop_call_extra_escape_region 20 0 (<"r", "s">))
+  else if mode == "loop_call_too_long" then
+    "loop_call_too_long:" ++ prim("int.to_bytes", loop_call_too_long_region 20 0 (<"r", "s">))
+  else if mode == "loop_call_shadow" then
+    "loop_call_shadow:" ++ prim("int.to_bytes", loop_call_shadow_region 20 0 (<"r", "s">))
+  else if mode == "loop_call_rest_escape" then
+    "loop_call_rest_escape:" ++ prim("int.to_bytes", loop_call_rest_escape_region 20 0 (<"r", "s">))
+  else "unknown"
