@@ -559,6 +559,61 @@ def filmstrip_sigs = [
   <"tcvm_pp_filmstrip_handle_hotkey", mono (fn2 ty_tree ty_string ty_tree)>
 ]
 
+def flashcards_sigs = [
+  <"tcvm_pp_flashcards_card_back", mono (ty_fun ty_tree ty_string)>;
+  <"tcvm_pp_flashcards_card_by_id", mono (ty_fun (ty_list ty_tree) (ty_fun ty_string ty_tree))>;
+  <"tcvm_pp_flashcards_card_content_hash", mono (ty_fun ty_tree ty_string)>;
+  <"tcvm_pp_flashcards_card_deck_id", mono (ty_fun ty_tree ty_string)>;
+  <"tcvm_pp_flashcards_card_detached", mono (ty_fun ty_tree ty_bool)>;
+  <"tcvm_pp_flashcards_card_difficulty", mono (ty_fun ty_tree ty_nat)>;
+  <"tcvm_pp_flashcards_card_due", mono (ty_fun ty_tree ty_nat)>;
+  <"tcvm_pp_flashcards_card_ease", mono (ty_fun ty_tree ty_nat)>;
+  <"tcvm_pp_flashcards_card_front", mono (ty_fun ty_tree ty_string)>;
+  <"tcvm_pp_flashcards_card_id", mono (ty_fun ty_tree ty_string)>;
+  <"tcvm_pp_flashcards_card_interval", mono (ty_fun ty_tree ty_nat)>;
+  <"tcvm_pp_flashcards_card_lapses", mono (ty_fun ty_tree ty_nat)>;
+  <"tcvm_pp_flashcards_card_last_review", mono (ty_fun ty_tree ty_nat)>;
+  <"tcvm_pp_flashcards_card_new", poly1 (ty_fun ta (ty_fun ty_tree (ty_fun ty_string (ty_fun ty_string (ty_fun (ty_list ty_string) (ty_fun ty_nat ty_tree))))))>;
+  <"tcvm_pp_flashcards_card_replace", mono (ty_fun (ty_list ty_tree) (ty_fun ty_tree (ty_list ty_tree)))>;
+  <"tcvm_pp_flashcards_card_reps", mono (ty_fun ty_tree ty_nat)>;
+  <"tcvm_pp_flashcards_card_source", mono (ty_fun ty_tree ty_tree)>;
+  <"tcvm_pp_flashcards_card_stability", mono (ty_fun ty_tree ty_nat)>;
+  <"tcvm_pp_flashcards_card_state", mono (ty_fun ty_tree ty_string)>;
+  <"tcvm_pp_flashcards_card_suspended", mono (ty_fun ty_tree ty_bool)>;
+  <"tcvm_pp_flashcards_card_tags", poly1 (ty_fun ty_tree (ty_list ta))>;
+  <"tcvm_pp_flashcards_deck_archive", mono (ty_fun ty_tree ty_tree)>;
+  <"tcvm_pp_flashcards_deck_archived", mono (ty_fun ty_tree ty_bool)>;
+  <"tcvm_pp_flashcards_deck_by_id", mono (ty_fun (ty_list ty_tree) (ty_fun ty_string ty_tree))>;
+  <"tcvm_pp_flashcards_deck_description", mono (ty_fun ty_tree ty_string)>;
+  <"tcvm_pp_flashcards_deck_id", mono (ty_fun ty_tree ty_string)>;
+  <"tcvm_pp_flashcards_deck_max_interval", mono (ty_fun ty_tree ty_nat)>;
+  <"tcvm_pp_flashcards_deck_new", poly2 (ty_fun ty_string (ty_fun ta (ty_fun tb (ty_fun ty_string (ty_fun ty_nat (ty_fun ty_nat ty_tree))))))>;
+  <"tcvm_pp_flashcards_deck_new_limit", mono (ty_fun ty_tree ty_nat)>;
+  <"tcvm_pp_flashcards_deck_scheduler", mono (ty_fun ty_tree ty_string)>;
+  <"tcvm_pp_flashcards_deck_title", mono (ty_fun ty_tree ty_string)>;
+  <"tcvm_pp_flashcards_due_queue", mono (ty_fun (ty_list ty_tree) (ty_fun (ty_list ty_tree) (ty_fun ty_nat (ty_fun ty_nat (ty_fun ty_bool ty_tree)))))>;
+  <"tcvm_pp_flashcards_error_tag", mono (ty_fun ty_nat ty_string)>;
+  <"tcvm_pp_flashcards_extract_dabar", poly1 (ty_fun ty_tree (ty_fun ta (ty_fun ty_nat (ty_fun ty_bool ty_tree))))>;
+  <"tcvm_pp_flashcards_extract_note", poly2 (ty_fun (ty_list ta) (ty_fun tb (ty_fun ty_nat ty_tree)))>;
+  <"tcvm_pp_flashcards_extract_receipt", poly3 (ty_fun ta (ty_fun ty_tree (ty_fun ty_tree (ty_fun tb (ty_fun tc ty_tree)))))>;
+  <"tcvm_pp_flashcards_fsrs_schedule", mono (ty_fun ty_tree (ty_fun ty_string (ty_fun ty_nat (ty_fun ty_nat (ty_fun ty_nat ty_tree)))))>;
+  <"tcvm_pp_flashcards_journal_fold", mono (ty_fun (ty_list ty_tree) (ty_list ty_tree))>;
+  <"tcvm_pp_flashcards_journal_fold_from", mono (ty_fun (ty_list ty_tree) (ty_fun (ty_list ty_tree) (ty_list ty_tree)))>;
+  <"tcvm_pp_flashcards_record_review", mono (ty_fun ty_tree (ty_fun (ty_list ty_tree) (ty_fun (ty_list ty_tree) (ty_fun ty_tree (ty_fun ty_string (ty_fun ty_nat (ty_fun ty_string ty_tree)))))))>;
+  <"tcvm_pp_flashcards_replay_journal", mono (ty_fun (ty_list ty_tree) (ty_fun (ty_list ty_tree) (ty_fun (ty_list ty_tree) ty_tree)))>;
+  <"tcvm_pp_flashcards_review", mono (ty_fun ty_tree (ty_fun ty_tree (ty_fun ty_string (ty_fun ty_nat ty_tree))))>;
+  <"tcvm_pp_flashcards_sm2_schedule", mono (ty_fun ty_tree (ty_fun ty_string (ty_fun ty_nat (ty_fun ty_nat (ty_fun ty_string ty_tree)))))>;
+  <"tcvm_pp_flashcards_smoke", poly1 (ty_fun ta ty_tree)>;
+  <"tcvm_pp_flashcards_stats", mono (ty_fun (ty_list ty_tree) (ty_fun (ty_list ty_tree) (ty_fun ty_nat ty_tree)))>;
+  <"tcvm_pp_flashcards_store_commit", poly2 (ty_fun ty_string (ty_fun ty_string (ty_fun ta (ty_fun (ty_list ty_tree) (ty_fun tb ty_tree)))))>;
+  <"tcvm_pp_flashcards_store_ensure", mono (ty_fun ty_string ty_tree)>;
+  <"tcvm_pp_flashcards_store_load", mono (ty_fun ty_string ty_tree)>;
+  <"tcvm_pp_flashcards_suspend", mono (ty_fun ty_tree ty_tree)>;
+  <"tcvm_pp_flashcards_sync_extracted", mono (ty_fun (ty_list ty_tree) (ty_fun (ty_list ty_tree) (ty_fun ty_string (ty_fun ty_nat ty_tree))))>;
+  <"tcvm_pp_flashcards_unsuspend", mono (ty_fun ty_tree ty_tree)>;
+  <"tcvm_pp_flashcards_version", poly1 (ty_fun ta ty_nat)>
+]
+
 export def core_pkg_sigs pkg =
   match pkg with
   | "core/std" ->
@@ -579,6 +634,7 @@ export def core_pkg_sigs pkg =
   | "pkg/tcvm_pp_notes" -> <"some" | notes_sigs>
   | "pkg/tcvm_pp_pads" -> <"some" | pads_sigs>
   | "pkg/tcvm_pp_filmstrip" -> <"some" | filmstrip_sigs>
+  | "pkg/tcvm_pp_flashcards" -> <"some" | flashcards_sigs>
   | _ -> <"none" |>
 
 -- Primitive descriptors: <"some" | arity, helper_var_name, return_ty>
