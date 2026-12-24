@@ -823,6 +823,28 @@ def structed_sigs = [
   <"tcvm_pp_structed_smoke", poly1 (ty_fun ta ty_tree)>
 ]
 
+def hypertest_sigs = [
+  <"tcvm_pp_hypertest_parse", mono (fn1 ty_string ty_tree)>;
+  <"tcvm_pp_hypertest_serialize", mono (fn1 ty_tree ty_string)>;
+  <"tcvm_pp_hypertest_select", mono (fn2 ty_tree ty_string ty_tree)>;
+  <"tcvm_pp_hypertest_select_one", mono (fn2 ty_tree ty_string ty_tree)>;
+  <"tcvm_pp_hypertest_text", mono (fn2 ty_tree ty_string ty_tree)>;
+  <"tcvm_pp_hypertest_assert_count", mono (fn3 ty_tree ty_string ty_nat ty_tree)>;
+  <"tcvm_pp_hypertest_apply_swap", poly1 (fn4 ty_tree ty_string ty_string (ty_list ta) ty_tree)>;
+  <"tcvm_pp_hypertest_apply_swap_html", mono (fn4 ty_tree ty_string ty_string ty_string ty_tree)>;
+  <"tcvm_pp_hypertest_apply_oob", mono (fn4 ty_tree ty_string ty_string ty_string ty_tree)>;
+  <"tcvm_pp_hypertest_apply_parts", mono (fn2 ty_tree (ty_list ty_tree) ty_tree)>;
+  <"tcvm_pp_hypertest_check_zero_js", mono (fn2 ty_tree ty_string ty_tree)>;
+  <"tcvm_pp_hypertest_check_unsupported", mono (fn2 ty_tree ty_string ty_tree)>;
+  <"tcvm_pp_hypertest_drift_diff", mono (fn2 ty_tree ty_tree ty_tree)>;
+  <"tcvm_pp_hypertest_drift_diff_strict", mono (fn2 ty_tree ty_tree ty_tree)>;
+  <"tcvm_pp_hypertest_assert_no_drift", mono (fn2 ty_tree ty_tree ty_tree)>;
+  <"tcvm_pp_hypertest_assert_snapshot", mono (fn2 ty_tree ty_string ty_tree)>;
+  <"tcvm_pp_hypertest_trigger", poly4 (fn4 ty_tree ta tb (fn4 tc td (ty_list ty_tree) ty_string ty_tree) ty_tree)>;
+  <"tcvm_pp_hypertest_roundtrip", poly2 (fn3 ty_tree (ty_list ty_tree) (fn4 ta tb (ty_list ty_tree) ty_string ty_tree) ty_tree)>;
+  <"tcvm_pp_hypertest_smoke", poly1 (fn1 ta ty_tree)>
+]
+
 export def core_pkg_sigs pkg =
   match pkg with
   | "core/std" ->
@@ -848,6 +870,7 @@ export def core_pkg_sigs pkg =
   | "pkg/tcvm_pp_dabar" -> <"some" | dabar_sigs>
   | "pkg/tcvm_pp_songs" -> <"some" | songs_sigs>
   | "pkg/tcvm_pp_structed" -> <"some" | structed_sigs>
+  | "pkg/tcvm_pp_hypertest" -> <"some" | hypertest_sigs>
   | _ -> <"none" |>
 
 -- Primitive descriptors: <"some" | arity, helper_var_name, return_ty>
