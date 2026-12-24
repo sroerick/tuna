@@ -7,6 +7,8 @@ import "core/typing" [
 def ta = ty_var (-1)
 def tb = ty_var (-2)
 def tc = ty_var (-3)
+def td = ty_var (-4)
+def te = ty_var (-5)
 
 def fn1 a r = ty_fun a r
 def fn2 a b r = ty_fun a (ty_fun b r)
@@ -19,6 +21,8 @@ def mono ty = <"scheme" | [], ty>
 def poly1 ty = <"scheme" | [-1], ty>
 def poly2 ty = <"scheme" | [-1; -2], ty>
 def poly3 ty = <"scheme" | [-1; -2; -3], ty>
+def poly4 ty = <"scheme" | [-1; -2; -3; -4], ty>
+def poly5 ty = <"scheme" | [-1; -2; -3; -4; -5], ty>
 
 def std_list_sigs = [
   <"list_len", poly1 (fn1 (ty_list ta) ty_nat)>;
@@ -599,7 +603,21 @@ def flashcards_sigs = [
   <"tcvm_pp_flashcards_fsrs_schedule", mono (ty_fun ty_tree (ty_fun ty_string (ty_fun ty_nat (ty_fun ty_nat (ty_fun ty_nat ty_tree)))))>;
   <"tcvm_pp_flashcards_journal_fold", mono (ty_fun (ty_list ty_tree) (ty_list ty_tree))>;
   <"tcvm_pp_flashcards_journal_fold_from", mono (ty_fun (ty_list ty_tree) (ty_fun (ty_list ty_tree) (ty_list ty_tree)))>;
-
+  <"tcvm_pp_flashcards_note_list", poly5 (ty_fun ta (ty_fun tb (ty_fun tc (ty_fun td (ty_fun te (ty_list ty_tree))))))>;
+  <"tcvm_pp_flashcards_record_review", mono (ty_fun ty_tree (ty_fun (ty_list ty_tree) (ty_fun (ty_list ty_tree) (ty_fun ty_tree (ty_fun ty_string (ty_fun ty_nat (ty_fun ty_string ty_tree)))))))>;
+  <"tcvm_pp_flashcards_replay_journal", mono (ty_fun (ty_list ty_tree) (ty_fun (ty_list ty_tree) (ty_fun (ty_list ty_tree) ty_tree)))>;
+  <"tcvm_pp_flashcards_review", mono (ty_fun ty_tree (ty_fun ty_tree (ty_fun ty_string (ty_fun ty_nat ty_tree))))>;
+  <"tcvm_pp_flashcards_sm2_schedule", mono (ty_fun ty_tree (ty_fun ty_string (ty_fun ty_nat (ty_fun ty_nat (ty_fun ty_string ty_tree)))))>;
+  <"tcvm_pp_flashcards_smoke", poly1 (ty_fun ta ty_tree)>;
+  <"tcvm_pp_flashcards_stats", mono (ty_fun (ty_list ty_tree) (ty_fun (ty_list ty_tree) (ty_fun ty_nat ty_tree)))>;
+  <"tcvm_pp_flashcards_store_commit", poly2 (ty_fun ty_string (ty_fun ty_string (ty_fun ta (ty_fun (ty_list ty_tree) (ty_fun tb ty_tree)))))>;
+  <"tcvm_pp_flashcards_store_ensure", mono (ty_fun ty_string ty_tree)>;
+  <"tcvm_pp_flashcards_store_load", mono (ty_fun ty_string ty_tree)>;
+  <"tcvm_pp_flashcards_suspend", mono (ty_fun ty_tree ty_tree)>;
+  <"tcvm_pp_flashcards_sync_extracted", mono (ty_fun (ty_list ty_tree) (ty_fun (ty_list ty_tree) (ty_fun ty_string (ty_fun ty_nat ty_tree))))>;
+  <"tcvm_pp_flashcards_unsuspend", mono (ty_fun ty_tree ty_tree)>;
+  <"tcvm_pp_flashcards_version", poly1 (ty_fun ta ty_nat)>
+]
 
 export def core_pkg_sigs pkg =
   match pkg with
