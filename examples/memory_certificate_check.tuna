@@ -1,4 +1,4 @@
-import "core/std" [list_len]
+import "core/std" [list_len, list_concat]
 -- End-to-end conformance workload for Roadmap Step 4 proof-carrying memory
 -- certificates.  Uses the same trusted checker that core_aot_x64 calls before
 -- scoped region emission; every malformed/tampered/unsafe certificate must
@@ -232,6 +232,77 @@ def nested_build variant =
   let outer_cont = mk_call3 "outer"
     <"e_var" | "n"> <"e_var" | "acc"> <"e_var" | "root"> in
   <outerp, outer_body, outer_cont>
+
+def nested_call_build variant =
+  let outerp = ["n"; "acc"; "root"] in
+  let outer_val = <"e_fork" | <"e_var" | "root">, <"e_var" | "root">> in
+  let inner_third =
+    if variant == "shadow" then "tmp" else "r" in
+  let inner_params = ["m"; "x"; inner_third] in
+  let inner_val = <"e_fork" | <"e_var" | inner_third>, <"e_var" | inner_third>> in
+  let inner_pat = <"p_fork" | <"p_var" | "u">, <"p_var" | "v">> in
+  let inner_name =
+    if variant == "local_chain" || variant == "recursion"
+    then "inner_h" else "inner_chain" in
+  let inner_extra =
+    if variant == "cross_escape" then <"e_var" | "tmp">
+    else <"e_var" | inner_third> in
+  let inner_call = mk_call2 inner_name <"e_var" | "itmp"> inner_extra in
+  let inner_tail_third =
+    if variant == "rest_escape" then <"e_var" | "itmp">
+    else <"e_var" | inner_third> in
+  let inner_rest = mk_call3 "inner"
+    <"e_binop" | "-", <"e_var" | "m">, <"e_num" | 1>>
+    <"e_binop" | "+", <"e_var" | "x">, <"e_var" | "q">>
+    inner_tail_third in
+  let inner_sb = <"e_let" | "q", false, [], inner_call, inner_rest> in
+  let inner_site = <"e_let" | "itmp", false, [], inner_val, inner_sb> in
+  let inner_base = <"arm" | <"p_bool" | true>, <>, <"e_var" | "x">> in
+  let inner_fbody = <"e_match" |
+    <"e_binop" | "<=", <"e_var" | "m">, <"e_num" | 0>>,
+    [inner_base; <"arm" | <"p_bool" | false>, <>, inner_site>]> in
+  let inner_call0 = mk_call3 "inner"
+    <"e_num" | 2> <"e_var" | "or"> <"e_var" | "root"> in
+  let outer_tail = mk_call3 "outer"
+    <"e_binop" | "-", <"e_var" | "n">, <"e_num" | 1>>
+    <"e_binop" | "+", <"e_var" | "acc">, <"e_var" | "res">>
+    <"e_var" | "root"> in
+  let cont = <"e_let" | "res", false, [], inner_call0, outer_tail> in
+  let inner_def = <"e_let" | "inner", true, inner_params, inner_fbody, cont> in
+  let outer_helper =
+    if variant == "local_chain" then "outer_chain" else "outer_h" in
+  let outer_arg =
+    if variant == "outer_extra_escape" then <"e_var" | "tmp">
+    else <"e_var" | "root"> in
+  let outer_call = mk_call2 outer_helper <"e_var" | "tmp"> outer_arg in
+  let outer_sb = <"e_let" | "or", false, [], outer_call, inner_def> in
+  let outer_site = <"e_let" | "tmp", false, [], outer_val, outer_sb> in
+  let outer_base = <"arm" | <"p_bool" | true>, <>, <"e_var" | "acc">> in
+  let outer_body = <"e_match" |
+    <"e_binop" | "<=", <"e_var" | "n">, <"e_num" | 0>>,
+    [outer_base; <"arm" | <"p_bool" | false>, <>, outer_site>]> in
+  let outer_cont = mk_call3 "outer"
+    <"e_var" | "n"> <"e_var" | "acc"> <"e_var" | "root"> in
+  let outer_h = mk_sum2_helper "outer_h" "p" "k" "a" "b" in
+  let inner_h = mk_sum2_helper "inner_h" "p" "k" "a" "b" in
+  let chain_flat = mk_sum2_helper "inner_flat" "p" "k" "a" "b" in
+  let hp = <"p_fork" | <"p_var" | "a">, <"p_var" | "b">> in
+  let call_flat = mk_call2 "inner_flat" <"e_var" | "p"> <"e_var" | "k"> in
+  let chain_body = <"e_match" | <"e_var" | "p">, [<"arm" | hp, <>, call_flat>]> in
+  let inner_chain = <"helper2" | "inner_chain", "p", "k", chain_body> in
+  let outer_flat_call = mk_call2 "inner_flat" <"e_var" | "p"> <"e_var" | "k"> in
+  let outer_chain_body = <"e_match" | <"e_var" | "p">,
+    [<"arm" | hp, <>, outer_flat_call>]> in
+  let outer_chain = <"helper2" | "outer_chain", "p", "k", outer_chain_body> in
+  let rec_call = mk_call2 "inner_h" <"e_var" | "p"> <"e_var" | "k"> in
+  let rec_body = <"e_match" | <"e_var" | "p">, [<"arm" | hp, <>, rec_call>]> in
+  let rec_helper = <"helper2" | "inner_h", "p", "k", rec_body> in
+  let inner_helpers =
+    if variant == "recursion" then [rec_helper] else [inner_h] in
+  let all_helpers =
+    if variant == "no_helpers" then []
+    else list_concat [inner_helpers; [chain_flat; inner_chain; outer_chain; outer_h]] in
+  <outerp, outer_body, outer_cont, inner_params, inner_fbody, all_helpers>
 
 def loop_cert_obs c =
   match c with
@@ -1465,6 +1536,77 @@ export def main mode =
     let bad = mc_local_loop_cert_with_obs c
       (drop_obl_entry "loop-handle" (cert_obs c)) in
     if mc_verify_local_loop "spin" loop_params loop_body loop_outer_call bad == #gc
+       then "gc" else "bad"
+  else if mode == "nested_call_valid" then
+    let <bp, body, outer, _ip, _ib, helpers> = nested_call_build "valid" in
+    let c = mc_emit_loop_cert_helpers helpers "outer" bp body in
+    let lc = mc_emit_local_loop_cert_helpers helpers "outer" bp body outer in
+    if mc_verify_loop_helpers helpers "outer" bp body c == #region
+       && mc_verify_local_loop_helpers helpers "outer" bp body outer lc == #region
+       && list_len (mc_loop_nested_keys helpers body) == 1
+       then "region" else "gc"
+  else if mode == "local_nested_call_valid" then
+    let <bp, body, outer, _ip, _ib, helpers> = nested_call_build "local_chain" in
+    let lc = mc_emit_local_loop_cert_helpers helpers "outer" bp body outer in
+    let c = mc_emit_loop_cert_helpers helpers "outer" bp body in
+    if mc_verify_local_loop_helpers helpers "outer" bp body outer lc == #region
+       && mc_verify_loop_helpers helpers "outer" bp body c == #region
+       then "region" else "gc"
+  else if mode == "nested_call_cross_escape" then
+    let <bp, body, outer, _ip, _ib, helpers> = nested_call_build "cross_escape" in
+    let c = mc_emit_loop_cert_helpers helpers "outer" bp body in
+    let lc = mc_emit_local_loop_cert_helpers helpers "outer" bp body outer in
+    if mc_verify_loop_helpers helpers "outer" bp body c == #gc
+       && mc_verify_local_loop_helpers helpers "outer" bp body outer lc == #gc
+       then "gc" else "bad"
+  else if mode == "nested_call_shadow" then
+    let <bp, body, outer, _ip, _ib, helpers> = nested_call_build "shadow" in
+    let c = mc_emit_loop_cert_helpers helpers "outer" bp body in
+    if mc_verify_loop_helpers helpers "outer" bp body c == #gc then "gc" else "bad"
+  else if mode == "nested_call_recursion" then
+    let <bp, body, outer, _ip, _ib, helpers> = nested_call_build "recursion" in
+    let c = mc_emit_loop_cert_helpers helpers "outer" bp body in
+    let lc = mc_emit_local_loop_cert_helpers helpers "outer" bp body outer in
+    if mc_verify_loop_helpers helpers "outer" bp body c == #gc
+       && mc_verify_local_loop_helpers helpers "outer" bp body outer lc == #gc
+       then "gc" else "bad"
+  else if mode == "nested_call_rest_escape" then
+    let <bp, body, outer, _ip, _ib, helpers> = nested_call_build "rest_escape" in
+    let c = mc_emit_loop_cert_helpers helpers "outer" bp body in
+    if mc_verify_loop_helpers helpers "outer" bp body c == #gc then "gc" else "bad"
+  else if mode == "nested_call_outer_extra_escape" then
+    let <bp, body, outer, _ip, _ib, helpers> = nested_call_build "outer_extra_escape" in
+    let c = mc_emit_loop_cert_helpers helpers "outer" bp body in
+    if mc_verify_loop_helpers helpers "outer" bp body c == #gc then "gc" else "bad"
+  else if mode == "nested_call_no_helpers" then
+    let <bp, body, outer, _ip, _ib, helpers> = nested_call_build "no_helpers" in
+    let c = mc_emit_loop_cert_helpers helpers "outer" bp body in
+    if mc_verify_loop_helpers helpers "outer" bp body c == #gc then "gc" else "bad"
+  else if mode == "nested_call_tampered_summary" then
+    let <bp, body, outer, _ip, _ib, helpers> = nested_call_build "valid" in
+    let c = mc_emit_loop_cert_helpers helpers "outer" bp body in
+    let bad = mc_loop_cert_with_obs c
+      (replace_obl_witness "callee-summary" <"tampered" |> (loop_cert_obs c)) in
+    if mc_verify_loop_helpers helpers "outer" bp body bad == #gc then "gc" else "bad"
+  else if mode == "nested_call_missing_summary" then
+    let <bp, body, outer, _ip, _ib, helpers> = nested_call_build "valid" in
+    let c = mc_emit_loop_cert_helpers helpers "outer" bp body in
+    let bad = mc_loop_cert_with_obs c
+      (drop_obl_entry "callee-summary" (loop_cert_obs c)) in
+    if mc_verify_loop_helpers helpers "outer" bp body bad == #gc then "gc" else "bad"
+  else if mode == "nested_call_tampered_nested" then
+    let <bp, body, outer, _ip, _ib, helpers> = nested_call_build "valid" in
+    let c = mc_emit_loop_cert_helpers helpers "outer" bp body in
+    let bad = mc_loop_cert_with_obs c
+      (replace_obl_witness "loop-nested" <"tampered" |> (loop_cert_obs c)) in
+    if mc_verify_loop_helpers helpers "outer" bp body bad == #gc then "gc" else "bad"
+  else if mode == "nested_call_inner_summary_tampered" then
+    let <bp, body, outer, ip, ib, helpers> = nested_call_build "valid" in
+    let inner_outer = mk_call3 "inner" <"e_num" | 2> <"e_var" | "or"> <"e_var" | "root"> in
+    let ic = mc_emit_local_loop_cert_helpers helpers "inner" ip ib inner_outer in
+    let bad = mc_local_loop_cert_with_obs ic
+      (replace_obl_witness "callee-summary" <"tampered" |> (local_loop_cert_obs ic)) in
+    if mc_verify_local_loop_helpers helpers "inner" ip ib inner_outer bad == #gc
        then "gc" else "bad"
   else if mode == "loop_sites_missing" then
     let c = mc_emit_loop_cert "spin" loop_params loop_body in

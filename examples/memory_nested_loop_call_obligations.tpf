@@ -1,0 +1,162 @@
+;; Kernel-checked nested self-tail-recursive loop + helper/chain call laws.
+;; Composes loop-nested per-level base slots with caller-scoped region call
+;; windows in outer and inner loops; any violation rejects to GC.
+
+(defn mc-and (a b)
+  (match a
+    (leaf leaf)
+    (stem u b)
+    (fork x y leaf)))
+(defn rec iteq (a b)
+  (match a
+    (leaf
+      (match b
+        (leaf (stem leaf))
+        (stem x leaf)
+        (fork x y leaf)))
+    (stem a1
+      (match b
+        (leaf leaf)
+        (stem b1 (iteq a1 b1))
+        (fork x y leaf)))
+    (fork a1 a2
+      (match b
+        (leaf leaf)
+        (stem x leaf)
+        (fork b1 b2 (mc-and (iteq a1 b1) (iteq a2 b2)))))))
+(defn rstate (heap region) (fork heap region))
+(defn rheap (s)
+  (match s
+    (leaf leaf)
+    (stem x leaf)
+    (fork heap region heap)))
+(defn rregion (s)
+  (match s
+    (leaf leaf)
+    (stem x leaf)
+    (fork heap region region)))
+(defn gc-alloc (s node)
+  (match s
+    (leaf leaf)
+    (stem x leaf)
+    (fork heap region (fork (fork node heap) region))))
+(defn region-alloc (s node)
+  (match s
+    (leaf leaf)
+    (stem x leaf)
+    (fork heap region (fork heap (fork node region)))))
+(defn region-reset (s base)
+  (match s
+    (leaf leaf)
+    (stem x leaf)
+    (fork heap region (fork heap base))))
+(defn nested-call-run (verdict s node base)
+  (match verdict
+    (leaf (gc-alloc s node))
+    (stem v1
+      (match v1
+        (leaf (region-reset (region-alloc (region-alloc s node) node) base))
+        (stem v2
+          (match v2
+            (leaf (region-reset (region-alloc (region-alloc s node) node) base))
+            (stem x (gc-alloc s node))
+            (fork x y (gc-alloc s node))))
+        (fork x y (gc-alloc s node))))
+    (fork x y (gc-alloc s node))))
+;; --- Nested outer/inner loop + callseq/chain summary composition laws ---
+
+(defn nlc-key (shape)
+  (match shape
+    (leaf (fork (stem leaf) (fork (stem leaf) (fork (stem leaf) (stem leaf)))))
+    (stem s
+      (match s
+        (leaf (fork (stem (stem leaf)) (fork (stem (stem leaf)) (stem leaf))))
+        (stem u
+          (match u
+            (leaf (fork (stem (stem (stem leaf))) (stem leaf)))
+            (stem x leaf)
+            (fork x y leaf)))
+        (fork x y leaf)))
+    (fork x y leaf)))
+
+(defn nlc-shape-ok (shape)
+  (match shape
+    (leaf (stem leaf))
+    (stem s
+      (match s
+        (leaf (stem leaf))
+        (stem x leaf)
+        (fork x y leaf)))
+    (fork x y leaf)))
+
+(defn nlc-witness (shape)
+  (fork (stem leaf) (fork shape (nlc-key shape))))
+
+(defn nlc-verify (shape w)
+  (mc-and (nlc-shape-ok shape)
+          (iteq w (nlc-witness shape))))
+
+(defn nlc-verdict (shape w)
+  (match (nlc-verify shape w)
+    (leaf leaf)
+    (stem u (stem (stem leaf)))
+    (fork x y leaf)))
+
+(theorem mc-nested-loop-call-top-chain-selects-region
+  (= (nlc-verdict leaf (nlc-witness leaf)) (stem (stem leaf)))
+  (reduce))
+
+(theorem mc-nested-loop-call-local-chain-selects-region
+  (= (nlc-verdict (stem leaf) (nlc-witness (stem leaf))) (stem (stem leaf)))
+  (reduce))
+
+(theorem mc-nested-loop-call-cross-escape-falls-back-gc
+  (= (nlc-verdict (fork leaf leaf) (nlc-witness (fork leaf leaf))) leaf)
+  (reduce))
+
+(theorem mc-nested-loop-call-cross-shadow-falls-back-gc
+  (= (nlc-verdict (fork (stem leaf) leaf)
+       (nlc-witness (fork (stem leaf) leaf)))
+     leaf)
+  (reduce))
+
+(theorem mc-nested-loop-call-inner-recursion-falls-back-gc
+  (= (nlc-verdict (fork (stem (stem leaf)) leaf)
+       (nlc-witness (fork (stem (stem leaf)) leaf)))
+     leaf)
+  (reduce))
+
+(theorem mc-nested-loop-call-over2hop-falls-back-gc
+  (= (nlc-verdict (fork (stem (stem (stem leaf))) leaf)
+       (nlc-witness (fork (stem (stem (stem leaf))) leaf)))
+     leaf)
+  (reduce))
+
+(theorem mc-nested-loop-call-outer-escape-falls-back-gc
+  (= (nlc-verdict (fork (stem (stem (stem (stem leaf)))) leaf)
+       (nlc-witness (fork (stem (stem (stem (stem leaf)))) leaf)))
+     leaf)
+  (reduce))
+
+(theorem mc-nested-loop-call-missing-summary-falls-back-gc
+  (= (nlc-verdict leaf leaf) leaf)
+  (reduce))
+
+(theorem mc-nested-loop-call-tampered-summary-falls-back-gc
+  (= (nlc-verdict leaf (nlc-witness (stem leaf))) leaf)
+  (reduce))
+
+(theorem mc-nested-loop-call-accepted-restores-both-bases
+  (forall (heap region node)
+    (= (nested-call-run (nlc-verdict leaf (nlc-witness leaf))
+         (rstate heap region) node region)
+       (rstate heap region)))
+  (reduce))
+
+(theorem mc-nested-loop-call-rejected-run-uses-gc
+  (forall (heap region node)
+    (= (nested-call-run (nlc-verdict (fork leaf leaf)
+                          (nlc-witness (fork leaf leaf)))
+         (rstate heap region) node region)
+       (rstate (fork node heap) region)))
+  (reduce))

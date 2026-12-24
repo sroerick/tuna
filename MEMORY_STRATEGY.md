@@ -462,7 +462,8 @@ region nodes above the inner entry base without clobbering the outer saved
 base; after the inner loop returns, the outer continuation still tail-calls
 the outer loop and restores the outer base. Both certificate levels carry an
 explicit `loop-nested` obligation listing ordered nested-loop descriptors
-(inner loop name, arity, body key, continuation key) plus the existing
+(inner loop name, arity, body key, continuation key, and ordered inner helper
+call summary entries) plus the existing
 `loop-tail`, `loop-site`, `loop-sites`, `loop-reset`, and
 `no-loop-carried-escape` (and local `loop-handle`) obligations. The outer
 checker accepts a nested local definition only when the inner local-loop
@@ -473,7 +474,18 @@ loop/site names; the outer continuation is then rechecked with the inner handle
 in scope so only direct calls to the certified inner handle and the outer
 self-tail call are permitted. Cross-level handle escape, store, capture,
 shadowing, mutual/non-tail calls, and missing or tampered `loop-nested`/local
-nested witnesses reject to `#gc` and disable the outer reset. Rejected nested
+nested witnesses reject to `#gc` and disable the outer reset. Both the outer
+and inner loops may additionally consume their temporary region sites through
+certified helper call plans or call-sequence result bindings (`call`/`callseq`)
+for arity 1..3 helpers and bounded 2-hop chains; each helper call runs in its
+own caller-scoped region call window while each loop level saves and restores
+its own entry-base slot, so per-level reset reclaims both outer and inner
+temporary nodes with zero persistent GC allocation. Inner-loop helper/chain
+summaries are nested in the `loop-nested` descriptor and also bound by the
+outer loop `callee-summary` witness; cross-level temp/pattern escape, inner
+parameter/binder shadowing of outer site names, recursive or over-2-hop helper
+calls, outer extra-arg escape/allocation, and missing or tampered nested/
+callee-summary witnesses all reject to `#gc`. Rejected nested
 cases fall back to the ordinary/GC path; live region depth stays bounded
 (constant for a fixed nesting depth, depth 1 for the benchmark shape), with
 zero persistent allocations and zero GC events. To keep certified nested
@@ -515,10 +527,11 @@ Three registries are wired into `test-memory-proofs`:
 2. `examples/memory_certificate_obligations.tpf` / `.tsv` (with focused
    helper-guard laws in `examples/memory_guard_obligations.tpf`, bounded
    multi-arity helper laws in `examples/memory_multi_arity_obligations.tpf`,
-   bounded 2-hop chain laws in `examples/memory_chain_obligations.tpf`, and
+   bounded 2-hop chain laws in `examples/memory_chain_obligations.tpf`,
    loop/helper-call composition laws in
-   `examples/memory_loop_call_obligations.tpf`) —
-   **157 proved / 0 open** proof-carrying certificate obligations modelling the
+   `examples/memory_loop_call_obligations.tpf`, and nested loop/helper-call
+   composition laws in `examples/memory_nested_loop_call_obligations.tpf`) —
+   **168 proved / 0 open** proof-carrying certificate obligations modelling the
    trusted checker:
    - valid direct and named certificates select region allocation and preserve
      the persistent heap / roll back exactly;
@@ -566,7 +579,12 @@ Three registries are wired into `test-memory-proofs`:
      loops (arity 2/3 and 2-hop chains) to preserve per-iteration region reset
      while rejecting loop helper recursion, over-2-hop, extra-arg escape/
      allocation, helper/param/plan-bound shadowing, and missing/tampered loop
-     `callee-summary` witnesses to GC and GC heap allocation;
+     `callee-summary` witnesses to GC and GC heap allocation; nested outer/
+     inner self-tail loops with outer/inner helper callseq (arity 2/3 and
+     bounded 2-hop chains) preserve per-level base reset without heap writes,
+     while cross-level escape/shadowing, inner recursion/over-2-hop, outer
+     extra-arg escape, and missing/tampered nested or loop `callee-summary`
+     witnesses fall back to GC and GC heap allocation;
    - tail-recursive loop region reset: valid simple and plan-consuming loops
      select loop-region reset, preserve the persistent heap, restore the
      per-iteration region window and heap/region state exactly (O(1) region,
@@ -601,8 +619,10 @@ Three registries are wired into `test-memory-proofs`:
    `examples/memory_scalar_multi_arity_obligations.tpf`, bounded 2-hop chain
    fallback laws in `examples/memory_scalar_chain_obligations.tpf`, and
    loop/helper-call composition fallback laws in
-   `examples/memory_scalar_loop_call_obligations.tpf`) —
-   **182 proved / 0 open** scalar-replacement / unboxed-leaf / guarded-arm /
+   `examples/memory_scalar_loop_call_obligations.tpf`, and nested loop/helper
+   call fallback laws in
+   `examples/memory_scalar_nested_loop_call_obligations.tpf`) —
+   **193 proved / 0 open** scalar-replacement / unboxed-leaf / guarded-arm /
    multi-statement-block / branch-flow / switch-flow / helper-call-fallback /
    loop-reset-fallback obligations:
    - nested constructor trees destructure into exact ordered leaf slots and
@@ -651,7 +671,11 @@ Three registries are wired into `test-memory-proofs`:
      (arity 2/3 and bounded 2-hop chains) fall back to the loop-region reset
      preserving heap/slots, while recursive, over-2-hop, shadowed, extra-arg-
      escaping, and missing/tampered loop `callee-summary` compositions fall
-     back to GC and GC heap allocation;
+     back to GC and GC heap allocation; nested outer/inner helper callseq
+     compositions fall back to per-level loop-region reset preserving heap/
+     slots, while cross-level escape/shadowing, inner recursion/over-2-hop,
+     outer extra-arg escape, and missing/tampered nested summaries fall back
+     to GC and GC heap allocation;
    - tail-recursive loop reset fallback: valid simple/plan loops use the
      loop-region reset path and preserve heap/slots and exact state (O(1)
      region, zero persistent allocation); loop-carried escapes, stores,
@@ -750,6 +774,13 @@ emitted Tuna builders/source, not an independent binary proof.
   `loop_call_extra_escape`, `loop_call_too_long`, `loop_call_shadow`, and
   `loop_call_rest_escape` exercise rejected helper/guard/recursion/capture/
   extra-arg/over-2-hop/shadow/rest-escape composition with VM/AOT parity;
+  `examples/memory_nested_call_strategy.tuna` extends parity to nested outer/
+  inner loops with `nested_call_valid` and `local_nested_call_valid`
+  (outer helper callseq + inner 2-hop chain and local outer chain + inner
+  helper callseq), while negative modes `nested_call_cross_escape`,
+  `nested_call_shadow`, `nested_call_recursion`, `nested_call_rest_escape`,
+  `nested_call_outer_escape`, and `nested_call_over2hop` exercise cross-level
+  escape/shadow/recursion/rest-escape/outer-extra/over-2-hop rejection parity;
 - `loop_region`, `loop_branch`, `loop_switch`, and `loop_helper`/
   `loop_helper_base` exercise certified top-level tail-recursive loops with
   match/branch/switch/helper consuming plans, guarded scalar-pure region
@@ -813,7 +844,10 @@ witnesses, scalar fallback of valid chains, valid top-level/local loop-tail
 certificates composed with arity-2/3 helper and chain call-sequence summaries,
 and rejected loop helper recursion, over-2-hop, missing helpers, extra-arg
 escape/allocation, loop-param callee shadow, rest escape, and missing/tampered
-loop `callee-summary` witnesses,
+loop `callee-summary` witnesses, valid nested outer/inner loop helper-callseq
+and chain certificates and rejected cross-level escape/shadowing, inner
+recursion/over-2-hop, rest/outer-extra escape, missing helpers, and missing/
+tampered nested or inner local `callee-summary`/`loop-nested` witnesses,
 valid loop-region/branch/switch/helper loop certificates, loop-carried escape/
 store/capture/shadow/non-tail/arity/no-site rejection, missing/tampered
 `loop-reset` witnesses, valid local loop-region/branch/switch/helper loop
@@ -899,7 +933,14 @@ helper on it (arity-2 helper for the top-level loop; bounded 2-hop chain for
 the local loop) through a call-sequence plan result binding, and resets the
 loop entry region base before the self-tail back-edge; both report
 `region_writes = 2200000`, `region_depth = 1`, `gc_events = 0`, `allocs = 0`,
-and identical result `2200000`.
+and identical result `2200000`. Nested helper-call loop benchmarks
+(`nested_loop_call_benchmark` and `local_nested_loop_call_benchmark`) run
+1,100,000 outer iterations with 2 inner local self-tail iterations each
+(3,300,000 total loop iterations and 3,300,000 region writes: one outer helper
+site plus two inner helper/chain sites per outer iteration), with each level
+saving/restoring its own base slot and caller-scoped helper call windows; both
+report `region_writes = 3300000`, `region_depth = 1`, `gc_events = 0`,
+`allocs = 0`, and identical result `3300000`.
 
 ## 6. Honest limits / next work
 
@@ -938,7 +979,11 @@ first scalar/unboxing performance slice, not the full adaptive memory system:
   capture/shadow or mutual/non-self calls; nested self-tail loops (an inner
   local `let rec` loop inside a certified top-level or local loop) are
   certified with separate per-level base slots and an explicit `loop-nested`
-  witness, rejecting cross-level escape/store/capture/shadow; deeper arbitrary
+  witness (including nested inner helper/chain summary keys), and both outer
+  and inner loops may use certified arity-1..3/2-hop helper callseq windows
+  while rejecting cross-level escape/store/capture/shadow, recursion,
+  over-2-hop chains, outer extra-arg escape, and missing/tampered witnesses;
+  deeper arbitrary
   nestings beyond this certified inner-local shape, mutually recursive
   functions, loops carrying region handles across iterations, general
   interprocedural/control-flow escape and lifetime analysis, arbitrary loops
@@ -968,11 +1013,13 @@ first scalar/unboxing performance slice, not the full adaptive memory system:
   `examples/memory_multi_arity_obligations.tpf`,
   `examples/memory_chain_obligations.tpf`,
   `examples/memory_loop_call_obligations.tpf`,
+  `examples/memory_nested_loop_call_obligations.tpf`,
   `examples/memory_scalar_obligations.tpf`,
   `examples/memory_scalar_guard_obligations.tpf`,
   `examples/memory_scalar_multi_arity_obligations.tpf`,
-  `examples/memory_scalar_chain_obligations.tpf`, and
-  `examples/memory_scalar_loop_call_obligations.tpf`; a formal refinement proof that the
+  `examples/memory_scalar_chain_obligations.tpf`,
+  `examples/memory_scalar_loop_call_obligations.tpf`, and
+  `examples/memory_scalar_nested_loop_call_obligations.tpf`; a formal refinement proof that the
   checker and emitters equal their abstract models remains future work
   (currently bridged by package spec cases, conformance workloads, and
   deterministic source contract checks); the helper summary is passed as a

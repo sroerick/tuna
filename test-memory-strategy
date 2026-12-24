@@ -12,6 +12,10 @@ loop_call_src=examples/memory_loop_call_strategy.tuna
 bin/tuna build "$loop_call_src" "$work/loop_call_vm" >/dev/null
 bin/tuna build --aot "$loop_call_src" "$work/loop_call_aot" >/dev/null
 
+nested_call_src=examples/memory_nested_call_strategy.tuna
+bin/tuna build "$nested_call_src" "$work/nested_call_vm" >/dev/null
+bin/tuna build --aot "$nested_call_src" "$work/nested_call_aot" >/dev/null
+
 # End-to-end parity: automatic inferred region/stack strategy and GC fallback
 # paths must produce identical observable tree values.
 check_parity() {
@@ -181,6 +185,24 @@ check_parity() {
       loop_call_too_long) [[ $lca == loop_call_too_long:20 ]] ;;
       loop_call_shadow) [[ $lca == loop_call_shadow:20 ]] ;;
       loop_call_rest_escape) [[ $lca == loop_call_rest_escape:20 ]] ;;
+    esac
+  done
+  for nc_mode in nested_call_valid local_nested_call_valid nested_call_cross_escape nested_call_shadow nested_call_recursion nested_call_rest_escape nested_call_outer_escape nested_call_over2hop; do
+    nca=$(env -i "$@" "$work/nested_call_aot" "$nc_mode")
+    ncb=$(env -i "$@" "$work/nested_call_vm" "$nc_mode")
+    [[ $nca == "$ncb" ]] || {
+      echo "nested-call strategy parity failure ($label, $nc_mode): aot=$nca vm=$ncb" >&2
+      exit 1
+    }
+    case $nc_mode in
+      nested_call_valid) [[ $nca == nested_call_valid:60 ]] ;;
+      local_nested_call_valid) [[ $nca == local_nested_call_valid:60 ]] ;;
+      nested_call_cross_escape) [[ $nca == nested_call_cross_escape:100 ]] ;;
+      nested_call_shadow) [[ $nca == nested_call_shadow:60 ]] ;;
+      nested_call_recursion) [[ $nca == nested_call_recursion:60 ]] ;;
+      nested_call_rest_escape) [[ $nca == nested_call_rest_escape:60 ]] ;;
+      nested_call_outer_escape) [[ $nca == nested_call_outer_escape:80 ]] ;;
+      nested_call_over2hop) [[ $nca == nested_call_over2hop:60 ]] ;;
     esac
   done
 }
@@ -367,6 +389,18 @@ local_loop_tampered_handle:gc
 local_loop_missing_handle:gc
 nested_loop_valid:region
 local_nested_loop_valid:region
+nested_call_valid:region
+local_nested_call_valid:region
+nested_call_cross_escape:gc
+nested_call_shadow:gc
+nested_call_recursion:gc
+nested_call_rest_escape:gc
+nested_call_outer_extra_escape:gc
+nested_call_no_helpers:gc
+nested_call_tampered_summary:gc
+nested_call_missing_summary:gc
+nested_call_tampered_nested:gc
+nested_call_inner_summary_tampered:gc
 nested_loop_nested_missing:gc
 nested_loop_nested_tampered:gc
 local_nested_loop_nested_missing:gc
@@ -543,6 +577,67 @@ def local_multisite_work i acc root =
   in
   go i acc root
 
+def nested_call_bench_outer p k =
+  match p with
+  | <a, b> when a == k -> 1
+  | <a, b> -> 2
+
+def nested_call_bench_outer_flat p k =
+  match p with
+  | <a, b> when a == k -> 1
+  | <a, b> -> 2
+
+def nested_call_bench_outer_chain p k =
+  match p with
+  | <a, b> -> nested_call_bench_outer_flat p k
+
+def nested_call_bench_inner p k =
+  match p with
+  | <a, b> when a == k -> 1
+  | <a, b> -> 2
+
+def nested_call_bench_inner_flat p k =
+  match p with
+  | <a, b> when a == k -> 1
+  | <a, b> -> 2
+
+def nested_call_bench_inner_chain p k =
+  match p with
+  | <a, b> -> nested_call_bench_inner_flat p k
+
+def rec nested_call_bench_work i acc root =
+  if i <= 0 then acc
+  else
+    let tmp = <root, root> in
+    let or = nested_call_bench_outer tmp root in
+    let rec inner m x r =
+      if m <= 0 then x
+      else
+        let itmp = <r, r> in
+        let q = nested_call_bench_inner_chain itmp r in
+        inner (m - 1) (x + q) r
+    in
+    let res = inner 2 or root in
+    nested_call_bench_work (i - 1) (acc + res) root
+
+def local_nested_call_bench_work i acc root =
+  let rec outer o a rr =
+    if o <= 0 then a
+    else
+      let otmp = <rr, rr> in
+      let or = nested_call_bench_outer_chain otmp rr in
+      let rec inner m x r =
+        if m <= 0 then x
+        else
+          let itmp = <r, r> in
+          let q = nested_call_bench_inner itmp r in
+          inner (m - 1) (x + q) r
+      in
+      let res = inner 2 or rr in
+      outer (o - 1) (a + res) rr
+  in
+  outer i acc root
+
 def rec nested_work i acc root =
   if i <= 0 then acc
   else
@@ -616,6 +711,8 @@ export def main mode =
   else if mode == "chain_call" then chain_bench_work 2200000 0 ["a"; "b"]
   else if mode == "loop_call" then loop_call_bench_work 2200000 0 ["a"; "b"]
   else if mode == "local_loop_call" then local_loop_call_bench_work 2200000 0 ["a"; "b"]
+  else if mode == "nested_call" then nested_call_bench_work 1100000 0 ["a"; "b"]
+  else if mode == "local_nested_call" then local_nested_call_bench_work 1100000 0 ["a"; "b"]
   else local_nested_work 1100000 0 ["a"; "b"]
 TUNA
 bin/tuna build --aot "$work/bench.tuna" "$work/bench" >/dev/null
@@ -796,4 +893,32 @@ for _ in 1 2 3; do
   ms=$(( (end - start) / 1000000 ))
   if (( ms < local_loop_call_ms )); then local_loop_call_ms=$ms; fi
 done
-echo "memory strategy conformance passed; benchmark gc_events(gc=${gc_events[gc]},region=${gc_events[region]},scalar=0) allocs(gc=${alloc_ops[gc]},region=${alloc_ops[region]},scalar=0) region_writes(gc=0,region=${region_writes[region]},scalar=0) ms(gc=${best_ms[gc]},region=${best_ms[region]},scalar=${best_ms[scalar]}) speedup=${speedup}x; loop_benchmark iterations=2200000 region_writes=2200000 region_depth=1 gc_events=${loop_gc_events} allocs=0 ms=${loop_ms}; local_loop_benchmark iterations=2200000 region_writes=2200000 region_depth=1 gc_events=${local_loop_gc_events} allocs=0 ms=${local_loop_ms}; multisite_loop_benchmark iterations=2200000 region_writes=4400000 region_depth=1 gc_events=0 allocs=0 ms=${ms_ms}; local_multisite_loop_benchmark iterations=2200000 region_writes=4400000 region_depth=1 gc_events=0 allocs=0 ms=${lms_ms}; nested_loop_benchmark iterations=3300000 region_writes=3300000 region_depth=1 gc_events=0 allocs=0 ms=${nms_top}; local_nested_loop_benchmark iterations=3300000 region_writes=3300000 region_depth=1 gc_events=0 allocs=0 ms=${nms_local}; guard_call_benchmark iterations=2200000 region_writes=2200000 region_depth=1 gc_events=${guard_gc_events} allocs=0 ms=${guard_ms}; multi_arity_call_benchmark iterations=2200000 region_writes=2200000 region_depth=1 gc_events=${multi_gc_events} allocs=0 ms=${multi_ms}; chain_call_benchmark iterations=2200000 region_writes=2200000 region_depth=1 gc_events=${chain_gc_events} allocs=0 ms=${chain_ms}; loop_call_benchmark iterations=2200000 region_writes=2200000 region_depth=1 gc_events=${loop_call_gc_events} allocs=0 ms=${loop_call_ms}; local_loop_call_benchmark iterations=2200000 region_writes=2200000 region_depth=1 gc_events=${local_loop_call_gc_events} allocs=0 ms=${local_loop_call_ms}"
+# Nested helper-call loop benchmarks: 1,100,000 outer iterations with 2 inner
+# local self-tail iterations each, outer/helper callseq and inner chain/helper
+# callseq, each level saving/restoring its own loop base slot (3 region writes
+# per outer iteration => 3,300,000 total), zero GC/allocs.
+env -i TCVM_GC_STATS=1 "$work/bench" nested_call > "$work/nested_call.out" 2> "$work/nested_call.err"
+[[ $(cat "$work/nested_call.out") == 3300000 ]]
+nested_call_gc_events=$(grep -c '^gc ' "$work/nested_call.err" || true)
+[[ $nested_call_gc_events == 0 ]]
+nested_call_ms=999999999
+for _ in 1 2 3; do
+  start=$(date +%s%N)
+  env -i "$work/bench" nested_call > /dev/null
+  end=$(date +%s%N)
+  ms=$(( (end - start) / 1000000 ))
+  if (( ms < nested_call_ms )); then nested_call_ms=$ms; fi
+done
+env -i TCVM_GC_STATS=1 "$work/bench" local_nested_call > "$work/local_nested_call.out" 2> "$work/local_nested_call.err"
+[[ $(cat "$work/local_nested_call.out") == 3300000 ]]
+local_nested_call_gc_events=$(grep -c '^gc ' "$work/local_nested_call.err" || true)
+[[ $local_nested_call_gc_events == 0 ]]
+local_nested_call_ms=999999999
+for _ in 1 2 3; do
+  start=$(date +%s%N)
+  env -i "$work/bench" local_nested_call > /dev/null
+  end=$(date +%s%N)
+  ms=$(( (end - start) / 1000000 ))
+  if (( ms < local_nested_call_ms )); then local_nested_call_ms=$ms; fi
+done
+echo "memory strategy conformance passed; benchmark gc_events(gc=${gc_events[gc]},region=${gc_events[region]},scalar=0) allocs(gc=${alloc_ops[gc]},region=${alloc_ops[region]},scalar=0) region_writes(gc=0,region=${region_writes[region]},scalar=0) ms(gc=${best_ms[gc]},region=${best_ms[region]},scalar=${best_ms[scalar]}) speedup=${speedup}x; loop_benchmark iterations=2200000 region_writes=2200000 region_depth=1 gc_events=${loop_gc_events} allocs=0 ms=${loop_ms}; local_loop_benchmark iterations=2200000 region_writes=2200000 region_depth=1 gc_events=${local_loop_gc_events} allocs=0 ms=${local_loop_ms}; multisite_loop_benchmark iterations=2200000 region_writes=4400000 region_depth=1 gc_events=0 allocs=0 ms=${ms_ms}; local_multisite_loop_benchmark iterations=2200000 region_writes=4400000 region_depth=1 gc_events=0 allocs=0 ms=${lms_ms}; nested_loop_benchmark iterations=3300000 region_writes=3300000 region_depth=1 gc_events=0 allocs=0 ms=${nms_top}; local_nested_loop_benchmark iterations=3300000 region_writes=3300000 region_depth=1 gc_events=0 allocs=0 ms=${nms_local}; guard_call_benchmark iterations=2200000 region_writes=2200000 region_depth=1 gc_events=${guard_gc_events} allocs=0 ms=${guard_ms}; multi_arity_call_benchmark iterations=2200000 region_writes=2200000 region_depth=1 gc_events=${multi_gc_events} allocs=0 ms=${multi_ms}; chain_call_benchmark iterations=2200000 region_writes=2200000 region_depth=1 gc_events=${chain_gc_events} allocs=0 ms=${chain_ms}; loop_call_benchmark iterations=2200000 region_writes=2200000 region_depth=1 gc_events=${loop_call_gc_events} allocs=0 ms=${loop_call_ms}; local_loop_call_benchmark iterations=2200000 region_writes=2200000 region_depth=1 gc_events=${local_loop_call_gc_events} allocs=0 ms=${local_loop_call_ms}; nested_loop_call_benchmark iterations=3300000 region_writes=3300000 region_depth=1 gc_events=${nested_call_gc_events} allocs=0 ms=${nested_call_ms}; local_nested_loop_call_benchmark iterations=3300000 region_writes=3300000 region_depth=1 gc_events=${local_nested_call_gc_events} allocs=0 ms=${local_nested_call_ms}"

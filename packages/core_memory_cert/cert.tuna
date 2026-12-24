@@ -2485,8 +2485,9 @@ def rec mc_site_keys_calls ks =
 def mc_loop_nested_entry_key helpers name params val body =
   if list_len params > 0
      && mc_local_loop_ok_helpers helpers name params val body then
+    let keys = mc_loop_site_keys helpers val in
     [<"nested" | name, list_len params,
-      mc_node_key val, mc_node_key body>]
+      mc_node_key val, mc_node_key body, mc_site_keys_calls keys>]
   else []
 
 export def rec mc_loop_nested_keys helpers expr =

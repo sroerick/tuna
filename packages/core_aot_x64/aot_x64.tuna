@@ -3932,12 +3932,15 @@ def rec ptype_names ps =
   | <pn, _> :: rest -> pn :: ptype_names rest
   | _ :: rest -> ptype_names rest
 
+def mem_loop_reset_ok helpers name params body =
+  let lcert = mc_emit_loop_cert_helpers helpers name params body in
+  mc_verify_loop_helpers helpers name params body lcert == #region
+
 def emit_fn_asm fn_id name ptypes rty body fn_ids sigs std_map lit_tbl consts =
   let arity = list_len ptypes in
   let pnames = ptype_names ptypes in
   let helpers = named_helpers consts in
-  let lcert = mc_emit_loop_cert_helpers helpers name pnames body in
-  let loop_reset_ok = mc_verify_loop_helpers helpers name pnames body lcert == #region in
+  let loop_reset_ok = mem_loop_reset_ok helpers name pnames body in
   let loop_base_slot = arity in
   let body_start = if loop_reset_ok then arity + 1 else arity in
   let consts_emit =

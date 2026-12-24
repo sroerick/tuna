@@ -1,0 +1,187 @@
+def nested_outer_h p k =
+  match p with
+  | <a, b> when a == k -> 1
+  | <a, b> -> 2
+
+def nested_outer_flat p k =
+  match p with
+  | <a, b> when a == k -> 1
+  | <a, b> -> 2
+
+def nested_outer_chain p k =
+  match p with
+  | <a, b> -> nested_outer_flat p k
+
+def nested_inner_h p k =
+  match p with
+  | <a, b> when a == k -> 1
+  | <a, b> -> 2
+
+def nested_inner_flat p k =
+  match p with
+  | <a, b> when a == k -> 1
+  | <a, b> -> 2
+
+def nested_inner_chain p k =
+  match p with
+  | <a, b> -> nested_inner_flat p k
+
+def rec nested_inner_rec p k =
+  match p with
+  | <a, b> when a == k -> 1
+  | <a, b> -> nested_inner_rec p k
+
+def nested_three_inner p k =
+  match p with
+  | <a, b> when a == k -> 1
+  | <a, b> -> 2
+
+def nested_three_mid p k =
+  match p with
+  | <a, b> -> nested_three_inner p k
+
+def nested_three_top p k =
+  match p with
+  | <a, b> -> nested_three_mid p k
+
+def rec nested_call_valid n acc root =
+  if n <= 0 then acc
+  else
+    let tmp = <root, root> in
+    let or = nested_outer_h tmp root in
+    let rec inner m x r =
+      if m <= 0 then x
+      else
+        let itmp = <r, r> in
+        let q = nested_inner_chain itmp r in
+        inner (m - 1) (x + q) r
+    in
+    let res = inner 2 or root in
+    nested_call_valid (n - 1) (acc + res) root
+
+def local_nested_call_valid n acc root =
+  let rec outer o a rr =
+    if o <= 0 then a
+    else
+      let otmp = <rr, rr> in
+      let or = nested_outer_chain otmp rr in
+      let rec inner m x r =
+        if m <= 0 then x
+        else
+          let itmp = <r, r> in
+          let q = nested_inner_h itmp r in
+          inner (m - 1) (x + q) r
+      in
+      let res = inner 2 or rr in
+      outer (o - 1) (a + res) rr
+  in
+  outer n acc root
+
+def rec nested_call_cross_escape n acc root =
+  if n <= 0 then acc
+  else
+    let tmp = <root, root> in
+    let or = nested_outer_h tmp root in
+    let rec inner m x r =
+      if m <= 0 then x
+      else
+        let itmp = <r, r> in
+        let q = nested_inner_chain itmp tmp in
+        inner (m - 1) (x + q) r
+    in
+    let res = inner 2 or root in
+    nested_call_cross_escape (n - 1) (acc + res) root
+
+def rec nested_call_shadow n acc root =
+  if n <= 0 then acc
+  else
+    let tmp = <root, root> in
+    let or = nested_outer_h tmp root in
+    let rec inner m x tmp =
+      if m <= 0 then x
+      else
+        let itmp = <tmp, tmp> in
+        let q = nested_inner_chain itmp tmp in
+        inner (m - 1) (x + q) tmp
+    in
+    let res = inner 2 or root in
+    nested_call_shadow (n - 1) (acc + res) root
+
+def rec nested_call_recursion n acc root =
+  if n <= 0 then acc
+  else
+    let tmp = <root, root> in
+    let or = nested_outer_h tmp root in
+    let rec inner m x r =
+      if m <= 0 then x
+      else
+        let itmp = <r, r> in
+        let q = nested_inner_rec itmp r in
+        inner (m - 1) (x + q) r
+    in
+    let res = inner 2 or root in
+    nested_call_recursion (n - 1) (acc + res) root
+
+def rec nested_call_rest_escape n acc root =
+  if n <= 0 then acc
+  else
+    let tmp = <root, root> in
+    let or = nested_outer_h tmp root in
+    let rec inner m x r =
+      if m <= 0 then x
+      else
+        let itmp = <r, r> in
+        let q = nested_inner_chain itmp r in
+        inner (m - 1) (x + q) itmp
+    in
+    let res = inner 2 or root in
+    nested_call_rest_escape (n - 1) (acc + res) root
+
+def rec nested_call_outer_escape n acc root =
+  if n <= 0 then acc
+  else
+    let tmp = <root, root> in
+    let or = nested_outer_h tmp tmp in
+    let rec inner m x r =
+      if m <= 0 then x
+      else
+        let itmp = <r, r> in
+        let q = nested_inner_chain itmp r in
+        inner (m - 1) (x + q) r
+    in
+    let res = inner 2 or root in
+    nested_call_outer_escape (n - 1) (acc + res) root
+
+def rec nested_call_over2hop n acc root =
+  if n <= 0 then acc
+  else
+    let tmp = <root, root> in
+    let or = nested_outer_h tmp root in
+    let rec inner m x r =
+      if m <= 0 then x
+      else
+        let itmp = <r, r> in
+        let q = nested_three_top itmp r in
+        inner (m - 1) (x + q) r
+    in
+    let res = inner 2 or root in
+    nested_call_over2hop (n - 1) (acc + res) root
+
+export def main mode =
+  if mode == "nested_call_valid" then
+    "nested_call_valid:" ++ prim("int.to_bytes", nested_call_valid 20 0 (<"r", "s">))
+  else if mode == "local_nested_call_valid" then
+    "local_nested_call_valid:" ++ prim("int.to_bytes", local_nested_call_valid 20 0 (<"r", "s">))
+  else if mode == "nested_call_cross_escape" then
+    "nested_call_cross_escape:" ++ prim("int.to_bytes", nested_call_cross_escape 20 0 (<"r", "s">))
+  else if mode == "nested_call_shadow" then
+    "nested_call_shadow:" ++ prim("int.to_bytes", nested_call_shadow 20 0 (<"r", "s">))
+  else if mode == "nested_call_recursion" then
+    "nested_call_recursion:" ++ prim("int.to_bytes", nested_call_recursion 20 0 (<"r", "s">))
+  else if mode == "nested_call_rest_escape" then
+    "nested_call_rest_escape:" ++ prim("int.to_bytes", nested_call_rest_escape 20 0 (<"r", "s">))
+  else if mode == "nested_call_outer_escape" then
+    "nested_call_outer_escape:" ++ prim("int.to_bytes", nested_call_outer_escape 20 0 (<"r", "s">))
+  else if mode == "nested_call_over2hop" then
+    "nested_call_over2hop:" ++ prim("int.to_bytes", nested_call_over2hop 20 0 (<"r", "s">))
+  else "unknown"
