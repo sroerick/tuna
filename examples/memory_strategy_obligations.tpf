@@ -1,0 +1,274 @@
+;; Strategy-specific obligations for Roadmap Step 3: inferred non-escaping
+;; region allocation with safe GC fallback (see MEMORY_INTERFACE.md and
+;; core_aot_x64's mem_site_cert / emit_region_ctor).
+
+;; --- Region/GC state and operation model ---
+
+(defn rstate (heap region) (fork heap region))
+
+(defn rheap (s)
+  (match s
+    (leaf leaf)
+    (stem x leaf)
+    (fork heap region heap)))
+
+(defn rregion (s)
+  (match s
+    (leaf leaf)
+    (stem x leaf)
+    (fork heap region region)))
+
+;; Baseline GC allocation keeps the node in the persistent heap.
+(defn gc-alloc (s node)
+  (match s
+    (leaf leaf)
+    (stem x leaf)
+    (fork heap region (fork (fork node heap) region))))
+
+;; Region allocation stores a temporary node in the scoped region stack only;
+;; the persistent heap (and every existing handle) is untouched.
+(defn region-alloc (s node)
+  (match s
+    (leaf leaf)
+    (stem x leaf)
+    (fork heap region (fork heap (fork node region)))))
+
+;; Region reset restores the saved base region stack, dropping temporary nodes.
+(defn region-reset (s base)
+  (match s
+    (leaf leaf)
+    (stem x leaf)
+    (fork heap region (fork heap base))))
+
+(defn fork-left (node)
+  (match node
+    (leaf leaf)
+    (stem x leaf)
+    (fork a b a)))
+
+(defn fork-right (node)
+  (match node
+    (leaf leaf)
+    (stem x leaf)
+    (fork a b b)))
+
+;; --- Certificate selection boundary (matches MEMORY_INTERFACE.md) ---
+
+(defn scert (strategy nonescape bounded)
+  (fork strategy (fork nonescape bounded)))
+
+(defn scert-strategy (c)
+  (match c
+    (leaf leaf)
+    (stem x leaf)
+    (fork strategy rest strategy)))
+
+(defn scert-nonescape (c)
+  (match c
+    (leaf leaf)
+    (stem x leaf)
+    (fork strategy rest
+      (match rest
+        (leaf leaf)
+        (stem x leaf)
+        (fork ne bd ne)))))
+
+(defn scert-bounded (c)
+  (match c
+    (leaf leaf)
+    (stem x leaf)
+    (fork strategy rest
+      (match rest
+        (leaf leaf)
+        (stem x leaf)
+        (fork ne bd bd)))))
+
+(defn scert-safe (c)
+  (match (scert-strategy c)
+    (leaf (stem leaf))
+    (stem s
+      (match s
+        (leaf (scert-nonescape c))
+        (stem r (scert-bounded c))
+        (fork x y leaf)))
+    (fork x y leaf)))
+
+(defn sselect (c)
+  (match (scert-strategy c)
+    (leaf leaf)
+    (stem s
+      (match s
+        (leaf
+          (match (scert-nonescape c)
+            (leaf leaf)
+            (stem u (stem leaf))
+            (fork x y leaf)))
+        (stem r
+          (match (scert-bounded c)
+            (leaf leaf)
+            (stem u (stem (stem leaf)))
+            (fork x y leaf)))
+        (fork x y leaf)))
+    (fork x y leaf)))
+
+;; Selected strategy: leaf = GC baseline, stem leaf = stack, stem(stem leaf)=region.
+(defn strategy-alloc (c s node)
+  (match (sselect c)
+    (leaf (gc-alloc s node))
+    (stem x (region-alloc s node))
+    (fork x y (gc-alloc s node))))
+
+;; --- Region allocation / rollback / atomic fallback laws ---
+
+(theorem strategy-region-alloc-preserves-heap
+  (forall (heap region node)
+    (= (rheap (region-alloc (rstate heap region) node)) heap))
+  (reduce))
+
+(theorem strategy-region-alloc-stores-temp
+  (forall (heap region node)
+    (= (rregion (region-alloc (rstate heap region) node))
+       (fork node region)))
+  (reduce))
+
+(theorem strategy-region-reset-drops-temp
+  (forall (heap region node base)
+    (= (rregion (region-reset
+                  (region-alloc (rstate heap region) node) base))
+       base))
+  (reduce))
+
+(theorem strategy-region-reset-preserves-heap
+  (forall (heap region node base)
+    (= (rheap (region-reset
+                (region-alloc (rstate heap region) node) base))
+       heap))
+  (reduce))
+
+(theorem strategy-region-scope-roundtrip
+  (forall (heap base node)
+    (= (region-reset
+         (region-alloc (rstate heap base) node) base)
+       (rstate heap base)))
+  (reduce))
+
+(theorem strategy-gc-alloc-head
+  (forall (heap region node)
+    (= (rheap (gc-alloc (rstate heap region) node))
+       (fork node heap)))
+  (reduce))
+
+(theorem strategy-gc-alloc-region-unchanged
+  (forall (heap region node)
+    (= (rregion (gc-alloc (rstate heap region) node)) region))
+  (reduce))
+
+(theorem strategy-region-destructure-left
+  (forall (a b) (= (fork-left (fork a b)) a))
+  (reduce))
+
+(theorem strategy-region-destructure-right
+  (forall (a b) (= (fork-right (fork a b)) b))
+  (reduce))
+
+(theorem strategy-region-destructure-preserves-node
+  (forall (a b)
+    (= (fork (fork-left (fork a b)) (fork-right (fork a b)))
+       (fork a b)))
+  (reduce))
+
+(theorem strategy-cert-region-safe-if-bounded
+  (forall (ne)
+    (= (scert-safe (scert (stem (stem leaf)) ne (stem leaf)))
+       (stem leaf)))
+  (reduce))
+
+(theorem strategy-cert-region-unsafe-if-unbounded
+  (forall (ne)
+    (= (scert-safe (scert (stem (stem leaf)) ne leaf)) leaf))
+  (reduce))
+
+(theorem strategy-cert-stack-safe-if-nonescape
+  (forall (bd)
+    (= (scert-safe (scert (stem leaf) (stem leaf) bd))
+       (stem leaf)))
+  (reduce))
+
+(theorem strategy-cert-stack-unsafe-if-escape
+  (forall (bd)
+    (= (scert-safe (scert (stem leaf) leaf bd)) leaf))
+  (reduce))
+
+(theorem strategy-select-region-certified
+  (forall (ne)
+    (= (sselect (scert (stem (stem leaf)) ne (stem leaf)))
+       (stem (stem leaf))))
+  (reduce))
+
+(theorem strategy-select-region-fallback-gc
+  (forall (ne)
+    (= (sselect (scert (stem (stem leaf)) ne leaf)) leaf))
+  (reduce))
+
+(theorem strategy-select-stack-certified
+  (forall (bd)
+    (= (sselect (scert (stem leaf) (stem leaf) bd)) (stem leaf)))
+  (reduce))
+
+(theorem strategy-select-stack-fallback-gc
+  (forall (bd)
+    (= (sselect (scert (stem leaf) leaf bd)) leaf))
+  (reduce))
+
+(theorem strategy-select-unknown-fallback-gc
+  (forall (a b ne bd)
+    (= (sselect (scert (fork a b) ne bd)) leaf))
+  (reduce))
+
+(theorem strategy-certified-region-uses-region-alloc
+  (forall (heap region node)
+    (= (strategy-alloc
+         (scert (stem (stem leaf)) (stem leaf) (stem leaf))
+         (rstate heap region) node)
+       (region-alloc (rstate heap region) node)))
+  (reduce))
+
+(theorem strategy-certified-stack-uses-region-alloc
+  (forall (heap region node)
+    (= (strategy-alloc
+         (scert (stem leaf) (stem leaf) (stem leaf))
+         (rstate heap region) node)
+       (region-alloc (rstate heap region) node)))
+  (reduce))
+
+(theorem strategy-unsafe-region-falls-back-gc
+  (forall (heap region node)
+    (= (strategy-alloc
+         (scert (stem (stem leaf)) (stem leaf) leaf)
+         (rstate heap region) node)
+       (gc-alloc (rstate heap region) node)))
+  (reduce))
+
+(theorem strategy-unsafe-stack-falls-back-gc
+  (forall (heap region node)
+    (= (strategy-alloc
+         (scert (stem leaf) leaf (stem leaf))
+         (rstate heap region) node)
+       (gc-alloc (rstate heap region) node)))
+  (reduce))
+
+(theorem strategy-unknown-cert-falls-back-gc
+  (forall (a b ne bd heap region node)
+    (= (strategy-alloc
+         (scert (fork a b) ne bd)
+         (rstate heap region) node)
+       (gc-alloc (rstate heap region) node)))
+  (reduce))
+
+(theorem strategy-fallback-preserves-region-stack
+  (forall (heap region node)
+    (= (rregion (strategy-alloc
+                  (scert (stem (stem leaf)) (stem leaf) leaf)
+                  (rstate heap region) node))
+       region))
+  (reduce))

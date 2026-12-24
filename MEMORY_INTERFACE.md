@@ -168,6 +168,11 @@ Kernel-checked boundary laws:
   abstract interface step as `iface-step`
   (`iface-cert-run-*-certified` / `iface-cert-run-*-fallback-gc`).
 
+The first implemented strategy using this boundary is documented in
+[`MEMORY_STRATEGY.md`](MEMORY_STRATEGY.md): the AOT compiler's inferred
+non-escaping region/stack allocation for pure-destructured constructor
+temporaries (`mem_site_cert`, `mem_select_strategy`, `emit_region_ctor`).
+
 ### Step 3 proof obligations (the certificate boundary)
 
 When the compiler implements inferred stack/region allocation, it must discharge:

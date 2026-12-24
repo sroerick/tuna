@@ -7,6 +7,12 @@
 --     `p_leaf`, `p_str`, `p_kw`, `p_num`, `p_bool`) + `let <pat> = ...`
 --   * Balanced O(log K) binary-search decision trees for integer `match`es (>= 6 arms)
 --   * Local `let rec` tail-recursive loops (zero closure allocation, zero stack growth!)
+--   * Automatically inferred non-escaping region/stack allocation: local
+--     `let <pattern> = <fork/stem constructor> in ...` roots whose constructor
+--     node is consumed by a pure structural pattern are allocated in a scoped
+--     bump region and rolled back immediately after destructuring; certified
+--     unsafe/unknown sites stay on the GC baseline path, and region capacity /
+--     shape guards fall back to canonical GC reduction via -2.
 --   * Direct native fast-calls for `core/std` (`list_len`, `list_rev`, `kv_get`, `kv_has`,
 --     `kv_set`, `list_mem`, `bytes_cmp`, `list_append`, `bytes_len`, `bytes_at`,
 --     `bytes_slice`, `int_to_bytes`) + 0-arg top-level constant folding
@@ -2778,6 +2784,155 @@ def rec emit_list_build emit_e ctx env lfns next_slot xs acc lid =
       let <a3, l2> = emit_list_build emit_e ctx env lfns next_slot t a2 l1 in
       <rev_prepend [x_mov_rr rsi rax; x_pop rdi; x_call "_vm_alloc_fork"] a3, l2>
 
+-- ── 7b. Inferred Non-Escaping Region Allocation Strategy ────────────────────
+-- Follows the certificate boundary in MEMORY_INTERFACE.md:
+--   cert = <strategy, <nonescape, bounded>>
+--   select = specialized strategy only when its safety bit is true, else #gc.
+
+def mem_cert strategy nonescape bounded = <strategy, <nonescape, bounded>>
+
+def mem_cert_strategy c =
+  match c with
+  | <s, _> -> s
+  | _ -> #gc
+
+def mem_cert_nonescape c =
+  match c with
+  | <_, <ne, _>> -> ne
+  | _ -> false
+
+def mem_cert_bounded c =
+  match c with
+  | <_, <_, bd>> -> bd
+  | _ -> false
+
+def mem_cert_safe c =
+  let s = mem_cert_strategy c in
+  if s == #gc then true
+  else if s == #stack then mem_cert_nonescape c
+  else if s == #region then mem_cert_bounded c
+  else false
+
+def mem_select_strategy c =
+  let s = mem_cert_strategy c in
+  if s == #gc then #gc
+  else if s == #stack then (if mem_cert_nonescape c then #stack else #gc)
+  else if s == #region then (if mem_cert_bounded c then #region else #gc)
+  else #gc
+
+-- Structural patterns that need no allocation while matching a local node.
+def rec pat_region_pure pat =
+  match pat with
+  | <"p_wild" |> -> true
+  | <"p_var" | _> -> true
+  | <"p_leaf" |> -> true
+  | <"p_bool" | _> -> true
+  | <"p_num" | _> -> true
+  | <"p_stem" | p> -> pat_region_pure p
+  | <"p_fork" | a, b> -> pat_region_pure a && pat_region_pure b
+  | <"p_cons" | a, b> -> pat_region_pure a && pat_region_pure b
+  | <"p_list" | ps> ->
+      let rec go xs =
+        match xs with
+        | [] -> true
+        | h :: t -> pat_region_pure h && go t
+      in
+      go ps
+  | _ -> false
+
+def pat_list_nonempty pat =
+  match pat with
+  | <"p_list" | ps> -> (match ps with | [] -> false | _ :: _ -> true)
+  | _ -> false
+
+def pat_is_fork_pat pat =
+  match pat with
+  | <"p_fork" | _, _> -> true
+  | <"p_cons" | _, _> -> true
+  | _ -> false
+
+def pat_is_stem_pat pat =
+  match pat with
+  | <"p_stem" | _> -> true
+  | _ -> false
+
+def mem_site_cert val pat =
+  let eligible =
+    if not (pat_region_pure pat) then false
+    else
+      match val with
+      | <"e_fork" | _, _> ->
+          cond
+          | pat_is_fork_pat pat -> true
+          | pat_list_nonempty pat -> true
+          | _ -> false
+      | <"e_cons" | _, _> ->
+          cond
+          | pat_is_fork_pat pat -> true
+          | pat_list_nonempty pat -> true
+          | _ -> false
+      | <"e_stem" | _> -> pat_is_stem_pat pat
+      | _ -> false
+  in
+  mem_cert (if eligible then #region else #gc) eligible eligible
+
+-- Emit a single-node constructor into the top of the heap as a scoped region
+-- allocation. Child values are evaluated first so rollback preserves them.
+-- Leaves the region base on the native stack; caller restores vm_off_top after
+-- the pure structural pattern has consumed the root node.
+def emit_region_ctor emit_e ctx env lfns next_slot fb_lbl val scrut_slot acc lid =
+  let v2 = match val with
+    | <"e_cons" | a, b> -> <"e_fork" | a, b>
+    | _ -> val
+  in
+  match v2 with
+  | <"e_fork" | a, b> ->
+      let <a1, l1, t1> = emit_e ctx env lfns next_slot false a acc lid in
+      let a1t = emit_coerce t1 #tree fb_lbl a1 in
+      let a2 = x_push rax :: a1t in
+      let <a3, l2, t2> = emit_e ctx env lfns next_slot false b a2 l1 in
+      let a3t = emit_coerce t2 #tree fb_lbl a3 in
+      let a4 = rev_prepend [
+        x_push rax;
+        x_load_disp rcx r15 vm_off_top;
+        x_load_disp rdx r15 vm_off_cap;
+        x_cmp_rr rcx rdx; x_jge fb_lbl;
+        x_load_disp r8 r15 vm_off_nodes;
+        x_pop rsi;
+        x_pop rdi;
+        x_shl_ri rdi 2;
+        x_shl_ri rsi 32;
+        x_or_rr rdi rsi;
+        x_or_ri rdi tag_fork;
+        x_store_sib8 r8 rcx rdi;
+        x_mov_rr rax rcx;
+        x_add_ri rcx 1;
+        x_store_disp r15 vm_off_top rcx;
+        x_store_disp rbp (slot_disp scrut_slot) rax;
+        x_push rax
+      ] a3t in
+      <a4, l2, #tree>
+  | <"e_stem" | a> ->
+      let <a1, l1, t1> = emit_e ctx env lfns next_slot false a acc lid in
+      let a1t = emit_coerce t1 #tree fb_lbl a1 in
+      let a2 = rev_prepend [
+        x_mov_rr r9 rax;
+        x_load_disp rcx r15 vm_off_top;
+        x_load_disp rdx r15 vm_off_cap;
+        x_cmp_rr rcx rdx; x_jge fb_lbl;
+        x_load_disp r8 r15 vm_off_nodes;
+        x_shl_ri r9 2;
+        x_or_ri r9 tag_stem;
+        x_store_sib8 r8 rcx r9;
+        x_mov_rr rax rcx;
+        x_add_ri rcx 1;
+        x_store_disp r15 vm_off_top rcx;
+        x_store_disp rbp (slot_disp scrut_slot) rax;
+        x_push rax
+      ] a1t in
+      <a2, l1, #tree>
+  | _ -> <x_jmp fb_lbl :: acc, lid, #tree>
+
 -- Main expression emitter: returns `<acc2, next_lid, rep_ty>`.
 def rec emit_expr ctx env lfns next_slot is_tail expr acc lid =
   let <tail_name, cur_id, <tail_base, cur_rty>, fn_ids, sigs, std_map, lit_tbl, consts, fb_lbl, loop_lbl> = ctx in
@@ -2897,13 +3052,26 @@ def rec emit_expr ctx env lfns next_slot is_tail expr acc lid =
       let a_after = rev_prepend [x_add_ri rsp 8; x_ret; x_label after_lbl] a_valc in
       emit_expr ctx env lfns2 after_val_slot is_tail body a_after l1
   | <"e_let_pat" | pat, val, body> ->
-      let <a1, l1, tv> = emit_expr ctx env lfns next_slot false val acc lid in
-      let scrut_slot = next_slot in
-      let a2 = x_store_disp rbp (slot_disp scrut_slot) rax :: a1 in
-      let <env2, ns2, a3, l2> =
-        emit_pat lit_tbl fb_lbl pat scrut_slot tv env (next_slot + 1) fb_lbl a2 l1
-      in
-      emit_expr ctx env2 lfns ns2 is_tail body a3 l2
+      let cert = mem_site_cert val pat in
+      let strat = mem_select_strategy cert in
+      if strat == #region then
+        let scrut_slot = next_slot in
+        let <a1, l1, tv> =
+          emit_region_ctor emit_expr ctx env lfns next_slot fb_lbl val scrut_slot acc lid
+        in
+        let <env2, ns2, a3, l2> =
+          emit_pat lit_tbl fb_lbl pat scrut_slot tv env (next_slot + 1) fb_lbl a1 l1
+        in
+        let a4 = rev_prepend [x_pop rcx; x_store_disp r15 vm_off_top rcx] a3 in
+        emit_expr ctx env2 lfns ns2 is_tail body a4 l2
+      else
+        let <a1, l1, tv> = emit_expr ctx env lfns next_slot false val acc lid in
+        let scrut_slot = next_slot in
+        let a2 = x_store_disp rbp (slot_disp scrut_slot) rax :: a1 in
+        let <env2, ns2, a3, l2> =
+          emit_pat lit_tbl fb_lbl pat scrut_slot tv env (next_slot + 1) fb_lbl a2 l1
+        in
+        emit_expr ctx env2 lfns ns2 is_tail body a3 l2
   | <"e_match" | <"e_leaf" |>, arms> ->
       let end_lbl = "_al_" ++ int_to_bytes cur_id ++ "_" ++ int_to_bytes lid in
       let target_ty =

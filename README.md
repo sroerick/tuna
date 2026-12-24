@@ -161,12 +161,15 @@ representations when provably safe — without requiring a mandatory borrow
 checker or user-facing lifetime annotations. Dynamic policy changes operate
 only among proven-safe strategies with GC fallback. See
 [`MEMORY_SPEC.md`](MEMORY_SPEC.md) for the semantic contract, strategy taxonomy,
-current proof status, open obligations, and roadmap.
+current proof status, open obligations, and roadmap; the first implemented
+specialized strategy is described in [`MEMORY_STRATEGY.md`](MEMORY_STRATEGY.md).
 
 Use `tuna perf --memory` for static allocation and copying analysis (see
 above). `examples/allocator_laws.tpf` proves free-list allocator invariants in
 the proof kernel, while `examples/memory_obligations.tpf` records the current
-heap/GC model obligations and open refinements.
+heap/GC model obligations, `examples/memory_interface_obligations.tpf` records
+the strategy-neutral interface, and `examples/memory_strategy_obligations.tpf`
+records the inferred region/stack strategy with GC fallback.
 
 For testing the collector, the runtime reads three environment variables:
 `TCVM_GC_MODE=0|1|2` selects release, space-reuse, or nursery mode for newly

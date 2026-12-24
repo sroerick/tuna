@@ -1,0 +1,82 @@
+#!/bin/bash
+set -euo pipefail
+cd "$(dirname "$0")"
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+
+src=examples/memory_strategy.tuna
+bin/tuna build "$src" "$work/vm" >/dev/null
+bin/tuna build --aot "$src" "$work/aot" >/dev/null
+
+# End-to-end parity: automatic inferred region/stack strategy and GC fallback
+# paths must produce identical observable tree values.
+check_parity() {
+  local label=$1
+  shift
+  local mode a b
+  for mode in stack gc stem nested ints literal fallback escape; do
+    a=$(env -i "$@" "$work/aot" "$mode")
+    b=$(env -i "$@" "$work/vm" "$mode")
+    [[ $a == "$b" ]] || {
+      echo "memory strategy parity failure ($label, $mode): aot=$a vm=$b" >&2
+      exit 1
+    }
+    case $mode in
+      stack) [[ $a == stack:40 ]] ;;
+      gc) [[ $a == gc:40 ]] ;;
+      stem) [[ $a == stem:40 ]] ;;
+      nested) [[ $a == nested:xyz ]] ;;
+      ints) [[ $a == ints:3 ]] ;;
+      literal) [[ $a == literal:ok ]] ;;
+      fallback) [[ $a == fallback:b ]] ;;
+    esac
+  done
+}
+
+check_parity normal
+for mode in 0 1 2; do
+  check_parity "gc-mode-$mode-stress" TCVM_GC_MODE="$mode" TCVM_GC_STRESS=1
+done
+
+# Before/after allocation / GC-cost check on a representative workload:
+# - `gc` uses a named let binding consumed by match: certificate is unknown /
+#   unsafe, so the baseline GC allocator allocates one fork per iteration.
+# - `stack` uses non-escaping `let <x,y> = <root,root>`: automatically inferred
+#   scoped region/stack allocation rolls the region back before each tail call.
+# With the AOT safepoint threshold at 2,097,152 nodes, the baseline variant
+# triggers a full GC while the inferred region variant allocates no persistent
+# nodes and triggers no GC. Both must return the identical result.
+cat > "$work/bench.tuna" <<'TUNA'
+def rec stack_work i acc root =
+  match root with
+  | <a, b> ->
+      match i <= 0 with
+      | true -> acc
+      | false ->
+          let <x, y> = <root, root> in
+          stack_work (i - 1) (acc + 1) x
+
+def rec gc_work i acc root =
+  match root with
+  | <a, b> ->
+      match i <= 0 with
+      | true -> acc
+      | false ->
+          let p = <root, root> in
+          (match p with
+           | <x, y> -> gc_work (i - 1) (acc + 1) x)
+
+export def main mode =
+  if mode == "gc" then gc_work 2200000 0 ["a"; "b"]
+  else stack_work 2200000 0 ["a"; "b"]
+TUNA
+bin/tuna build --aot "$work/bench.tuna" "$work/bench" >/dev/null
+env -i TCVM_GC_STATS=1 "$work/bench" stack > "$work/stack.out" 2> "$work/stack.err"
+env -i TCVM_GC_STATS=1 "$work/bench" gc > "$work/gc.out" 2> "$work/gc.err"
+[[ $(cat "$work/stack.out") == 2200000 ]]
+[[ $(cat "$work/gc.out") == 2200000 ]]
+[[ $(grep -c '^gc ' "$work/stack.err" || true) == 0 ]]
+gc_events=$(grep -c '^gc ' "$work/gc.err" || true)
+[[ $gc_events -ge 1 ]]
+grep -Eq '^gc mode=[0-9]+ full=[1-9][0-9]* ' "$work/gc.err"
+echo "memory strategy conformance passed; benchmark gc_events(stack=0,gc=$gc_events)"

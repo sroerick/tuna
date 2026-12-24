@@ -24,6 +24,7 @@ echo 'Native builds, typing and proof checks passed'
 ./test-aot-proofs
 ./test-typing-proofs
 ./test-memory-proofs
+./test-memory-strategy
 ./test-numeric-proofs
 ./test-check
 ./test-inspect

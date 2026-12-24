@@ -1,0 +1,53 @@
+-- Roadmap Step 3 conformance workload: inferred non-escaping region/stack
+-- allocation with automatic GC fallback. No user memory annotations are used.
+
+def rec stack_pairs n acc root =
+  match root with
+  | <a, b> ->
+      match n <= 0 with
+      | true -> acc
+      | false ->
+          let <x, y> = <root, root> in
+          stack_pairs (n - 1) (acc + 1) x
+
+def rec gc_pairs n acc root =
+  match root with
+  | <a, b> ->
+      match n <= 0 with
+      | true -> acc
+      | false ->
+          let p = <root, root> in
+          (match p with
+           | <x, y> -> gc_pairs (n - 1) (acc + 1) x)
+
+def rec stack_stem n acc root =
+  match n <= 0 with
+  | true -> acc
+  | false ->
+      let <child> = <root> in
+      stack_stem (n - 1) (acc + 1) child
+
+export def main mode =
+  if mode == "stack" then
+    "stack:" ++ prim("int.to_bytes", stack_pairs 40 0 ["a"; "b"])
+  else if mode == "gc" then
+    "gc:" ++ prim("int.to_bytes", gc_pairs 40 0 ["a"; "b"])
+  else if mode == "stem" then
+    "stem:" ++ prim("int.to_bytes", stack_stem 40 0 "root")
+  else if mode == "nested" then
+    let <a, <b, c>> = <"x", <"y", "z">> in
+    "nested:" ++ a ++ b ++ c
+  else if mode == "ints" then
+    let <a, b> = <1, 2> in
+    "ints:" ++ prim("int.to_bytes", a + b)
+  else if mode == "literal" then
+    let <"tag", x> = <"tag", "ok"> in
+    "literal:" ++ x
+  else if mode == "fallback" then
+    let ["a"; x] = ["a"; "b"] in
+    "fallback:" ++ x
+  else
+    -- Escaping local constructor: the certificate is unsafe/unknown and the
+    -- strategy must keep the GC baseline path (value is returned).
+    let p = <"escaped", "value"> in
+    p

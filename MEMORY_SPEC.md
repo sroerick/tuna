@@ -79,8 +79,8 @@ it preserves:
 | Strategy | Intended use | Required safety facts | Status |
 | --- | --- | --- | --- |
 | Tracing Cheney GC | Universal baseline; arbitrary live graphs | Full root coverage, forwarding/remapping correctness | Implemented; model partially proved |
-| Stack/frame allocation | Non-escaping local values | Escape/lifetime analysis certifies no escape | Future |
-| Region/arena | Values with bounded lifetime; batch/phase-oriented work | Region outlives every stored handle; no use after region close | Future |
+| Stack/frame allocation | Non-escaping local values | Escape/lifetime analysis certifies no escape | First AOT implementation: inferred non-escaping temporary region/stack allocation with GC fallback |
+| Region/arena | Values with bounded lifetime; batch/phase-oriented work | Region outlives every stored handle; no use after region close | First AOT implementation: scoped rollback for pure-pattern destructured constructor temporaries |
 | Reference counting / acyclic DAG counting | Shared immutable values with deterministic release | Acyclicity/sharing accounting; atomic policy where needed | Future candidate |
 | Unboxed/static AOT representation | Known layouts, numeric/record hot paths | Layout and representation refinement | Partial AOT work |
 | No-allocation fast path | Read-only operations such as slice-literal comparison | Equivalence to general path; no handle/lifetime escape | Partial model proofs |
@@ -263,6 +263,18 @@ currently has **53 proved / 0 open** laws:
   certified selection, unsafe/invalid fallback to GC, and common interface-step
   dispatch for certified/fallback specialized runs.
 
+Strategy-specific registry (`examples/memory_strategy_obligations.tsv`) currently
+has **25 proved / 0 open** laws covering the first specialized AOT strategy:
+scoped non-escaping region/stack allocation for pure-destructured single-node
+constructor temporaries, region rollback preserving the persistent heap,
+GC-baseline allocation laws, and certificate/fallback dispatch (see
+[`MEMORY_STRATEGY.md`](MEMORY_STRATEGY.md)). The AOT compiler automatically
+emits the certificate and selects the scoped allocator only for certified-safe
+non-escaping sites; unsafe/unknown sites and all non-AOT execution keep the GC
+baseline. `test-memory-strategy` verifies parity under normal and GC-stress
+modes and checks a representative before/after workload (zero GC events on the
+inferred strategy vs a baseline full collection).
+
 Adjacent slice/sequence model obligations (`examples/numeric_obligations.tpf`)
 currently prove 27 laws, including `take`/`drop` reassembly, raw direct byte
 compare vs `take`/equality, clamp idempotence, and prefilter laws. AOT slice
@@ -274,8 +286,9 @@ Beyond the closed memory obligation registry (future work):
 - Independent binary/disassembly proof of the assembler encoding and final
   machine bytes (the current refinement checker proves the emitted
   instruction-list builder contracts against the kernel-checked model).
-- Non-GC strategy handler refinement and emitted-code certificates (the Step 3
-  certificate boundary and abstract laws are now in place).
+- Broader specialized strategy coverage (general escape/lifetime analysis,
+  multi-node regions, stack scalar replacement, non-AOT execution) and full
+  emitted-code refinement for the first AOT region strategy.
 - Reference-counted/unboxed strategies and their selection certificates.
 - General runtime strategy switching/deoptimization soundness.
 
@@ -293,10 +306,15 @@ production runtime heap, which is bump-allocation plus copying GC.
    - `MEMORY_INTERFACE.md` + `examples/memory_interface_obligations.tpf`/`.tsv`
      define allocation/root/liveness events, baseline copying-GC equivalence,
      and the certificate/fallback boundary wired into `test-memory-proofs`.
-3. **Implement one specialized strategy with GC fallback**
-   - Candidate: inferred stack/region allocation for non-escaping values, or
-     acyclic RC.
-   - No mandatory user annotations.
+3. **Implement one specialized strategy with GC fallback (first strategy implemented)**
+   - Implemented inferred non-escaping region/stack allocation in the AOT
+     compiler for pure-destructured single-node constructor temporaries, with
+     automatic certificate selection and GC fallback (`MEMORY_STRATEGY.md`).
+   - No mandatory user annotations; kernel-checked strategy obligations and
+     conformance/cost checks are wired into `test-memory-proofs` and
+     `test-memory-strategy`.
+   - Future expansion: general escape/lifetime analysis, multi-node regions,
+     stack scalar replacement, and non-AOT specialization.
 4. **Proof-carrying analysis certificates**
    - Escape/lifetime/sharing analyses emit obligations checked by the proof
      kernel or a small trusted checker; failures fall back to GC.
