@@ -229,7 +229,8 @@ Closed (previously open):
   actor/mailbox, non-handle-meta, arena-bounds, and lazy-bit model laws, plus
   the deterministic refinement checker `examples/memory_refinement_check.py`
   invoked by `test-memory-proofs`. The checker validates the emitted x86-64
-  instruction-list contracts (189 ordered/absence checks) in
+  instruction-list contracts (539 ordered/absence checks total, including GC
+  and certificate/AOT contracts) in
   `core_tcvm_heap_x64`, `core_tcvm_vm_x64`, and `core_tcvm_rim_x64`:
   - `_gc_remap_one` reserved/live/stale bounds, forwarding shift/store, tag_ext
     dispatch, side-arena copy paths, and ret-same path;
@@ -281,7 +282,7 @@ three-way baseline/region/scalar benchmark measuring GC events, deterministic
 allocation-operation counts, and wall-time speedup.
 
 Proof-carrying certificate registry
-(`examples/memory_certificate_obligations.tsv`) currently has **60 proved /
+(`examples/memory_certificate_obligations.tsv`) currently has **70 proved /
 0 open** laws modelling the trusted checker: valid direct/named certificate
 acceptance, rejected-site and escaping-binding fallback, missing/wrong-witness/
 duplicate/unknown/malformed obligation rejection, false-claim/wrong-strategy/
@@ -295,12 +296,16 @@ branch escape/capture/shadow, missing/tampered branch-flow witness force GC
 fallback), and multi-arm match switch control flow (all-consume, guard+inert,
 and nested arm plans preserve region heap/rollback; scrutinee/guard escape,
 pattern-binder shadow, arm escape/capture/shadow, missing/tampered match-flow
-witness force GC fallback). `test-memory-proofs` kernel-checks this
+witness force GC fallback), and single-hop helper call summaries (safe simple/
+nested calls select caller-scoped region allocation/rollback and preserve the
+persistent heap; unknown, higher-order/recursive/nested-call, escaping/storing/
+closure-capturing callees and missing/tampered callee-summary witnesses fall
+back to GC and GC heap allocation). `test-memory-proofs` kernel-checks this
 registry and runs deterministic structural checks for the checker's obligation
 replay and AOT verify-before-emit fallback wiring.
 
 Scalar-replacement / unboxed-leaf registry
-(`examples/memory_scalar_obligations.tsv`) currently has **89 proved / 0 open**
+(`examples/memory_scalar_obligations.tsv`) currently has **99 proved / 0 open**
 laws: nested leaf-slot order and immediate integer sum value preservation;
 fixed-length `p_list` length/order/projections and slot writes; `p_num`
 multi-arm dispatch and mismatch fallback; unboxed local/arithmetic integer-leaf
@@ -319,7 +324,10 @@ shadow, missing/tampered branch-flow witness force GC allocation), and
 multi-arm switch control flow (all-consume, guard+inert, nested arm plans
 preserve scalar heap/region/slots; scrutinee/guard escape, pattern-binder
 shadow, arm escape/capture/shadow, missing/tampered match-flow witness force GC
-allocation).
+allocation), and single-hop helper calls (not scalar-certified; safe simple/
+nested calls fall back to the region path preserving heap and slots, while
+unknown, higher-order/recursive/nested-call, escaping/storing/capturing, and
+missing/tampered-summary calls fall back to GC and GC heap allocation).
 `test-memory-proofs`
 kernel-checks this registry and runs source-contract checks that scalar emission
 contains no heap/region allocation calls or temporary node stores/rollback,
@@ -340,7 +348,7 @@ Beyond the closed memory obligation registry (future work):
   machine bytes (the current refinement checker proves the emitted
   instruction-list builder contracts against the kernel-checked model).
 - Broader specialized strategy coverage (general/interprocedural escape and
-  lifetime analysis, control flow beyond certified local if/two-arm branches,
+  lifetime analysis beyond single-hop pure non-escaping helper calls, control flow beyond certified local if/two-arm branches,
   multi-arm match switches, and simple non-escaping intervening let chains,
   general scalar
   replacement/unboxed aggregate layouts beyond irrefutable leaf patterns,
@@ -386,7 +394,7 @@ production runtime heap, which is bump-allocation plus copying GC.
      deterministic AST witnesses and explicit obligations (`constructor-tree`,
      `consumes-tree`, `pure-pattern`, `region-window`, `body-match`,
      `arms-consume-tree`, `branch-flow`, `match-flow`, `intervening-lets`,
-     `no-escape`).
+     `callee-summary`, `no-escape`).
    - Named bindings may be interleaved with a chain of simple non-escaping
      intervening `let y = rhs` bindings, a certified boolean `if`/two-arm branch
      plan, or a multi-arm `match` switch plan (scrutinee, per-arm patterns,
@@ -399,13 +407,25 @@ production runtime heap, which is bump-allocation plus copying GC.
      guards, and arm-local lets execute before any per-consuming-arm region
      window, and each consuming match saves/rolls back its own region base so
      rollback cannot clobber persistent heap allocations. Inert arms/branches
-     allocate no region constructor at all.
+     allocate no region constructor at all. A single-hop direct helper call
+     `f(x)` (sole variable argument, `f != x`) is a shared plan node certified
+     by a deterministic `callee-summary` witness recomputed from a compiler-
+     supplied local helper table: the helper must be arity-1, non-recursive,
+     a local match on its parameter with unguarded patterns and pure/non-
+     allocating scalar arms, and all its arm patterns must match the caller's
+     constructor-tree value without binding internal subtrees; escaping,
+     storing, closure-capturing, higher-order, nested-call, unknown, mismatched,
+     and missing/tampered-summary callees force GC. The AOT call window builds
+     the argument in the caller-scoped region, calls the pure helper, and rolls
+     the region base back after return, preserving persistent allocations made
+     before the window; scalar certificates reject call nodes and fall back to
+     the region path or GC.
    - The small trusted pure-Tuna checker in `core/memory_cert` independently
      replays predicates/witnesses and rejects missing, duplicate, unknown,
      malformed, tampered, unsafe, or wrong-kind certificates with mandatory
      `#gc` fallback before region emission.
    - Kernel-checked certificate registry
-     (`examples/memory_certificate_obligations.tpf`/`.tsv`, **60 proved / 0
+     (`examples/memory_certificate_obligations.tpf`/`.tsv`, **70 proved / 0
      open**), conformance (`examples/memory_certificate_check.tuna`), and
      source-contract refinement checks are wired into `test-memory-proofs` and
      `test-memory-strategy` (`MEMORY_STRATEGY.md`).
@@ -430,9 +450,10 @@ production runtime heap, which is bump-allocation plus copying GC.
      support chains of simple non-escaping intervening lets, certified boolean
      branch plans, and multi-arm match switch plans with leaf-first evaluation,
      arm-local environment propagation, and zero constructor allocation/
-     rollback.
+     rollback; helper call plans are rejected by the scalar checker and may
+     only use the certified region call window or GC.
    - Kernel-checked scalar registry
-     (`examples/memory_scalar_obligations.tpf`/`.tsv`, **89 proved / 0 open**),
+     (`examples/memory_scalar_obligations.tpf`/`.tsv`, **99 proved / 0 open**),
      conformance, VM/AOT GC-stress parity, and three-way baseline/region/scalar
      benchmark (GC events 2/1/0, deterministic allocation operations
      4.4M/2.2M/0, scalar wall-time speedup) are wired into

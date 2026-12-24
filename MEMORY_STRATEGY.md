@@ -94,8 +94,8 @@ Certificate shape:
   deterministic digest/key derived from the program AST (`tree`, `consume`,
   `pure`, `window`, `body-match`, `arms-consume`, `no-escape`, `scalar-pattern`,
   `leaf-plan`, `int-leaf-plan`, `scalar-body`, `scalar-guards`,
-  `branch-flow`, `match-flow`, `intervening-lets`, `scalar-tree`,
-  `scalar-window`);
+  `branch-flow`, `match-flow`, `intervening-lets`, `callee-summary`,
+  `scalar-tree`, `scalar-window`);
 - rejected region analysis sites emit `<"memcert-rejected" | kind, reason>`;
 - scalar-ineligible sites emit `<"memcert-not-applicable" | kind>` so the AOT
   selector proceeds to the region certificate; malformed scalar certificates
@@ -107,7 +107,8 @@ Region obligations:
   `region-window`;
 - **named** — `constructor-tree`, `body-match`, `arms-consume-tree`,
   `branch-flow`, `match-flow` (conditional on a multi-arm switch plan),
-  `intervening-lets`, `no-escape`, `region-window`.
+  `intervening-lets`, `callee-summary` (conditional on a single-hop helper
+  call plan), `no-escape`, `region-window`.
 
 Scalar obligations:
 
@@ -116,7 +117,9 @@ Scalar obligations:
 - **named** — `constructor-tree`, `region-window`, `scalar-pattern` (all arm
   patterns), `leaf-plan`, `int-leaf-plan`, `body-match`, `scalar-body`,
   `scalar-guards`, `branch-flow`, `match-flow` (conditional on a multi-arm
-  switch plan), `intervening-lets`, `no-escape`.
+  switch plan), `intervening-lets`, `no-escape`. A helper call plan node is
+  never scalar-certified, so scalar-named certificates with a call plan are
+  rejected and fall through to the region certificate (or GC).
 
 `leaf-plan` records leaf count plus immediate integer/scalar counts;
 `int-leaf-plan` records leaf count, immediate integer count, and syntactic
@@ -140,6 +143,31 @@ patterns and arms that do not reference or bind `x`. `match-flow` is a
 mandatory obligation whenever the plan contains a multi-arm switch node,
 carrying its deterministic AST plan witness; missing or tampered `match-flow`
 (or `branch-flow`) witnesses force `#gc`.
+
+Single-hop helper calls are represented in the shared plan decoder by a
+`<"call" | fname>` node, recognized only for a direct sole-variable application
+`f(x)` (the callee must be a variable name, the argument must be the bound
+`x`, and `fname != x`). The certificate's `callee-summary` obligation carries a
+deterministic witness listing, for every call node in the plan, either
+`<"call-summary" | fname, summary>` or `<"call-summary-unknown" | fname>`,
+where `summary` is
+`<"callee-summary" | fname, param, <"pure-scalar" | true>, expr-key(body)>`.
+The helper table is part of the trusted checker's input (the AOT compiler
+builds it from eligible local top-level arity-1 definitions); it is **not**
+reconstructed from the call node or trusted on name alone. A call plan is
+region-certified only when the helper is known, its body is a local `match` on
+its sole parameter with unguarded arm patterns that neither shadow the
+parameter nor bind the parameter internally, every arm body references neither
+the parameter nor the callee name and is pure/non-allocating scalar code over
+the arm's pattern binders (literals, local variables, unary neg/not, scalar
+binary operators, and simple non-recursive intervening lets), and every arm
+pattern is compatible with the caller's constructor-tree value shape (leaf
+destructuring/wildcards only; binding an internal subtree is rejected). Unknown
+helpers, higher-order/recursive callees, callees that call another function,
+escaping/storing/closure-capturing bodies, guards, pattern mismatches, and
+missing or tampered summaries all force `#gc`. AOT additionally checks that
+`fname` is not shadowed by a local environment variable or local function
+before trusting the call plan.
 
 `mc_verify_direct`, `mc_verify_named`, `mc_verify_direct_scalar`, and
 `mc_verify_named_scalar` independently recompute the AST predicates and
@@ -180,7 +208,9 @@ There are no calls to `_vm_alloc_fork`, `_vm_alloc_int`, or
 `emit_region_ctor`, no writes to `vm_off_top` / `nodes[]`, and no rollback.
 Guarded named arms with scalar-pure guards are scalar-certified and emit
 `emit_coerce ... #bool; x_jz next_arm` dispatch without allocation; guards with
-calls/lets/constructors remain on the region path.
+calls/lets/constructors remain on the region path. Single-hop helper call plans
+are never scalar-certified (the scalar decoder rejects the call node) and fall
+through to the region certificate or GC.
 
 For a certified named multi-statement block (`let x = ctor(...) in let y1 = rhs1
 in ... match x ...` or a branch-flow plan), `emit_scalar_named` evaluates the
@@ -232,7 +262,17 @@ scoped region block that:
 6. restores `vm_off_top` to the saved region base exactly once before entering
    the selected arm/body, dropping **all** temporary nodes in that match window
    together, so persistent allocations made by preceding lets/conditions or by
-   other branches are never clobbered.
+   other branches are never clobbered;
+7. for a certified `<"call" | fname>` plan node, saves the caller-scoped region
+   base after the preceding leaves/lets, builds the constructor argument in
+   that region window, invokes the certified pure local helper through the
+   normal AOT function-call sequence with the region-built argument handle
+   loaded directly from its frame slot (never allocating a persistent copy),
+   and restores `vm_off_top` to the saved base immediately after the
+   call returns, preserving all persistent allocations made before the window
+   and leaving the helper's pure scalar result in the return register. On any
+   callee/caller fallback (`rdx != 0`) control jumps to the function's canonical
+   GC fallback label before rollback, so fallback remains total.
 
 Because each allocation-to-rollback window contains no GC safepoint and every
 pattern is pure, no collection or moving GC can happen while temporary nodes are
@@ -274,7 +314,7 @@ Three registries are wired into `test-memory-proofs`:
   the old heap as tail.
 
 2. `examples/memory_certificate_obligations.tpf` / `.tsv` —
-   **60 proved / 0 open** proof-carrying certificate obligations modelling the
+   **70 proved / 0 open** proof-carrying certificate obligations modelling the
    trusted checker:
    - valid direct and named certificates select region allocation and preserve
      the persistent heap / roll back exactly;
@@ -297,11 +337,18 @@ Three registries are wired into `test-memory-proofs`:
    - multi-arm match switch control flow: all-consume, guard+inert, and nested
      arm plans select region allocation/rollback; scrutinee/guard escape/
      capture, pattern-binder shadowing, arm escape/capture/shadow, missing or
-     tampered `match-flow` witness all fall back to GC and GC heap allocation.
+     tampered `match-flow` witness all fall back to GC and GC heap allocation;
+   - single-hop helper calls: safe simple and nested helper calls with matching
+     pure non-escaping callee summaries select caller-scoped region allocation/
+     rollback and preserve the persistent heap; unknown helpers, higher-order/
+     recursive/nested-call callees, escaping/storing/closure-capturing bodies,
+     and missing or tampered callee-summary witnesses fall back to GC and GC
+     heap allocation.
 
 3. `examples/memory_scalar_obligations.tpf` / `.tsv` —
-   **89 proved / 0 open** scalar-replacement / unboxed-leaf / guarded-arm /
-   multi-statement-block / branch-flow / switch-flow obligations:
+   **99 proved / 0 open** scalar-replacement / unboxed-leaf / guarded-arm /
+   multi-statement-block / branch-flow / switch-flow / helper-call-fallback
+   obligations:
    - nested constructor trees destructure into exact ordered leaf slots and
      immediate integer leaf sums preserve arithmetic values;
    - fixed-length `p_list` values preserve length/order and slot projections;
@@ -331,6 +378,11 @@ Three registries are wired into `test-memory-proofs`:
      plans preserve scalar heap/region/slots; scrutinee/guard escape/capture,
      pattern-binder shadow, arm escape/capture/shadow, missing or tampered
      `match-flow` witness force GC allocation;
+   - single-hop helper calls are not scalar-certified: safe simple and nested
+     calls fall back to the caller-scoped region path (preserving heap and
+     scalar slots), while unknown, higher-order/recursive/nested-call, escaping/
+     storing/capturing, and missing/tampered-summary calls fall back to GC and
+     GC heap allocation;
    - accepted scalar runs preserve heap/region, rejected/malformed runs use GC
      allocation.
 
@@ -375,6 +427,13 @@ emitted Tuna builders/source, not an independent binary proof.
   switch plans with guards, arm-local lets, nested if/match composition,
   per-arm region rollback with persistent arm-local allocations, inert arms,
   and negative scrutinee/guard/arm escape, capture, and shadowing fallback;
+- `call_sum`, `call_big`, `call_preserve_t`/`call_preserve_f`, `call_branch`,
+  and `call_switch_1`/`call_switch_2`/`call_switch_inert` exercise certified
+  single-hop helper call plans (simple and nested helper patterns, branch/
+  switch arms, and a caller-scoped region window that must preserve an outer
+  persistent allocation across rollback); negative modes `call_escape`,
+  `call_store`, `call_capture`, and `call_nested` exercise rejected helper
+  summaries falling back to GC/region/fallback with parity;
 - `gc`, `literal`, and `fallback` exercise safe GC fallback paths;
 - `store` stores a named local constructor in an escaping constructor and
   `escape` returns a named binding, exercising conservative escape rejection
@@ -399,7 +458,10 @@ escaping/capturing/shadowing/pattern-shadowing intervening lets, valid branch
 flow scalar/region/inert certificates, condition/branch escape, capture,
 binding shadow, pattern shadow, valid multi-arm switch scalar/region/nested
 certificates, scrutinee/guard escape, pattern-binder shadow, arm escape/capture/
-shadow, and missing or tampered `intervening-lets`/`branch-flow`/`match-flow`
+shadow, valid single-hop helper call region certificates (simple, nested,
+branch/switch arms) and rejected unknown/recursive/escaping/storing/capturing/
+higher-order/internal-binding/missing-summary/tampered-summary helper calls, and
+missing or tampered `intervening-lets`/`branch-flow`/`match-flow`/`callee-summary`
 witnesses.
 
 It also performs a deterministic before/after three-way benchmark on a
@@ -440,15 +502,22 @@ first scalar/unboxing performance slice, not the full adaptive memory system:
   `if`/two-arm branches and multi-arm `match` switches, including arm guards,
   arm-local lets, and nested if/match composition) where scrutinees, guards,
   and inert arms neither reference/capture nor shadow the bound name and every
-  consuming arm locally matches it; general interprocedural/control-flow escape
-  and lifetime analysis, loops over temporary regions, call/cc-style control
-  flow, and exceptions remain future work;
+  consuming arm locally matches it; single-hop helper calls are certified only
+  for a direct sole-variable call `f(x)` to a known non-recursive local arity-1
+  helper whose body is a local match on its parameter with pure/non-allocating
+  scalar arms and caller-compatible leaf patterns; helpers with guards, nested
+  matches, calls, closures, recursion, internal subtree bindings, or
+  interprocedural chains/mutual recursion remain rejected, and general
+  interprocedural/control-flow escape and lifetime analysis, loops over
+  temporary regions, call/cc-style control flow, and exceptions remain future
+  work;
 - scalar replacement is intentionally conservative: patterns cover irrefutable
   binders, fixed-length `p_list`, and no-allocation refutable
   `p_num`/`p_bool`/`p_leaf` leaves; named scalar promotion covers multi-arm
   matches with scalar-pure guards (guards with calls/lets/constructors remain
-  region-only), while string-literal/rose patterns and variable-length lists
-  stay on the region/GC paths; unboxing covers scalar
+  region-only), helper call plans are never scalar-certified (they may use the
+  region call window or GC), while string-literal/rose patterns and
+  variable-length lists stay on the region/GC paths; unboxing covers scalar
   leaves whose AOT representation is already immediate/unboxed (immediate
   `e_num`, local `e_var` typed `#int`, arithmetic integer expressions), not
   general unboxed aggregate layouts or vectorisation;
@@ -458,7 +527,11 @@ first scalar/unboxing performance slice, not the full adaptive memory system:
   `examples/memory_scalar_obligations.tpf`; a formal refinement proof that the
   checker and emitters equal their abstract models remains future work
   (currently bridged by package spec cases, conformance workloads, and
-  deterministic source contract checks);
+  deterministic source contract checks); the helper summary is passed as a
+  trusted input table built by the compiler from its eligible local definitions,
+  and the refinement checks separately verify that table construction, shadow
+  rejection, caller-scoped allocation/call/rollback ordering, and strategy
+  selection match the certified contract;
 - non-AOT execution remains on the GC baseline;
 - stack/region/scalar laws are kernel-checked over the abstract model and the
   compiler emits the certified paths, while conformance/GC-stress tests and

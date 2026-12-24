@@ -338,6 +338,84 @@ def switch_arm_shadow =
       (match tmp with
        | <a, b> -> prim("int.to_bytes", a + b))
 
+def sum_pair p =
+  match p with
+  | <a, b> -> a + b
+
+def sum_pair_big p =
+  match p with
+  | <a, <b, c>> -> a + b + c
+
+def escape_param p =
+  match p with
+  | <a, b> -> p
+
+def store_param p =
+  match p with
+  | <a, b> -> <"stored", p>
+
+def capture_var p =
+  match p with
+  | <a, b> ->
+      let f = fn q -> a in
+      b
+
+def nested_call p =
+  match p with
+  | <a, b> -> sum_pair p
+
+def call_sum_mode =
+  let tmp = <1, 2> in
+  sum_pair tmp
+
+def call_big_mode =
+  let tmp = <1, <2, 3>> in
+  sum_pair_big tmp
+
+def call_preserve flag tag =
+  let spare = <"spare", tag> in
+  if id_bool flag then
+    let v = (let tmp = <1, 2> in sum_pair tmp) in
+    (match spare with
+     | <s, t> -> s ++ ":" ++ t ++ ":" ++ prim("int.to_bytes", v))
+  else
+    let v = (let tmp = <3, 4> in sum_pair tmp) in
+    (match spare with
+     | <s, t> -> s ++ ":" ++ t ++ ":" ++ prim("int.to_bytes", v))
+
+def call_branch flag =
+  let tmp = <1, 2> in
+  if flag then
+    let y = 10 in
+    sum_pair tmp
+  else
+    sum_pair tmp
+
+def call_switch mode =
+  let tmp = <1, 2> in
+  match mode with
+  | 1 -> sum_pair tmp
+  | 2 ->
+      let y = 10 in
+      sum_pair tmp
+  | _ -> 99
+
+def call_escape_mode =
+  let tmp = <1, 2> in
+  escape_param tmp
+
+def call_store_mode =
+  let tmp = <1, 2> in
+  store_param tmp
+
+def call_capture_mode =
+  let tmp = <1, 2> in
+  capture_var tmp
+
+def call_nested_mode =
+  let tmp = <1, 2> in
+  nested_call tmp
+
 export def main mode =
   if mode == "stack" then
     "stack:" ++ prim("int.to_bytes", stack_pairs 40 0 ["a"; "b"])
@@ -472,6 +550,36 @@ export def main mode =
     "switch_pattern_shadow:" ++ switch_pattern_shadow
   else if mode == "switch_arm_shadow" then
     "switch_arm_shadow:" ++ switch_arm_shadow
+  else if mode == "call_sum" then
+    "call_sum:" ++ prim("int.to_bytes", call_sum_mode)
+  else if mode == "call_big" then
+    "call_big:" ++ prim("int.to_bytes", call_big_mode)
+  else if mode == "call_preserve_t" then
+    "call_preserve:" ++ call_preserve true "uv"
+  else if mode == "call_preserve_f" then
+    "call_preserve:" ++ call_preserve false "uv"
+  else if mode == "call_branch" then
+    "call_branch:" ++ prim("int.to_bytes", call_branch true)
+  else if mode == "call_switch_1" then
+    "call_switch:" ++ prim("int.to_bytes", call_switch 1)
+  else if mode == "call_switch_2" then
+    "call_switch:" ++ prim("int.to_bytes", call_switch 2)
+  else if mode == "call_switch_inert" then
+    "call_switch:" ++ prim("int.to_bytes", call_switch 9)
+  else if mode == "call_escape" then
+    let r = call_escape_mode in
+    (match r with
+     | <a, b> -> "call_escape:" ++ prim("int.to_bytes", a + b))
+  else if mode == "call_store" then
+    let r = call_store_mode in
+    (match r with
+     | <s, p> ->
+         (match p with
+          | <a, b> -> "call_store:" ++ prim("int.to_bytes", a + b)))
+  else if mode == "call_capture" then
+    "call_capture:" ++ prim("int.to_bytes", call_capture_mode)
+  else if mode == "call_nested" then
+    "call_nested:" ++ prim("int.to_bytes", call_nested_mode)
   else if mode == "literal" then
     let <"tag", x> = <"tag", "ok"> in
     "literal:" ++ x

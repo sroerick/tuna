@@ -80,6 +80,18 @@ check_parity() {
       switch_guard_capture) [[ $a == switch_capture:yes ]] ;;
       switch_pattern_shadow) [[ $a == switch_pattern_shadow:7 ]] ;;
       switch_arm_shadow) [[ $a == switch_arm_shadow:7 ]] ;;
+      call_sum) [[ $a == call_sum:3 ]] ;;
+      call_big) [[ $a == call_big:6 ]] ;;
+      call_preserve_t) [[ $a == call_preserve:spare:uv:3 ]] ;;
+      call_preserve_f) [[ $a == call_preserve:spare:uv:7 ]] ;;
+      call_branch) [[ $a == call_branch:3 ]] ;;
+      call_switch_1) [[ $a == call_switch:3 ]] ;;
+      call_switch_2) [[ $a == call_switch:3 ]] ;;
+      call_switch_inert) [[ $a == call_switch:99 ]] ;;
+      call_escape) [[ $a == call_escape:3 ]] ;;
+      call_store) [[ $a == call_store:3 ]] ;;
+      call_capture) [[ $a == call_capture:2 ]] ;;
+      call_nested) [[ $a == call_nested:3 ]] ;;
       literal) [[ $a == literal:ok ]] ;;
       fallback) [[ $a == fallback:b ]] ;;
     esac
@@ -172,6 +184,16 @@ switch_arm_capture:gc
 switch_arm_shadow:gc
 switch_missing_witness:gc
 switch_tampered_witness:gc
+call_helper_valid:region
+call_helper_unknown:gc
+call_helper_recursive:gc
+call_helper_escape:gc
+call_helper_store:gc
+call_helper_capture:gc
+call_helper_higher_order:gc
+call_helper_inner_binding:gc
+call_helper_missing_witness:gc
+call_helper_tampered_witness:gc
 CERTS
 
 # Roadmap Step 5 before/after benchmark on a 2,200,000-iteration workload:

@@ -7,7 +7,10 @@ import "core/memory_cert" [
   mc_emit_direct_cert, mc_emit_named_cert,
   mc_emit_direct_scalar_cert, mc_emit_named_scalar_cert,
   mc_verify_direct, mc_verify_named,
-  mc_verify_direct_scalar, mc_verify_named_scalar
+  mc_verify_direct_scalar, mc_verify_named_scalar,
+  mc_emit_named_cert_helpers, mc_verify_named_helpers,
+  mc_emit_named_scalar_cert_helpers, mc_verify_named_scalar_helpers,
+  mc_callee_summary, mc_verify_callee_summary
 ]
 
 def dval = <"e_fork" |
@@ -80,6 +83,13 @@ def mk_scalar_match =
   let bx = <"e_binop" | "+", <"e_var" | "x">, <"e_var" | "y">> in
   let arm = <"arm" | pat, <>, bx> in
   <"e_match" | <"e_var" | "tmp">, [arm]>
+
+def mk_sum_helper fname pname arg1 arg2 =
+  let hp = <"p_fork" | <"p_var" | arg1>, <"p_var" | arg2>> in
+  let bx = <"e_binop" | "+", <"e_var" | arg1>, <"e_var" | arg2>> in
+  let arm = <"arm" | hp, <>, bx> in
+  let hbody = <"e_match" | <"e_var" | pname>, [arm]> in
+  <"helper" | fname, pname, hbody>
 
 def cert_claims c =
   match c with
@@ -497,6 +507,94 @@ export def main mode =
         (cert_obs cr)) in
     if mc_verify_named_scalar "tmp" nval sbody tcs == #gc
        && mc_verify_named "tmp" ival rbody tcr == #gc then "gc" else "bad"
+  else if mode == "call_helper_valid" then
+    let helpers = [mk_sum_helper "sum_pair" "p" "a" "b"] in
+    let call = <"e_app" | <"e_var" | "sum_pair">, <"e_var" | "tmp">> in
+    let c = mc_emit_named_cert_helpers helpers "tmp" nval call in
+    let sc = mc_emit_named_scalar_cert_helpers helpers "tmp" nval call in
+    let na = <"memcert-not-applicable" | <"named" |>> in
+    if mc_verify_named_helpers helpers "tmp" nval call c == #region
+       && sc == na
+       && mc_verify_named_scalar_helpers helpers "tmp" nval call sc == #gc
+       then "region" else "gc"
+  else if mode == "call_helper_unknown" then
+    let call = <"e_app" | <"e_var" | "sum_pair">, <"e_var" | "tmp">> in
+    let c = mc_emit_named_cert_helpers [] "tmp" nval call in
+    if mc_verify_named_helpers [] "tmp" nval call c == #gc then "gc" else "bad"
+  else if mode == "call_helper_recursive" then
+    let hp = <"p_fork" | <"p_var" | "a">, <"p_var" | "b">> in
+    let rec_call = <"e_app" | <"e_var" | "rec_h">, <"e_var" | "p">> in
+    let arm = <"arm" | hp, <>, rec_call> in
+    let hbody = <"e_match" | <"e_var" | "p">, [arm]> in
+    let helpers = [<"helper" | "rec_h", "p", hbody>] in
+    let call = <"e_app" | <"e_var" | "rec_h">, <"e_var" | "tmp">> in
+    let c = mc_emit_named_cert_helpers helpers "tmp" nval call in
+    if mc_verify_named_helpers helpers "tmp" nval call c == #gc
+       && mc_verify_callee_summary "rec_h" "p" hbody
+            (mc_callee_summary "rec_h" "p" hbody) == false then "gc" else "bad"
+  else if mode == "call_helper_escape" then
+    let hp = <"p_fork" | <"p_var" | "a">, <"p_var" | "b">> in
+    let arm = <"arm" | hp, <>, <"e_var" | "p">> in
+    let hbody = <"e_match" | <"e_var" | "p">, [arm]> in
+    let helpers = [<"helper" | "esc_h", "p", hbody>] in
+    let call = <"e_app" | <"e_var" | "esc_h">, <"e_var" | "tmp">> in
+    let c = mc_emit_named_cert_helpers helpers "tmp" nval call in
+    if mc_verify_named_helpers helpers "tmp" nval call c == #gc then "gc" else "bad"
+  else if mode == "call_helper_store" then
+    let hp = <"p_fork" | <"p_var" | "a">, <"p_var" | "b">> in
+    let store = <"e_fork" | <"e_var" | "a">, <"e_var" | "p">> in
+    let arm = <"arm" | hp, <>, store> in
+    let hbody = <"e_match" | <"e_var" | "p">, [arm]> in
+    let helpers = [<"helper" | "store_h", "p", hbody>] in
+    let call = <"e_app" | <"e_var" | "store_h">, <"e_var" | "tmp">> in
+    let c = mc_emit_named_cert_helpers helpers "tmp" nval call in
+    if mc_verify_named_helpers helpers "tmp" nval call c == #gc then "gc" else "bad"
+  else if mode == "call_helper_capture" then
+    let hp = <"p_fork" | <"p_var" | "a">, <"p_var" | "b">> in
+    let fnv = <"e_fn" | ["q"], <"e_var" | "a">> in
+    let letv = <"e_let" | "f", false, [], fnv, <"e_var" | "b">> in
+    let arm = <"arm" | hp, <>, letv> in
+    let hbody = <"e_match" | <"e_var" | "p">, [arm]> in
+    let helpers = [<"helper" | "cap_h", "p", hbody>] in
+    let call = <"e_app" | <"e_var" | "cap_h">, <"e_var" | "tmp">> in
+    let c = mc_emit_named_cert_helpers helpers "tmp" nval call in
+    if mc_verify_named_helpers helpers "tmp" nval call c == #gc then "gc" else "bad"
+  else if mode == "call_helper_higher_order" then
+    let hp = <"p_fork" | <"p_var" | "a">, <"p_var" | "b">> in
+    let app = <"e_app" | <"e_var" | "f">, <"e_var" | "a">> in
+    let arm = <"arm" | hp, <>, app> in
+    let hbody = <"e_match" | <"e_var" | "p">, [arm]> in
+    let helpers = [<"helper" | "ho_h", "p", hbody>] in
+    let call = <"e_app" | <"e_var" | "ho_h">, <"e_var" | "tmp">> in
+    let c = mc_emit_named_cert_helpers helpers "tmp" nval call in
+    if mc_verify_named_helpers helpers "tmp" nval call c == #gc then "gc" else "bad"
+  else if mode == "call_helper_inner_binding" then
+    let val = <"e_fork" | <"e_var" | "root">,
+      <"e_fork" | <"e_var" | "root">, <"e_var" | "root">>> in
+    let hp = <"p_fork" | <"p_var" | "a">, <"p_var" | "rest">> in
+    let arm = <"arm" | hp, <>, <"e_var" | "a">> in
+    let hbody = <"e_match" | <"e_var" | "p">, [arm]> in
+    let helpers = [<"helper" | "inner_h", "p", hbody>] in
+    let call = <"e_app" | <"e_var" | "inner_h">, <"e_var" | "tmp">> in
+    let c = mc_emit_named_cert_helpers helpers "tmp" val call in
+    if mc_verify_named_helpers helpers "tmp" val call c == #gc then "gc" else "bad"
+  else if mode == "call_helper_missing_witness" then
+    let helpers = [mk_sum_helper "sum_pair" "p" "a" "b"] in
+    let call = <"e_app" | <"e_var" | "sum_pair">, <"e_var" | "tmp">> in
+    let c = mc_emit_named_cert_helpers helpers "tmp" nval call in
+    let bad = cert_with_obs c
+      (drop_obl_entry "callee-summary" (cert_obs c)) in
+    if mc_verify_named_helpers helpers "tmp" nval call bad == #gc then "gc" else "bad"
+  else if mode == "call_helper_tampered_witness" then
+    let helpers = [mk_sum_helper "sum_pair" "p" "a" "b"] in
+    let call = <"e_app" | <"e_var" | "sum_pair">, <"e_var" | "tmp">> in
+    let c = mc_emit_named_cert_helpers helpers "tmp" nval call in
+    let bad = cert_with_obs c
+      (replace_obl_witness "callee-summary" <"tampered" |>
+        (cert_obs c)) in
+    let helpers2 = [mk_sum_helper "sum_pair" "p" "a" "c"] in
+    if mc_verify_named_helpers helpers "tmp" nval call bad == #gc
+       && mc_verify_named_helpers helpers2 "tmp" nval call c == #gc then "gc" else "bad"
   else if mode == "reject_direct_pat" then
     let c = mc_emit_direct_cert dval <"p_str" | "literal"> in
     if mc_verify_direct dval <"p_str" | "literal"> c == #gc then "gc" else "region"

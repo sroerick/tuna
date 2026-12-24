@@ -308,14 +308,14 @@ ordered("cert-direct-check", direct_check, [
     '<"memcert" | _, #gc, _, _> -> #gc',
     '_ -> #gc',
 ])
-named_check = region(cert_src, 'export def mc_verify_named name val body cert =',
-                     'spec mc_verify_direct',
+named_check = region(cert_src, 'export def mc_verify_named_helpers helpers name val body cert =',
+                     'export def mc_verify_named name val body cert =',
                      "cert-named-check")
 ordered("cert-named-check", named_check, [
     'match cert with',
     '<"memcert" | <"named" |>, #region, <"claims" | ne, bd>, obs> ->',
     'if ne == true && bd == true',
-    '&& mc_named_let_region_ok name val body',
+    '&& mc_named_let_region_ok_helpers helpers name val body',
     '&& mc_named_obs_shape_ok obs',
     '&& mc_require_obl "constructor-tree" (mc_tree_witness val) obs',
     '&& mc_require_obl "body-match" (mc_body_match_witness name body) obs',
@@ -329,14 +329,15 @@ ordered("cert-named-check", named_check, [
     '<"memcert" | _, #gc, _, _> -> #gc',
     '_ -> #gc',
 ])
-emit_named = region(cert_src, 'export def mc_emit_named_cert name val body =',
-                    'export def mc_verify_direct val pat cert =',
+emit_named = region(cert_src, 'export def mc_emit_named_cert_helpers helpers name val body =',
+                    'export def mc_emit_named_cert name val body =',
                     "cert-emit-named")
 ordered("cert-emit-named", emit_named, [
-    'if mc_named_let_region_ok name val body then',
+    'if mc_named_let_region_ok_helpers helpers name val body then',
     '<"memcert" | <"named" |>, #region,',
-    '<"claims" | true, true>, mc_named_obligations name val body>',
-    'else <"memcert-rejected" | <"named" |>, mc_named_reject_reason name val body>',
+    '<"claims" | true, true>, mc_named_obligations_h helpers name val body>',
+    'else',
+    'mc_named_reject_reason helpers name val body>',
 ])
 # AOT must verify before region emission and retain the GC baseline else path.
 aot_named = region(aot_src,
@@ -344,7 +345,7 @@ aot_named = region(aot_src,
                    '| <"e_let" | name, _, params, val, body> ->',
                    "aot-cert-named-wiring")
 ordered("aot-cert-named-wiring", aot_named, [
-    'let strat = mem_scalar_strategy_named name val body in',
+    'let strat = mem_scalar_strategy_named ctx env lfns name val body in',
     'if strat == #scalar then',
     'emit_scalar_named emit_expr ctx env lfns next_slot fb_lbl name val body is_tail acc lid',
     'else if strat == #region then',
@@ -391,14 +392,14 @@ ordered("cert-scalar-direct-check", scalar_direct_check, [
     'else #gc',
     '_ -> #gc',
 ])
-scalar_named_check = region(cert_src, 'export def mc_verify_named_scalar name val body cert =',
-                            'spec mc_verify_direct',
+scalar_named_check = region(cert_src, 'export def mc_verify_named_scalar_helpers helpers name val body cert =',
+                            'export def mc_verify_named_scalar name val body cert =',
                             "cert-scalar-named-check")
 ordered("cert-scalar-named-check", scalar_named_check, [
     'match cert with',
     '<"memcert" | <"scalar-named" |>, #scalar, <"claims" | ne, bd>, obs> ->',
     'if ne == true && bd == true',
-    '&& mc_named_scalar_ok name val body',
+    '&& mc_named_scalar_ok_helpers helpers name val body',
     '&& mc_scalar_named_obs_shape_ok obs',
     '&& mc_require_obl "constructor-tree" (mc_scalar_tree_witness val) obs',
     '&& mc_require_obl "region-window" (mc_scalar_window_witness val) obs',
@@ -434,9 +435,12 @@ ordered("aot-scalar-select", scalar_select, [
     '<"memcert-not-applicable" | _> ->',
     'mc_verify_direct val pat (mc_emit_direct_cert val pat)',
     'if mc_verify_direct_scalar val pat scert == #scalar then #scalar else #gc',
-    'match mc_emit_named_scalar_cert name val body with',
-    'mc_verify_named name val body (mc_emit_named_cert name val body)',
-    'if mc_verify_named_scalar name val body scert == #scalar then #scalar else #gc',
+    'def rec plan_calls_shadowed env lfns plan =',
+    'if plan_calls_shadowed env lfns plan then #gc',
+    'match mc_emit_named_scalar_cert_helpers helpers name val body with',
+    '<"memcert-not-applicable" | _> ->',
+    'mc_verify_named_helpers helpers name val body',
+    'if mc_verify_named_scalar_helpers helpers name val body scert == #scalar then #scalar else #gc',
 ])
 scalar_bind = region(aot_src, 'def rec scalar_bind_tree fb_lbl val pat slot types env acc lid =',
                      'def rec emit_scalar_leaves', "aot-scalar-bind")
@@ -540,11 +544,11 @@ ordered("cert-block-witness", cert_block_witness, [
     'let lets = mc_named_block_lets name body in',
     '<"intervening-lets" | name, list_len lets, mc_letbind_keys lets>',
 ])
-cert_plan_pred = region(cert_src, 'def rec mc_plan_region_ok name val plan =',
+cert_plan_pred = region(cert_src, 'def rec mc_plan_region_ok helpers name val plan =',
                         '-- ── Scalar replacement / no-allocation certificate analysis',
                         "cert-plan-region-pred")
 ordered("cert-plan-region-pred", cert_plan_pred, [
-    '| <"lets" | _, next> -> mc_plan_region_ok name val next',
+    '| <"lets" | _, next> -> mc_plan_region_ok helpers name val next',
     '| <"match" | match_body> ->',
     'mc_body_is_match_on name match_body',
     '&& not (mc_arms_refs_name name (mc_arms_of_body match_body))',
@@ -553,8 +557,8 @@ ordered("cert-plan-region-pred", cert_plan_pred, [
     '| <"branch" | cond, tp, ep> ->',
     'not (mc_expr_refs_name name cond)',
     '&& not (mc_expr_binds_name name cond)',
-    '&& mc_plan_region_ok name val tp',
-    '&& mc_plan_region_ok name val ep',
+    '&& mc_plan_region_ok helpers name val tp',
+    '&& mc_plan_region_ok helpers name val ep',
     '| <"inert" | expr> ->',
     'not (mc_expr_refs_name name expr)',
     '&& not (mc_expr_binds_name name expr)',
@@ -675,7 +679,7 @@ ordered("cert-switch-witness", cert_switch_witness, [
     'mc_require_obl "match-flow" (mc_match_flow_witness name body) obs',
     'else not (mc_obl_has_id "match-flow" obs)',
 ])
-cert_switch_validate = region(cert_src, 'def rec mc_plan_region_ok name val plan =',
+cert_switch_validate = region(cert_src, 'def rec mc_plan_region_ok helpers name val plan =',
                               'export def mc_named_let_region_ok name val body =',
                               "cert-switch-region-validate")
 ordered("cert-switch-region-validate", cert_switch_validate, [
@@ -702,5 +706,99 @@ ordered("aot-switch-target-ty", aot_switch_target, [
     'let tb = quick_plan_target_ty consts std_map env sigs bp in',
     '<"some" | c> -> <"some" | unify_rep c tb>',
     'go arms (<"none" |>)',
+])
+cert_callee_pure = region(cert_src, '-- ── Single-hop interprocedural helper call summaries',
+                          'def rec mc_plan_first_match plan =',
+                          "cert-callee-summary")
+ordered("cert-callee-summary", cert_callee_pure, [
+    'export def rec mc_callee_expr_pure allowed expr =',
+    '| <"e_var" | v> -> mc_name_in v allowed',
+    '| <"e_binop" | op, a, b> ->',
+    'mc_callee_op_pure op',
+    '| <"e_let" | bname, false, [], rhs, body> ->',
+    'mc_callee_expr_pure (bname :: allowed) body',
+    '| _ -> false',
+    'export def mc_callee_body_ok fname param body =',
+    '| <"e_match" | <"e_var" | v>, arms> ->',
+    'mc_callee_arm_ok fname param pat guard abody && go rest',
+    'export def mc_plan_call_region_ok helpers name val fname =',
+    'match mc_find_helper helpers fname with',
+    '| <"none" |> -> false',
+    'mc_callee_body_ok fname param cbody',
+    '&& mc_callee_matches_val val param cbody',
+])
+cert_callee_witness = region(cert_src, 'export def mc_callee_summary fname param body =',
+                             'def mc_plan_guard_key guard =',
+                             "cert-callee-witness")
+ordered("cert-callee-witness", cert_callee_witness, [
+    'export def mc_callee_summary fname param body =',
+    'if mc_callee_body_ok fname param body then',
+    '<"callee-summary" | fname, param, <"pure-scalar" | true>,',
+    'mc_expr_key body>',
+    'else',
+    '<"callee-rejected" | fname, mc_callee_reject_reason fname param body>',
+    'export def mc_verify_callee_summary fname param body summary =',
+    'mc_callee_body_ok fname param body',
+    '&& summary == mc_callee_summary fname param body',
+])
+cert_call_witness = region(cert_src, 'def rec mc_plan_has_call plan =',
+                           'def mc_named_id_known id =',
+                           "cert-call-witness")
+ordered("cert-call-witness", cert_call_witness, [
+    '| <"call" | _> -> true',
+    'def mc_call_summary_entry helpers fname =',
+    '<"call-summary" | fname, mc_callee_summary fname param cbody>',
+    '<"call-summary-unknown" | fname>',
+    'def mc_callee_summary_witness helpers name body =',
+    '<"callee-summary" | name,',
+    'def mc_require_callee_summary helpers name body obs =',
+    'mc_require_obl "callee-summary" (mc_callee_summary_witness helpers name body) obs',
+    'else not (mc_obl_has_id "callee-summary" obs)',
+])
+aot_callee_helpers = region(aot_src, 'def named_helpers consts =',
+                            'def named_let_region_ok_helpers',
+                            "aot-callee-helpers")
+ordered("aot-callee-helpers", aot_callee_helpers, [
+    'match kv_get "$aot_helpers" consts with',
+    '| <"some" | hs> -> hs',
+])
+aot_collect_helpers = region(aot_src, 'def collect_aot_helpers elig_defs =',
+                             'def compile_aot_from_items',
+                             "aot-callee-map")
+ordered("aot-callee-map", aot_collect_helpers, [
+    'def collect_aot_helpers elig_defs =',
+    '<"elig" | _, name, _, ptypes, _, body> :: rest ->',
+    '[<pn, _>] -> go rest (<"helper" | name, pn, body> :: acc)',
+    'go elig_defs []',
+])
+aot_map_wire = region(aot_src, 'let <elig_defs, fn_ids> = collect_elig',
+                      'let rec build_lits xs pool =', "aot-callee-wire")
+ordered("aot-callee-wire", aot_map_wire, [
+    'let helpers = collect_aot_helpers elig_defs in',
+    'let consts2 = map_put "$aot_helpers" helpers consts in',
+])
+aot_call_emit = region(aot_src, 'def rec emit_region_plan',
+                       'def emit_region_named', "aot-call-region-emit")
+ordered("aot-call-region-emit", aot_call_emit, [
+    '| <"call" | fname> ->',
+    'emit_region_alloc ctx fb_lbl leaf_base val scrut_slot base_slot acc lid',
+    'emit_region_call ctx fname scrut_slot a_alloc l_alloc',
+    'let a_rb = region_rollback_code base_slot a_call in',
+    'let a_c = emit_coerce rty target_ty fb_lbl a_rb in',
+    '<a_c, l_call, target_ty>',
+])
+aot_call_helper = region(aot_src, 'def emit_region_call ctx fname arg_slot acc lid =',
+                         'def rec emit_region_plan', "aot-call-helper")
+ordered("aot-call-helper", aot_call_helper, [
+    'let <_, _, _, fn_ids, sigs, _, _, _, fb_lbl, _> = ctx in',
+    '<"some" | <"sig" | ptypes, rty>> ->',
+    '[<_, pt>] ->',
+    'if callee_id < 0 then <x_jmp fb_lbl :: acc, lid, rty>',
+    'let callee_lbl = "_aot_fn_" ++ int_to_bytes callee_id in',
+    'emit_coerce #tree pt fb_lbl',
+    'x_load_disp rax rbp (slot_disp arg_slot) :: acc',
+    'x_call callee_lbl;',
+    'x_test_rr rdx rdx; x_jnz fb_lbl',
+    '<a3, lid, rty>',
 ])
 print(f"memory refinement checks passed (checks={checks})")

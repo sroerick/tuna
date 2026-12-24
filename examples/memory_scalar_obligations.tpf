@@ -946,3 +946,84 @@
          (sstate heap region slots) tree)
        (sstate (fork tree heap) region slots)))
   (reduce))
+
+;; --- Single-hop helper calls: no scalar path, region fallback or GC ---
+
+(defn shc-shape-ok (shape)
+  (match shape
+    (leaf (stem leaf))
+    (stem s
+      (match s
+        (leaf (stem leaf))
+        (stem u leaf)
+        (fork x y leaf)))
+    (fork x y leaf)))
+
+(defn shc-witness (shape)
+  (fork (stem leaf) (stem shape)))
+
+(defn shc-verify (shape w)
+  (mc-and (shc-shape-ok shape)
+          (iteq w (shc-witness shape))))
+
+(defn shc-verdict (shape w)
+  (match (shc-verify shape w)
+    (leaf leaf)
+    (stem u (stem leaf))
+    (fork x y leaf)))
+
+(defn shc-run (shape w s tree)
+  (salloc-verdict (shc-verdict shape w) s tree))
+
+(theorem scalar-call-simple-falls-back-region
+  (= (shc-verdict leaf (shc-witness leaf)) (stem leaf))
+  (reduce))
+
+(theorem scalar-call-nested-falls-back-region
+  (= (shc-verdict (stem leaf) (shc-witness (stem leaf))) (stem leaf))
+  (reduce))
+
+(theorem scalar-call-unknown-helper-falls-back-gc
+  (= (shc-verdict (fork leaf leaf) (shc-witness (fork leaf leaf))) leaf)
+  (reduce))
+
+(theorem scalar-call-higher-order-recursive-falls-back-gc
+  (= (shc-verdict (fork (stem leaf) leaf)
+       (shc-witness (fork (stem leaf) leaf)))
+     leaf)
+  (reduce))
+
+(theorem scalar-call-escaping-storing-capturing-falls-back-gc
+  (= (shc-verdict (fork (stem (stem leaf)) leaf)
+       (shc-witness (fork (stem (stem leaf)) leaf)))
+     leaf)
+  (reduce))
+
+(theorem scalar-call-missing-summary-witness-falls-back-gc
+  (= (shc-verdict leaf leaf) leaf)
+  (reduce))
+
+(theorem scalar-call-tampered-summary-witness-falls-back-gc
+  (= (shc-verdict leaf (shc-witness (stem leaf))) leaf)
+  (reduce))
+
+(theorem scalar-call-region-fallback-preserves-heap
+  (forall (heap region slots tree)
+    (= (sheap (shc-run leaf (shc-witness leaf)
+                 (sstate heap region slots) tree))
+       heap))
+  (reduce))
+
+(theorem scalar-call-region-fallback-preserves-slots
+  (forall (heap region slots tree)
+    (= (sslots (shc-run leaf (shc-witness leaf)
+                  (sstate heap region slots) tree))
+       slots))
+  (reduce))
+
+(theorem scalar-call-rejected-run-uses-gc
+  (forall (heap region slots tree)
+    (= (shc-run (fork leaf leaf) (shc-witness (fork leaf leaf))
+         (sstate heap region slots) tree)
+       (sstate (fork tree heap) region slots)))
+  (reduce))
