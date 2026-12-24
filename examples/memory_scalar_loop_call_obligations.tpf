@@ -391,14 +391,18 @@
 (defn slc-verdict (shape w)
   (match (slc-verify shape w)
     (leaf leaf)
-    (stem u (stem leaf))
+    (stem u
+      (match shape
+        (leaf (stem (stem leaf)))
+        (stem s (stem leaf))
+        (fork x y (stem leaf))))
     (fork x y leaf)))
 
 (defn slc-run (shape w s tree)
   (salloc-verdict (slc-verdict shape w) s tree))
 
-(theorem scalar-loop-call-top-valid-falls-back-region
-  (= (slc-verdict leaf (slc-witness leaf)) (stem leaf))
+(theorem scalar-loop-call-top-valid-selects-scalar
+  (= (slc-verdict leaf (slc-witness leaf)) (stem (stem leaf)))
   (reduce))
 
 (theorem scalar-loop-call-local-chain-valid-falls-back-region
@@ -437,14 +441,14 @@
 
 (theorem scalar-loop-call-region-fallback-preserves-heap
   (forall (heap region slots tree)
-    (= (sheap (slc-run leaf (slc-witness leaf)
+    (= (sheap (slc-run (stem leaf) (slc-witness (stem leaf))
                  (sstate heap region slots) tree))
        heap))
   (reduce))
 
 (theorem scalar-loop-call-region-fallback-preserves-slots
   (forall (heap region slots tree)
-    (= (sslots (slc-run leaf (slc-witness leaf)
+    (= (sslots (slc-run (stem leaf) (slc-witness (stem leaf))
                   (sstate heap region slots) tree))
        slots))
   (reduce))

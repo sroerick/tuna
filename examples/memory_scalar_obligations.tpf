@@ -969,14 +969,18 @@
 (defn shc-verdict (shape w)
   (match (shc-verify shape w)
     (leaf leaf)
-    (stem u (stem leaf))
+    (stem u
+      (match shape
+        (leaf (stem (stem leaf)))
+        (stem s (stem leaf))
+        (fork x y (stem leaf))))
     (fork x y leaf)))
 
 (defn shc-run (shape w s tree)
   (salloc-verdict (shc-verdict shape w) s tree))
 
-(theorem scalar-call-simple-falls-back-region
-  (= (shc-verdict leaf (shc-witness leaf)) (stem leaf))
+(theorem scalar-call-simple-selects-scalar
+  (= (shc-verdict leaf (shc-witness leaf)) (stem (stem leaf)))
   (reduce))
 
 (theorem scalar-call-nested-falls-back-region
@@ -1007,7 +1011,7 @@
   (= (shc-verdict leaf (shc-witness (stem leaf))) leaf)
   (reduce))
 
-(theorem scalar-call-region-fallback-preserves-heap
+(theorem scalar-call-scalar-preserves-heap
   (forall (heap region slots tree)
     (= (sheap (shc-run leaf (shc-witness leaf)
                  (sstate heap region slots) tree))
@@ -1016,7 +1020,7 @@
 
 (theorem scalar-call-region-fallback-preserves-slots
   (forall (heap region slots tree)
-    (= (sslots (shc-run leaf (shc-witness leaf)
+    (= (sslots (shc-run (stem leaf) (shc-witness (stem leaf))
                   (sstate heap region slots) tree))
        slots))
   (reduce))

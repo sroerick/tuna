@@ -395,23 +395,24 @@
 (defn sma-verdict (shape w)
   (match (sma-verify shape w)
     (leaf leaf)
-    (stem u (stem leaf))
+    (stem u (stem (stem leaf)))
     (fork x y leaf)))
 
 (defn sma-run (shape w s tree)
   (salloc-verdict (sma-verdict shape w) s tree))
 
-(theorem scalar-multi-arity2-plain-falls-back-region
-  (= (sma-verdict leaf (sma-witness leaf)) (stem leaf))
+(theorem scalar-multi-arity2-plain-selects-scalar
+  (= (sma-verdict leaf (sma-witness leaf)) (stem (stem leaf)))
   (reduce))
 
-(theorem scalar-multi-arity2-guarded-falls-back-region
-  (= (sma-verdict (stem leaf) (sma-witness (stem leaf))) (stem leaf))
+(theorem scalar-multi-arity2-guarded-selects-scalar
+  (= (sma-verdict (stem leaf) (sma-witness (stem leaf)))
+     (stem (stem leaf)))
   (reduce))
 
-(theorem scalar-multi-arity3-guarded-falls-back-region
+(theorem scalar-multi-arity3-guarded-selects-scalar
   (= (sma-verdict (stem (stem leaf)) (sma-witness (stem (stem leaf))))
-     (stem leaf))
+     (stem (stem leaf)))
   (reduce))
 
 (theorem scalar-multi-arity-extra-arg-escape-falls-back-gc
@@ -438,18 +439,18 @@
   (= (sma-verdict leaf (sma-witness (stem leaf))) leaf)
   (reduce))
 
-(theorem scalar-multi-arity-region-fallback-preserves-heap
+(theorem scalar-multi-arity-scalar-preserves-heap
   (forall (heap region slots tree)
     (= (sheap (sma-run leaf (sma-witness leaf)
                  (sstate heap region slots) tree))
        heap))
   (reduce))
 
-(theorem scalar-multi-arity-region-fallback-preserves-slots
+(theorem scalar-multi-arity-scalar-writes-slots
   (forall (heap region slots tree)
     (= (sslots (sma-run leaf (sma-witness leaf)
                   (sstate heap region slots) tree))
-       slots))
+       (sleaves tree)))
   (reduce))
 
 (theorem scalar-multi-arity-rejected-run-uses-gc

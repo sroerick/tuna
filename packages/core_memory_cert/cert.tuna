@@ -1241,9 +1241,58 @@ export def rec mc_arms_scalar_ok val arms =
       ok && mc_arms_scalar_ok val rest
   | _ :: rest -> mc_arms_scalar_ok val rest
 
-def rec mc_plan_scalar_ok helpers name val plan =
+export def rec mc_callee_expr_scalar_inline_ok pvars extras expr =
+  match expr with
+  | <"e_num" | _> -> true
+  | <"e_bool" | _> -> true
+  | <"e_leaf" |> -> true
+  | <"e_str" | _> -> true
+  | <"e_kw" | _> -> true
+  | <"e_var" | v> -> mc_name_in v pvars || mc_name_in v extras
+  | <"e_neg" | a> -> mc_callee_expr_scalar_inline_ok pvars extras a
+  | <"e_not" | a> -> mc_callee_expr_scalar_inline_ok pvars extras a
+  | <"e_binop" | op, a, b> ->
+      mc_callee_op_pure op
+      && mc_callee_expr_scalar_inline_ok pvars extras a
+      && mc_callee_expr_scalar_inline_ok pvars extras b
+  | _ -> false
+
+def rec mc_plan_scalar_ok helpers name val shadows plan =
+  let rec call_ok fname extras =
+    if fname == name || not (mc_scalar_val_expr val) then false
+    else if list_len extras > 2 then false
+    else if not (mc_call_extras_ok name fname extras) then false
+    else
+      match mc_find_helper helpers fname with
+      | <"none" |> -> false
+      | <"some" | params, cbody> ->
+          list_len params == list_len extras + 1
+          && mc_callee_body_ok_params fname params cbody
+          && (match params with
+              | [] -> false
+              | param :: pextras ->
+                  (match cbody with
+                   | <"e_match" | <"e_var" | v>, arms> ->
+                       if v != param || list_len arms == 0 then false
+                       else
+                         let rec go xs =
+                           match xs with
+                           | [] -> true
+                           | <"arm" | pat, _guard, abody> :: rest ->
+                               mc_pat_scalar_safe pat
+                               && mc_scalar_shape_ok val pat
+                               && mc_callee_expr_scalar_inline_ok
+                                    (mc_pat_var_names pat) pextras abody
+                               && go rest
+                           | _ :: _ -> false
+                         in
+                         go arms
+                   | _ -> false))
+      | _ -> false
+  in
   match plan with
-  | <"lets" | _, next> -> mc_plan_scalar_ok helpers name val next
+  | <"lets" | _, next> ->
+      mc_plan_scalar_ok helpers name val shadows next
   | <"match" | match_body> ->
       (match match_body with
        | <"e_match" | <"e_var" | v>, arms> ->
@@ -1256,8 +1305,8 @@ def rec mc_plan_scalar_ok helpers name val plan =
   | <"branch" | cond, tp, ep> ->
       not (mc_expr_refs_name name cond)
       && not (mc_expr_binds_name name cond)
-      && mc_plan_scalar_ok helpers name val tp
-      && mc_plan_scalar_ok helpers name val ep
+      && mc_plan_scalar_ok helpers name val shadows tp
+      && mc_plan_scalar_ok helpers name val shadows ep
   | <"switch" | scrut, arms> ->
       let rec go xs =
         match xs with
@@ -1270,7 +1319,7 @@ def rec mc_plan_scalar_ok helpers name val plan =
                     not (mc_expr_refs_name name g)
                     && not (mc_expr_binds_name name g)
                 | _ -> false)
-            && mc_plan_scalar_ok helpers name val bp
+            && mc_plan_scalar_ok helpers name val shadows bp
             && go rest
         | _ -> false
       in
@@ -1278,7 +1327,15 @@ def rec mc_plan_scalar_ok helpers name val plan =
       && not (mc_expr_binds_name name scrut)
       && list_len arms > 0
       && go arms
-  | <"call" | _, _> -> false
+  | <"call" | fname, extras> ->
+      not (mc_name_in fname shadows)
+      && call_ok fname extras
+  | <"callseq" | fname, extras, bname, rest> ->
+      not (mc_name_in fname shadows)
+      && bname != name
+      && not (mc_expr_refs_name name rest)
+      && not (mc_expr_binds_name name rest)
+      && call_ok fname extras
   | <"inert" | expr> ->
       not (mc_expr_refs_name name expr)
       && not (mc_expr_binds_name name expr)
@@ -1287,7 +1344,9 @@ def rec mc_plan_scalar_ok helpers name val plan =
 export def mc_named_scalar_ok_helpers helpers name val body =
   mc_scalar_val_expr val
   && (match mc_decode_named_block name body with
-      | <"ok" | plan> -> mc_plan_scalar_ok helpers name val plan
+      | <"ok" | plan> ->
+          mc_plan_scalar_ok helpers name val
+            (mc_plan_bound_names plan) plan
       | _ -> false)
 
 export def mc_named_scalar_ok name val body =
@@ -3390,9 +3449,9 @@ spec mc_verify_named_scalar
     let helpers = [<"helper" | "sum_pair", "p", hbody>] in
     let call = <"e_app" | <"e_var" | "sum_pair">, <"e_var" | "tmp">> in
     let c = mc_emit_named_cert_helpers helpers "tmp" val call in
+    let sc = mc_emit_named_scalar_cert_helpers helpers "tmp" val call in
     mc_verify_named_helpers helpers "tmp" val call c == #region
-    && mc_emit_named_scalar_cert_helpers helpers "tmp" val call
-       == <"memcert-not-applicable" | <"named" |>>
+    && mc_verify_named_scalar_helpers helpers "tmp" val call sc == #scalar
     && mc_verify_callee_summary "sum_pair" "p" hbody
          (mc_callee_summary "sum_pair" "p" hbody) == true
   accept "scalar-pure guarded helper call region certificate is valid" =
@@ -3546,6 +3605,49 @@ spec mc_verify_named_scalar
     && mc_verify_named_helpers helpers_esc "tmp" val call c2 == #gc
     && mc_verify_callee_summary "bad" "p" esc_body bad_summary == false
     && mc_verify_callee_summary "bad" "p" esc_body <"tampered" |> == false
+  accept "flat scalar-pure helper calls and callseq are scalar-inlined" =
+    let val = <"e_fork" | <"e_var" | "root">, <"e_var" | "root">> in
+    let hp = <"p_fork" | <"p_var" | "a">, <"p_var" | "b">> in
+    let bx = <"e_binop" | "+", <"e_var" | "a">, <"e_var" | "b">> in
+    let g = <"e_binop" | "<", <"e_var" | "a">, <"e_var" | "b">> in
+    let hg = <"e_match" | <"e_var" | "p">,
+      [<"arm" | hp, <g>, bx>; <"arm" | hp, <>, <"e_var" | "b">>]> in
+    let helpers = [<"helper" | "sum_pair", "p",
+      <"e_match" | <"e_var" | "p">, [<"arm" | hp, <>, bx>]>>;
+      <"helper" | "guard_pair", "p", hg>] in
+    let call = <"e_app" | <"e_var" | "sum_pair">, <"e_var" | "tmp">> in
+    let gcall = <"e_app" | <"e_var" | "guard_pair">, <"e_var" | "tmp">> in
+    let seq = <"e_let" | "r", false, [], call,
+      <"e_binop" | "+", <"e_var" | "r">, <"e_num" | 1>>> in
+    let sc1 = mc_emit_named_scalar_cert_helpers helpers "tmp" val call in
+    let sc2 = mc_emit_named_scalar_cert_helpers helpers "tmp" val gcall in
+    let sc3 = mc_emit_named_scalar_cert_helpers helpers "tmp" val seq in
+    mc_verify_named_scalar_helpers helpers "tmp" val call sc1 == #scalar
+    && mc_verify_named_scalar_helpers helpers "tmp" val gcall sc2 == #scalar
+    && mc_verify_named_scalar_helpers helpers "tmp" val seq sc3 == #scalar
+  accept "scalar helper shadow, recursion, chain, and witness tampering fall back" =
+    let val = <"e_fork" | <"e_var" | "root">, <"e_var" | "root">> in
+    let hp = <"p_fork" | <"p_var" | "a">, <"p_var" | "b">> in
+    let bx = <"e_binop" | "+", <"e_var" | "a">, <"e_var" | "b">> in
+    let hbody = <"e_match" | <"e_var" | "p">, [<"arm" | hp, <>, bx>]> in
+    let helpers = [<"helper" | "sum_pair", "p", hbody>] in
+    let call = <"e_app" | <"e_var" | "sum_pair">, <"e_var" | "tmp">> in
+    let sh_body = <"e_match" | <"e_var" | "flag">,
+      [<"arm" | <"p_var" | "sum_pair">, <>, call>]> in
+    let sc_sh = mc_emit_named_scalar_cert_helpers helpers "tmp" val sh_body in
+    let sc_ok = mc_emit_named_scalar_cert_helpers helpers "tmp" val call in
+    let bad = cert_with_obs sc_ok [] in
+    let bx2 = <"e_binop" | "*", <"e_var" | "a">, <"e_var" | "b">> in
+    let hbody2 = <"e_match" | <"e_var" | "p">, [<"arm" | hp, <>, bx2>]> in
+    let helpers2 = [<"helper" | "sum_pair", "p", hbody2>] in
+    let rec_call = <"e_app" | <"e_var" | "sum_pair">, <"e_var" | "p">> in
+    let hrec = <"e_match" | <"e_var" | "p">, [<"arm" | hp, <>, rec_call>]> in
+    let helpers_rec = [<"helper" | "sum_pair", "p", hrec>] in
+    let sc_rec = mc_emit_named_scalar_cert_helpers helpers_rec "tmp" val call in
+    mc_verify_named_scalar_helpers helpers "tmp" val sh_body sc_sh == #gc
+    && mc_verify_named_scalar_helpers helpers "tmp" val call bad == #gc
+    && mc_verify_named_scalar_helpers helpers2 "tmp" val call sc_ok == #gc
+    && mc_verify_named_scalar_helpers helpers_rec "tmp" val call sc_rec == #gc
   accept "guarded named arm with scalar-pure guard is scalar-applicable" =
     let v = <"e_fork" | <"e_num" | 1>, <"e_num" | 2>> in
     let g = <"e_binop" | "==", <"e_var" | "y">, <"e_num" | 2>> in

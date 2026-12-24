@@ -229,8 +229,10 @@ Closed (previously open):
   actor/mailbox, non-handle-meta, arena-bounds, and lazy-bit model laws, plus
   the deterministic refinement checker `examples/memory_refinement_check.py`
   invoked by `test-memory-proofs`. The checker validates the emitted x86-64
-  instruction-list contracts (1056 ordered/absence checks total, including GC
-  and certificate/AOT contracts) in
+  instruction-list contracts (1146 ordered/absence checks total, including GC
+  and certificate/AOT contracts for flat scalar-helper certificate predicates,
+  inline helper emission/extras/guards/arms, callseq slot sizing, and absence
+  of heap/region/call-window instructions in the scalar inline path) in
   `core_tcvm_heap_x64`, `core_tcvm_vm_x64`, and `core_tcvm_rim_x64`:
   - `_gc_remap_one` reserved/live/stale bounds, forwarding shift/store, tag_ext
     dispatch, side-arena copy paths, and ret-same path;
@@ -353,15 +355,17 @@ registry and runs deterministic structural checks for the checker's obligation
 replay and AOT verify-before-emit fallback wiring.
 
 Scalar-replacement / unboxed-leaf registry
-(`examples/memory_scalar_obligations.tsv`, with guarded-helper scalar fallback
-laws in `examples/memory_scalar_guard_obligations.tpf`, multi-arity helper
-fallback laws in `examples/memory_scalar_multi_arity_obligations.tpf`, bounded 2-hop chain
-fallback laws in `examples/memory_scalar_chain_obligations.tpf`, and
-loop/helper-call composition fallback laws in
+(`examples/memory_scalar_obligations.tsv`, with guarded-helper laws in
+`examples/memory_scalar_guard_obligations.tpf`, multi-arity helper laws in
+`examples/memory_scalar_multi_arity_obligations.tpf`, bounded 2-hop chain
+fallback laws in `examples/memory_scalar_chain_obligations.tpf`, flat
+scalar-pure helper-inline/fallback laws in
+`examples/memory_scalar_helper_obligations.tpf`, and loop/helper-call
+composition fallback laws in
 `examples/memory_scalar_loop_call_obligations.tpf`, and nested loop/helper-call
 composition fallback laws in
 `examples/memory_scalar_nested_loop_call_obligations.tpf`) currently has
-**193 proved / 0 open** laws: nested leaf-slot order and immediate integer sum value preservation;
+**210 proved / 0 open** laws: nested leaf-slot order and immediate integer sum value preservation;
 fixed-length `p_list` length/order/projections and slot writes; `p_num`
 multi-arm dispatch and mismatch fallback; unboxed local/arithmetic integer-leaf
 sums and heap/region preservation; guarded scalar arm dispatch (true guard,
@@ -379,21 +383,18 @@ shadow, missing/tampered branch-flow witness force GC allocation), and
 multi-arm switch control flow (all-consume, guard+inert, nested arm plans
 preserve scalar heap/region/slots; scrutinee/guard escape, pattern-binder
 shadow, arm escape/capture/shadow, missing/tampered match-flow witness force GC
-allocation), and single-hop helper calls (not scalar-certified; safe simple/
-nested calls, scalar-pure guarded helper calls, and bounded arity-2/3
-plain/guarded helper calls fall back to the region path preserving heap and
-slots, while impure/escaping/capturing/shadowing guards or extra arguments,
-arity mismatches, unknown, higher-order/recursive/nested-call, escaping/
-storing/capturing, and missing/tampered-summary calls fall back to GC and GC
-heap allocation; bounded 2-hop chains fall back to region preserving heap/slots
-while recursive/over-2-hop/shadowed/extra-arg-escaping/tampered-witness chains
-fall back to GC; loop helper call-sequence compositions fall back to the
-loop-region reset regardless of scalar eligibility, while recursive/over-2-hop/
-shadowed/extra-arg-escaping/missing-tampered loop summary compositions fall
-back to GC; nested loop helper/chain compositions fall back to per-level
-loop-region reset preserving heap/slots, while cross-level escape/shadowing,
-inner recursion/over-2-hop, outer extra-arg escape, and missing/tampered nested
-summaries fall back to GC), and
+allocation), and single-hop helper calls (flat scalar-pure arity-1..3 helpers,
+scalar-pure guarded arms, callseq result bindings, top-level/local loop
+callseq, and nested flat-helper callseq are scalar-inlined with no region-node
+write, no call-depth window, preserved heap/region and direct leaf-slot writes;
+impure/escaping/capturing/store/shadow/recursive helpers and extra-arg
+escape/store/capture/shadow or arity mismatches fall back to GC/region; non-flat
+2-hop chains arity 2/3, including local-loop and nested-loop chain sites, fall
+back to the caller-scoped/loop-region path preserving heap/slots, while
+recursive/over-2-hop/shadowed/extra-arg-escaping/missing-tampered-summary
+chains fall back to GC; nested loop flat-inner/outer scalar inline plus chain
+region fallback preserves per-level loop-region reset; missing/tampered helper
+summary witnesses fall back to GC), and
 tail-recursive loop reset fallback (valid simple/plan loops restore state with
 O(1) region and zero persistent allocation; loop-carried escapes, stores,
 captures, shadowing, non-tail recursion, missing loop sites, and missing/
@@ -560,11 +561,20 @@ production runtime heap, which is bump-allocation plus copying GC.
      impure/escaping/capturing/shadowing-guard or extra-arg, arity mismatch/
      over-arity, helper extra-param/pattern/plan-bound shadow, recursive or
      over-2-hop chains, and missing/tampered-summary, inner-chain, or guard-key
-     callees force GC. The AOT call window builds
-     the argument in the caller-scoped region, calls the pure helper, and rolls
-     the region base back after return, preserving persistent allocations made
-     before the window; scalar certificates reject call nodes and fall back to
-     the region path or GC.
+     callees force GC. The AOT region call window builds the argument in the
+     caller-scoped region, calls the pure helper, and rolls the region base back
+     after return, preserving persistent allocations made before the window.
+     For the scalar path, shadow-aware `mc_plan_scalar_ok` and
+     `mc_callee_expr_scalar_inline_ok` additionally certify flat scalar-pure helper
+     calls (arity 1..3, scalar-pure guarded arms, and callseq nodes) with
+     shadow-aware `mc_plan_scalar_ok` and a conditional scalar
+     `callee-summary` obligation; eligible flat helpers are scalar-inlined by
+     `emit_scalar_helper_extras`/`emit_scalar_helper_body` (direct result
+     coercion, or result slot plus continuation for callseq) with no region
+     node, no call-depth window, and no rollback, while non-flat 2-hop chains
+     remain on the region window and impure/escaping/capturing/store/shadow/
+     recursive/extra-arg-unsafe helpers and missing/tampered witnesses fall
+     back to region or GC.
    - The small trusted pure-Tuna checker in `core/memory_cert` independently
      replays predicates/witnesses and rejects missing, duplicate, unknown,
      malformed, tampered, unsafe, or wrong-kind certificates with mandatory
@@ -595,13 +605,15 @@ production runtime heap, which is bump-allocation plus copying GC.
      support chains of simple non-escaping intervening lets, certified boolean
      branch plans, and multi-arm match switch plans with leaf-first evaluation,
      arm-local environment propagation, and zero constructor allocation/
-     rollback; helper call plans are rejected by the scalar checker and may
-     only use the certified region call window or GC (scalar-pure guarded
-     helper calls and bounded 2-hop chains fall back to region; impure/
-     escaping/capturing/shadowing guards, recursive/over-2-hop/shadowed chains,
-     and extra-arg escapes fall back to GC). Helper call-sequence plans inside
-     loops also fall back to loop-region reset in the scalar model while
-     invalid/tampered compositions fall back to GC. Tail-recursive loops
+     rollback; flat scalar-pure helper calls of arity 1..3 (scalar-pure
+     guarded arms, direct/branch/switch calls, and callseq result bindings in
+     top-level/local/nested loops) are scalar-inlined with no region node, no
+     call-depth window, and no rollback, while impure/escaping/capturing/store/
+     shadow/recursive/extra-arg-unsafe helpers and missing/tampered witnesses
+     fall back to region or GC; non-flat bounded 2-hop chains stay on the
+     certified region call window (or loop-region reset for loop callseq), and
+     scalar-inlined loop callseq sites compose with the active loop reset (O(1)
+     base store, zero temporary region-node writes). Tail-recursive loops
      with a certified loop-reset certificate reuse a per-iteration region
      base saved at loop entry and restored before the self-tail-call back-edge;
      this is verified in the scalar fallback model as O(1) region reset with
@@ -620,21 +632,29 @@ production runtime heap, which is bump-allocation plus copying GC.
      over-2-hop, outer extra-arg escape, and missing/tampered nested witnesses
      disable reset.
    - Kernel-checked scalar registry
-     (`examples/memory_scalar_obligations.tpf`/`.tsv`, **193 proved / 0 open**),
+     (`examples/memory_scalar_obligations.tpf`/`.tsv`, **210 proved / 0 open**),
      conformance, VM/AOT GC-stress parity, and three-way baseline/region/scalar
      benchmark (GC events 2/1/0, deterministic allocation operations
-     4.4M/2.2M/0, scalar wall-time speedup) are wired into
-     `test-memory-proofs` and `test-memory-strategy`.
+     4.4M/2.2M/0, scalar wall-time speedup) plus zero-region-write flat-helper
+     inline benchmarks (`guard_call_benchmark`, `multi_arity_call_benchmark`,
+     `loop_call_benchmark` reporting `region_writes=0`, `gc_events=0`,
+     `allocs=0`; nested loop flat/chain mixed counts `2,200,000`/`1,100,000`)
+     are wired into `test-memory-proofs` and `test-memory-strategy`.
    - Honest limits: scalar guards are restricted to scalar-pure expressions
      (calls/lets/constructors remain region-only); scalar patterns cover
      fixed-length lists and no-allocation refutable literals but not
-     variable-length lists or string/rose literal patterns; unboxing covers
+     variable-length lists or string/rose literal patterns; flat scalar-pure
+     helper calls are inlined only for arity 1..3, local-match bodies with pure
+     scalar guards/arm expressions (no helper-body lets/constructors/
+     closures), and caller-shape-compatible patterns in shared plan positions
+     (direct/branch/switch/callseq); helper-body lets, non-flat 2-hop chains,
+     and arbitrary call-expression inlining stay region/GC; unboxing covers
      leaves already represented by the AOT type (not general aggregate/unboxed
      layouts); benchmark allocation counts are deterministic emitted-path
      operation counts validated against GC events and source contracts rather
      than a runtime allocation counter; full unboxed layouts, static
-     specialization, inlining, and Rust-level target benchmarking remain future
-     work.
+     specialization, general inlining, and Rust-level target benchmarking
+     remain future work.
 6. **Dynamic policy layer**
    - Profiling-guided GC/arena policy and guarded promotion/deoptimization,
      proven not to change observable semantics.

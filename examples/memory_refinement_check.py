@@ -499,6 +499,128 @@ absent("aot-scalar-emit-no-alloc", scalar_emit, [
     "vm_off_top", "region_rollback_code",
 ])
 
+# 6b. Flat scalar-pure helper inlining (arity 1..3, guarded arms, callseq).
+# Certificate predicate requires flat helper AST, scalar-compatible patterns,
+# pure inline expressions, extras-safe arguments, and plan-bound shadow checks.
+cert_scalar_helper = region(
+    cert_src,
+    'export def rec mc_callee_expr_scalar_inline_ok pvars extras expr =',
+    '-- ── Tail-recursive loop region-reset certificate analysis',
+    "cert-scalar-helper")
+ordered("cert-scalar-helper", cert_scalar_helper, [
+    'export def rec mc_callee_expr_scalar_inline_ok pvars extras expr =',
+    '| <"e_var" | v> -> mc_name_in v pvars || mc_name_in v extras',
+    '| <"e_binop" | op, a, b> ->',
+    'mc_callee_op_pure op',
+    'def rec mc_plan_scalar_ok helpers name val shadows plan =',
+    'let rec call_ok fname extras =',
+    'if fname == name || not (mc_scalar_val_expr val) then false',
+    'else if list_len extras > 2 then false',
+    'else if not (mc_call_extras_ok name fname extras) then false',
+    'match mc_find_helper helpers fname with',
+    'list_len params == list_len extras + 1',
+    '&& mc_callee_body_ok_params fname params cbody',
+    '| param :: pextras ->',
+    '| <"e_match" | <"e_var" | v>, arms> ->',
+    'mc_pat_scalar_safe pat',
+    '&& mc_scalar_shape_ok val pat',
+    '&& mc_callee_expr_scalar_inline_ok',
+    '(mc_pat_var_names pat) pextras abody',
+    '| <"call" | fname, extras> ->',
+    'not (mc_name_in fname shadows)',
+    '&& call_ok fname extras',
+    '| <"callseq" | fname, extras, bname, rest> ->',
+    'not (mc_name_in fname shadows)',
+    '&& bname != name',
+    '&& not (mc_expr_refs_name name rest)',
+    '&& not (mc_expr_binds_name name rest)',
+    '&& call_ok fname extras',
+    'export def mc_named_scalar_ok_helpers helpers name val body =',
+    'mc_plan_scalar_ok helpers name val',
+    '(mc_plan_bound_names plan) plan',
+])
+absent("cert-scalar-helper-no-chain-flat", cert_scalar_helper, [
+    "mc_chain_arm_target", "mc_callee_body_ok_helpers", "mc_plan_call_region_ok",
+])
+aot_scalar_helper = region(
+    aot_src,
+    'def emit_scalar_helper_extras emit_e ctx env0 lfns base extras pnames acc lid =',
+    'def rec emit_scalar_plan emit_e ctx env lfns leaf_base types next_slot fb_lbl val target_ty is_tail plan acc lid =',
+    "aot-scalar-helper-inline")
+ordered("aot-scalar-helper-inline", aot_scalar_helper, [
+    'def emit_scalar_helper_extras emit_e ctx env0 lfns base extras pnames acc lid =',
+    'let <a1, l1, ty> = emit_e ctx env0 lfns slot false e a l in',
+    'let a2 = x_store_disp rbp (slot_disp slot) rax :: a1 in',
+    'go erest prest (slot + 1) (map_put p (<slot, ty>) env_body) a2 l1',
+    'def scalar_helper_arm_lbl prefix n = prefix ++ int_to_bytes n',
+    'def emit_scalar_helper_body emit_e ctx env_extra lfns leaf_base types next_slot fb_lbl val params body acc lid target_ty =',
+    '| <"e_match" | <"e_var" | v>, arms> ->',
+    'if v != param || list_len arms == 0 then',
+    'let end_lbl = scalar_helper_arm_lbl lbl_prefix (lid + 1) in',
+    'let next_lbl = scalar_helper_arm_lbl lbl_prefix l in',
+    'scalar_bind_tree next_lbl val pat leaf_base types env_extra a (l + 1)',
+    'plan_guard_code emit_e ctx env2 lfns next_slot next_lbl guard a_bind l1',
+    'emit_e ctx env2 lfns next_slot false arm_body a_grd l2',
+    'let a_bodyc = emit_coerce tb target_ty fb_lbl a_body in',
+    'let irref = plan_arm_irrefutable pat guard in',
+    'go arms acc (lid + 2)',
+    'def emit_scalar_inline_call emit_e args =',
+    'match find_aot_helper (named_helpers consts) fname with',
+    'match kv_get fname sigs with',
+    'emit_scalar_helper_extras emit_e ctx env lfns next_slot',
+    'emit_scalar_helper_body emit_e ctx env_extra lfns leaf_base',
+    'if is_seq then',
+    'let a_store = x_store_disp rbp (slot_disp next_slot) rax :: a_body in',
+    'let env2 = map_put bname (<next_slot, rty>) env in',
+    'emit_e ctx env2 lfns (next_slot + 1) is_tail rest a_store l_body',
+    'let a_c = emit_coerce tr target_ty fb_lbl a_rest in',
+    'else',
+    'let a_c = emit_coerce rty target_ty fb_lbl a_body in',
+])
+absent("aot-scalar-helper-inline-no-call-region-alloc", aot_scalar_helper, [
+    "_vm_alloc", "_aot_alloc", "emit_region_ctor", "emit_region_alloc",
+    "emit_region_build", "emit_region_call", "region_rollback_code",
+    "vm_off_top", "_aot_call_depth", "x_call", "x_push", "x_pop",
+])
+aot_scalar_helper_call = region(
+    aot_src,
+    'def rec emit_scalar_plan emit_e ctx env lfns leaf_base types next_slot fb_lbl val target_ty is_tail plan acc lid =',
+    'def emit_scalar_named emit_e ctx env lfns next_slot fb_lbl name val body is_tail acc lid =',
+    "aot-scalar-helper-callseq")
+ordered("aot-scalar-helper-callseq", aot_scalar_helper_call, [
+    'let <_, cur_id, _, _, _, _, lit_tbl, _, _, _> = ctx in',
+    '| <"call" | fname, extras> ->',
+    'emit_scalar_inline_call emit_e',
+    '| <"callseq" | fname, extras, bname, rest> ->',
+    'emit_scalar_inline_call emit_e',
+])
+aot_scalar_helper_slots = region(
+    aot_src,
+    'def rec named_plan_max_slots ems cur plan =',
+    'def rec expr_max_slots cur expr =',
+    "aot-scalar-helper-slots")
+ordered("aot-scalar-helper-slots", aot_scalar_helper_slots, [
+    '| <"callseq" | _, extras, _, rest> ->',
+    'let k = list_len extras in',
+    'let a = max2 (list_max_slots ems cur extras) (cur + k) in',
+    'let b = ems (cur + 1) rest in',
+    'max2 a (max2 (cur + 1) b)',
+])
+aot_scalar_helper_lookup = region(
+    aot_src,
+    'def find_aot_helper helpers fname =',
+    'def named_let_region_ok_helpers',
+    "aot-scalar-helper-lookup")
+ordered("aot-scalar-helper-lookup", aot_scalar_helper_lookup, [
+    'def find_aot_helper helpers fname =',
+    '| <"helper" | hname, p0, body> :: rest ->',
+    'if hname == fname then <"some" | [p0], body> else go rest',
+    '| <"helper2" | hname, p0, p1, body> :: rest ->',
+    'if hname == fname then <"some" | [p0; p1], body> else go rest',
+    '| <"helper3" | hname, p0, p1, p2, body> :: rest ->',
+    'if hname == fname then <"some" | [p0; p1; p2], body> else go rest',
+])
+
 cert_block = region(cert_src, 'export def mc_params_bind_name name ps =',
                     'export def mc_named_block_plan name body =',
                     "cert-block-decode")

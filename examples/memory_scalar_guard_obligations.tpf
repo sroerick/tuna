@@ -1,6 +1,6 @@
 ;; Kernel-checked scalar-model guarded helper call obligations.
-;; Helper call plans never take the scalar fast path; scalar-pure guarded helpers
-;; stay on the certified region fallback or GC baseline.
+;; Scalar-pure guarded flat helpers are scalar-inlined (no region node writes);
+;; impure, escaping, capturing, storing, or shadowing helpers fall back to GC.
 
 (defn mc-and (a b)
   (match a
@@ -383,18 +383,19 @@
 (defn sgc-verdict (shape w)
   (match (sgc-verify shape w)
     (leaf leaf)
-    (stem u (stem leaf))
+    (stem u (stem (stem leaf)))
     (fork x y leaf)))
 
 (defn sgc-run (shape w s tree)
   (salloc-verdict (sgc-verdict shape w) s tree))
 
-(theorem scalar-call-guard-simple-falls-back-region
-  (= (sgc-verdict leaf (sgc-witness leaf)) (stem leaf))
+(theorem scalar-call-guard-simple-selects-scalar
+  (= (sgc-verdict leaf (sgc-witness leaf)) (stem (stem leaf)))
   (reduce))
 
-(theorem scalar-call-guard-multiarm-falls-back-region
-  (= (sgc-verdict (stem leaf) (sgc-witness (stem leaf))) (stem leaf))
+(theorem scalar-call-guard-multiarm-selects-scalar
+  (= (sgc-verdict (stem leaf) (sgc-witness (stem leaf)))
+     (stem (stem leaf)))
   (reduce))
 
 (theorem scalar-call-guard-impure-falls-back-gc
@@ -421,18 +422,18 @@
   (= (sgc-verdict leaf (sgc-witness (stem leaf))) leaf)
   (reduce))
 
-(theorem scalar-call-guard-region-fallback-preserves-heap
+(theorem scalar-call-guard-scalar-preserves-heap
   (forall (heap region slots tree)
     (= (sheap (sgc-run leaf (sgc-witness leaf)
                  (sstate heap region slots) tree))
        heap))
   (reduce))
 
-(theorem scalar-call-guard-region-fallback-preserves-slots
+(theorem scalar-call-guard-scalar-writes-slots
   (forall (heap region slots tree)
     (= (sslots (sgc-run leaf (sgc-witness leaf)
                   (sstate heap region slots) tree))
-       slots))
+       (sleaves tree)))
   (reduce))
 
 (theorem scalar-call-guard-rejected-run-uses-gc

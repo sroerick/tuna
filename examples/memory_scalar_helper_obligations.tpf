@@ -1,0 +1,328 @@
+;; Kernel-checked scalar-model flat scalar-pure helper inline obligations.
+;; Selection order is #scalar -> #region -> #gc.  Scalar-eligible flat helper
+;; calls (arity 1..3, scalar-pure guarded arms, callseq, and helper callseq
+;; sites inside certified tail-recursive loops) write no region node and open
+;; no call window; non-flat chains stay on the region fallback, and unsafe or
+;; tampered certificates fall back to GC.
+
+(defn mc-and (a b)
+  (match a
+    (leaf leaf)
+    (stem u b)
+    (fork x y leaf)))
+
+(defn rec iteq (a b)
+  (match a
+    (leaf
+      (match b
+        (leaf (stem leaf))
+        (stem x leaf)
+        (fork x y leaf)))
+    (stem a1
+      (match b
+        (leaf leaf)
+        (stem b1 (iteq a1 b1))
+        (fork x y leaf)))
+    (fork a1 a2
+      (match b
+        (leaf leaf)
+        (stem x leaf)
+        (fork b1 b2 (mc-and (iteq a1 b1) (iteq a2 b2)))))))
+
+(defn rec sadd (a b)
+  (match a
+    (leaf b)
+    (stem a1 (stem (sadd a1 b)))
+    (fork x y leaf)))
+
+(defn rec sappend (xs ys)
+  (match xs
+    (leaf ys)
+    (stem x (stem (sappend x ys)))
+    (fork h t (fork h (sappend t ys)))))
+
+(defn rec sleaves (t)
+  (match t
+    (leaf (fork leaf leaf))
+    (stem x (fork (stem x) leaf))
+    (fork a b (sappend (sleaves a) (sleaves b)))))
+
+;; State = (heap, region, slots, call_window_depth)
+(defn sh-state (heap region slots calls)
+  (fork heap (fork region (fork slots calls))))
+
+(defn sh-heap (s)
+  (match s
+    (leaf leaf)
+    (stem x leaf)
+    (fork heap rest heap)))
+
+(defn sh-region (s)
+  (match s
+    (leaf leaf)
+    (stem x leaf)
+    (fork heap rest
+      (match rest
+        (leaf leaf)
+        (stem x leaf)
+        (fork region rest2 region)))))
+
+(defn sh-slots (s)
+  (match s
+    (leaf leaf)
+    (stem x leaf)
+    (fork heap rest
+      (match rest
+        (leaf leaf)
+        (stem x leaf)
+        (fork region rest2
+          (match rest2
+            (leaf leaf)
+            (stem x leaf)
+            (fork slots calls slots)))))))
+
+(defn sh-calls (s)
+  (match s
+    (leaf leaf)
+    (stem x leaf)
+    (fork heap rest
+      (match rest
+        (leaf leaf)
+        (stem x leaf)
+        (fork region rest2
+          (match rest2
+            (leaf leaf)
+            (stem x leaf)
+            (fork slots calls calls)))))))
+
+(defn sh-gc-alloc (s tree)
+  (match s
+    (leaf leaf)
+    (stem x leaf)
+    (fork heap rest
+      (match rest
+        (leaf leaf)
+        (stem x leaf)
+        (fork region rest2
+          (match rest2
+            (leaf leaf)
+            (stem x leaf)
+            (fork slots calls
+              (fork (fork tree heap) (fork region (fork slots calls))))))))))
+
+(defn sh-region-call (s tree)
+  (match s
+    (leaf leaf)
+    (stem x leaf)
+    (fork heap rest
+      (match rest
+        (leaf leaf)
+        (stem x leaf)
+        (fork region rest2
+          (match rest2
+            (leaf leaf)
+            (stem x leaf)
+            (fork slots calls
+              (fork heap
+                (fork (fork tree region)
+                  (fork slots (stem calls)))))))))))
+
+(defn sh-scalar-run (s tree)
+  (match s
+    (leaf leaf)
+    (stem x leaf)
+    (fork heap rest
+      (match rest
+        (leaf leaf)
+        (stem x leaf)
+        (fork region rest2
+          (match rest2
+            (leaf leaf)
+            (stem x leaf)
+            (fork slots calls
+              (fork heap (fork region (fork (sleaves tree) calls))))))))))
+
+;; Scalar-eligible shape encodings: stem-chain depth 0..6 covers flat
+;; arity 1..3, guarded arms, callseq, loop callseq and nested callseq.
+(defn sh-shape-ok (shape)
+  (match shape
+    (leaf (stem leaf))
+    (stem a
+      (match a
+        (leaf (stem leaf))
+        (stem b
+          (match b
+            (leaf (stem leaf))
+            (stem c
+              (match c
+                (leaf (stem leaf))
+                (stem d
+                  (match d
+                    (leaf (stem leaf))
+                    (stem e
+                      (match e
+                        (leaf (stem leaf))
+                        (stem f
+                          (match f
+                            (leaf (stem leaf))
+                            (stem g leaf)
+                            (fork x y leaf)))
+                        (fork x y leaf)))
+                    (fork x y leaf)))
+                (fork x y leaf)))
+            (fork x y leaf)))
+        (fork x y leaf)))
+    (fork x y leaf)))
+
+;; Non-flat helper chain shape stays on the region fallback.
+(defn sh-region-ok (shape)
+  (match shape
+    (leaf leaf)
+    (stem x leaf)
+    (fork a b
+      (match a
+        (leaf
+          (match b
+            (leaf (stem leaf))
+            (stem x leaf)
+            (fork x y leaf)))
+        (stem x leaf)
+        (fork x y leaf)))))
+
+(defn sh-witness (shape)
+  (fork (stem leaf) shape))
+
+(defn sh-verify-scalar (shape w)
+  (mc-and (sh-shape-ok shape)
+          (iteq w (sh-witness shape))))
+
+(defn sh-verify-region (shape w)
+  (mc-and (sh-region-ok shape)
+          (iteq w (sh-witness shape))))
+
+(defn sh-verdict (shape w)
+  (match (sh-verify-scalar shape w)
+    (leaf
+      (match (sh-verify-region shape w)
+        (leaf leaf)
+        (stem u (stem leaf))
+        (fork x y leaf)))
+    (stem u (stem (stem leaf)))
+    (fork x y leaf)))
+
+(defn sh-run (verdict s tree)
+  (match verdict
+    (leaf (sh-gc-alloc s tree))
+    (stem u
+      (match u
+        (leaf (sh-region-call s tree))
+        (stem v
+          (match v
+            (leaf (sh-scalar-run s tree))
+            (stem x (sh-gc-alloc s tree))
+            (fork x y (sh-gc-alloc s tree))))
+        (fork x y (sh-gc-alloc s tree))))
+    (fork x y (sh-gc-alloc s tree))))
+
+;; --- Positive scalar-inline selection laws ---
+
+(theorem scalar-helper-flat-arity1-selects-scalar
+  (= (sh-verdict leaf (sh-witness leaf)) (stem (stem leaf)))
+  (reduce))
+
+(theorem scalar-helper-guarded-arm-selects-scalar
+  (= (sh-verdict (stem leaf) (sh-witness (stem leaf)))
+     (stem (stem leaf)))
+  (reduce))
+
+(theorem scalar-helper-arity2-selects-scalar
+  (= (sh-verdict (stem (stem leaf)) (sh-witness (stem (stem leaf))))
+     (stem (stem leaf)))
+  (reduce))
+
+(theorem scalar-helper-arity3-selects-scalar
+  (= (sh-verdict (stem (stem (stem leaf)))
+       (sh-witness (stem (stem (stem leaf)))))
+     (stem (stem leaf)))
+  (reduce))
+
+(theorem scalar-helper-callseq-selects-scalar
+  (= (sh-verdict (stem (stem (stem (stem leaf))))
+       (sh-witness (stem (stem (stem (stem leaf))))))
+     (stem (stem leaf)))
+  (reduce))
+
+(theorem scalar-helper-loop-callseq-selects-scalar
+  (= (sh-verdict (stem (stem (stem (stem (stem leaf)))))
+       (sh-witness (stem (stem (stem (stem (stem leaf)))))))
+     (stem (stem leaf)))
+  (reduce))
+
+(theorem scalar-helper-nested-callseq-selects-scalar
+  (= (sh-verdict (stem (stem (stem (stem (stem (stem leaf))))))
+       (sh-witness (stem (stem (stem (stem (stem (stem leaf))))))))
+     (stem (stem leaf)))
+  (reduce))
+
+;; --- Fallbacks: non-flat chain region, unsafe/tampered GC ---
+
+(theorem scalar-helper-chain-falls-back-region
+  (= (sh-verdict (fork leaf leaf) (sh-witness (fork leaf leaf)))
+     (stem leaf))
+  (reduce))
+
+(theorem scalar-helper-impure-escape-capture-falls-back-gc
+  (= (sh-verdict (fork (stem leaf) leaf)
+       (sh-witness (fork (stem leaf) leaf)))
+     leaf)
+  (reduce))
+
+(theorem scalar-helper-shadow-recursive-falls-back-gc
+  (= (sh-verdict (fork (stem (stem leaf)) leaf)
+       (sh-witness (fork (stem (stem leaf)) leaf)))
+     leaf)
+  (reduce))
+
+(theorem scalar-helper-missing-summary-witness-falls-back-gc
+  (= (sh-verdict leaf leaf) leaf)
+  (reduce))
+
+(theorem scalar-helper-tampered-summary-witness-falls-back-gc
+  (= (sh-verdict leaf (sh-witness (fork leaf leaf))) leaf)
+  (reduce))
+
+;; --- Scalar-inline run semantics: no heap/region/call-window writes ---
+
+(theorem scalar-helper-preserves-heap
+  (forall (heap region slots calls tree)
+    (= (sh-heap (sh-run (stem (stem leaf))
+                 (sh-state heap region slots calls) tree))
+       heap))
+  (reduce))
+
+(theorem scalar-helper-preserves-region
+  (forall (heap region slots calls tree)
+    (= (sh-region (sh-run (stem (stem leaf))
+                   (sh-state heap region slots calls) tree))
+       region))
+  (reduce))
+
+(theorem scalar-helper-preserves-call-window
+  (forall (heap region slots calls tree)
+    (= (sh-calls (sh-run (stem (stem leaf))
+                  (sh-state heap region slots calls) tree))
+       calls))
+  (reduce))
+
+(theorem scalar-helper-writes-leaves-to-slots
+  (forall (heap region slots calls tree)
+    (= (sh-slots (sh-run (stem (stem leaf))
+                  (sh-state heap region slots calls) tree))
+       (sleaves tree)))
+  (reduce))
+
+(theorem scalar-helper-rejected-run-uses-gc
+  (forall (heap region slots calls tree)
+    (= (sh-run leaf (sh-state heap region slots calls) tree)
+       (sh-state (fork tree heap) region slots calls)))
+  (reduce))
