@@ -169,6 +169,32 @@ missing or tampered summaries all force `#gc`. AOT additionally checks that
 `fname` is not shadowed by a local environment variable or local function
 before trusting the call plan.
 
+Loop-reset certificate obligations:
+
+- **loop-reset** — `loop-tail` (deterministic witness over function name,
+  parameter arity/body key), `loop-site` (a certified region named binding in
+  tail position), `loop-reset` (matching per-iteration region reset witness),
+  and `no-loop-carried-escape` (no temp/pattern-derived handle crosses a
+  tail-call argument/return, no store/capture/shadow, no non-tail recursion).
+  Missing, duplicate, unknown, malformed, or tampered loop obligations force
+  `#gc`/disable loop reset.
+
+The trusted loop checker `mc_loop_body_ok_helpers` / `mc_verify_loop_helpers`
+accepts only top-level self-tail-recursive `f(params)` loops where every
+reference to `f` is a direct tail-position self-call with exact arity, at
+least one such call is reached through a certified region named-binding site,
+and the site is consumed by any existing certified plan (match/branch/switch/
+pure helper call). The loop body's other expressions are restricted to
+allocation-free scalar/branch/tail expressions: no constructors/lists/records/
+stems (stores), no closures (captures), no calls/primitive allocations outside
+a certified pure helper plan and direct self-tail call, no shadowing of the
+loop function or parameter names by lets/patterns, no tail-call arguments or
+base return values carrying a bare site/pattern binder (scalar operators on
+binders are allowed), and no non-tail recursive reference. Any violation makes
+`mc_verify_loop_helpers` return `#gc`, so the AOT compiler leaves the normal
+per-site/GC emission path unchanged and never enables the loop-reset
+specialization.
+
 `mc_verify_direct`, `mc_verify_named`, `mc_verify_direct_scalar`, and
 `mc_verify_named_scalar` independently recompute the AST predicates and
 witnesses, require the claimed strategy and `nonescape`/`bounded` bits to be
@@ -285,6 +311,22 @@ canonical GC reduction, so even an unexpected runtime edge case preserves
 semantics. Capacity exhaustion is handled by arena growth, preserving handle
 indices.
 
+### 3.3 Tail-recursive loop per-iteration region reset
+
+For a top-level self-tail-recursive function whose loop-reset certificate
+verifies (`mc_verify_loop_helpers ... == #region`), `emit_fn_asm` reserves one
+frame slot (`arity`) for the per-iteration region base and starts the body at
+`arity + 1`. The prolog saves `vm_off_top` into that slot at the loop entry
+label (`_aot_loop_<id>`), **before** leaf evaluation, lets/guards, or temporary
+region construction in that iteration. The self-tail-call path in `emit_call`
+inserts a region rollback (`vm_off_top = saved_base`) immediately after tail
+arguments are popped into parameter slots and **before** the safepoint/fuel
+check and the jump back to `_aot_loop_<id>`. This restores the exact region
+boundary each iteration, so a certified loop with only tree-handle/static
+leaves runs in constant region space and performs zero persistent GC
+allocations; any loop-resistant/unsafe/tampered case keeps the ordinary
+per-site/GC path (no loop-reset activation), preserving total fallback.
+
 ## 4. Kernel-checked strategy, certificate, and scalar obligations
 
 Three registries are wired into `test-memory-proofs`:
@@ -314,7 +356,7 @@ Three registries are wired into `test-memory-proofs`:
   the old heap as tail.
 
 2. `examples/memory_certificate_obligations.tpf` / `.tsv` —
-   **70 proved / 0 open** proof-carrying certificate obligations modelling the
+   **81 proved / 0 open** proof-carrying certificate obligations modelling the
    trusted checker:
    - valid direct and named certificates select region allocation and preserve
      the persistent heap / roll back exactly;
@@ -343,12 +385,18 @@ Three registries are wired into `test-memory-proofs`:
      rollback and preserve the persistent heap; unknown helpers, higher-order/
      recursive/nested-call callees, escaping/storing/closure-capturing bodies,
      and missing or tampered callee-summary witnesses fall back to GC and GC
-     heap allocation.
+     heap allocation;
+   - tail-recursive loop region reset: valid simple and plan-consuming loops
+     select loop-region reset, preserve the persistent heap, restore the
+     per-iteration region window and heap/region state exactly (O(1) region,
+     zero persistent allocation); loop-carried escapes, stores, captures,
+     shadowing, non-tail recursion, missing loop sites, and missing/tampered
+     loop-reset witnesses fall back to GC and GC heap allocation.
 
 3. `examples/memory_scalar_obligations.tpf` / `.tsv` —
-   **99 proved / 0 open** scalar-replacement / unboxed-leaf / guarded-arm /
-   multi-statement-block / branch-flow / switch-flow / helper-call-fallback
-   obligations:
+   **109 proved / 0 open** scalar-replacement / unboxed-leaf / guarded-arm /
+   multi-statement-block / branch-flow / switch-flow / helper-call-fallback /
+   loop-reset-fallback obligations:
    - nested constructor trees destructure into exact ordered leaf slots and
      immediate integer leaf sums preserve arithmetic values;
    - fixed-length `p_list` values preserve length/order and slot projections;
@@ -383,6 +431,11 @@ Three registries are wired into `test-memory-proofs`:
      scalar slots), while unknown, higher-order/recursive/nested-call, escaping/
      storing/capturing, and missing/tampered-summary calls fall back to GC and
      GC heap allocation;
+   - tail-recursive loop reset fallback: valid simple/plan loops use the
+     loop-region reset path and preserve heap/slots and exact state (O(1)
+     region, zero persistent allocation); loop-carried escapes, stores,
+     captures, shadowing, non-tail recursion, missing loop sites, and missing/
+     tampered loop-reset witnesses fall back to GC and GC heap allocation;
    - accepted scalar runs preserve heap/region, rejected/malformed runs use GC
      allocation.
 
@@ -434,6 +487,13 @@ emitted Tuna builders/source, not an independent binary proof.
   persistent allocation across rollback); negative modes `call_escape`,
   `call_store`, `call_capture`, and `call_nested` exercise rejected helper
   summaries falling back to GC/region/fallback with parity;
+- `loop_region`, `loop_branch`, `loop_switch`, and `loop_helper`/
+  `loop_helper_base` exercise certified top-level tail-recursive loops with
+  match/branch/switch/helper consuming plans, guarded scalar-pure region
+  consumption, per-iteration region reset and zero persistent GC allocation;
+  negative modes `loop_escape`, `loop_store`, `loop_capture`, `loop_shadow`,
+  and `loop_nontail` exercise loop-carried escape/store/capture/shadow/
+  non-tail rejection with parity;
 - `gc`, `literal`, and `fallback` exercise safe GC fallback paths;
 - `store` stores a named local constructor in an escaping constructor and
   `escape` returns a named binding, exercising conservative escape rejection
@@ -460,9 +520,11 @@ binding shadow, pattern shadow, valid multi-arm switch scalar/region/nested
 certificates, scrutinee/guard escape, pattern-binder shadow, arm escape/capture/
 shadow, valid single-hop helper call region certificates (simple, nested,
 branch/switch arms) and rejected unknown/recursive/escaping/storing/capturing/
-higher-order/internal-binding/missing-summary/tampered-summary helper calls, and
-missing or tampered `intervening-lets`/`branch-flow`/`match-flow`/`callee-summary`
-witnesses.
+higher-order/internal-binding/missing-summary/tampered-summary helper calls,
+valid loop-region/branch/switch/helper loop certificates, loop-carried escape/
+store/capture/shadow/non-tail/arity/no-site rejection, missing/tampered
+`loop-reset` witnesses, and missing or tampered `intervening-lets`/`branch-flow`/
+`match-flow`/`callee-summary` witnesses.
 
 It also performs a deterministic before/after three-way benchmark on a
 2,200,000-iteration workload (all variants return the identical result):
@@ -490,6 +552,15 @@ multiplied by `N`, validated against the source refinement checks and the
 runtime GC-event hierarchy; the runtime intentionally does not expose a global
 allocation counter.
 
+The same benchmark also runs a separate **loop region-reset** workload over
+`N = 2,200,000` tail-recursive iterations (larger than the default region node
+arena capacity). Each iteration allocates one temporary region fork
+(`region_writes = 2,200,000`), matches it through a guarded region-only plan,
+and resets the iteration region window before the self-tail-call back-edge, so
+the live region depth is constant (`region_depth = 1`, O(1) region space),
+persistent allocation operations are `0`, and measured GC events are `0`; the
+result is `2200000` with wall time reported alongside the three-way benchmark.
+
 ## 6. Honest limits / next work
 
 This is a pre-alpha specialized strategy with proof-carrying certificates and a
@@ -507,17 +578,25 @@ first scalar/unboxing performance slice, not the full adaptive memory system:
   helper whose body is a local match on its parameter with pure/non-allocating
   scalar arms and caller-compatible leaf patterns; helpers with guards, nested
   matches, calls, closures, recursion, internal subtree bindings, or
-  interprocedural chains/mutual recursion remain rejected, and general
-  interprocedural/control-flow escape and lifetime analysis, loops over
-  temporary regions, call/cc-style control flow, and exceptions remain future
-  work;
+  interprocedural chains/mutual recursion remain rejected; tail-recursive loop
+  region reset is certified only for top-level self-tail-recursive functions
+  with a certified region named site consumed by a match/branch/switch/pure
+  helper plan, allocation-free loop/tail expressions, and no loop-carried
+  temp/pattern-handle escape, store, capture, shadowing, or non-tail recursion
+  (local `let rec` loops, mutually recursive functions, loops carrying region
+  handles, and general interprocedural/control-flow escape and lifetime
+  analysis, arbitrary loops over temporary regions, call/cc-style control flow,
+  and exceptions remain future work);
 - scalar replacement is intentionally conservative: patterns cover irrefutable
   binders, fixed-length `p_list`, and no-allocation refutable
   `p_num`/`p_bool`/`p_leaf` leaves; named scalar promotion covers multi-arm
   matches with scalar-pure guards (guards with calls/lets/constructors remain
   region-only), helper call plans are never scalar-certified (they may use the
   region call window or GC), while string-literal/rose patterns and
-  variable-length lists stay on the region/GC paths; unboxing covers scalar
+  variable-length lists stay on the region/GC paths; loop-reset certification
+  is region-strategy evidence (scalar loops may still be selected by the
+  scalar cert when scalar-eligible, but the loop reset contract and laws are
+  proved against the region-reset path and fallback); unboxing covers scalar
   leaves whose AOT representation is already immediate/unboxed (immediate
   `e_num`, local `e_var` typed `#int`, arithmetic integer expressions), not
   general unboxed aggregate layouts or vectorisation;
@@ -530,8 +609,9 @@ first scalar/unboxing performance slice, not the full adaptive memory system:
   deterministic source contract checks); the helper summary is passed as a
   trusted input table built by the compiler from its eligible local definitions,
   and the refinement checks separately verify that table construction, shadow
-  rejection, caller-scoped allocation/call/rollback ordering, and strategy
-  selection match the certified contract;
+  rejection, caller-scoped allocation/call/rollback ordering, strategy
+  selection, loop certificate gating, loop-entry base save, and reset-before-
+  back-edge ordering match the certified contract;
 - non-AOT execution remains on the GC baseline;
 - stack/region/scalar laws are kernel-checked over the abstract model and the
   compiler emits the certified paths, while conformance/GC-stress tests and

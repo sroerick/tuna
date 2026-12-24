@@ -981,3 +981,105 @@
          (rstate heap region) node)
        (rstate (fork node heap) region)))
   (reduce))
+
+;; --- Tail-recursive loop region-reset certificates ---
+
+(defn ml-shape-ok (shape)
+  (match shape
+    (leaf (stem leaf))
+    (stem s
+      (match s
+        (leaf (stem leaf))
+        (stem u leaf)
+        (fork x y leaf)))
+    (fork x y leaf)))
+
+(defn ml-witness (shape)
+  (fork (stem leaf) (stem shape)))
+
+(defn ml-verify (shape w)
+  (mc-and (ml-shape-ok shape)
+          (iteq w (ml-witness shape))))
+
+(defn ml-verdict (shape w)
+  (match (ml-verify shape w)
+    (leaf leaf)
+    (stem u (stem (stem leaf)))
+    (fork x y leaf)))
+
+(defn ml-reset-run (s node)
+  (region-reset (region-alloc s node) (rregion s)))
+
+(defn ml-run (shape w s node)
+  (match (ml-verdict shape w)
+    (leaf (gc-alloc s node))
+    (stem u
+      (match u
+        (leaf (region-alloc s node))
+        (stem v
+          (match v
+            (leaf (ml-reset-run s node))
+            (stem x (gc-alloc s node))
+            (fork x y (gc-alloc s node))))
+        (fork x y (gc-alloc s node))))
+    (fork x y (gc-alloc s node))))
+
+(theorem mc-loop-valid-simple-selects-loop-region
+  (= (ml-verdict leaf (ml-witness leaf)) (stem (stem leaf)))
+  (reduce))
+
+(theorem mc-loop-valid-plan-selects-loop-region
+  (= (ml-verdict (stem leaf) (ml-witness (stem leaf)))
+     (stem (stem leaf)))
+  (reduce))
+
+(theorem mc-loop-carried-escape-falls-back-gc
+  (= (ml-verdict (fork leaf leaf) (ml-witness (fork leaf leaf))) leaf)
+  (reduce))
+
+(theorem mc-loop-store-capture-shadow-falls-back-gc
+  (= (ml-verdict (fork (stem leaf) leaf)
+       (ml-witness (fork (stem leaf) leaf)))
+     leaf)
+  (reduce))
+
+(theorem mc-loop-nontail-nosite-falls-back-gc
+  (= (ml-verdict (fork (stem (stem leaf)) leaf)
+       (ml-witness (fork (stem (stem leaf)) leaf)))
+     leaf)
+  (reduce))
+
+(theorem mc-loop-missing-reset-witness-falls-back-gc
+  (= (ml-verdict leaf leaf) leaf)
+  (reduce))
+
+(theorem mc-loop-tampered-reset-witness-falls-back-gc
+  (= (ml-verdict leaf (ml-witness (stem leaf))) leaf)
+  (reduce))
+
+(theorem mc-loop-accepted-preserves-heap
+  (forall (heap region node)
+    (= (rheap (ml-run leaf (ml-witness leaf)
+               (rstate heap region) node))
+       heap))
+  (reduce))
+
+(theorem mc-loop-accepted-resets-region-window
+  (forall (heap region node)
+    (= (rregion (ml-run leaf (ml-witness leaf)
+                 (rstate heap region) node))
+       region))
+  (reduce))
+
+(theorem mc-loop-accepted-run-is-identity-state
+  (forall (heap region node)
+    (= (ml-run leaf (ml-witness leaf) (rstate heap region) node)
+       (rstate heap region)))
+  (reduce))
+
+(theorem mc-loop-rejected-run-uses-gc
+  (forall (heap region node)
+    (= (ml-run (fork leaf leaf) (ml-witness (fork leaf leaf))
+         (rstate heap region) node)
+       (rstate (fork node heap) region)))
+  (reduce))

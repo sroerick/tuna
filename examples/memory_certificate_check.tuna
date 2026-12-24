@@ -10,7 +10,10 @@ import "core/memory_cert" [
   mc_verify_direct_scalar, mc_verify_named_scalar,
   mc_emit_named_cert_helpers, mc_verify_named_helpers,
   mc_emit_named_scalar_cert_helpers, mc_verify_named_scalar_helpers,
-  mc_callee_summary, mc_verify_callee_summary
+  mc_callee_summary, mc_verify_callee_summary,
+  mc_emit_loop_cert, mc_emit_loop_cert_helpers, mc_verify_loop,
+  mc_verify_loop_helpers, mc_loop_body_ok, mc_loop_body_ok_helpers,
+  mc_loop_cert_with_obs
 ]
 
 def dval = <"e_fork" |
@@ -90,6 +93,41 @@ def mk_sum_helper fname pname arg1 arg2 =
   let arm = <"arm" | hp, <>, bx> in
   let hbody = <"e_match" | <"e_var" | pname>, [arm]> in
   <"helper" | fname, pname, hbody>
+
+def mk_call3 fname a b c =
+  <"e_app" |
+    <"e_app" | <"e_app" | <"e_var" | fname>, a>,
+    b>,
+    c>
+
+def mk_call4 fname a b c d =
+  <"e_app" |
+    <"e_app" | <"e_app" | <"e_app" | <"e_var" | fname>, a>, b>,
+    c>,
+    d>
+
+def loop_params = ["n"; "acc"; "root"]
+def loop_pat = <"p_fork" | <"p_var" | "a">, <"p_var" | "b">>
+def loop_val = <"e_fork" | <"e_var" | "root">, <"e_var" | "root">>
+def loop_tail =
+  mk_call3 "spin"
+    <"e_binop" | "-", <"e_var" | "n">, <"e_num" | 1>>
+    <"e_var" | "acc">
+    <"e_var" | "root">
+
+def loop_consume pat body =
+  <"e_match" | <"e_var" | "tmp">, [<"arm" | pat, <>, body>]>
+
+def loop_site body =
+  <"e_let" | "tmp", false, [], loop_val, body>
+
+def loop_shell site =
+  <"e_match" | <"e_binop" | "<=", <"e_var" | "n">, <"e_num" | 0>>,
+    [<"arm" | <"p_bool" | true>, <>, <"e_var" | "acc">>;
+     <"arm" | <"p_bool" | false>, <>, site>]>
+
+def loop_body =
+  loop_shell (loop_site (loop_consume loop_pat loop_tail))
 
 def cert_claims c =
   match c with
@@ -595,6 +633,105 @@ export def main mode =
     let helpers2 = [mk_sum_helper "sum_pair" "p" "a" "c"] in
     if mc_verify_named_helpers helpers "tmp" nval call bad == #gc
        && mc_verify_named_helpers helpers2 "tmp" nval call c == #gc then "gc" else "bad"
+  else if mode == "loop_valid" then
+    let c = mc_emit_loop_cert "spin" loop_params loop_body in
+    if mc_verify_loop "spin" loop_params loop_body c == #region
+       && mc_loop_body_ok "spin" loop_params loop_body == true
+       then "region" else "gc"
+  else if mode == "loop_valid_branch" then
+    let c1 = loop_consume loop_pat loop_tail in
+    let c2 = loop_consume loop_pat loop_tail in
+    let cond = <"e_binop" | ">=", <"e_var" | "acc">, <"e_num" | 0>> in
+    let plan = <"e_match" | cond,
+      [<"arm" | <"p_bool" | true>, <>, c1>;
+       <"arm" | <"p_bool" | false>, <>, c2>]> in
+    let body = loop_shell (loop_site plan) in
+    let c = mc_emit_loop_cert "spin" loop_params body in
+    if mc_verify_loop "spin" loop_params body c == #region
+       then "region" else "gc"
+  else if mode == "loop_valid_switch" then
+    let c1 = loop_consume loop_pat loop_tail in
+    let c2 = loop_consume loop_pat loop_tail in
+    let scrut = <"e_binop" | "%", <"e_var" | "acc">, <"e_num" | 2>> in
+    let plan = <"e_match" | scrut,
+      [<"arm" | <"p_num" | 0>, <>, c1>;
+       <"arm" | <"p_wild" |>, <>, c2>]> in
+    let body = loop_shell (loop_site plan) in
+    let c = mc_emit_loop_cert "spin" loop_params body in
+    if mc_verify_loop "spin" loop_params body c == #region
+       then "region" else "gc"
+  else if mode == "loop_valid_helper" then
+    let params4 = ["n"; "acc"; "root"; "flag"] in
+    let tail4 = mk_call4 "spin"
+      <"e_binop" | "-", <"e_var" | "n">, <"e_num" | 1>>
+      <"e_var" | "acc"> <"e_var" | "root"> <"e_var" | "flag"> in
+    let c1 = loop_consume loop_pat tail4 in
+    let hcall = <"e_app" | <"e_var" | "sum_pair">, <"e_var" | "tmp">> in
+    let plan = <"e_match" | <"e_var" | "flag">,
+      [<"arm" | <"p_bool" | true>, <>, c1>;
+       <"arm" | <"p_bool" | false>, <>, hcall>]> in
+    let body = loop_shell (loop_site plan) in
+    let helpers = [mk_sum_helper "sum_pair" "p" "a" "b"] in
+    let lc = mc_emit_loop_cert_helpers helpers "spin" params4 body in
+    let nc_ = mc_emit_named_cert_helpers helpers "tmp" loop_val plan in
+    let sc_ = mc_emit_named_scalar_cert_helpers helpers "tmp" loop_val plan in
+    if mc_verify_loop_helpers helpers "spin" params4 body lc == #region
+       && mc_verify_named_helpers helpers "tmp" loop_val plan nc_ == #region
+       && sc_ == <"memcert-not-applicable" | <"named" |>>
+       then "region" else "gc"
+  else if mode == "loop_carried_escape" then
+    let bad_tail = mk_call3 "spin"
+      <"e_binop" | "-", <"e_var" | "n">, <"e_num" | 1>>
+      <"e_var" | "a"> <"e_var" | "root"> in
+    let body = loop_shell (loop_site (loop_consume loop_pat bad_tail)) in
+    let c = mc_emit_loop_cert "spin" loop_params body in
+    if mc_verify_loop "spin" loop_params body c == #gc then "gc" else "bad"
+  else if mode == "loop_store" then
+    let letv = mk_let_body "hold" <"e_fork" | <"e_var" | "a">, <"e_var" | "b">> loop_tail in
+    let body = loop_shell (loop_site (loop_consume loop_pat letv)) in
+    let c = mc_emit_loop_cert "spin" loop_params body in
+    if mc_verify_loop "spin" loop_params body c == #gc then "gc" else "bad"
+  else if mode == "loop_capture" then
+    let fnv = <"e_fn" | ["q"], <"e_var" | "a">> in
+    let letv = mk_let_body "f" fnv loop_tail in
+    let body = loop_shell (loop_site (loop_consume loop_pat letv)) in
+    let c = mc_emit_loop_cert "spin" loop_params body in
+    if mc_verify_loop "spin" loop_params body c == #gc then "gc" else "bad"
+  else if mode == "loop_shadow" then
+    let shpat = <"p_fork" | <"p_var" | "n">, <"p_var" | "b">> in
+    let body = loop_shell (loop_site (loop_consume shpat loop_tail)) in
+    let c = mc_emit_loop_cert "spin" loop_params body in
+    if mc_verify_loop "spin" loop_params body c == #gc then "gc" else "bad"
+  else if mode == "loop_nontail" then
+    let bad = <"e_binop" | "+", <"e_var" | "acc">, loop_tail> in
+    let body = loop_shell (loop_site (loop_consume loop_pat bad)) in
+    let c = mc_emit_loop_cert "spin" loop_params body in
+    if mc_verify_loop "spin" loop_params body c == #gc then "gc" else "bad"
+  else if mode == "loop_tail_arity" then
+    let bad = mk_call3 "spin"
+      <"e_binop" | "-", <"e_var" | "n">, <"e_num" | 1>>
+      <"e_var" | "acc"> <"e_var" | "root"> in
+    let short = <"e_app" |
+      <"e_app" | <"e_var" | "spin">,
+        <"e_binop" | "-", <"e_var" | "n">, <"e_num" | 1>>>,
+      <"e_var" | "acc">> in
+    let body = loop_shell (loop_site (loop_consume loop_pat short)) in
+    let c = mc_emit_loop_cert "spin" loop_params body in
+    if mc_verify_loop "spin" loop_params body c == #gc then "gc" else "bad"
+  else if mode == "loop_no_site" then
+    let body = loop_shell loop_tail in
+    let c = mc_emit_loop_cert "spin" loop_params body in
+    if mc_verify_loop "spin" loop_params body c == #gc then "gc" else "bad"
+  else if mode == "loop_tampered_reset" then
+    let c = mc_emit_loop_cert "spin" loop_params loop_body in
+    let bad = mc_loop_cert_with_obs c
+      (replace_obl_witness "loop-reset" <"tampered" |> (cert_obs c)) in
+    if mc_verify_loop "spin" loop_params loop_body bad == #gc then "gc" else "bad"
+  else if mode == "loop_missing_reset" then
+    let c = mc_emit_loop_cert "spin" loop_params loop_body in
+    let bad = mc_loop_cert_with_obs c
+      (drop_obl_entry "loop-reset" (cert_obs c)) in
+    if mc_verify_loop "spin" loop_params loop_body bad == #gc then "gc" else "bad"
   else if mode == "reject_direct_pat" then
     let c = mc_emit_direct_cert dval <"p_str" | "literal"> in
     if mc_verify_direct dval <"p_str" | "literal"> c == #gc then "gc" else "region"

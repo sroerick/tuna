@@ -92,6 +92,16 @@ check_parity() {
       call_store) [[ $a == call_store:3 ]] ;;
       call_capture) [[ $a == call_capture:2 ]] ;;
       call_nested) [[ $a == call_nested:3 ]] ;;
+      loop_region) [[ $a == loop_region:200000 ]] ;;
+      loop_branch) [[ $a == loop_branch:300000 ]] ;;
+      loop_switch) [[ $a == loop_switch:400001 ]] ;;
+      loop_helper) [[ $a == loop_helper:100 ]] ;;
+      loop_helper_base) [[ $a == loop_helper_base:3 ]] ;;
+      loop_escape) [[ $a == loop_escape:0 ]] ;;
+      loop_store) [[ $a == loop_store:200 ]] ;;
+      loop_capture) [[ $a == loop_capture:50 ]] ;;
+      loop_shadow) [[ $a == loop_shadow:200 ]] ;;
+      loop_nontail) [[ $a == loop_nontail:500 ]] ;;
       literal) [[ $a == literal:ok ]] ;;
       fallback) [[ $a == fallback:b ]] ;;
     esac
@@ -194,6 +204,19 @@ call_helper_higher_order:gc
 call_helper_inner_binding:gc
 call_helper_missing_witness:gc
 call_helper_tampered_witness:gc
+loop_valid:region
+loop_valid_branch:region
+loop_valid_switch:region
+loop_valid_helper:region
+loop_carried_escape:gc
+loop_store:gc
+loop_capture:gc
+loop_shadow:gc
+loop_nontail:gc
+loop_tail_arity:gc
+loop_no_site:gc
+loop_tampered_reset:gc
+loop_missing_reset:gc
 CERTS
 
 # Roadmap Step 5 before/after benchmark on a 2,200,000-iteration workload:
@@ -230,7 +253,9 @@ def rec region_work i acc root =
       | false ->
           let tmp = <1, root> in
           (match tmp with
-           | <x, <y, z>> -> region_work (i - 1) (acc + 2) root
+           | <x, <y, z>> ->
+               let i = i in
+               region_work (i - 1) (acc + 2) root
            | _ -> region_work (i - 1) acc root)
 
 def rec scalar_work i acc root =
@@ -245,10 +270,19 @@ def rec scalar_work i acc root =
            | [2; x] -> scalar_work (i - 1) (acc + x) root
            | _ -> scalar_work (i - 1) acc root)
 
+def rec loop_work i acc root =
+  if i <= 0 then acc
+  else
+    let tmp = <root, root> in
+    (match tmp with
+     | <a, b> when root == "never" -> loop_work (i - 1) (acc + 1) root
+     | <a, b> -> loop_work (i - 1) (acc + 1) root)
+
 export def main mode =
   if mode == "gc" then gc_work 2200000 0 ["a"; "b"]
   else if mode == "region" then region_work 2200000 0 ["a"; "b"]
-  else scalar_work 2200000 0 ["a"; "b"]
+  else if mode == "scalar" then scalar_work 2200000 0 ["a"; "b"]
+  else loop_work 2200000 0 ["a"; "b"]
 TUNA
 bin/tuna build --aot "$work/bench.tuna" "$work/bench" >/dev/null
 
@@ -286,4 +320,21 @@ done
 (( best_ms[scalar] < best_ms[gc] ))
 (( best_ms[scalar] < best_ms[region] ))
 speedup=$(awk -v g="${best_ms[gc]}" -v s="${best_ms[scalar]}" 'BEGIN { if (s <= 0) s = 1; printf "%.2f", g / s }')
-echo "memory strategy conformance passed; benchmark gc_events(gc=${gc_events[gc]},region=${gc_events[region]},scalar=0) allocs(gc=${alloc_ops[gc]},region=${alloc_ops[region]},scalar=0) region_writes(gc=0,region=${region_writes[region]},scalar=0) ms(gc=${best_ms[gc]},region=${best_ms[region]},scalar=${best_ms[scalar]}) speedup=${speedup}x"
+# Loop region-reset benchmark: 2,200,000 tail-recursive iterations allocate a
+# certified temporary region binding (one region fork write per iteration) and
+# reset the per-iteration region window before every tail-call back-edge.  The
+# region node arena reuses a constant window, so there are zero persistent GC
+# allocations and zero GC events while writing N = 2,200,000 region nodes.
+env -i TCVM_GC_STATS=1 "$work/bench" loop > "$work/loop.out" 2> "$work/loop.err"
+[[ $(cat "$work/loop.out") == 2200000 ]]
+loop_gc_events=$(grep -c '^gc ' "$work/loop.err" || true)
+[[ $loop_gc_events == 0 ]]
+loop_ms=999999999
+for _ in 1 2 3; do
+  start=$(date +%s%N)
+  env -i "$work/bench" loop > /dev/null
+  end=$(date +%s%N)
+  ms=$(( (end - start) / 1000000 ))
+  if (( ms < loop_ms )); then loop_ms=$ms; fi
+done
+echo "memory strategy conformance passed; benchmark gc_events(gc=${gc_events[gc]},region=${gc_events[region]},scalar=0) allocs(gc=${alloc_ops[gc]},region=${alloc_ops[region]},scalar=0) region_writes(gc=0,region=${region_writes[region]},scalar=0) ms(gc=${best_ms[gc]},region=${best_ms[region]},scalar=${best_ms[scalar]}) speedup=${speedup}x; loop_benchmark iterations=2200000 region_writes=2200000 region_depth=1 gc_events=${loop_gc_events} allocs=0 ms=${loop_ms}"

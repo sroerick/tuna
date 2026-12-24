@@ -66,7 +66,8 @@ import "core/memory_cert" [
   mc_named_let_region_candidate, mc_named_let_region_ok_helpers,
   mc_named_scalar_ok_helpers, mc_emit_named_cert_helpers,
   mc_emit_named_scalar_cert_helpers, mc_verify_named_helpers,
-  mc_verify_named_scalar_helpers
+  mc_verify_named_scalar_helpers, mc_emit_loop_cert_helpers,
+  mc_verify_loop_helpers
 ]
 
 -- ── 1. O(log N) Integer Radix Map & TPK3 Export Merkle-Hash Extractor ───────
@@ -2757,7 +2758,7 @@ def emit_safepoint_gc cur_id env acc lid =
     <x_label skip_lbl :: a3, lid + 1>
 
 def emit_call emit_e ctx env lfns next_slot is_tail fname args acc lid =
-  let <tail_name, cur_id, <tail_base, _>, fn_ids, sigs, std_map, _, _, fb_lbl, loop_lbl> = ctx in
+  let <tail_name, cur_id, <tail_base, _>, fn_ids, sigs, std_map, _, consts, fb_lbl, loop_lbl> = ctx in
   let arity = list_len args in
   let rec eval_push_typed ps as_ a l =
     match <ps, as_> with
@@ -2822,7 +2823,16 @@ def emit_call emit_e ctx env lfns next_slot is_tail fname args acc lid =
                else pop_slots (i - 1) (rev_prepend [x_pop rax; x_store_disp rbp (slot_disp (tail_base + i)) rax] a)
              in
              let a_pop = pop_slots (arity - 1) a_p in
-             let <a_gc, l2> = emit_safepoint_gc cur_id env a_pop l1 in
+             let a_reset =
+               match kv_get "$aot_loop_reset" consts with
+               | <"some" | <"active" | bslot>> ->
+                   rev_prepend [
+                     x_load_disp rcx rbp (slot_disp bslot);
+                     x_store_disp r15 vm_off_top rcx
+                   ] a_pop
+               | _ -> a_pop
+             in
+             let <a_gc, l2> = emit_safepoint_gc cur_id env a_reset l1 in
              <rev_prepend [x_sub_ri r12 1; x_jle fb_lbl; x_jmp loop_lbl] a_gc, l2, rty>
            else
              let callee_id = match kv_get fname fn_ids with | <"some" | cid> -> cid | _ -> -1 in
@@ -3783,15 +3793,32 @@ def rec emit_expr ctx env lfns next_slot is_tail expr acc lid =
        | _ -> <x_jmp fb_lbl :: acc, lid, #tree>)
   | _ -> <x_jmp fb_lbl :: acc, lid, #tree>
 
+def rec ptype_names ps =
+  match ps with
+  | [] -> []
+  | <pn, _> :: rest -> pn :: ptype_names rest
+  | _ :: rest -> ptype_names rest
+
 def emit_fn_asm fn_id name ptypes rty body fn_ids sigs std_map lit_tbl consts =
   let arity = list_len ptypes in
+  let pnames = ptype_names ptypes in
+  let helpers = named_helpers consts in
+  let lcert = mc_emit_loop_cert_helpers helpers name pnames body in
+  let loop_reset_ok = mc_verify_loop_helpers helpers name pnames body lcert == #region in
+  let loop_base_slot = arity in
+  let body_start = if loop_reset_ok then arity + 1 else arity in
+  let consts_emit =
+    if loop_reset_ok then
+      map_put "$aot_loop_reset" <"active" | loop_base_slot> consts
+    else consts
+  in
   let rec make_env ps i acc =
     match ps with
     | [] -> acc
     | <pname, pt> :: rest -> make_env rest (i + 1) (map_put pname (<i, pt>) acc)
   in
   let env0 = make_env ptypes 0 [] in
-  let total_slots = expr_max_slots arity body in
+  let total_slots = expr_max_slots body_start body in
   let raw_bytes = total_slots * 8 in
   let frame_bytes = if raw_bytes % 16 == 0 then raw_bytes else raw_bytes + 8 in
   let fn_lbl = "_aot_fn_" ++ int_to_bytes fn_id in
@@ -3806,10 +3833,14 @@ def emit_fn_asm fn_id name ptypes rty body fn_ids sigs std_map lit_tbl consts =
     (if frame_bytes > 0 then [x_sub_ri rsp frame_bytes] else []);
     [x_mov_imm64 r12 100000000];
     save_args 0 [];
-    [x_label loop_lbl]
+    [x_label loop_lbl];
+    (if loop_reset_ok then
+       [x_load_disp rax r15 vm_off_top;
+        x_store_disp rbp (slot_disp loop_base_slot) rax]
+     else [])
   ] in
-  let ctx = <name, fn_id, <0, rty>, fn_ids, sigs, std_map, lit_tbl, consts, fb_lbl, loop_lbl> in
-  let <body_rev, _, bty> = emit_expr ctx env0 [] arity true body [] 0 in
+  let ctx = <name, fn_id, <0, rty>, fn_ids, sigs, std_map, lit_tbl, consts_emit, fb_lbl, loop_lbl> in
+  let <body_rev, _, bty> = emit_expr ctx env0 [] body_start true body [] 0 in
   let body_coerced = emit_coerce bty rty fb_lbl body_rev in
   let epilog = [
     x_xor_rr rdx rdx;

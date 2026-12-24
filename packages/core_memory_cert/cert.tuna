@@ -982,6 +982,324 @@ export def mc_named_scalar_ok_helpers helpers name val body =
 export def mc_named_scalar_ok name val body =
   mc_named_scalar_ok_helpers [] name val body
 
+
+-- ── Tail-recursive loop region-reset certificate analysis ───────────────────
+
+def mc_loop_protected_binds prot pat =
+  let rec go ps =
+    match ps with
+    | [] -> false
+    | p :: rest -> mc_pat_binds_name p pat || go rest
+  in
+  go prot
+
+export def rec mc_loop_scalar_operand fname expr =
+  match expr with
+  | <"e_var" | v> -> v != fname
+  | <"e_num" | _> -> true
+  | <"e_bool" | _> -> true
+  | <"e_leaf" |> -> true
+  | <"e_str" | _> -> true
+  | <"e_kw" | _> -> true
+  | <"e_neg" | a> -> mc_loop_scalar_operand fname a
+  | <"e_not" | a> -> mc_loop_scalar_operand fname a
+  | <"e_binop" | op, a, b> ->
+      mc_callee_op_pure op
+      && mc_loop_scalar_operand fname a
+      && mc_loop_scalar_operand fname b
+  | _ -> false
+
+export def rec mc_loop_arg_safe fname names expr =
+  match expr with
+  | <"e_var" | v> -> v != fname && not (mc_name_in v names)
+  | <"e_num" | _> -> true
+  | <"e_bool" | _> -> true
+  | <"e_leaf" |> -> true
+  | <"e_str" | _> -> true
+  | <"e_kw" | _> -> true
+  | <"e_neg" | a> -> mc_loop_scalar_operand fname a
+  | <"e_not" | a> -> mc_loop_scalar_operand fname a
+  | <"e_binop" | op, a, b> ->
+      mc_callee_op_pure op
+      && mc_loop_scalar_operand fname a
+      && mc_loop_scalar_operand fname b
+  | _ -> false
+
+def mc_loop_collect_app expr =
+  let rec go e acc =
+    match e with
+    | <"e_app" | f, a> -> go f (a :: acc)
+    | <"e_var" | name> -> <"call" | name, acc>
+    | _ -> <"other" |>
+  in
+  go expr []
+
+def rec mc_loop_plan_derived_names plan =
+  match plan with
+  | <"lets" | _, next> -> mc_loop_plan_derived_names next
+  | <"match" | match_body> ->
+      let arms = mc_arms_of_body match_body in
+      let rec go xs =
+        match xs with
+        | [] -> []
+        | <"arm" | pat, _, _> :: rest ->
+            list_concat [mc_pat_var_names pat; go rest]
+        | _ :: rest -> go rest
+      in
+      go arms
+  | <"branch" | _, tp, ep> ->
+      list_concat [mc_loop_plan_derived_names tp;
+                   mc_loop_plan_derived_names ep]
+  | <"switch" | _, arms> ->
+      let rec go xs =
+        match xs with
+        | [] -> []
+        | <"plan-arm" | _, _, bp> :: rest ->
+            list_concat [mc_loop_plan_derived_names bp; go rest]
+        | _ :: rest -> go rest
+      in
+      go arms
+  | _ -> []
+
+export def rec mc_loop_expr_safe helpers fname prot names is_tail under_site expr =
+  let rec check_plan plan names is_tail under_site =
+    match plan with
+    | <"lets" | lets, next> ->
+        let rec check_lets ls =
+          match ls with
+          | [] -> <"ok" | false>
+          | <"letbind" | bname, rhs> :: rest ->
+              if mc_name_in bname prot then <"bad" | "loop-shadow">
+              else
+                (match mc_loop_expr_safe helpers fname prot names false under_site rhs with
+                 | <"ok" | hc> ->
+                     (match check_lets rest with
+                      | <"ok" | hr> -> <"ok" | hc || hr>
+                      | other -> other)
+                 | other -> other)
+          | _ :: rest -> check_lets rest
+        in
+        (match check_lets lets with
+         | <"ok" | hl> ->
+             (match check_plan next names is_tail under_site with
+              | <"ok" | hn> -> <"ok" | hl || hn>
+              | other -> other)
+         | other -> other)
+    | <"match" | match_body> ->
+        (match match_body with
+         | <"e_match" | <"e_var" | _>, arms> ->
+             let rec go xs =
+               match xs with
+               | [] -> <"ok" | false>
+               | <"arm" | pat, guard, body> :: rest ->
+                   if mc_loop_protected_binds prot pat then
+                     <"bad" | "loop-shadow">
+                   else
+                     let gok =
+                       match guard with
+                       | <> -> <"ok" | false>
+                       | <g> ->
+                           mc_loop_expr_safe helpers fname prot names false under_site g
+                       | _ -> <"bad" | "loop-guard">
+                     in
+                     (match gok with
+                      | <"ok" | hg> ->
+                          (match mc_loop_expr_safe helpers fname prot names is_tail under_site body with
+                           | <"ok" | hb> ->
+                               (match go rest with
+                                | <"ok" | hr> -> <"ok" | hg || hb || hr>
+                                | other -> other)
+                           | other -> other)
+                      | other -> other)
+               | _ :: rest -> go rest
+             in
+             go arms
+         | _ -> <"bad" | "loop-plan-match">)
+    | <"branch" | cond, tp, ep> ->
+        (match mc_loop_expr_safe helpers fname prot names false under_site cond with
+         | <"ok" | hc> ->
+             (match check_plan tp names is_tail under_site with
+              | <"ok" | ht> ->
+                  (match check_plan ep names is_tail under_site with
+                   | <"ok" | he> -> <"ok" | hc || ht || he>
+                   | other -> other)
+              | other -> other)
+         | other -> other)
+    | <"switch" | scrut, arms> ->
+        (match mc_loop_expr_safe helpers fname prot names false under_site scrut with
+         | <"ok" | hs> ->
+             let rec go xs =
+               match xs with
+               | [] -> <"ok" | false>
+               | <"plan-arm" | pat, guard, bp> :: rest ->
+                   if mc_loop_protected_binds prot pat then
+                     <"bad" | "loop-shadow">
+                   else
+                     let gok =
+                       match guard with
+                       | <> -> <"ok" | false>
+                       | <g> ->
+                           mc_loop_expr_safe helpers fname prot names false under_site g
+                       | _ -> <"bad" | "loop-guard">
+                     in
+                     (match gok with
+                      | <"ok" | hg> ->
+                          (match check_plan bp names is_tail under_site with
+                           | <"ok" | hb> ->
+                               (match go rest with
+                                | <"ok" | hr> -> <"ok" | hg || hb || hr>
+                                | other -> other)
+                           | other -> other)
+                      | other -> other)
+               | _ :: rest -> go rest
+             in
+             (match go arms with
+              | <"ok" | ha> -> <"ok" | hs || ha>
+              | other -> other)
+         | other -> other)
+    | <"call" | callee> ->
+        if callee == fname then <"bad" | "non-tail-recursion">
+        else <"ok" | false>
+    | <"inert" | iexpr> ->
+        mc_loop_expr_safe helpers fname prot names is_tail under_site iexpr
+    | _ -> <"bad" | "loop-plan-malformed">
+  in
+  match expr with
+  | <"e_num" | _> -> <"ok" | false>
+  | <"e_bool" | _> -> <"ok" | false>
+  | <"e_leaf" |> -> <"ok" | false>
+  | <"e_str" | _> -> <"ok" | false>
+  | <"e_kw" | _> -> <"ok" | false>
+  | <"e_var" | v> ->
+      if v == fname then <"bad" | "non-tail-recursion">
+      else if mc_name_in v names then <"bad" | "loop-carried-escape">
+      else <"ok" | false>
+  | <"e_neg" | _> ->
+      if mc_loop_arg_safe fname names expr then <"ok" | false>
+      else if mc_expr_refs_name fname expr then <"bad" | "non-tail-recursion">
+      else <"bad" | "loop-unsupported-expression">
+  | <"e_not" | _> ->
+      if mc_loop_arg_safe fname names expr then <"ok" | false>
+      else if mc_expr_refs_name fname expr then <"bad" | "non-tail-recursion">
+      else <"bad" | "loop-unsupported-expression">
+  | <"e_binop" | _, _, _> ->
+      if mc_loop_arg_safe fname names expr then <"ok" | false>
+      else if mc_expr_refs_name fname expr then <"bad" | "non-tail-recursion">
+      else <"bad" | "loop-unsupported-expression">
+  | <"e_fork" | _, _> -> <"bad" | "loop-store-or-alloc">
+  | <"e_cons" | _, _> -> <"bad" | "loop-store-or-alloc">
+  | <"e_stem" | _> -> <"bad" | "loop-store-or-alloc">
+  | <"e_list" | _> -> <"bad" | "loop-store-or-alloc">
+  | <"e_rose" | _, _> -> <"bad" | "loop-store-or-alloc">
+  | <"e_record" | _> -> <"bad" | "loop-store-or-alloc">
+  | <"e_field" | _, _> -> <"bad" | "loop-unsupported-expression">
+  | <"e_fn" | _, _> -> <"bad" | "loop-capture">
+  | <"e_prim" | _, _> ->
+      if mc_expr_refs_name fname expr then <"bad" | "non-tail-recursion">
+      else <"bad" | "loop-call-or-alloc">
+  | <"e_app" | _, _> ->
+      (match mc_loop_collect_app expr with
+       | <"call" | callee, args> ->
+           if callee == fname then
+             if not is_tail then <"bad" | "non-tail-recursion">
+             else if not under_site then <"bad" | "tail-call-outside-loop-site">
+             else if list_len args != list_len prot - 1 then <"bad" | "loop-arity">
+             else
+               let rec go_args xs =
+                 match xs with
+                 | [] -> true
+                 | a :: rest ->
+                     mc_loop_arg_safe fname names a && go_args rest
+               in
+               if go_args args then <"ok" | true>
+               else <"bad" | "loop-carried-escape-or-unsafe-arg">
+           else <"bad" | "loop-call-unsupported">
+       | _ -> <"bad" | "loop-call-unsupported">)
+  | <"e_let" | name, false, [], val, body> ->
+      if mc_name_in name prot then <"bad" | "loop-shadow">
+      else if mc_region_node_expr val
+              && mc_named_let_region_ok_helpers helpers name val body then
+        if not is_tail then <"bad" | "loop-site-not-tail">
+        else
+          let leaves = mc_region_leaves val in
+          let rec leaves_ok ls =
+            match ls with
+            | [] -> true
+            | l :: rest -> mc_loop_arg_safe fname names l && leaves_ok rest
+          in
+          if not (leaves_ok leaves) then <"bad" | "loop-site-value-escape">
+          else
+            let plan = mc_named_block_plan name body in
+            (match plan with
+             | <"bad-plan" | _> -> <"bad" | "loop-site-plan">
+             | _ ->
+                 let names2 =
+                   list_concat [names; [name]; mc_loop_plan_derived_names plan]
+                 in
+                 check_plan plan names2 is_tail true)
+      else
+        (match mc_loop_expr_safe helpers fname prot names false under_site val with
+         | <"ok" | hv> ->
+             (match mc_loop_expr_safe helpers fname prot names is_tail under_site body with
+              | <"ok" | hb> -> <"ok" | hv || hb>
+              | other -> other)
+         | other -> other)
+  | <"e_let" | _, _, _, _, _> -> <"bad" | "loop-unsupported-local-fn">
+  | <"e_let_pat" | _, _, _> -> <"bad" | "loop-store-or-alloc">
+  | <"e_let_try" | _, _, _> -> <"bad" | "loop-unsupported-expression">
+  | <"e_match" | scrut, arms> ->
+      (match mc_loop_expr_safe helpers fname prot names false under_site scrut with
+       | <"ok" | hs> ->
+           let rec go xs =
+             match xs with
+             | [] -> <"ok" | hs>
+             | <"arm" | pat, guard, body> :: rest ->
+                 if mc_loop_protected_binds prot pat then
+                   <"bad" | "loop-shadow">
+                 else
+                   let gok =
+                     match guard with
+                     | <> -> <"ok" | false>
+                     | <g> ->
+                         mc_loop_expr_safe helpers fname prot names false under_site g
+                     | _ -> <"bad" | "loop-guard">
+                   in
+                   (match gok with
+                    | <"ok" | hg> ->
+                        (match mc_loop_expr_safe helpers fname prot names is_tail under_site body with
+                         | <"ok" | hb> ->
+                             (match go rest with
+                              | <"ok" | hr> -> <"ok" | hs || hg || hb || hr>
+                              | other -> other)
+                         | other -> other)
+                    | other -> other)
+             | _ :: rest -> go rest
+           in
+           go arms
+       | other -> other)
+  | _ -> <"bad" | "loop-unsupported-expression">
+
+export def mc_loop_body_ok_helpers helpers fname params body =
+  if list_len params == 0 || mc_name_in fname params then false
+  else
+    let prot = fname :: params in
+    match mc_loop_expr_safe helpers fname prot [] true false body with
+    | <"ok" | true> -> true
+    | _ -> false
+
+export def mc_loop_body_ok fname params body =
+  mc_loop_body_ok_helpers [] fname params body
+
+def mc_loop_reject_reason helpers fname params body =
+  if list_len params == 0 then "loop-no-params"
+  else if mc_name_in fname params then "loop-fn-shadowed-by-param"
+  else
+    let prot = fname :: params in
+    match mc_loop_expr_safe helpers fname prot [] true false body with
+    | <"bad" | r> -> r
+    | <"ok" | true> -> "ok"
+    | _ -> "loop-no-tail-call"
+
 -- ── Deterministic AST witnesses bound into certificate obligations ──────────
 
 def rec mc_node_key x =
@@ -1394,6 +1712,82 @@ export def mc_verify_named_helpers helpers name val body cert =
 
 export def mc_verify_named name val body cert =
   mc_verify_named_helpers [] name val body cert
+
+-- ── Loop region-reset certificate witnesses, obligations, and checking ──────
+
+def mc_loop_id_known id =
+  id == "loop-tail"
+  || id == "loop-site"
+  || id == "loop-reset"
+  || id == "no-loop-carried-escape"
+
+def rec mc_loop_obs_shape_ok obs =
+  match obs with
+  | [] -> true
+  | <"obligation" | id, _> :: rest ->
+      mc_loop_id_known id
+      && not (mc_obl_has_id id rest)
+      && mc_loop_obs_shape_ok rest
+  | _ -> false
+
+def mc_loop_tail_witness fname params body =
+  <"loop-tail" | fname, list_len params, mc_node_key body>
+
+def mc_loop_site_witness fname params body =
+  <"loop-site" | fname, list_len params, mc_node_key body>
+
+def mc_loop_reset_witness fname params body =
+  <"loop-reset" | fname, list_len params, mc_node_key body>
+
+def mc_loop_carry_witness fname params body =
+  <"no-loop-carried-escape" | fname, list_len params, mc_node_key body>
+
+def mc_loop_obligations fname params body = [
+  <"obligation" | "loop-tail", mc_loop_tail_witness fname params body>;
+  <"obligation" | "loop-site", mc_loop_site_witness fname params body>;
+  <"obligation" | "loop-reset", mc_loop_reset_witness fname params body>;
+  <"obligation" | "no-loop-carried-escape",
+    mc_loop_carry_witness fname params body>
+]
+
+export def mc_loop_cert_with_obs cert obs =
+  match cert with
+  | <"loopcert" | kind, strat, claims, _> ->
+      <"loopcert" | kind, strat, claims, obs>
+  | _ -> cert
+
+export def mc_emit_loop_cert_helpers helpers fname params body =
+  if mc_loop_body_ok_helpers helpers fname params body then
+    <"loopcert" | <"tail-region" |>, #region,
+      <"claims" | true, true>, mc_loop_obligations fname params body>
+  else
+    <"loopcert-rejected" | <"tail-region" |>,
+      mc_loop_reject_reason helpers fname params body>
+
+export def mc_emit_loop_cert fname params body =
+  mc_emit_loop_cert_helpers [] fname params body
+
+export def mc_verify_loop_helpers helpers fname params body cert =
+  match cert with
+  | <"loopcert" | <"tail-region" |>, #region, <"claims" | ne, bd>, obs> ->
+      if ne == true && bd == true
+         && mc_loop_body_ok_helpers helpers fname params body
+         && mc_loop_obs_shape_ok obs
+         && mc_require_obl "loop-tail"
+              (mc_loop_tail_witness fname params body) obs
+         && mc_require_obl "loop-site"
+              (mc_loop_site_witness fname params body) obs
+         && mc_require_obl "loop-reset"
+              (mc_loop_reset_witness fname params body) obs
+         && mc_require_obl "no-loop-carried-escape"
+              (mc_loop_carry_witness fname params body) obs
+      then #region
+      else #gc
+  | <"loopcert" | _, #gc, _, _> -> #gc
+  | _ -> #gc
+
+export def mc_verify_loop fname params body cert =
+  mc_verify_loop_helpers [] fname params body cert
 
 -- ── Scalar certificate witnesses, obligations, and trusted checking ─────────
 
@@ -2027,3 +2421,97 @@ spec mc_verify_named_scalar
     ]> in
     let c = mc_emit_named_scalar_cert "tmp" v body in
     mc_verify_named_scalar "tmp" v body c == #gc
+
+spec mc_verify_loop_helpers
+  "Small trusted checker for tail-recursive loop region-reset certificates (caps [])."
+  status implemented
+  caps []
+  accept "valid tail-recursive region loop certificate is accepted" =
+    let bp = ["n"; "acc"; "root"] in
+    let val = <"e_fork" | <"e_var" | "root">, <"e_var" | "root">> in
+    let pat = <"p_fork" | <"p_var" | "a">, <"p_var" | "b">> in
+    let call = <"e_app" |
+      <"e_app" | <"e_app" | <"e_var" | "spin">,
+        <"e_binop" | "-", <"e_var" | "n">, <"e_num" | 1>>>,
+        <"e_var" | "acc">>,
+      <"e_var" | "root">> in
+    let arm = <"arm" | pat, <>, call> in
+    let site_body = <"e_match" | <"e_var" | "tmp">, [arm]> in
+    let site = <"e_let" | "tmp", false, [], val, site_body> in
+    let cond = <"e_binop" | "<=", <"e_var" | "n">, <"e_num" | 0>> in
+    let base_arm = <"arm" | <"p_bool" | true>, <>, <"e_var" | "acc">> in
+    let loop_arm = <"arm" | <"p_bool" | false>, <>, site> in
+    let body = <"e_match" | cond, [base_arm; loop_arm]> in
+    let c = mc_emit_loop_cert "spin" bp body in
+    mc_loop_body_ok "spin" bp body == true
+    && mc_verify_loop "spin" bp body c == #region
+  accept "loop-carried escape, store, capture, and shadow reject loop certificates" =
+    let bp = ["n"; "acc"; "root"] in
+    let val = <"e_fork" | <"e_var" | "root">, <"e_var" | "root">> in
+    let pat = <"p_fork" | <"p_var" | "a">, <"p_var" | "b">> in
+    let call = <"e_app" |
+      <"e_app" | <"e_app" | <"e_var" | "spin">,
+        <"e_binop" | "<=", <"e_var" | "n">, <"e_num" | 0>>>,
+        <"e_var" | "acc">>,
+      <"e_var" | "root">> in
+    let esc_call = <"e_app" |
+      <"e_app" | <"e_app" | <"e_var" | "spin">,
+        <"e_binop" | "-", <"e_var" | "n">, <"e_num" | 1>>>,
+        <"e_var" | "acc">>,
+      <"e_var" | "a">> in
+    let base_arm = <"arm" | <"p_bool" | true>, <>, <"e_var" | "acc">> in
+    let mk_body arm_body =
+      let arm = <"arm" | pat, <>, arm_body> in
+      let sb = <"e_match" | <"e_var" | "tmp">, [arm]> in
+      let site = <"e_let" | "tmp", false, [], val, sb> in
+      <"e_match" | <"e_binop" | "<=", <"e_var" | "n">, <"e_num" | 0>>,
+        [base_arm; <"arm" | <"p_bool" | false>, <>, site>]>
+    in
+    let esc_body = mk_body esc_call in
+    let letv = <"e_let" | "hold", false, [],
+      <"e_fork" | <"e_var" | "a">, <"e_var" | "b">>, call> in
+    let store_body = mk_body letv in
+    let fnv = <"e_fn" | ["q"], <"e_var" | "a">> in
+    let letf = <"e_let" | "f", false, [], fnv, call> in
+    let cap_body = mk_body letf in
+    let sh_arm = <"arm" |
+      <"p_fork" | <"p_var" | "n">, <"p_var" | "b">>, <>, call> in
+    let sh_sb = <"e_match" | <"e_var" | "tmp">, [sh_arm]> in
+    let sh_site = <"e_let" | "tmp", false, [], val, sh_sb> in
+    let shadow_body = <"e_match" |
+      <"e_binop" | "<=", <"e_var" | "n">, <"e_num" | 0>>,
+      [base_arm; <"arm" | <"p_bool" | false>, <>, sh_site>]> in
+    let c1 = mc_emit_loop_cert "spin" bp esc_body in
+    let c2 = mc_emit_loop_cert "spin" bp store_body in
+    let c3 = mc_emit_loop_cert "spin" bp cap_body in
+    let c4 = mc_emit_loop_cert "spin" bp shadow_body in
+    mc_verify_loop "spin" bp esc_body c1 == #gc
+    && mc_verify_loop "spin" bp store_body c2 == #gc
+    && mc_verify_loop "spin" bp cap_body c3 == #gc
+    && mc_verify_loop "spin" bp shadow_body c4 == #gc
+  accept "non-tail recursion and tampered loop-reset witnesses reject to gc" =
+    let bp = ["n"; "acc"; "root"] in
+    let val = <"e_fork" | <"e_var" | "root">, <"e_var" | "root">> in
+    let pat = <"p_fork" | <"p_var" | "a">, <"p_var" | "b">> in
+    let call = <"e_app" |
+      <"e_app" | <"e_app" | <"e_var" | "spin">,
+        <"e_binop" | "-", <"e_var" | "n">, <"e_num" | 1>>>,
+        <"e_var" | "acc">>,
+      <"e_var" | "root">> in
+    let base_arm = <"arm" | <"p_bool" | true>, <>, <"e_var" | "acc">> in
+    let mk body_expr =
+      let arm = <"arm" | pat, <>, body_expr> in
+      let sb = <"e_match" | <"e_var" | "tmp">, [arm]> in
+      let site = <"e_let" | "tmp", false, [], val, sb> in
+      <"e_match" | <"e_binop" | "<=", <"e_var" | "n">, <"e_num" | 0>>,
+        [base_arm; <"arm" | <"p_bool" | false>, <>, site>]>
+    in
+    let good_body = mk call in
+    let good_cert = mc_emit_loop_cert "spin" bp good_body in
+    let bad_arm = <"e_binop" | "+", <"e_var" | "acc">, call> in
+    let bad_body = mk bad_arm in
+    let bad_cert = mc_emit_loop_cert "spin" bp bad_body in
+    let tampered_obs = [<"obligation" | "loop-reset", <"tampered" | 0>>] in
+    let tampered = mc_loop_cert_with_obs good_cert tampered_obs in
+    mc_verify_loop "spin" bp bad_body bad_cert == #gc
+    && mc_verify_loop "spin" bp good_body tampered == #gc

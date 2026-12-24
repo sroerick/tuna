@@ -1027,3 +1027,95 @@
          (sstate heap region slots) tree)
        (sstate (fork tree heap) region slots)))
   (reduce))
+
+;; --- Tail-recursive loop region-reset fallback in scalar model ---
+
+(defn sl-shape-ok (shape)
+  (match shape
+    (leaf (stem leaf))
+    (stem s
+      (match s
+        (leaf (stem leaf))
+        (stem u leaf)
+        (fork x y leaf)))
+    (fork x y leaf)))
+
+(defn sl-witness (shape)
+  (fork (stem leaf) (stem shape)))
+
+(defn sl-verify (shape w)
+  (mc-and (sl-shape-ok shape)
+          (iteq w (sl-witness shape))))
+
+(defn sl-verdict (shape w)
+  (match (sl-verify shape w)
+    (leaf leaf)
+    (stem u (stem (stem leaf)))
+    (fork x y leaf)))
+
+(defn sl-run (shape w s tree)
+  (match (sl-verdict shape w)
+    (leaf (gc-alloc-node s tree))
+    (stem u
+      (match u
+        (leaf (region-alloc-node s tree))
+        (stem v
+          (match v
+            (leaf s)
+            (stem x (gc-alloc-node s tree))
+            (fork x y (gc-alloc-node s tree))))
+        (fork x y (gc-alloc-node s tree))))
+    (fork x y (gc-alloc-node s tree))))
+
+(theorem scalar-loop-valid-simple-selects-loop-region
+  (= (sl-verdict leaf (sl-witness leaf)) (stem (stem leaf)))
+  (reduce))
+
+(theorem scalar-loop-valid-plan-selects-loop-region
+  (= (sl-verdict (stem leaf) (sl-witness (stem leaf)))
+     (stem (stem leaf)))
+  (reduce))
+
+(theorem scalar-loop-carried-escape-falls-back-gc
+  (= (sl-verdict (fork leaf leaf) (sl-witness (fork leaf leaf))) leaf)
+  (reduce))
+
+(theorem scalar-loop-store-capture-shadow-falls-back-gc
+  (= (sl-verdict (fork (stem leaf) leaf)
+       (sl-witness (fork (stem leaf) leaf)))
+     leaf)
+  (reduce))
+
+(theorem scalar-loop-nontail-nosite-falls-back-gc
+  (= (sl-verdict (fork (stem (stem leaf)) leaf)
+       (sl-witness (fork (stem (stem leaf)) leaf)))
+     leaf)
+  (reduce))
+
+(theorem scalar-loop-missing-reset-witness-falls-back-gc
+  (= (sl-verdict leaf leaf) leaf)
+  (reduce))
+
+(theorem scalar-loop-tampered-reset-witness-falls-back-gc
+  (= (sl-verdict leaf (sl-witness (stem leaf))) leaf)
+  (reduce))
+
+(theorem scalar-loop-accepted-preserves-heap
+  (forall (heap region slots tree)
+    (= (sheap (sl-run leaf (sl-witness leaf)
+               (sstate heap region slots) tree))
+       heap))
+  (reduce))
+
+(theorem scalar-loop-accepted-restores-state
+  (forall (heap region slots tree)
+    (= (sl-run leaf (sl-witness leaf) (sstate heap region slots) tree)
+       (sstate heap region slots)))
+  (reduce))
+
+(theorem scalar-loop-rejected-run-uses-gc
+  (forall (heap region slots tree)
+    (= (sl-run (fork leaf leaf) (sl-witness (fork leaf leaf))
+         (sstate heap region slots) tree)
+       (sstate (fork tree heap) region slots)))
+  (reduce))

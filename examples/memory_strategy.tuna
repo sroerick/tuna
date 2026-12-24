@@ -416,6 +416,100 @@ def call_nested_mode =
   let tmp = <1, 2> in
   nested_call tmp
 
+def rec loop_region n acc root =
+  if n <= 0 then acc
+  else
+    let tmp = <root, root> in
+    (match tmp with
+     | <a, b> when root == "never" -> loop_region (n - 1) (acc + 1) root
+     | <a, b> -> loop_region (n - 1) (acc + 1) root)
+
+def rec loop_branch n acc root =
+  if n <= 0 then acc
+  else
+    let tmp = <root, root> in
+    (match (n % 2 == 0) with
+     | true ->
+         (match tmp with
+          | <a, b> when root == "never" -> loop_branch (n - 1) (acc + 1) root
+          | <a, b> -> loop_branch (n - 1) (acc + 1) root)
+     | false ->
+         (match tmp with
+          | <a, b> when root == "never" -> loop_branch (n - 1) (acc + 2) root
+          | <a, b> -> loop_branch (n - 1) (acc + 2) root))
+
+def rec loop_switch n acc root =
+  if n <= 0 then acc
+  else
+    let tmp = <root, root> in
+    (match (n % 3) with
+     | 0 ->
+         (match tmp with
+          | <a, b> when root == "never" -> loop_switch (n - 1) (acc + 1) root
+          | <a, b> -> loop_switch (n - 1) (acc + 1) root)
+     | 1 ->
+         (match tmp with
+          | <a, b> when root == "never" -> loop_switch (n - 1) (acc + 2) root
+          | <a, b> -> loop_switch (n - 1) (acc + 2) root)
+     | _ ->
+         (match tmp with
+          | <a, b> when root == "never" -> loop_switch (n - 1) (acc + 3) root
+          | <a, b> -> loop_switch (n - 1) (acc + 3) root))
+
+def rec loop_helper n acc root flag =
+  if n <= 0 then acc
+  else
+    let tmp = <1, 2> in
+    (match flag with
+     | true ->
+         (match tmp with
+          | <a, b> when root == "never" -> loop_helper (n - 1) (acc + 1) root flag
+          | <a, b> -> loop_helper (n - 1) (acc + 1) root flag)
+     | false -> sum_pair tmp)
+
+def rec loop_escape n acc root =
+  if n <= 0 then acc
+  else
+    let tmp = <root, root> in
+    (match tmp with
+     | <a, b> -> loop_escape (n - 1) acc a)
+
+def rec loop_store n acc root =
+  if n <= 0 then acc
+  else
+    let tmp = <root, root> in
+    (match tmp with
+     | <a, b> ->
+         let hold = <a, b> in
+         loop_store (n - 1) (acc + 1) root)
+
+def rec loop_capture n acc root =
+  if n <= 0 then acc
+  else
+    let tmp = <root, root> in
+    (match tmp with
+     | <a, b> ->
+         let f = fn q -> a in
+         loop_capture (n - 1) (acc + 1) root)
+
+def rec loop_shadow n acc root =
+  if n <= 0 then acc
+  else
+    let tmp = <root, root> in
+    (match tmp with
+     | <a, b> ->
+         let n = n - 1 in
+         loop_shadow n (acc + 1) root)
+
+def rec loop_nontail n acc root =
+  if n <= 0 then acc
+  else
+    let tmp = <root, root> in
+    (match tmp with
+     | <a, b> ->
+         let r = loop_nontail (n - 1) (acc + 1) root in
+         r)
+
 export def main mode =
   if mode == "stack" then
     "stack:" ++ prim("int.to_bytes", stack_pairs 40 0 ["a"; "b"])
@@ -580,6 +674,26 @@ export def main mode =
     "call_capture:" ++ prim("int.to_bytes", call_capture_mode)
   else if mode == "call_nested" then
     "call_nested:" ++ prim("int.to_bytes", call_nested_mode)
+  else if mode == "loop_region" then
+    "loop_region:" ++ prim("int.to_bytes", loop_region 200000 0 (<"r", "s">))
+  else if mode == "loop_branch" then
+    "loop_branch:" ++ prim("int.to_bytes", loop_branch 200000 0 (<"r", "s">))
+  else if mode == "loop_switch" then
+    "loop_switch:" ++ prim("int.to_bytes", loop_switch 200000 0 (<"r", "s">))
+  else if mode == "loop_helper" then
+    "loop_helper:" ++ prim("int.to_bytes", loop_helper 100 0 (<"r", "s">) true)
+  else if mode == "loop_helper_base" then
+    "loop_helper_base:" ++ prim("int.to_bytes", loop_helper 1 0 (<"r", "s">) false)
+  else if mode == "loop_escape" then
+    "loop_escape:" ++ prim("int.to_bytes", loop_escape 200 0 (<"r", "s">))
+  else if mode == "loop_store" then
+    "loop_store:" ++ prim("int.to_bytes", loop_store 200 0 (<"r", "s">))
+  else if mode == "loop_capture" then
+    "loop_capture:" ++ prim("int.to_bytes", loop_capture 50 0 (<"r", "s">))
+  else if mode == "loop_shadow" then
+    "loop_shadow:" ++ prim("int.to_bytes", loop_shadow 200 0 (<"r", "s">))
+  else if mode == "loop_nontail" then
+    "loop_nontail:" ++ prim("int.to_bytes", loop_nontail 500 0 (<"r", "s">))
   else if mode == "literal" then
     let <"tag", x> = <"tag", "ok"> in
     "literal:" ++ x
