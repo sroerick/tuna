@@ -752,6 +752,37 @@ def dabar_sigs = [
   <"tcvm_pp_dabar_update_backlinks", poly1 (ty_fun (ty_list ty_tree) (ty_fun (ty_list ta) ty_tree))>
 ]
 
+def songs_sigs = [
+  <"tcvm_pp_songs_pitch_midi", mono (ty_fun ty_tree ty_nat)>;
+  <"tcvm_pp_songs_format_pitch", mono (ty_fun ty_tree ty_string)>;
+  <"tcvm_pp_songs_format_key", mono (ty_fun ty_tree ty_string)>;
+  <"tcvm_pp_songs_parse_key_str", mono (ty_fun ty_string ty_tree)>;
+  <"tcvm_pp_songs_parse_pitch_str", mono (ty_fun ty_string ty_tree)>;
+  <"tcvm_pp_songs_parse_chord", mono (ty_fun ty_string ty_tree)>;
+  <"tcvm_pp_songs_format_chord", mono (ty_fun ty_tree ty_tree)>;
+  <"tcvm_pp_songs_parse_chart", mono (ty_fun ty_string ty_tree)>;
+  <"tcvm_pp_songs_print_chart", mono (ty_fun ty_tree ty_tree)>;
+  <"tcvm_pp_songs_transpose_chord", mono (ty_fun ty_tree (ty_fun ty_nat (ty_fun ty_bool ty_tree)))>;
+  <"tcvm_pp_songs_transpose_chart", mono (ty_fun ty_tree (ty_fun ty_tree ty_tree))>;
+  <"tcvm_pp_songs_roman", mono (ty_fun ty_tree (ty_fun ty_tree ty_tree))>;
+  <"tcvm_pp_songs_fit", mono (ty_fun ty_tree (ty_fun ty_tree (ty_fun ty_tree ty_tree)))>;
+  <"tcvm_pp_songs_to_nashville", mono (ty_fun ty_tree (ty_fun ty_tree (ty_fun ty_string (ty_fun ty_bool ty_tree))))>;
+  <"tcvm_pp_songs_from_nashville", mono (ty_fun ty_string (ty_fun ty_tree (ty_fun ty_string ty_tree)))>;
+  <"tcvm_pp_songs_perform", poly1 (ty_fun ty_tree (ty_fun ty_nat (ty_fun ty_string (ty_fun ty_nat (ty_fun ta ty_tree)))))>;
+  <"tcvm_pp_songs_sound_manifest", mono (ty_fun ty_tree (ty_fun ty_nat (ty_fun ty_string (ty_fun ty_nat (ty_fun ty_nat (ty_fun ty_nat (ty_fun ty_bool (ty_fun ty_string ty_tree))))))))>;
+  <"tcvm_pp_songs_to_midi", mono (ty_fun ty_tree ty_tree)>;
+  <"tcvm_pp_songs_uke_midis", mono (ty_fun (ty_list ty_nat) (ty_fun ty_nat (ty_fun ty_nat (ty_list ty_nat))))>;
+  <"tcvm_pp_songs_uke_lowest", mono (ty_fun (ty_list ty_nat) (ty_fun ty_nat (ty_fun ty_nat ty_nat)))>;
+  <"tcvm_pp_songs_format_frets", mono (ty_fun (ty_list ty_nat) ty_string)>;
+  <"tcvm_pp_songs_uke_parse_frets", mono (ty_fun ty_string (ty_fun ty_nat ty_tree))>;
+  <"tcvm_pp_songs_uke_voicings", mono (ty_fun ty_tree (ty_fun ty_nat (ty_fun ty_nat (ty_fun ty_nat (ty_fun ty_nat ty_tree)))))>;
+  <"tcvm_pp_songs_uke_cover_voicings", mono (ty_fun ty_tree (ty_fun ty_nat (ty_fun ty_nat (ty_fun ty_nat (ty_fun ty_nat ty_tree)))))>;
+  <"tcvm_pp_songs_uke_name_frets", mono (ty_fun (ty_list ty_nat) (ty_fun ty_nat (ty_fun ty_nat (ty_fun ty_tree ty_tree))))>;
+  <"tcvm_pp_songs_uke_arrange", mono (ty_fun (ty_list ty_tree) (ty_fun ty_nat (ty_fun ty_nat ty_tree)))>;
+  <"tcvm_pp_songs_uke_solo_path", poly1 (ty_fun (ty_list ty_nat) (ty_fun (ty_list ta) (ty_fun ty_nat (ty_fun ty_nat ty_tree))))>;
+  <"tcvm_pp_songs_smoke", poly1 (ty_fun ta ty_tree)>
+]
+
 export def core_pkg_sigs pkg =
   match pkg with
   | "core/std" ->
@@ -775,6 +806,7 @@ export def core_pkg_sigs pkg =
   | "pkg/tcvm_pp_flashcards" -> <"some" | flashcards_sigs>
   | "pkg/tcvm_pp_workout" -> <"some" | workout_sigs>
   | "pkg/tcvm_pp_dabar" -> <"some" | dabar_sigs>
+  | "pkg/tcvm_pp_songs" -> <"some" | songs_sigs>
   | _ -> <"none" |>
 
 -- Primitive descriptors: <"some" | arity, helper_var_name, return_ty>
