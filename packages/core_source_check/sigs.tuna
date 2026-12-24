@@ -652,6 +652,7 @@ def workout_sigs = [
   <"tcvm_pp_workout_bw_unit", mono (ty_fun ty_tree ty_string)>;
   <"tcvm_pp_workout_canon_exercise", mono (ty_fun ty_string ty_string)>;
   <"tcvm_pp_workout_complete_session", mono (ty_fun ty_string (ty_fun ty_string (ty_fun ty_nat (ty_fun ty_tree ty_tree))))>;
+  <"tcvm_pp_workout_err_tag_of", mono (ty_fun ty_tree ty_string)>;
   <"tcvm_pp_workout_error_tag", mono (ty_fun ty_nat ty_string)>;
   <"tcvm_pp_workout_eval_gate", poly1 (ty_fun ta (ty_fun ty_tree (ty_fun (ty_list ty_tree) (ty_fun (ty_list ty_tree) (ty_fun (ty_list ty_tree) (ty_fun ty_string (ty_fun ty_nat (ty_fun ty_nat ty_tree))))))))>;
   <"tcvm_pp_workout_fact_date", mono (ty_fun ty_tree ty_string)>;
