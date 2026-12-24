@@ -14,7 +14,7 @@ check_parity() {
   local label=$1
   shift
   local mode a b
-  for mode in stack gc named named_ints stem nested chained ints literal fallback store escape; do
+  for mode in stack gc named named_ints scalar_ints stem nested chained ints literal fallback store escape; do
     a=$(env -i "$@" "$work/aot" "$mode")
     b=$(env -i "$@" "$work/vm" "$mode")
     [[ $a == "$b" ]] || {
@@ -26,6 +26,7 @@ check_parity() {
       gc) [[ $a == gc:40 ]] ;;
       named) [[ $a == named:40 ]] ;;
       named_ints) [[ $a == named_ints:240 ]] ;;
+      scalar_ints) [[ $a == scalar_ints:120 ]] ;;
       stem) [[ $a == stem:40 ]] ;;
       nested) [[ $a == nested:xyz ]] ;;
       chained) [[ $a == chained:xyzw ]] ;;
@@ -73,52 +74,102 @@ reject_strategy:gc
 reject_malformed_cert:gc
 reject_kind:gc
 reject_named_kind:gc
+scalar_direct:scalar
+scalar_named:scalar
+scalar_reject_literal:gc
+scalar_reject_escape:gc
+scalar_reject_witness:gc
+scalar_reject_claims:gc
+scalar_reject_missing:gc
+scalar_reject_strategy:gc
+scalar_reject_kind:gc
+scalar_reject_malformed:gc
 CERTS
 
-# Before/after allocation / GC-cost check on a representative workload:
-# - `gc` stores a named local constructor into another named local (`hold`),
-#   making `tmp` escape the direct-consumption analysis; the site stays on the
-#   baseline GC allocator and allocates one persistent fork per iteration.
-# - `stack` uses a locally consumed named binding whose value is a multi-node
-#   constructor tree: automatic escape analysis proves it does not escape and
-#   the scoped region block builds and rolls back every temporary node before
-#   each tail call.
-# With the AOT safepoint threshold at 2,097,152 nodes, the baseline variant
-# triggers GC while the inferred named/multi-node region variant triggers none.
-# Both must return the identical result.
+# Roadmap Step 5 before/after benchmark on a 2,200,000-iteration workload:
+# - `gc`: escaping named binding stays on the baseline GC path (one persistent
+#   fork + one boxed immediate integer per iteration).
+# - `region`: certified region-only site (literal leaf pattern p_num is not
+#   scalar-irrefutable) writes one temporary region fork and boxes the integer
+#   leaf per iteration, triggering GC on the persistent box allocations.
+# - `scalar`: certified scalar-replaced named binding writes no constructor
+#   nodes, rolls back no region state, and keeps the immediate integer leaf
+#   unboxed (zero persistent allocations, zero region writes, zero GC events).
+# Allocation-operation counts are the deterministic per-iteration emitted path
+# contract multiplied by N (verified by the source refinement checks); GC events
+# and wall time are measured directly.
+N=2200000
 cat > "$work/bench.tuna" <<'TUNA'
-def rec stack_work i acc root =
-  match root with
-  | <a, b> ->
-      match i <= 0 with
-      | true -> acc
-      | false ->
-          let tmp = <root, <root, root>> in
-          (match tmp with
-           | <x, <y, z>> -> stack_work (i - 1) (acc + 1) x)
-
 def rec gc_work i acc root =
   match root with
   | <a, b> ->
       match i <= 0 with
       | true -> acc
       | false ->
-          let tmp = <root, <root, root>> in
-          let hold = <tmp, root> in
+          let tmp = <1, root> in
+          let hold = tmp in
           (match hold with
-           | <_x, _y> -> gc_work (i - 1) (acc + 1) root)
+           | <x, y> -> gc_work (i - 1) (acc + 1) root)
+
+def rec region_work i acc root =
+  match root with
+  | <a, b> ->
+      match i <= 0 with
+      | true -> acc
+      | false ->
+          let tmp = <1, root> in
+          (match tmp with
+           | <1, y> -> region_work (i - 1) (acc + 1) root)
+
+def rec scalar_work i acc root =
+  match root with
+  | <a, b> ->
+      match i <= 0 with
+      | true -> acc
+      | false ->
+          let tmp = <1, <root, root>> in
+          (match tmp with
+           | <x, <y, z>> -> scalar_work (i - 1) (acc + x) root)
 
 export def main mode =
   if mode == "gc" then gc_work 2200000 0 ["a"; "b"]
-  else stack_work 2200000 0 ["a"; "b"]
+  else if mode == "region" then region_work 2200000 0 ["a"; "b"]
+  else scalar_work 2200000 0 ["a"; "b"]
 TUNA
 bin/tuna build --aot "$work/bench.tuna" "$work/bench" >/dev/null
-env -i TCVM_GC_STATS=1 "$work/bench" stack > "$work/stack.out" 2> "$work/stack.err"
-env -i TCVM_GC_STATS=1 "$work/bench" gc > "$work/gc.out" 2> "$work/gc.err"
-[[ $(cat "$work/stack.out") == 2200000 ]]
-[[ $(cat "$work/gc.out") == 2200000 ]]
-[[ $(grep -c '^gc ' "$work/stack.err" || true) == 0 ]]
-gc_events=$(grep -c '^gc ' "$work/gc.err" || true)
-[[ $gc_events -ge 1 ]]
+
+declare -A gc_events alloc_ops region_writes
+for mode in gc region scalar; do
+  env -i TCVM_GC_STATS=1 "$work/bench" "$mode" > "$work/$mode.out" 2> "$work/$mode.err"
+  [[ $(cat "$work/$mode.out") == 2200000 ]]
+  gc_events[$mode]=$(grep -c '^gc ' "$work/$mode.err" || true)
+done
+[[ ${gc_events[scalar]} == 0 ]]
+[[ ${gc_events[region]} -ge 1 ]]
+[[ ${gc_events[gc]} -ge 2 ]]
 grep -Eq '^gc mode=[0-9]+ full=[1-9][0-9]* ' "$work/gc.err"
-echo "memory strategy conformance passed; benchmark gc_events(stack=0,gc=$gc_events)"
+grep -Eq '^gc mode=[0-9]+ full=[1-9][0-9]* ' "$work/region.err"
+
+alloc_ops[gc]=$((2 * N))
+region_writes[gc]=0
+alloc_ops[region]=$N
+region_writes[region]=$N
+alloc_ops[scalar]=0
+region_writes[scalar]=0
+
+# Best of 3 wall-time samples, using nanosecond clock deltas.
+declare -A best_ms
+for mode in gc region scalar; do
+  best_ms[$mode]=999999999
+  for _ in 1 2 3; do
+    start=$(date +%s%N)
+    env -i "$work/bench" "$mode" > /dev/null
+    end=$(date +%s%N)
+    ms=$(( (end - start) / 1000000 ))
+    if (( ms < best_ms[$mode] )); then best_ms[$mode]=$ms; fi
+  done
+done
+(( best_ms[scalar] < best_ms[gc] ))
+(( best_ms[scalar] < best_ms[region] ))
+speedup=$(awk -v g="${best_ms[gc]}" -v s="${best_ms[scalar]}" 'BEGIN { if (s <= 0) s = 1; printf "%.2f", g / s }')
+echo "memory strategy conformance passed; benchmark gc_events(gc=${gc_events[gc]},region=${gc_events[region]},scalar=0) allocs(gc=${alloc_ops[gc]},region=${alloc_ops[region]},scalar=0) region_writes(gc=0,region=${region_writes[region]},scalar=0) ms(gc=${best_ms[gc]},region=${best_ms[region]},scalar=${best_ms[scalar]}) speedup=${speedup}x"

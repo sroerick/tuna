@@ -270,14 +270,15 @@ and locally consumed named constructor temporaries, escape-checked named
 binding fallback, region rollback preserving the persistent heap,
 GC-baseline allocation laws, and certificate/fallback dispatch (see
 [`MEMORY_STRATEGY.md`](MEMORY_STRATEGY.md)). The AOT compiler automatically
-emits a structured certificate and selects the scoped allocator only after the
-small trusted checker in `packages/core_memory_cert/cert.tuna` replays its
-obligations; malformed, tampered, unsafe, or unknown sites and all non-AOT
-execution keep the GC baseline. `test-memory-strategy` verifies parity under
-normal and GC-stress modes, exercises valid and rejected/malformed certificate
-conformance (`examples/memory_certificate_check.tuna`), and checks a
-representative before/after workload (zero GC events on the inferred strategy
-vs a baseline full collection).
+emits structured region/scalar certificates and selects scalar replacement,
+scoped region allocation, or the GC baseline only after the small trusted
+checker in `packages/core_memory_cert/cert.tuna` replays their obligations;
+malformed, tampered, unsafe, or unknown sites and all non-AOT execution keep
+the GC baseline. `test-memory-strategy` verifies parity under normal and
+GC-stress modes, exercises valid and rejected/malformed region/scalar
+certificate conformance (`examples/memory_certificate_check.tuna`), and runs a
+three-way baseline/region/scalar benchmark measuring GC events, deterministic
+allocation-operation counts, and wall-time speedup.
 
 Proof-carrying certificate registry
 (`examples/memory_certificate_obligations.tsv`) currently has **26 proved /
@@ -288,6 +289,19 @@ malformed-certificate/kind-mismatch fallback, and heap/region-stack behavior
 of accepted vs fallback dispatch. `test-memory-proofs` kernel-checks this
 registry and runs deterministic structural checks for the checker's obligation
 replay and AOT verify-before-emit fallback wiring.
+
+Scalar-replacement / unboxed immediate-leaf registry
+(`examples/memory_scalar_obligations.tsv`) currently has **25 proved / 0 open**
+laws: nested leaf-slot order and immediate integer sum value preservation;
+scalar allocation preserving heap/region and writing slots directly; scalar,
+region, GC, and unknown verdict dispatch; and scalar-certificate acceptance/
+fallback/run behavior (valid site/claims, false site/obligations/claims,
+wrong strategy/kind, malformed certificate). `test-memory-proofs` kernel-checks
+this registry and runs source-contract checks that scalar emission contains no
+heap/region allocation calls or temporary node stores/rollback, while
+`test-memory-strategy` checks VM/AOT parity across `TCVM_GC_MODE=0|1|2` with
+`TCVM_GC_STRESS=1` and measures the three-way benchmark (`gc_events` 2/1/0,
+deterministic allocation operations 4.4M/2.2M/0, scalar wall-time speedup).
 
 Adjacent slice/sequence model obligations (`examples/numeric_obligations.tpf`)
 currently prove 27 laws, including `take`/`drop` reassembly, raw direct byte
@@ -301,13 +315,17 @@ Beyond the closed memory obligation registry (future work):
   machine bytes (the current refinement checker proves the emitted
   instruction-list builder contracts against the kernel-checked model).
 - Broader specialized strategy coverage (general/interprocedural escape and
-  lifetime analysis, arbitrary multi-statement region blocks, stack scalar
-  replacement, non-AOT execution) and full emitted-code refinement for the first
-  AOT region strategy.
+  lifetime analysis, arbitrary multi-statement region blocks, general scalar
+  replacement/unboxed aggregate layouts beyond irrefutable leaf patterns,
+  non-AOT execution) and full emitted-code refinement for the first AOT
+  scalar/region strategy.
 - Full formal refinement of the small trusted certificate checker against its
   kernel-checked abstract model (currently bridged by package spec cases,
   conformance workloads, and deterministic source contract checks) and
   kernel-constructed AST certificate proofs.
+- Runtime-level allocation counters / independent measurements beyond the
+  benchmark's deterministic emitted-path allocation-operation counts (the
+  runtime currently exposes GC events, not a global allocation counter).
 - Reference-counted/unboxed strategies and their selection certificates.
 - General runtime strategy switching/deoptimization soundness.
 
@@ -334,7 +352,7 @@ production runtime heap, which is bump-allocation plus copying GC.
      conformance/cost checks are wired into `test-memory-proofs` and
      `test-memory-strategy`.
    - Future expansion: general escape/lifetime analysis, arbitrary region blocks,
-     stack scalar replacement, and non-AOT specialization.
+     general scalar/unboxed aggregate layouts, and non-AOT specialization.
 4. **Proof-carrying analysis certificates (implemented with trusted checker)**
    - The AOT escape/region analysis emits structured certificates with
      deterministic AST witnesses and explicit obligations (`constructor-tree`,
@@ -352,9 +370,30 @@ production runtime heap, which is bump-allocation plus copying GC.
    - Honest limit: the checker implementation is bridged to its abstract model
      by spec/conformance/source checks; a full formal refinement proof and
      kernel-constructed AST certificates remain future work.
-5. **Performance realization**
-   - Unboxed layouts, static specialization, stack promotion, inlining, and
-     no-allocation fast paths; benchmark against Rust-level targets.
+5. **Performance realization (first slice implemented)**
+   - Implemented certified scalar replacement/no-allocation fast paths for
+     region-certified non-escaping constructor trees with irrefutable patterns:
+     leaves go directly into typed frame slots, pattern variables bind leaf
+     slots directly, temporary region node writes/rollback are eliminated, and
+     immediate integer leaves stay unboxed instead of being boxed into heap
+     `ext_int` nodes.
+   - The trusted checker boundary is extended with `#scalar` certificates and
+     scalar-specific obligations (`scalar-pattern`, `leaf-plan`, `scalar-body`)
+     plus mandatory `#gc` fallback on any scalar/region certificate failure.
+   - Kernel-checked scalar registry
+     (`examples/memory_scalar_obligations.tpf`/`.tsv`, **25 proved / 0 open**),
+     conformance, VM/AOT GC-stress parity, and three-way baseline/region/scalar
+     benchmark (GC events 2/1/0, deterministic allocation operations
+     4.4M/2.2M/0, scalar wall-time speedup) are wired into
+     `test-memory-proofs` and `test-memory-strategy`.
+   - Honest limits: named scalar requires a single unguarded arm; scalar
+     patterns are limited to irrefutable binders; refutable patterns stay on
+     the region path; unboxing covers leaves already represented immediately by
+     the AOT type (not general aggregate/unboxed layouts); benchmark allocation
+     counts are deterministic emitted-path operation counts validated against
+     GC events and source contracts rather than a runtime allocation counter;
+     full unboxed layouts, static specialization, inlining, and Rust-level
+     target benchmarking remain future work.
 6. **Dynamic policy layer**
    - Profiling-guided GC/arena policy and guarded promotion/deoptimization,
      proven not to change observable semantics.

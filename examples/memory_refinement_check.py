@@ -337,30 +337,114 @@ ordered("cert-emit-named", emit_named, [
     'else <"memcert-rejected" | <"named" |>, mc_named_reject_reason name val body>',
 ])
 # AOT must verify before region emission and retain the GC baseline else path.
-aot_named = region(aot_src, '-- Roadmap Step 4: analysis emits an explicit certificate;',
+aot_named = region(aot_src,
+                   '-- Roadmap Steps 4-5: proof-carrying certificate checked by the trusted',
                    '| <"e_let" | name, _, params, val, body> ->',
                    "aot-cert-named-wiring")
 ordered("aot-cert-named-wiring", aot_named, [
-    'let cert = mc_emit_named_cert name val body in',
-    'if mc_verify_named name val body cert == #region then',
+    'let strat = mem_scalar_strategy_named name val body in',
+    'if strat == #scalar then',
+    'emit_scalar_named emit_expr ctx env lfns next_slot fb_lbl val body is_tail acc lid',
+    'else if strat == #region then',
     'emit_region_ctor emit_expr ctx env lfns next_slot fb_lbl val scrut_slot base_slot acc lid',
     'emit_region_match_arms emit_expr ctx env lfns scrut_slot tv after_tmp is_tail arms target_ty end_lbl base_slot a0 l0',
     'else',
     'let <a1, l1, tv> = emit_expr ctx env lfns next_slot false val acc lid in',
     'emit_expr ctx (map_put name (<next_slot, tv>) env) lfns (next_slot + 1) is_tail body a2 l1',
 ])
-aot_direct = region(aot_src, '-- Roadmap Step 4: proof-carrying certificate checked before region use;',
+aot_direct = region(aot_src,
+                    '-- Roadmap Steps 4-5: #scalar eliminates even temporary region node',
                     '| <"e_match" | <"e_leaf" |>, arms> ->',
                     "aot-cert-direct-wiring")
 ordered("aot-cert-direct-wiring", aot_direct, [
-    'let cert = mc_emit_direct_cert val pat in',
-    'let strat = mc_verify_direct val pat cert in',
-    'if strat == #region then',
+    'let strat = mem_scalar_strategy_direct val pat in',
+    'if strat == #scalar then',
+    'emit_scalar_direct emit_expr ctx env lfns next_slot fb_lbl val pat body is_tail acc lid',
+    'else if strat == #region then',
     'emit_region_ctor emit_expr ctx env lfns next_slot fb_lbl val scrut_slot base_slot acc lid',
     'region_rollback_code base_slot a3',
     'else',
     'let <a1, l1, tv> = emit_expr ctx env lfns next_slot false val acc lid in',
     'emit_expr ctx env2 lfns ns2 is_tail body a3 l2',
+])
+
+# 6. Scalar-replacement / unboxed immediate-leaf fast path (Roadmap Step 5):
+# certificate checker checks scalar obligations and returns #gc on any failure;
+# scalar emitters write leaf values directly to frame slots with no heap/region
+# allocation calls, no temporary node stores, and no rollback.
+scalar_direct_check = region(cert_src, 'export def mc_verify_direct_scalar val pat cert =',
+                             'export def mc_verify_named_scalar name val body cert =',
+                             "cert-scalar-direct-check")
+ordered("cert-scalar-direct-check", scalar_direct_check, [
+    'match cert with',
+    '<"memcert" | <"scalar-direct" |>, #scalar, <"claims" | ne, bd>, obs> ->',
+    'if ne == true && bd == true',
+    '&& mc_scalar_direct_ok val pat',
+    '&& mc_scalar_direct_obs_shape_ok obs',
+    '&& mc_require_obl "constructor-tree" (mc_tree_witness val) obs',
+    '&& mc_require_obl "region-window" (mc_window_witness val) obs',
+    '&& mc_require_obl "scalar-pattern" (mc_scalar_pat_witness pat) obs',
+    '&& mc_require_obl "leaf-plan" (mc_leaf_plan_witness val) obs',
+    'then #scalar',
+    'else #gc',
+    '_ -> #gc',
+])
+scalar_named_check = region(cert_src, 'export def mc_verify_named_scalar name val body cert =',
+                            'spec mc_verify_direct',
+                            "cert-scalar-named-check")
+ordered("cert-scalar-named-check", scalar_named_check, [
+    'match cert with',
+    '<"memcert" | <"scalar-named" |>, #scalar, <"claims" | ne, bd>, obs> ->',
+    'if ne == true && bd == true',
+    '&& mc_named_scalar_ok name val body',
+    '&& mc_scalar_named_obs_shape_ok obs',
+    '&& mc_require_obl "scalar-pattern"',
+    '&& mc_require_obl "leaf-plan" (mc_leaf_plan_witness val) obs',
+    '&& mc_require_obl "scalar-body" (mc_scalar_body_witness name body) obs',
+    '&& mc_require_obl "no-escape" (mc_escape_witness name body) obs',
+    'then #scalar',
+    'else #gc',
+    '_ -> #gc',
+])
+scalar_select = region(aot_src, 'def mem_scalar_strategy_direct val pat =',
+                       'def rec scalar_drop_types n xs =',
+                       "aot-scalar-select")
+ordered("aot-scalar-select", scalar_select, [
+    'match mc_emit_direct_scalar_cert val pat with',
+    '<"memcert-not-applicable" | _> ->',
+    'mc_verify_direct val pat (mc_emit_direct_cert val pat)',
+    'if mc_verify_direct_scalar val pat scert == #scalar then #scalar else #gc',
+    'match mc_emit_named_scalar_cert name val body with',
+    'mc_verify_named name val body (mc_emit_named_cert name val body)',
+    'if mc_verify_named_scalar name val body scert == #scalar then #scalar else #gc',
+])
+scalar_bind = region(aot_src, 'def rec scalar_bind_tree val pat slot types env =',
+                     'def rec emit_scalar_leaves', "aot-scalar-bind")
+ordered("aot-scalar-bind", scalar_bind, [
+    '| <"p_fork" | pa, pb> ->',
+    'scalar_bind_tree a pa slot types env',
+    'scalar_bind_tree b pb s1 t1 e1',
+    '| <"p_var" | name> ->',
+    'let ty = scalar_head_type types in',
+    'let rest = scalar_drop_types 1 types in',
+    '<map_put name (<slot, ty>) env, slot + 1, rest>',
+])
+absent("aot-scalar-bind-no-alloc", scalar_bind, [
+    "_vm_alloc", "emit_region_ctor", "vm_off_top", "region_rollback",
+])
+scalar_emit = region(aot_src, 'def rec emit_scalar_leaves',
+                     '-- Main expression emitter: returns', "aot-scalar-emit")
+ordered("aot-scalar-emit", scalar_emit, [
+    'let <a1, l1, ty> = emit_e ctx env lfns eval_slot false leaf acc l in',
+    'let a2 = x_store_disp rbp (slot_disp (leaf_base + idx)) rax :: a1 in',
+    'let <env2, _, _> = scalar_bind_tree val pat next_slot types env in',
+    'emit_e ctx env2 lfns after is_tail body a0 l1',
+    'let <env2, _, _> = scalar_bind_tree val pat next_slot types env in',
+    'let <a_body, l2, tb> = emit_e ctx env2 lfns after is_tail arm_body a0 l1 in',
+])
+absent("aot-scalar-emit-no-alloc", scalar_emit, [
+    "_vm_alloc", "_aot_alloc", "emit_region_ctor", "emit_region_build",
+    "vm_off_top", "region_rollback_code",
 ])
 
 print(f"memory refinement checks passed (checks={checks})")

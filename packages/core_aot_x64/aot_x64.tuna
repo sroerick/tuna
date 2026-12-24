@@ -54,7 +54,10 @@ import "core/source_check_parse" [parse_source_items]
 import "core/tcvm_rim_x64" [compile_tuna_exe_aot]
 import "core/memory_cert" [
   mc_emit_direct_cert, mc_emit_named_cert,
+  mc_emit_direct_scalar_cert, mc_emit_named_scalar_cert,
   mc_verify_direct, mc_verify_named,
+  mc_verify_direct_scalar, mc_verify_named_scalar,
+  mc_pat_scalar_safe,
   mc_region_node_expr, mc_region_leaves, mc_region_leaf_count,
   mc_pat_region_pure, mc_pat_consumes_tree, mc_site_is_region,
   mc_expr_refs_name, mc_arms_refs_name, mc_arms_region_ok,
@@ -1072,6 +1075,7 @@ def check_expr consts std_map env0 lfns0 sigs0 expr0 =
              (match args with
               | [a] -> (match ce env lfns sigs a with | <"ok" | _> -> <"ok" | #int> | _ -> <"no" |>)
               | _ -> <"no" |>)
+
          | _ -> <"no" |>)
     | <"e_let" | name, false, [], val, body> ->
         (match ce env lfns sigs val with
@@ -3011,6 +3015,115 @@ def emit_region_match_arms emit_e ctx env lfns scrut_slot scrut_ty next_slot is_
   in
   go arms acc lid
 
+-- ── 7c. Scalar Replacement / Unboxed Immediate-Leaf Fast Path ───────────────
+-- Certified scalar sites bind leaf frame slots directly to pattern variables,
+-- eliminating both persistent allocations and temporary region node writes.
+-- Leaves keep their AOT representation type (e.g. #int stays an unboxed
+-- immediate), so integer literals avoid _vm_alloc_int boxing as well.
+
+def mem_scalar_strategy_direct val pat =
+  match mc_emit_direct_scalar_cert val pat with
+  | <"memcert-not-applicable" | _> ->
+      mc_verify_direct val pat (mc_emit_direct_cert val pat)
+  | scert ->
+      if mc_verify_direct_scalar val pat scert == #scalar then #scalar else #gc
+
+def mem_scalar_strategy_named name val body =
+  match mc_emit_named_scalar_cert name val body with
+  | <"memcert-not-applicable" | _> ->
+      mc_verify_named name val body (mc_emit_named_cert name val body)
+  | scert ->
+      if mc_verify_named_scalar name val body scert == #scalar then #scalar else #gc
+
+def rec scalar_drop_types n xs =
+  if n <= 0 then xs
+  else
+    match xs with
+    | [] -> []
+    | _ :: t -> scalar_drop_types (n - 1) t
+
+def scalar_head_type xs =
+  match xs with
+  | t :: _ -> t
+  | [] -> #tree
+
+def rec scalar_bind_tree val pat slot types env =
+  let v = match val with
+    | <"e_cons" | a, b> -> <"e_fork" | a, b>
+    | _ -> val
+  in
+  match v with
+  | <"e_fork" | a, b> ->
+      (match pat with
+       | <"p_wild" |> ->
+           let n = region_leaf_count v in
+           <env, slot + n, scalar_drop_types n types>
+       | <"p_fork" | pa, pb> ->
+           let <e1, s1, t1> = scalar_bind_tree a pa slot types env in
+           scalar_bind_tree b pb s1 t1 e1
+       | <"p_cons" | pa, pb> ->
+           let <e1, s1, t1> = scalar_bind_tree a pa slot types env in
+           scalar_bind_tree b pb s1 t1 e1
+       | _ -> <env, slot, types>)
+  | <"e_stem" | a> ->
+      (match pat with
+       | <"p_wild" |> ->
+           let n = region_leaf_count v in
+           <env, slot + n, scalar_drop_types n types>
+       | <"p_stem" | child> -> scalar_bind_tree a child slot types env
+       | _ -> <env, slot, types>)
+  | _ ->
+      (match pat with
+       | <"p_wild" |> -> <env, slot + 1, scalar_drop_types 1 types>
+       | <"p_var" | name> ->
+           let ty = scalar_head_type types in
+           let rest = scalar_drop_types 1 types in
+           <map_put name (<slot, ty>) env, slot + 1, rest>
+       | _ -> <env, slot, types>)
+
+def rec emit_scalar_leaves emit_e ctx env lfns eval_slot leaf_base leaves idx acc l trev =
+  match leaves with
+  | [] -> <acc, l, list_rev trev>
+  | leaf :: rest ->
+      let <a1, l1, ty> = emit_e ctx env lfns eval_slot false leaf acc l in
+      let a2 = x_store_disp rbp (slot_disp (leaf_base + idx)) rax :: a1 in
+      emit_scalar_leaves emit_e ctx env lfns eval_slot leaf_base rest
+        (idx + 1) a2 l1 (ty :: trev)
+
+def emit_scalar_direct emit_e ctx env lfns next_slot fb_lbl val pat body is_tail acc lid =
+  let lc = region_leaf_count val in
+  let after = next_slot + lc + 2 in
+  let <a0, l1, types> =
+    emit_scalar_leaves emit_e ctx env lfns after next_slot
+      (region_leaves val) 0 acc lid []
+  in
+  let <env2, _, _> = scalar_bind_tree val pat next_slot types env in
+  emit_e ctx env2 lfns after is_tail body a0 l1
+
+def emit_scalar_named emit_e ctx env lfns next_slot fb_lbl val body is_tail acc lid =
+  let <_, _, <_, cur_rty>, _, sigs, std_map, _, consts, _, _> = ctx in
+  let arms = match body with | <"e_match" | _, xs> -> xs | _ -> [] in
+  let <pat, arm_body> =
+    match arms with
+    | [<"arm" | p, _, b>] -> <p, b>
+    | <"arm" | p, _, b> :: _ -> <p, b>
+    | _ -> <<"p_wild" |>, <"e_leaf" |>>
+  in
+  let lc = region_leaf_count val in
+  let after = next_slot + lc + 2 in
+  let <a0, l1, types> =
+    emit_scalar_leaves emit_e ctx env lfns after next_slot
+      (region_leaves val) 0 acc lid []
+  in
+  let <env2, _, _> = scalar_bind_tree val pat next_slot types env in
+  let target_ty =
+    if is_tail then cur_rty
+    else quick_arms_target_ty consts std_map env sigs arms
+  in
+  let <a_body, l2, tb> = emit_e ctx env2 lfns after is_tail arm_body a0 l1 in
+  let a_bodyc = emit_coerce tb target_ty fb_lbl a_body in
+  <a_bodyc, l2, target_ty>
+
 -- Main expression emitter: returns `<acc2, next_lid, rep_ty>`.
 def rec emit_expr ctx env lfns next_slot is_tail expr acc lid =
   let <tail_name, cur_id, <tail_base, cur_rty>, fn_ids, sigs, std_map, lit_tbl, consts, fb_lbl, loop_lbl> = ctx in
@@ -3102,11 +3215,13 @@ def rec emit_expr ctx env lfns next_slot is_tail expr acc lid =
   | <"e_prim" | pname, args> ->
       emit_prim emit_expr ctx env lfns next_slot pname args acc lid
   | <"e_let" | name, false, [], val, body> ->
-      -- Roadmap Step 4: analysis emits an explicit certificate; the trusted
-      -- verifier replays its obligations before region emission.  Any failure
-      -- or malformed certificate yields #gc and preserves the baseline path.
-      let cert = mc_emit_named_cert name val body in
-      if mc_verify_named name val body cert == #region then
+      -- Roadmap Steps 4-5: proof-carrying certificate checked by the trusted
+      -- verifier. #scalar binds leaves directly to slots with no node writes;
+      -- #region uses scoped whole-tree rollback; any failure yields #gc.
+      let strat = mem_scalar_strategy_named name val body in
+      if strat == #scalar then
+        emit_scalar_named emit_expr ctx env lfns next_slot fb_lbl val body is_tail acc lid
+      else if strat == #region then
         let lc = region_leaf_count val in
         let base_slot = next_slot + lc in
         let scrut_slot = base_slot + 1 in
@@ -3150,11 +3265,13 @@ def rec emit_expr ctx env lfns next_slot is_tail expr acc lid =
       let a_after = rev_prepend [x_add_ri rsp 8; x_ret; x_label after_lbl] a_valc in
       emit_expr ctx env lfns2 after_val_slot is_tail body a_after l1
   | <"e_let_pat" | pat, val, body> ->
-      -- Roadmap Step 4: proof-carrying certificate checked before region use;
-      -- malformed/failed obligations fall back to the GC baseline emitter.
-      let cert = mc_emit_direct_cert val pat in
-      let strat = mc_verify_direct val pat cert in
-      if strat == #region then
+      -- Roadmap Steps 4-5: #scalar eliminates even temporary region node
+      -- writes/rollback and keeps immediate integer leaves unboxed; #region is
+      -- the scoped-tree fallback; any certificate failure uses the GC baseline.
+      let strat = mem_scalar_strategy_direct val pat in
+      if strat == #scalar then
+        emit_scalar_direct emit_expr ctx env lfns next_slot fb_lbl val pat body is_tail acc lid
+      else if strat == #region then
         let lc = region_leaf_count val in
         let base_slot = next_slot + lc in
         let scrut_slot = base_slot + 1 in

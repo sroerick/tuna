@@ -213,6 +213,36 @@ export def mc_named_let_region_ok name val body =
   && not (mc_arms_refs_name name (mc_arms_of_body body))
   && mc_arms_region_ok val (mc_arms_of_body body)
 
+-- ── Scalar replacement / no-allocation certificate analysis ────────────────
+
+-- Scalar-replaceable patterns are irrefutable binders over the statically
+-- constructed tree shape: no literal/leaf runtime test is needed, so children
+-- can bind directly to leaf frame slots without ever materialising nodes.
+export def rec mc_pat_scalar_safe pat =
+  match pat with
+  | <"p_wild" |> -> true
+  | <"p_var" | _> -> true
+  | <"p_stem" | p> -> mc_pat_scalar_safe p
+  | <"p_fork" | a, b> -> mc_pat_scalar_safe a && mc_pat_scalar_safe b
+  | <"p_cons" | a, b> -> mc_pat_scalar_safe a && mc_pat_scalar_safe b
+  | _ -> false
+
+export def mc_scalar_direct_ok val pat =
+  mc_site_is_region val pat && mc_pat_scalar_safe pat
+
+export def mc_named_scalar_ok name val body =
+  mc_named_let_region_ok name val body
+  && (match body with
+      | <"e_match" | <"e_var" | v>, arms> ->
+          v == name
+          && (match arms with
+              | [<"arm" | pat, guard, _>] ->
+                  (match guard with
+                   | <> -> mc_pat_scalar_safe pat
+                   | _ -> false)
+              | _ -> false)
+      | _ -> false)
+
 -- ── Deterministic AST witnesses bound into certificate obligations ──────────
 
 def rec mc_node_key x =
@@ -464,6 +494,143 @@ export def mc_verify_named name val body cert =
   | <"memcert" | _, #gc, _, _> -> #gc
   | _ -> #gc
 
+-- ── Scalar certificate witnesses, obligations, and trusted checking ─────────
+
+def mc_scalar_pat_witness pat =
+  <"scalar-pattern" | mc_pat_key pat>
+
+def mc_scalar_body_witness name body =
+  <"scalar-body" | name, list_len (mc_arms_of_body body),
+    mc_arms_key (mc_arms_of_body body)>
+
+def rec mc_count_int_leaves leaves =
+  match leaves with
+  | [] -> 0
+  | h :: t ->
+      let hit = match h with | <"e_num" | _> -> 1 | _ -> 0 in
+      hit + mc_count_int_leaves t
+
+def rec mc_count_scalar_leaves leaves =
+  match leaves with
+  | [] -> 0
+  | h :: t ->
+      let hit = match h with
+        | <"e_num" | _> -> 1
+        | <"e_bool" | _> -> 1
+        | <"e_leaf" |> -> 1
+        | _ -> 0
+      in
+      hit + mc_count_scalar_leaves t
+
+def mc_leaf_plan_witness val =
+  let leaves = mc_region_leaves val in
+  <"leaf-plan" | list_len leaves,
+    mc_count_int_leaves leaves,
+    mc_count_scalar_leaves leaves>
+
+def mc_scalar_direct_id_known id =
+  id == "constructor-tree"
+  || id == "region-window"
+  || id == "scalar-pattern"
+  || id == "leaf-plan"
+
+def rec mc_scalar_direct_obs_shape_ok obs =
+  match obs with
+  | [] -> true
+  | <"obligation" | id, _> :: rest ->
+      mc_scalar_direct_id_known id
+      && not (mc_obl_has_id id rest)
+      && mc_scalar_direct_obs_shape_ok rest
+  | _ -> false
+
+def mc_scalar_named_id_known id =
+  id == "constructor-tree"
+  || id == "region-window"
+  || id == "scalar-pattern"
+  || id == "leaf-plan"
+  || id == "body-match"
+  || id == "scalar-body"
+  || id == "no-escape"
+
+def rec mc_scalar_named_obs_shape_ok obs =
+  match obs with
+  | [] -> true
+  | <"obligation" | id, _> :: rest ->
+      mc_scalar_named_id_known id
+      && not (mc_obl_has_id id rest)
+      && mc_scalar_named_obs_shape_ok rest
+  | _ -> false
+
+def mc_direct_scalar_obligations val pat = [
+  <"obligation" | "constructor-tree", mc_tree_witness val>;
+  <"obligation" | "region-window", mc_window_witness val>;
+  <"obligation" | "scalar-pattern", mc_scalar_pat_witness pat>;
+  <"obligation" | "leaf-plan", mc_leaf_plan_witness val>
+]
+
+def mc_scalar_first_arm_pat body =
+  match mc_arms_of_body body with
+  | [<"arm" | pat, _, _>] -> pat
+  | _ -> <"p_wild" |>
+
+def mc_named_scalar_obligations name val body = [
+  <"obligation" | "constructor-tree", mc_tree_witness val>;
+  <"obligation" | "region-window", mc_window_witness val>;
+  <"obligation" | "scalar-pattern", mc_scalar_pat_witness (mc_scalar_first_arm_pat body)>;
+  <"obligation" | "leaf-plan", mc_leaf_plan_witness val>;
+  <"obligation" | "body-match", mc_body_match_witness name body>;
+  <"obligation" | "scalar-body", mc_scalar_body_witness name body>;
+  <"obligation" | "no-escape", mc_escape_witness name body>
+]
+
+export def mc_emit_direct_scalar_cert val pat =
+  if mc_scalar_direct_ok val pat then
+    <"memcert" | <"scalar-direct" |>, #scalar,
+      <"claims" | true, true>, mc_direct_scalar_obligations val pat>
+  else
+    <"memcert-not-applicable" | <"direct" |>>
+
+export def mc_emit_named_scalar_cert name val body =
+  if mc_named_scalar_ok name val body then
+    <"memcert" | <"scalar-named" |>, #scalar,
+      <"claims" | true, true>, mc_named_scalar_obligations name val body>
+  else
+    <"memcert-not-applicable" | <"named" |>>
+
+export def mc_verify_direct_scalar val pat cert =
+  match cert with
+  | <"memcert" | <"scalar-direct" |>, #scalar, <"claims" | ne, bd>, obs> ->
+      if ne == true && bd == true
+         && mc_scalar_direct_ok val pat
+         && mc_scalar_direct_obs_shape_ok obs
+         && mc_require_obl "constructor-tree" (mc_tree_witness val) obs
+         && mc_require_obl "region-window" (mc_window_witness val) obs
+         && mc_require_obl "scalar-pattern" (mc_scalar_pat_witness pat) obs
+         && mc_require_obl "leaf-plan" (mc_leaf_plan_witness val) obs
+      then #scalar
+      else #gc
+  | <"memcert" | _, #gc, _, _> -> #gc
+  | _ -> #gc
+
+export def mc_verify_named_scalar name val body cert =
+  match cert with
+  | <"memcert" | <"scalar-named" |>, #scalar, <"claims" | ne, bd>, obs> ->
+      if ne == true && bd == true
+         && mc_named_scalar_ok name val body
+         && mc_scalar_named_obs_shape_ok obs
+         && mc_require_obl "constructor-tree" (mc_tree_witness val) obs
+         && mc_require_obl "region-window" (mc_window_witness val) obs
+         && mc_require_obl "scalar-pattern"
+              (mc_scalar_pat_witness (mc_scalar_first_arm_pat body)) obs
+         && mc_require_obl "leaf-plan" (mc_leaf_plan_witness val) obs
+         && mc_require_obl "body-match" (mc_body_match_witness name body) obs
+         && mc_require_obl "scalar-body" (mc_scalar_body_witness name body) obs
+         && mc_require_obl "no-escape" (mc_escape_witness name body) obs
+      then #scalar
+      else #gc
+  | <"memcert" | _, #gc, _, _> -> #gc
+  | _ -> #gc
+
 spec mc_verify_direct
   "Small trusted proof-carrying certificate checker for inferred memory regions (caps [])."
   status implemented
@@ -537,3 +704,63 @@ spec mc_verify_named
                <"claims" | true, true>,
                [<"obligation" | "unknown", <>>]> in
     mc_verify_named "tmp" v body c == #gc
+
+
+
+def cert_with_raw_claims c claims =
+  match c with
+  | <"memcert" | kind, strat, _, obs> -> <"memcert" | kind, strat, claims, obs>
+  | _ -> c
+
+def cert_with_obs c obs =
+  match c with
+  | <"memcert" | kind, strat, claims, _> -> <"memcert" | kind, strat, claims, obs>
+  | _ -> c
+
+spec mc_verify_direct_scalar
+  "Small trusted checker for scalar-replacement no-allocation direct certificates (caps [])."
+  status implemented
+  caps []
+  accept "valid scalar direct certificate selects scalar fast path" =
+    let v = <"e_fork" | <"e_num" | 1>, <"e_var" | "root">> in
+    let p = <"p_fork" | <"p_var" | "a">, <"p_var" | "b">> in
+    let c = mc_emit_direct_scalar_cert v p in
+    mc_verify_direct_scalar v p c == #scalar
+  accept "literal leaf pattern is not scalar-applicable" =
+    let v = <"e_fork" | <"e_num" | 1>, <"e_var" | "root">> in
+    let p = <"p_fork" | <"p_num" | 1>, <"p_var" | "b">> in
+    let c = mc_emit_direct_scalar_cert v p in
+    mc_verify_direct_scalar v p c == #gc
+  accept "tampered scalar certificate claims fall back to gc" =
+    let v = <"e_fork" | <"e_num" | 1>, <"e_var" | "root">> in
+    let p = <"p_fork" | <"p_var" | "a">, <"p_var" | "b">> in
+    let c = mc_emit_direct_scalar_cert v p in
+    let bad = cert_with_raw_claims c <"claims" | false, true> in
+    mc_verify_direct_scalar v p bad == #gc
+  accept "missing scalar obligation falls back to gc" =
+    let v = <"e_fork" | <"e_num" | 1>, <"e_var" | "root">> in
+    let p = <"p_fork" | <"p_var" | "a">, <"p_var" | "b">> in
+    let c = mc_emit_direct_scalar_cert v p in
+    let bad = cert_with_obs c [] in
+    mc_verify_direct_scalar v p bad == #gc
+
+spec mc_verify_named_scalar
+  "Small trusted checker for scalar-replacement no-allocation named certificates (caps [])."
+  status implemented
+  caps []
+  accept "valid scalar named certificate selects scalar fast path" =
+    let v = <"e_fork" | <"e_num" | 1>, <"e_num" | 2>> in
+    let body = <"e_match" | <"e_var" | "tmp">, [
+      <"arm" | <"p_fork" | <"p_var" | "x">, <"p_var" | "y">>, <>,
+        <"e_binop" | "+", <"e_var" | "x">, <"e_var" | "y">>>
+    ]> in
+    let c = mc_emit_named_scalar_cert "tmp" v body in
+    mc_verify_named_scalar "tmp" v body c == #scalar
+  accept "guarded named binding is not scalar-applicable" =
+    let v = <"e_fork" | <"e_num" | 1>, <"e_num" | 2>> in
+    let body = <"e_match" | <"e_var" | "tmp">, [
+      <"arm" | <"p_fork" | <"p_var" | "x">, <"p_var" | "y">>, <"e_bool" | true>,
+        <"e_binop" | "+", <"e_var" | "x">, <"e_var" | "y">>>
+    ]> in
+    let c = mc_emit_named_scalar_cert "tmp" v body in
+    mc_verify_named_scalar "tmp" v body c == #gc

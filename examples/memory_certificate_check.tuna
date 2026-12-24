@@ -5,7 +5,9 @@
 
 import "core/memory_cert" [
   mc_emit_direct_cert, mc_emit_named_cert,
-  mc_verify_direct, mc_verify_named
+  mc_emit_direct_scalar_cert, mc_emit_named_scalar_cert,
+  mc_verify_direct, mc_verify_named,
+  mc_verify_direct_scalar, mc_verify_named_scalar
 ]
 
 def dval = <"e_fork" |
@@ -15,6 +17,8 @@ def dpat = <"p_fork" |
   <"p_var" | "a">,
   <"p_fork" | <"p_var" | "b">, <"p_var" | "c">>>
 def dpat_wrong = <"p_fork" | <"p_wild" |>, <"p_wild" |>>
+def ival = <"e_fork" | <"e_num" | 1>, <"e_var" | "root">>
+def ipat = <"p_fork" | <"p_num" | 1>, <"p_var" | "b">>
 
 def nval = <"e_fork" | <"e_var" | "root">, <"e_var" | "root">>
 def nbody = <"e_match" | <"e_var" | "tmp">, [
@@ -78,6 +82,38 @@ export def main mode =
     if dstrat == #region then "region" else "gc"
   else if mode == "valid_named" then
     if nstrat == #region then "region" else "gc"
+  else if mode == "scalar_direct" then
+    let sc = mc_emit_direct_scalar_cert dval dpat in
+    if mc_verify_direct_scalar dval dpat sc == #scalar then "scalar" else "gc"
+  else if mode == "scalar_named" then
+    let sc = mc_emit_named_scalar_cert "tmp" nval nbody in
+    if mc_verify_named_scalar "tmp" nval nbody sc == #scalar then "scalar" else "gc"
+  else if mode == "scalar_reject_literal" then
+    let sc = mc_emit_direct_scalar_cert ival ipat in
+    if mc_verify_direct_scalar ival ipat sc == #gc then "gc" else "scalar"
+  else if mode == "scalar_reject_escape" then
+    let sc = mc_emit_named_scalar_cert "tmp" nval nbody_escape in
+    if mc_verify_named_scalar "tmp" nval nbody_escape sc == #gc then "gc" else "scalar"
+  else if mode == "scalar_reject_witness" then
+    let sc = mc_emit_direct_scalar_cert dval dpat_wrong in
+    if mc_verify_direct_scalar dval dpat sc == #gc then "gc" else "scalar"
+  else if mode == "scalar_reject_claims" then
+    let sc = mc_emit_direct_scalar_cert dval dpat in
+    let bad = cert_with_claims sc <"claims" | false, true> in
+    if mc_verify_direct_scalar dval dpat bad == #gc then "gc" else "scalar"
+  else if mode == "scalar_reject_missing" then
+    let sc = mc_emit_direct_scalar_cert dval dpat in
+    let bad = cert_with_obs sc [] in
+    if mc_verify_direct_scalar dval dpat bad == #gc then "gc" else "scalar"
+  else if mode == "scalar_reject_strategy" then
+    let sc = mc_emit_direct_scalar_cert dval dpat in
+    let bad = cert_with_strategy sc #region in
+    if mc_verify_direct_scalar dval dpat bad == #gc then "gc" else "scalar"
+  else if mode == "scalar_reject_kind" then
+    let sc = mc_emit_named_scalar_cert "tmp" nval nbody in
+    if mc_verify_direct_scalar dval dpat sc == #gc then "gc" else "scalar"
+  else if mode == "scalar_reject_malformed" then
+    if mc_verify_direct_scalar dval dpat <> == #gc then "gc" else "scalar"
   else if mode == "reject_direct_pat" then
     let c = mc_emit_direct_cert dval <"p_str" | "literal"> in
     if mc_verify_direct dval <"p_str" | "literal"> c == #gc then "gc" else "region"

@@ -1,0 +1,400 @@
+;; Scalar-replacement / no-allocation fast-path obligations (Roadmap Step 5).
+;;
+;; Model laws for certified scalar destructuring and unboxed immediate integer
+;; leaves. Tree encodings: leaf = 0, stem = successor, fork = pair/list cons.
+;; Strategy codes: leaf = GC, stem leaf = region, stem(stem leaf) = scalar.
+;; A scalar certificate selects scalar only when the certificate is well-formed,
+;; direct-kind, scalar-strategy, claims true/true, and both the scalar site
+;; predicate and replayed obligation check succeed; all other paths use GC.
+
+;; --- Boolean and structural equality helpers ---
+
+(defn mc-and (a b)
+  (match a
+    (leaf leaf)
+    (stem u b)
+    (fork x y leaf)))
+
+(defn mc-or (a b)
+  (match a
+    (leaf b)
+    (stem u (stem leaf))
+    (fork x y leaf)))
+
+(defn rec iteq (a b)
+  (match a
+    (leaf
+      (match b
+        (leaf (stem leaf))
+        (stem x leaf)
+        (fork x y leaf)))
+    (stem a1
+      (match b
+        (leaf leaf)
+        (stem b1 (iteq a1 b1))
+        (fork x y leaf)))
+    (fork a1 a2
+      (match b
+        (leaf leaf)
+        (stem x leaf)
+        (fork b1 b2 (mc-and (iteq a1 b1) (iteq a2 b2)))))))
+
+;; --- Peano integer sum and leaf extraction model ---
+
+(defn rec sadd (a b)
+  (match a
+    (leaf b)
+    (stem a1 (stem (sadd a1 b)))
+    (fork x y leaf)))
+
+(defn rec sappend (xs ys)
+  (match xs
+    (leaf ys)
+    (stem x (stem (sappend x ys)))
+    (fork h t (fork h (sappend t ys)))))
+
+(defn rec sleaves (t)
+  (match t
+    (leaf (fork leaf leaf))
+    (stem x (fork (stem x) leaf))
+    (fork a b (sappend (sleaves a) (sleaves b)))))
+
+(defn rec slist-ref (i xs)
+  (match i
+    (leaf
+      (match xs
+        (leaf leaf)
+        (stem x leaf)
+        (fork h t h)))
+    (stem ip
+      (match xs
+        (leaf leaf)
+        (stem x leaf)
+        (fork h t (slist-ref ip t))))
+    (fork x y leaf)))
+
+(defn rec ssum-list (xs)
+  (match xs
+    (leaf leaf)
+    (stem x (stem (ssum-list x)))
+    (fork h t (sadd h (ssum-list t)))))
+
+;; --- State with persistent heap, region stack, and scalar slots ---
+
+(defn sstate (heap region slots) (fork heap (fork region slots)))
+
+(defn sheap (s)
+  (match s
+    (leaf leaf)
+    (stem x leaf)
+    (fork h rest h)))
+
+(defn sregion (s)
+  (match s
+    (leaf leaf)
+    (stem x leaf)
+    (fork h rest
+      (match rest
+        (leaf leaf)
+        (stem x leaf)
+        (fork r slots r)))))
+
+(defn sslots (s)
+  (match s
+    (leaf leaf)
+    (stem x leaf)
+    (fork h rest
+      (match rest
+        (leaf leaf)
+        (stem x leaf)
+        (fork r sl sl)))))
+
+(defn gc-alloc-node (s node)
+  (match s
+    (leaf leaf)
+    (stem x leaf)
+    (fork heap rest
+      (match rest
+        (leaf leaf)
+        (stem x leaf)
+        (fork region slots (fork (fork node heap) (fork region slots)))))))
+
+(defn region-alloc-node (s node)
+  (match s
+    (leaf leaf)
+    (stem x leaf)
+    (fork heap rest
+      (match rest
+        (leaf leaf)
+        (stem x leaf)
+        (fork region slots (fork heap (fork (fork node region) slots)))))))
+
+(defn scalar-alloc-tree (s tree)
+  (match s
+    (leaf leaf)
+    (stem x leaf)
+    (fork heap rest
+      (match rest
+        (leaf leaf)
+        (stem x leaf)
+        (fork region slots (fork heap (fork region (sleaves tree))))))))
+
+(defn salloc-verdict (verdict s tree)
+  (match verdict
+    (leaf (gc-alloc-node s tree))
+    (stem v1
+      (match v1
+        (leaf (region-alloc-node s tree))
+        (stem v2
+          (match v2
+            (leaf (scalar-alloc-tree s tree))
+            (stem x (gc-alloc-node s tree))
+            (fork x y (gc-alloc-node s tree))))
+        (fork x y (gc-alloc-node s tree))))
+    (fork x y (gc-alloc-node s tree))))
+
+;; --- Scalar certificate checker/selection model ---
+
+(defn scert (kind strategy claims obs)
+  (fork kind (fork strategy (fork claims obs))))
+
+(defn scert-wellformed (c)
+  (match c
+    (leaf leaf)
+    (stem x leaf)
+    (fork kind rest
+      (match rest
+        (leaf leaf)
+        (stem x leaf)
+        (fork strat rest2
+          (match rest2
+            (leaf leaf)
+            (stem x leaf)
+            (fork claims obs (stem leaf))))))))
+
+(defn scert-kind (c)
+  (match c
+    (leaf leaf)
+    (stem x leaf)
+    (fork kind rest kind)))
+
+(defn scert-strategy (c)
+  (match c
+    (leaf leaf)
+    (stem x leaf)
+    (fork kind rest
+      (match rest
+        (leaf leaf)
+        (stem x leaf)
+        (fork strat rest2 strat)))))
+
+(defn scert-claims (c)
+  (match c
+    (leaf leaf)
+    (stem x leaf)
+    (fork kind rest
+      (match rest
+        (leaf leaf)
+        (stem x leaf)
+        (fork strat rest2
+          (match rest2
+            (leaf leaf)
+            (stem x leaf)
+            (fork claims obs claims)))))))
+
+(defn scert-obs (c)
+  (match c
+    (leaf leaf)
+    (stem x leaf)
+    (fork kind rest
+      (match rest
+        (leaf leaf)
+        (stem x leaf)
+        (fork strat rest2
+          (match rest2
+            (leaf leaf)
+            (stem x leaf)
+            (fork claims obs obs)))))))
+
+(defn sc-verify (site-ok obs-ok cert)
+  (mc-and (scert-wellformed cert)
+    (mc-and (iteq (scert-kind cert) leaf)
+      (mc-and (iteq (scert-strategy cert) (stem (stem leaf)))
+        (mc-and (iteq (scert-claims cert) (fork (stem leaf) (stem leaf)))
+          (mc-and site-ok obs-ok))))))
+
+(defn sc-select (site-ok obs-ok cert)
+  (match (sc-verify site-ok obs-ok cert)
+    (leaf leaf)
+    (stem u (stem (stem leaf)))
+    (fork x y leaf)))
+
+(defn sc-run (site-ok obs-ok cert s tree)
+  (salloc-verdict (sc-select site-ok obs-ok cert) s tree))
+
+(defn sc-valid-cert (obs) (scert leaf (stem (stem leaf)) (fork (stem leaf) (stem leaf)) obs))
+
+;; --- Kernel-checked scalar extraction / unboxing laws ---
+
+(theorem scalar-slots-nested-immediate
+  (= (sleaves (fork (stem leaf)
+                    (fork (stem (stem leaf)) (stem (stem (stem leaf))))))
+     (fork (stem leaf)
+       (fork (stem (stem leaf))
+         (fork (stem (stem (stem leaf))) leaf))))
+  (reduce))
+
+(theorem scalar-unboxed-int-sum
+  (= (ssum-list
+       (sleaves (fork (stem leaf)
+                      (fork (stem (stem leaf)) (stem (stem (stem leaf)))))))
+     (stem (stem (stem (stem (stem (stem leaf)))))))
+  (reduce))
+
+(theorem scalar-slot-ref-first
+  (= (slist-ref leaf
+       (sleaves (fork (stem leaf) (fork (stem (stem leaf)) (stem (stem (stem leaf)))))))
+     (stem leaf))
+  (reduce))
+
+(theorem scalar-slot-ref-second
+  (= (slist-ref (stem leaf)
+       (sleaves (fork (stem leaf) (fork (stem (stem leaf)) (stem (stem (stem leaf)))))))
+     (stem (stem leaf)))
+  (reduce))
+
+(theorem scalar-alloc-preserves-heap
+  (forall (heap region slots tree)
+    (= (sheap (scalar-alloc-tree (sstate heap region slots) tree)) heap))
+  (reduce))
+
+(theorem scalar-alloc-preserves-region
+  (forall (heap region slots tree)
+    (= (sregion (scalar-alloc-tree (sstate heap region slots) tree)) region))
+  (reduce))
+
+(theorem scalar-alloc-writes-leaves
+  (forall (heap region slots tree)
+    (= (sslots (scalar-alloc-tree (sstate heap region slots) tree)) (sleaves tree)))
+  (reduce))
+
+(theorem scalar-alloc-nested-slots-sum
+  (= (ssum-list
+       (sslots
+         (scalar-alloc-tree (sstate leaf leaf leaf)
+           (fork (stem leaf)
+                 (fork (stem (stem leaf)) (stem (stem (stem leaf))))))))
+     (stem (stem (stem (stem (stem (stem leaf)))))))
+  (reduce))
+
+;; --- Verdict dispatch and no-allocation / fallback laws ---
+
+(theorem scalar-verdict-preserves-heap
+  (forall (heap region slots tree)
+    (= (sheap (salloc-verdict (stem (stem leaf))
+                  (sstate heap region slots) tree))
+       heap))
+  (reduce))
+
+(theorem scalar-verdict-preserves-region
+  (forall (heap region slots tree)
+    (= (sregion (salloc-verdict (stem (stem leaf))
+                   (sstate heap region slots) tree))
+       region))
+  (reduce))
+
+(theorem scalar-verdict-writes-slots
+  (forall (heap region slots tree)
+    (= (sslots (salloc-verdict (stem (stem leaf))
+                  (sstate heap region slots) tree))
+       (sleaves tree)))
+  (reduce))
+
+(theorem scalar-region-verdict-preserves-heap
+  (forall (heap region slots tree)
+    (= (sheap (salloc-verdict (stem leaf)
+                  (sstate heap region slots) tree))
+       heap))
+  (reduce))
+
+(theorem scalar-gc-verdict-appends-head
+  (forall (heap region slots tree)
+    (= (salloc-verdict leaf (sstate heap region slots) tree)
+       (sstate (fork tree heap) region slots)))
+  (reduce))
+
+(theorem scalar-unknown-verdict-falls-back-gc
+  (forall (heap region slots tree)
+    (= (salloc-verdict (fork leaf leaf) (sstate heap region slots) tree)
+       (sstate (fork tree heap) region slots)))
+  (reduce))
+
+;; --- Scalar certificate acceptance / rejection laws ---
+
+(theorem scalar-cert-valid-selects-scalar
+  (= (sc-select (stem leaf) (stem leaf) (sc-valid-cert (fork leaf leaf)))
+     (stem (stem leaf)))
+  (reduce))
+
+(theorem scalar-cert-invalid-site-falls-back-gc
+  (= (sc-select leaf (stem leaf) (sc-valid-cert (fork leaf leaf)))
+     leaf)
+  (reduce))
+
+(theorem scalar-cert-invalid-obligations-fall-back-gc
+  (= (sc-select (stem leaf) leaf (sc-valid-cert (fork leaf leaf)))
+     leaf)
+  (reduce))
+
+(theorem scalar-cert-wrong-strategy-falls-back-gc
+  (= (sc-select (stem leaf) (stem leaf)
+       (scert leaf (stem leaf) (fork (stem leaf) (stem leaf)) (fork leaf leaf)))
+     leaf)
+  (reduce))
+
+(theorem scalar-cert-wrong-claims-fall-back-gc
+  (= (sc-select (stem leaf) (stem leaf)
+       (scert leaf (stem (stem leaf)) (fork leaf (stem leaf)) (fork leaf leaf)))
+     leaf)
+  (reduce))
+
+(theorem scalar-cert-malformed-falls-back-gc
+  (= (sc-select (stem leaf) (stem leaf) leaf) leaf)
+  (reduce))
+
+(theorem scalar-cert-wrong-kind-falls-back-gc
+  (= (sc-select (stem leaf) (stem leaf)
+       (scert (stem leaf) (stem (stem leaf))
+         (fork (stem leaf) (stem leaf)) (fork leaf leaf)))
+     leaf)
+  (reduce))
+
+(theorem scalar-cert-accepted-run-preserves-heap
+  (forall (heap region slots tree)
+    (= (sheap (sc-run (stem leaf) (stem leaf)
+                  (sc-valid-cert (fork leaf leaf))
+                  (sstate heap region slots) tree))
+       heap))
+  (reduce))
+
+(theorem scalar-cert-accepted-run-preserves-region
+  (forall (heap region slots tree)
+    (= (sregion (sc-run (stem leaf) (stem leaf)
+                    (sc-valid-cert (fork leaf leaf))
+                    (sstate heap region slots) tree))
+       region))
+  (reduce))
+
+(theorem scalar-cert-rejected-run-uses-gc
+  (forall (heap region slots tree)
+    (= (sc-run leaf (stem leaf) (sc-valid-cert (fork leaf leaf))
+         (sstate heap region slots) tree)
+       (sstate (fork tree heap) region slots)))
+  (reduce))
+
+(theorem scalar-cert-malformed-run-uses-gc
+  (forall (heap region slots tree)
+    (= (sc-run (stem leaf) (stem leaf) leaf
+         (sstate heap region slots) tree)
+       (sstate (fork tree heap) region slots)))
+  (reduce))

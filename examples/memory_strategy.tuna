@@ -30,6 +30,13 @@ def rec named_tree n acc root =
           (match tmp with
            | <x, <y, z>> -> named_tree (n - 1) (acc + 1) x)
 
+def rec scalar_ints n acc =
+  match n <= 0 with
+  | true -> acc
+  | false ->
+      let <a, b> = <1, 2> in
+      scalar_ints (n - 1) (acc + a + b)
+
 def rec named_ints n acc =
   match n <= 0 with
   | true -> acc
@@ -54,6 +61,8 @@ export def main mode =
     "named:" ++ prim("int.to_bytes", named_tree 40 0 ["a"; "b"])
   else if mode == "named_ints" then
     "named_ints:" ++ prim("int.to_bytes", named_ints 40 0)
+  else if mode == "scalar_ints" then
+    "scalar_ints:" ++ prim("int.to_bytes", scalar_ints 40 0)
   else if mode == "stem" then
     "stem:" ++ prim("int.to_bytes", stack_stem 40 0 "root")
   else if mode == "nested" then

@@ -171,7 +171,9 @@ heap/GC model obligations, `examples/memory_interface_obligations.tpf` records
 the strategy-neutral interface, `examples/memory_strategy_obligations.tpf`
 records the inferred region/stack strategy with GC fallback, and
 `examples/memory_certificate_obligations.tpf` records the proof-carrying
-certificate checker laws for Roadmap Step 4.
+certificate checker laws for Roadmap Step 4, and
+`examples/memory_scalar_obligations.tpf` records the scalar-replacement /
+unboxed immediate-leaf fast-path laws for Roadmap Step 5.
 
 For testing the collector, the runtime reads three environment variables:
 `TCVM_GC_MODE=0|1|2` selects release, space-reuse, or nursery mode for newly

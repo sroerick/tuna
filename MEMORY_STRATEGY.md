@@ -1,11 +1,13 @@
-# Tuna Inferred Non-Escaping Region/Stack Strategy (Roadmap Steps 3–4)
+# Tuna Inferred Non-Escaping Region/Stack Strategy (Roadmap Steps 3–5)
 
 Status: **pre-alpha specialized memory strategy with proof-carrying
-certificates**. This document records the implemented strategy, its structured
-certificate/trusted-checker boundary (Roadmap Step 4), safe GC fallback, proof
-obligations, and conformance/cost checks. It builds directly on the
-strategy-neutral interface in [`MEMORY_INTERFACE.md`](MEMORY_INTERFACE.md) and
-the baseline GC model in `examples/memory_obligations.tpf`.
+certificates and a first scalar-replacement performance slice**. This document
+records the implemented strategy, its structured certificate/trusted-checker
+boundary (Roadmap Step 4), scalar replacement/unboxed immediate leaves (Roadmap
+Step 5), safe GC fallback, proof obligations, and conformance/benchmark checks.
+It builds directly on the strategy-neutral interface in
+[`MEMORY_INTERFACE.md`](MEMORY_INTERFACE.md) and the baseline GC model in
+`examples/memory_obligations.tpf`.
 
 ## 1. Scope of the implemented strategy
 
@@ -44,17 +46,30 @@ Two syntactically checked local forms are recognized:
    constructor, captured in a closure, or otherwise leaked from the local
    scope.
 
-All other cases — general named `let` bindings consumed later, escaping values,
-literal/wildcard patterns, unknown shapes, unsupported patterns, and every
-non-AOT execution — stay on the **GC baseline** path.
+A certified site then gets one of three outcomes:
+
+- **scalar / no-allocation** (`#scalar`): the pattern is scalar-safe
+  (`p_wild`/`p_var` binders recursively through `p_fork`/`p_cons`/`p_stem`) and
+  for named bindings the match has a single unguarded arm. The constructor tree
+  is never materialised: leaf expressions are evaluated once and written to
+  scalar frame slots, and pattern variables are bound directly to those slots.
+  Leaves keep their AOT representation type, so immediate integer leaves
+  (`e_num`) stay unboxed `#int` values and are never boxed with
+  `_vm_alloc_int`; no temporary region nodes are written or rolled back.
+- **region** (`#region`): the site is region-certified but not scalar-safe
+  (for example a literal/refutable leaf pattern such as `p_num`, a guarded or
+  multi-arm named match, or a `p_list` pattern). It uses the multi-node scoped
+  region block described below.
+- **GC baseline** (`#gc`): everything else, or any certificate-check failure /
+  malformed certificate. Non-AOT execution always remains on the GC baseline.
 
 ## 2. Analysis, proof-carrying certificates, and trusted checking
 
-The analysis and checker live in the pure-Tuna package
+The analysis and both trusted checkers live in the pure-Tuna package
 `packages/core_memory_cert/cert.tuna`. The AOT compiler does **not** trust a
-bare boolean eligibility flag: for each candidate site it constructs an
-explicit structured certificate and then replays the certificate obligations
-against the actual AST before enabling scoped region emission.
+bare boolean eligibility flag: for each candidate site it constructs explicit
+structured certificates and replays their obligations against the actual AST
+before enabling either scalar or region emission.
 
 Certificate shape:
 
@@ -62,41 +77,70 @@ Certificate shape:
 <"memcert" | kind, strategy, <"claims" | nonescape, bounded>, obligations>
 ```
 
-- `kind` is `#direct` or `#named`; `strategy` is `#region` or `#gc`;
+- `kind` is a region kind (`#direct`, `#named`) or a scalar kind
+  (`#scalar-direct`, `#scalar-named`); `strategy` is `#region`, `#scalar`, or
+  `#gc`;
 - every obligation is `<"obligation" | id, witness>`, where the witness is a
   deterministic digest/key derived from the program AST (`tree`, `consume`,
-  `pure`, `window`, `body-match`, `arms-consume`, `no-escape`);
-- rejected analysis sites emit `<"memcert-rejected" | kind, reason>`.
+  `pure`, `window`, `body-match`, `arms-consume`, `no-escape`, `scalar-pattern`,
+  `leaf-plan`, `scalar-body`);
+- rejected region analysis sites emit `<"memcert-rejected" | kind, reason>`;
+- scalar-ineligible sites emit `<"memcert-not-applicable" | kind>` so the AOT
+  selector proceeds to the region certificate; malformed scalar certificates
+  return `#gc`.
 
-Required obligations:
+Region obligations:
 
-- **direct destructuring** — `constructor-tree`, `consumes-tree`,
-  `pure-pattern`, `region-window`;
-- **named local binding** — `constructor-tree`, `body-match`,
-  `arms-consume-tree`, `no-escape`, `region-window`.
+- **direct** — `constructor-tree`, `consumes-tree`, `pure-pattern`,
+  `region-window`;
+- **named** — `constructor-tree`, `body-match`, `arms-consume-tree`,
+  `no-escape`, `region-window`.
 
-`mc_verify_direct` and `mc_verify_named` are small trusted checkers that
-independently recompute the AST predicates and witnesses, require the claimed
-strategy and `nonescape`/`bounded` bits to be exact, reject unknown ids,
-duplicate obligations, malformed obligation entries, malformed certificate
-shapes, and wrong certificate kinds, and return `#gc` on **every** failure path.
-The AOT `emit_expr` branches do:
+Scalar obligations:
+
+- **direct** — `constructor-tree`, `region-window`, `scalar-pattern`,
+  `leaf-plan`;
+- **named** — `constructor-tree`, `region-window`, `scalar-pattern`,
+  `leaf-plan`, `body-match`, `scalar-body`, `no-escape`.
+
+`mc_verify_direct`, `mc_verify_named`, `mc_verify_direct_scalar`, and
+`mc_verify_named_scalar` independently recompute the AST predicates and
+witnesses, require the claimed strategy and `nonescape`/`bounded` bits to be
+exact, reject unknown ids, duplicate obligations, malformed obligation entries,
+malformed certificate shapes, and wrong certificate kinds, and return `#gc` on
+**every** failure path. The AOT selection helpers do:
 
 ```text
-let cert = mc_emit_direct_cert val pat in
-let strat = mc_verify_direct val pat cert in
-if strat == #region then <scoped region emission> else <GC baseline>
+# scalar cert not applicable -> checked region cert
+# scalar cert present: valid -> #scalar, any check failure -> #gc baseline
+# region cert: valid -> #region, any check failure -> #gc baseline
 ```
 
-(and analogously for named bindings with `mc_emit_named_cert` /
-`mc_verify_named`). Thus even a buggy analysis, tampered witness, missing
-obligation, or malformed certificate can only fall back to the intact GC
-baseline. The abstract `mem_cert` / `mem_select_strategy` boundary from
-`MEMORY_INTERFACE.md` is retained as the strategy-neutral interface model.
+and `emit_expr` branches scalar -> region -> GC baseline. Thus even a buggy
+analysis, tampered witness, missing obligation, or malformed certificate can
+only fall back to the intact GC baseline. The abstract `mem_cert` /
+`mem_select_strategy` boundary from `MEMORY_INTERFACE.md` is retained as the
+strategy-neutral interface model.
 
-## 3. Multi-node region block contract
+## 3. Specialized emission contracts
 
-For a certified site, `emit_region_ctor` emits a scoped region block that:
+### 3.1 Scalar replacement / unboxed immediate leaves
+
+For a certified scalar site, `emit_scalar_leaves` evaluates leaves in order
+with the same expression emitter but stores each result directly in its scalar
+frame slot **without coercing to `#tree`**. `scalar_bind_tree` walks the static
+constructor tree and pattern in lockstep, mapping each `p_var` directly to the
+corresponding leaf slot plus its AOT type (`#int`, `#bool`, `#tree`, ...).
+`emit_scalar_direct` / `emit_scalar_named` then emit the body/arm directly with
+that binding environment. There are no calls to `_vm_alloc_fork`,
+`_vm_alloc_int`, or `emit_region_ctor`, no writes to `vm_off_top` /
+`nodes[]`, and no rollback. Because scalar-safe patterns are irrefutable over
+the statically constructed tree shape, no runtime leaf literal test is needed;
+sites with refutable leaf patterns stay on the region path instead.
+
+### 3.2 Multi-node region block
+
+For a certified region site, `emit_region_ctor` emits a scoped region block that:
 
 1. flattens the nested/chained constructor tree into its leaf expressions and
    evaluates/coerces **all leaves first**, below the future region base, storing
@@ -124,9 +168,9 @@ canonical GC reduction, so even an unexpected runtime edge case preserves
 semantics. Capacity exhaustion is handled by arena growth, preserving handle
 indices.
 
-## 4. Kernel-checked strategy and certificate obligations
+## 4. Kernel-checked strategy, certificate, and scalar obligations
 
-Two registries are wired into `test-memory-proofs`:
+Three registries are wired into `test-memory-proofs`:
 
 1. `examples/memory_strategy_obligations.tpf` / `.tsv` —
    **41 proved / 0 open** strategy obligations:
@@ -166,21 +210,38 @@ Two registries are wired into `test-memory-proofs`:
    - GC fallback preserves any outer region stack, while region dispatch leaves
      the persistent heap unchanged.
 
-`examples/memory_refinement_check.py` additionally checks the source-level
-contract of the trusted checker (obligation replay, all fallback branches) and
-that `core_aot_x64` emits and verifies certificates before region emission while
-retaining the GC baseline `else` path. These are deterministic structural checks
-over the emitted Tuna builders/source, not an independent binary proof.
+3. `examples/memory_scalar_obligations.tpf` / `.tsv` —
+   **25 proved / 0 open** scalar-replacement / unboxed immediate-leaf
+   obligations:
+   - nested constructor trees destructure into exact ordered leaf slots and
+     immediate integer leaf sums preserve arithmetic values;
+   - scalar allocation preserves the persistent heap and scoped region stack,
+     writes leaf slots directly, and preserves nested slot sums;
+   - scalar verdict leaves heap/region unchanged and writes slots; region
+     fallback preserves the heap; GC and unknown verdicts append at heap head;
+   - valid scalar certificates select the scalar fast path; false site/obs
+     predicates, wrong strategy/claims/kind, and malformed certificates fall
+     back to GC;
+   - accepted scalar runs preserve heap/region, rejected/malformed runs use GC
+     allocation.
 
-## 5. End-to-end conformance and before/after cost check
+`examples/memory_refinement_check.py` additionally checks the source-level
+contracts of the region/scalar checkers (obligation replay and all fallback
+branches), the scalar emitters' absence of heap/region allocation operations,
+and that `core_aot_x64` selects scalar -> region -> GC baseline with verified
+certificates at each gate. These are deterministic structural checks over the
+emitted Tuna builders/source, not an independent binary proof.
+
+## 5. End-to-end conformance and before/after benchmark
 
 `examples/memory_strategy.tuna` is the annotation-free conformance workload:
 
-- `stack`, `named`, `named_ints`, `stem`, `nested`, `chained`, and `ints`
-  exercise automatic inferred region/stack allocation, including named local
-  bindings, multi-node nested/chained constructor trees, tree-handle leaves, and
-  boxed-integer leaves;
-- `gc`, `literal`, and `fallback` exercise safe GC fallback paths;
+- `stack`, `named`, `named_ints`, `scalar_ints`, `stem`, `nested`, `chained`,
+  and `ints` exercise automatic inferred scalar/region allocation, including
+  named local bindings, multi-node nested/chained constructor trees,
+  tree-handle leaves, and unboxed immediate integer leaves;
+- `gc`, `literal`, and `fallback` exercise safe GC fallback paths (including
+  region-only literal patterns and literal/list patterns that remain GC);
 - `store` stores a named local constructor in an escaping constructor and
   `escape` returns a named binding, exercising conservative escape rejection
   and the GC path.
@@ -190,48 +251,66 @@ and `--aot` under normal execution and under all `TCVM_GC_MODE=0|1|2` modes
 with `TCVM_GC_STRESS=1`, asserting byte-for-byte identical observable outputs.
 
 It also builds and runs `examples/memory_certificate_check.tuna` under both VM
-and AOT. That workload constructs valid direct/named certificates (asserted
-`#region`) and deliberately rejected/malformed ones (asserted `#gc`):
-rejected pattern, escaping/store/closure-captured named bindings, wrong witness,
-missing obligation, duplicate obligation, unknown obligation, malformed
-obligation, false claims, wrong strategy, malformed certificate, and direct/named
-kind mismatch.
+and AOT. That workload constructs valid direct/named region certificates and
+scalar certificates (asserted `#region` / `#scalar`) and deliberately
+rejected/malformed ones (asserted `#gc`): rejected pattern, escaping/store/
+closure-captured named bindings, wrong witness, missing obligation, duplicate
+obligation, unknown obligation, malformed obligation, false claims, malformed
+non-boolean claims, wrong strategy, malformed certificate, direct/named kind
+mismatch, and scalar-ineligible/tampered/malformed scalar certificates.
 
-It also performs a deterministic before/after allocation/GC-cost check on a
-representative 2,200,000-iteration workload:
+It also performs a deterministic before/after three-way benchmark on a
+2,200,000-iteration workload (all variants return the identical result):
 
-- the baseline variant (`gc`) stores a named local constructor into another
-  named local (`hold`), so `tmp` escapes the direct-consumption analysis and
-  allocates one persistent fork per iteration; it triggers GC at the AOT
-  safepoint threshold;
-- the promoted variant (`stack`) uses a locally consumed named binding whose
-  value is a multi-node constructor tree; automatic escape analysis proves it
-  does not escape and the scoped region block builds and rolls back all
-  temporary nodes before each tail call;
-- both produce the identical numeric result; the test asserts
-  `gc_events(stack=0, gc>=1)` (currently `gc=2` for the 2,200,000-iteration
-  workload).
+- **baseline GC (`gc`)**: escaping named binding stays on the baseline GC path
+  (one persistent fork + one boxed immediate integer per iteration):
+  deterministic allocation-operation count `2N = 4,400,000`, measured GC events
+  >0 (currently 2), slowest wall time;
+- **region (`region`)**: certified region-only site with a refutable literal
+  leaf pattern `p_num` writes one temporary region node and boxes the integer
+  leaf per iteration (`N = 2,200,000` persistent box allocations and `N` scoped
+  region node writes), triggers GC on the persistent boxes (currently 1 event),
+  and avoids persistent fork allocation;
+- **scalar (`scalar`)**: certified scalar-replaced named binding with a
+  multi-node constructor tree performs zero persistent allocations, zero region
+  node writes, and triggers zero GC events (`0`), with measured wall-time
+  speedup (currently ~4x on the test machine; asserted only to be faster than
+  both other variants to avoid timing flakiness).
+
+GC events and wall time are measured directly. The benchmark's allocation
+counts are the deterministic per-iteration emitted-path operation counts
+multiplied by `N`, validated against the source refinement checks and the
+runtime GC-event hierarchy; the runtime intentionally does not expose a global
+allocation counter.
 
 ## 6. Honest limits / next work
 
-This is a pre-alpha specialized strategy with a proof-carrying certificate
-checker, not the full adaptive memory system:
+This is a pre-alpha specialized strategy with proof-carrying certificates and a
+first scalar/unboxing performance slice, not the full adaptive memory system:
 
 - escape analysis is syntactic and intentionally local: it recognizes only
   direct destructuring and immediately matched named bindings of constructor
   trees; general interprocedural/control-flow escape and lifetime analysis, and
   arbitrary multi-statement region blocks, remain future work;
+- scalar replacement is intentionally conservative: scalar-safe patterns are
+  limited to irrefutable `p_wild`/`p_var`/`p_fork`/`p_cons`/`p_stem` binders;
+  named scalar promotion requires a single unguarded arm; refutable patterns
+  and guarded/multi-arm matches stay on the region path; unboxing is limited to
+  scalar leaves whose AOT representation is already immediate/unboxed (notably
+  `e_num`), not general scalar replacement of arbitrary expressions or
+  vectorised/unboxed aggregate layouts;
 - the trusted checker is small pure-Tuna code over compiler ASTs, while the
-  proof kernel checks the abstract certificate/fallback laws in
-  `examples/memory_certificate_obligations.tpf`; a formal refinement proof that
-  the checker implementation equals its abstract model remains future work
+  proof kernel checks the abstract certificate/fallback/scalar laws in
+  `examples/memory_certificate_obligations.tpf` and
+  `examples/memory_scalar_obligations.tpf`; a formal refinement proof that the
+  checker and emitters equal their abstract models remains future work
   (currently bridged by package spec cases, conformance workloads, and
   deterministic source contract checks);
 - non-AOT execution remains on the GC baseline;
-- stack/region laws are kernel-checked over the abstract model and the compiler
-  emits the certified path, while conformance/GC-stress tests and deterministic
-  refinement checks bridge to implementation behavior; full emitted-code
-  refinement for this strategy remains future work;
+- stack/region/scalar laws are kernel-checked over the abstract model and the
+  compiler emits the certified paths, while conformance/GC-stress tests and
+  deterministic refinement checks bridge to implementation behavior; full
+  emitted-code refinement for this strategy remains future work;
 - any unsupported, uncertified, or malformed-certificate site intentionally
   remains on the intact GC baseline, preserving the "GC is the total fallback"
   invariant.
