@@ -381,6 +381,122 @@ export def main mode =
         (cert_obs cs)) in
     if mc_verify_named "tmp" ival br tcr == #gc
        && mc_verify_named_scalar "tmp" nval bs tcs == #gc then "gc" else "bad"
+  else if mode == "switch_scalar_named" then
+    let m = mk_scalar_match in
+    let gv = <"e_binop" | "==", <"e_var" | "flag">, <"e_num" | 2>> in
+    let gw = <gv> in
+    let a1 = <"arm" | <"p_num" | 1>, <>, m> in
+    let a2 = <"arm" | <"p_num" | 2>, gw, m> in
+    let a3 = <"arm" | <"p_wild" |>, <>, <"e_num" | 0>> in
+    let body = <"e_match" | <"e_var" | "mode">, [a1; a2; a3]> in
+    let sc = mc_emit_named_scalar_cert "tmp" nval body in
+    if mc_verify_named_scalar "tmp" nval body sc == #scalar then "scalar" else "gc"
+  else if mode == "switch_region_nested" then
+    let mr = mk_region_match <"e_var" | "a"> in
+    let nested = mk_branch_body <"e_var" | "flag"> mr <"e_num" | 0> in
+    let a1 = <"arm" | <"p_str" | "go">, <>, nested> in
+    let a2 = <"arm" | <"p_wild" |>, <>, <"e_num" | 1>> in
+    let body = <"e_match" | <"e_var" | "mode">, [a1; a2]> in
+    let c = mc_emit_named_cert "tmp" ival body in
+    if mc_verify_named "tmp" ival body c == #region then "region" else "gc"
+  else if mode == "switch_scrut_escape" then
+    let m = mk_scalar_match in
+    let arm = <"arm" | <"p_wild" |>, <>, m> in
+    let body = <"e_match" | <"e_stem" | <"e_var" | "tmp">>, [arm]> in
+    let cr = mc_emit_named_cert "tmp" nval body in
+    let cs = mc_emit_named_scalar_cert "tmp" nval body in
+    if mc_verify_named "tmp" nval body cr == #gc
+       && mc_verify_named_scalar "tmp" nval body cs == #gc then "gc" else "bad"
+  else if mode == "switch_guard_escape" then
+    let m = mk_scalar_match in
+    let gv = <"e_var" | "tmp"> in
+    let gw = <gv> in
+    let arm = <"arm" | <"p_wild" |>, gw, m> in
+    let body = <"e_match" | <"e_var" | "mode">, [arm]> in
+    let gs = <"e_let" | "tmp", false, [], <"e_num" | 1>, <"e_bool" | true>> in
+    let gsw = <gs> in
+    let arm2 = <"arm" | <"p_wild" |>, gsw, m> in
+    let body2 = <"e_match" | <"e_var" | "mode">, [arm2]> in
+    let cr1 = mc_emit_named_cert "tmp" nval body in
+    let cs1 = mc_emit_named_scalar_cert "tmp" nval body in
+    let cr2 = mc_emit_named_cert "tmp" nval body2 in
+    let cs2 = mc_emit_named_scalar_cert "tmp" nval body2 in
+    if mc_verify_named "tmp" nval body cr1 == #gc
+       && mc_verify_named_scalar "tmp" nval body cs1 == #gc
+       && mc_verify_named "tmp" nval body2 cr2 == #gc
+       && mc_verify_named_scalar "tmp" nval body2 cs2 == #gc then "gc" else "bad"
+  else if mode == "switch_pattern_shadow" then
+    let m = mk_scalar_match in
+    let arm = <"arm" | <"p_var" | "tmp">, <>, m> in
+    let body = <"e_match" | <"e_var" | "mode">, [arm]> in
+    let cr = mc_emit_named_cert "tmp" nval body in
+    let cs = mc_emit_named_scalar_cert "tmp" nval body in
+    if mc_verify_named "tmp" nval body cr == #gc
+       && mc_verify_named_scalar "tmp" nval body cs == #gc then "gc" else "bad"
+  else if mode == "switch_arm_escape" then
+    let m = mk_scalar_match in
+    let a1 = <"arm" | <"p_wild" |>, <>, <"e_var" | "tmp">> in
+    let a2 = <"arm" | <"p_num" | 1>, <>, m> in
+    let body = <"e_match" | <"e_var" | "mode">, [a1; a2]> in
+    let cr = mc_emit_named_cert "tmp" nval body in
+    let cs = mc_emit_named_scalar_cert "tmp" nval body in
+    if mc_verify_named "tmp" nval body cr == #gc
+       && mc_verify_named_scalar "tmp" nval body cs == #gc then "gc" else "bad"
+  else if mode == "switch_arm_capture" then
+    let m = mk_scalar_match in
+    let cap = <"e_fn" | ["q"], <"e_var" | "tmp">> in
+    let a1 = <"arm" | <"p_wild" |>, <>, cap> in
+    let a2 = <"arm" | <"p_num" | 1>, <>, m> in
+    let body = <"e_match" | <"e_var" | "mode">, [a1; a2]> in
+    let cr = mc_emit_named_cert "tmp" nval body in
+    let cs = mc_emit_named_scalar_cert "tmp" nval body in
+    if mc_verify_named "tmp" nval body cr == #gc
+       && mc_verify_named_scalar "tmp" nval body cs == #gc then "gc" else "bad"
+  else if mode == "switch_arm_shadow" then
+    let m = mk_scalar_match in
+    let shadow = <"e_let" | "tmp", false, [], <"e_num" | 1>, m> in
+    let a1 = <"arm" | <"p_wild" |>, <>, shadow> in
+    let body = <"e_match" | <"e_var" | "mode">, [a1]> in
+    let cr = mc_emit_named_cert "tmp" nval body in
+    let cs = mc_emit_named_scalar_cert "tmp" nval body in
+    if mc_verify_named "tmp" nval body cr == #gc
+       && mc_verify_named_scalar "tmp" nval body cs == #gc then "gc" else "bad"
+  else if mode == "switch_missing_witness" then
+    let ms = mk_scalar_match in
+    let sa1 = <"arm" | <"p_num" | 1>, <>, ms> in
+    let sa2 = <"arm" | <"p_wild" |>, <>, <"e_num" | 0>> in
+    let sbody = <"e_match" | <"e_var" | "mode">, [sa1; sa2]> in
+    let cs = mc_emit_named_scalar_cert "tmp" nval sbody in
+    let bcs = cert_with_obs cs
+      (drop_obl_entry "match-flow" (cert_obs cs)) in
+    let mr = mk_region_match <"e_var" | "a"> in
+    let ra1 = <"arm" | <"p_str" | "go">, <>, mr> in
+    let ra2 = <"arm" | <"p_wild" |>, <>, <"e_num" | 0>> in
+    let rbody = <"e_match" | <"e_var" | "mode">, [ra1; ra2]> in
+    let cr = mc_emit_named_cert "tmp" ival rbody in
+    let bcr = cert_with_obs cr
+      (drop_obl_entry "match-flow" (cert_obs cr)) in
+    if mc_verify_named_scalar "tmp" nval sbody bcs == #gc
+       && mc_verify_named "tmp" ival rbody bcr == #gc then "gc" else "bad"
+  else if mode == "switch_tampered_witness" then
+    let ms = mk_scalar_match in
+    let sa1 = <"arm" | <"p_num" | 1>, <>, ms> in
+    let sa2 = <"arm" | <"p_wild" |>, <>, <"e_num" | 0>> in
+    let sbody = <"e_match" | <"e_var" | "mode">, [sa1; sa2]> in
+    let cs = mc_emit_named_scalar_cert "tmp" nval sbody in
+    let tcs = cert_with_obs cs
+      (replace_obl_witness "match-flow" <"tampered" |>
+        (cert_obs cs)) in
+    let mr = mk_region_match <"e_var" | "a"> in
+    let ra1 = <"arm" | <"p_str" | "go">, <>, mr> in
+    let ra2 = <"arm" | <"p_wild" |>, <>, <"e_num" | 0>> in
+    let rbody = <"e_match" | <"e_var" | "mode">, [ra1; ra2]> in
+    let cr = mc_emit_named_cert "tmp" ival rbody in
+    let tcr = cert_with_obs cr
+      (replace_obl_witness "match-flow" <"tampered" |>
+        (cert_obs cr)) in
+    if mc_verify_named_scalar "tmp" nval sbody tcs == #gc
+       && mc_verify_named "tmp" ival rbody tcr == #gc then "gc" else "bad"
   else if mode == "reject_direct_pat" then
     let c = mc_emit_direct_cert dval <"p_str" | "literal"> in
     if mc_verify_direct dval <"p_str" | "literal"> c == #gc then "gc" else "region"

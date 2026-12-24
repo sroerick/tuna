@@ -64,6 +64,22 @@ check_parity() {
       branch_scalar_alloc_f) [[ $a == branch_scalar_alloc:10 ]] ;;
       branch_region_alloc_t) [[ $a == branch_region_alloc:spare:uv:1 ]] ;;
       branch_region_alloc_f) [[ $a == branch_region_alloc:else:uv ]] ;;
+      switch_scalar_1) [[ $a == switch_scalar:21 ]] ;;
+      switch_scalar_2g) [[ $a == switch_scalar:8 ]] ;;
+      switch_scalar_2f) [[ $a == switch_scalar:5 ]] ;;
+      switch_scalar_inert) [[ $a == switch_scalar:110 ]] ;;
+      switch_scalar_nested) [[ $a == switch_scalar_nested:6 ]] ;;
+      switch_region_1) [[ $a == switch_region:uv:16 ]] ;;
+      switch_region_2) [[ $a == switch_region:uv:11 ]] ;;
+      switch_region_inert) [[ $a == switch_region:switch_region_inert:10 ]] ;;
+      switch_region_alloc_1) [[ $a == switch_region_alloc:s1:uv:1 ]] ;;
+      switch_region_alloc_2) [[ $a == switch_region_alloc:s2:uv ]] ;;
+      switch_scrut_escape) [[ $a == switch_scrut:one ]] ;;
+      switch_guard_escape) [[ $a == switch_guard:yes ]] ;;
+      switch_arm_escape_2) [[ $a == switch_arm_escape:ok ]] ;;
+      switch_guard_capture) [[ $a == switch_capture:yes ]] ;;
+      switch_pattern_shadow) [[ $a == switch_pattern_shadow:7 ]] ;;
+      switch_arm_shadow) [[ $a == switch_arm_shadow:7 ]] ;;
       literal) [[ $a == literal:ok ]] ;;
       fallback) [[ $a == fallback:b ]] ;;
     esac
@@ -146,6 +162,16 @@ branch_shadow_named:gc
 branch_pattern_shadow:gc
 branch_missing_witness:gc
 branch_tampered_witness:gc
+switch_scalar_named:scalar
+switch_region_nested:region
+switch_scrut_escape:gc
+switch_guard_escape:gc
+switch_pattern_shadow:gc
+switch_arm_escape:gc
+switch_arm_capture:gc
+switch_arm_shadow:gc
+switch_missing_witness:gc
+switch_tampered_witness:gc
 CERTS
 
 # Roadmap Step 5 before/after benchmark on a 2,200,000-iteration workload:

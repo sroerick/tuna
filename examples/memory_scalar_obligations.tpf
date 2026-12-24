@@ -838,3 +838,111 @@
          (sstate heap region slots) tree)
        (sstate (fork tree heap) region slots)))
   (reduce))
+
+;; --- Multi-arm scalar match control-flow slice ---
+;; The same switch-shape decoding gates scalar replacement: valid multi-arm
+;; all-consume, guard+inert, and nested arm plans preserve scalar heap/region/
+;; slots; scrutinee/guard/pattern/arm escape/capture/shadow and missing/tampered
+;; match-flow witness force GC allocation.
+
+(defn sms-shape-ok (shape)
+  (match shape
+    (leaf (stem leaf))
+    (stem s
+      (match s
+        (leaf (stem leaf))
+        (stem t
+          (match t
+            (leaf (stem leaf))
+            (stem u leaf)
+            (fork x y leaf)))
+        (fork x y leaf)))
+    (fork x y leaf)))
+
+(defn sms-flow-witness (shape)
+  (stem shape))
+
+(defn sms-flow-verify (shape w)
+  (mc-and (sms-shape-ok shape)
+          (iteq w (sms-flow-witness shape))))
+
+(defn sms-verdict (shape w)
+  (match (sms-flow-verify shape w)
+    (leaf leaf)
+    (stem u (stem (stem leaf)))
+    (fork x y leaf)))
+
+(defn sms-run (shape w s tree)
+  (salloc-verdict (sms-verdict shape w) s tree))
+
+(theorem scalar-switch-valid-all-consume-selects-scalar
+  (= (sms-verdict leaf (sms-flow-witness leaf)) (stem (stem leaf)))
+  (reduce))
+
+(theorem scalar-switch-valid-guard-inert-selects-scalar
+  (= (sms-verdict (stem leaf) (sms-flow-witness (stem leaf)))
+     (stem (stem leaf)))
+  (reduce))
+
+(theorem scalar-switch-valid-nested-arm-selects-scalar
+  (= (sms-verdict (stem (stem leaf)) (sms-flow-witness (stem (stem leaf))))
+     (stem (stem leaf)))
+  (reduce))
+
+(theorem scalar-switch-scrutinee-escape-falls-back-gc
+  (= (sms-verdict (fork leaf leaf) (sms-flow-witness (fork leaf leaf))) leaf)
+  (reduce))
+
+(theorem scalar-switch-guard-escape-falls-back-gc
+  (= (sms-verdict (fork leaf (stem leaf))
+       (sms-flow-witness (fork leaf (stem leaf))))
+     leaf)
+  (reduce))
+
+(theorem scalar-switch-pattern-shadow-falls-back-gc
+  (= (sms-verdict (fork (stem leaf) leaf)
+       (sms-flow-witness (fork (stem leaf) leaf)))
+     leaf)
+  (reduce))
+
+(theorem scalar-switch-arm-escape-falls-back-gc
+  (= (sms-verdict (fork (stem leaf) (stem leaf))
+       (sms-flow-witness (fork (stem leaf) (stem leaf))))
+     leaf)
+  (reduce))
+
+(theorem scalar-switch-missing-flow-witness-falls-back-gc
+  (= (sms-verdict leaf leaf) leaf)
+  (reduce))
+
+(theorem scalar-switch-tampered-flow-witness-falls-back-gc
+  (= (sms-verdict leaf (sms-flow-witness (stem leaf))) leaf)
+  (reduce))
+
+(theorem scalar-switch-valid-preserves-heap
+  (forall (heap region slots tree)
+    (= (sheap (sms-run leaf (sms-flow-witness leaf)
+                 (sstate heap region slots) tree))
+       heap))
+  (reduce))
+
+(theorem scalar-switch-valid-preserves-region
+  (forall (heap region slots tree)
+    (= (sregion (sms-run leaf (sms-flow-witness leaf)
+                   (sstate heap region slots) tree))
+       region))
+  (reduce))
+
+(theorem scalar-switch-valid-writes-slots
+  (forall (heap region slots tree)
+    (= (sslots (sms-run leaf (sms-flow-witness leaf)
+                  (sstate heap region slots) tree))
+       (sleaves tree)))
+  (reduce))
+
+(theorem scalar-switch-scrutinee-escape-run-gc
+  (forall (heap region slots tree)
+    (= (sms-run (fork leaf leaf) (sms-flow-witness (fork leaf leaf))
+         (sstate heap region slots) tree)
+       (sstate (fork tree heap) region slots)))
+  (reduce))

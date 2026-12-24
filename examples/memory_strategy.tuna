@@ -234,6 +234,110 @@ def branch_nested f1 f2 xval =
     (match tmp with
      | <a, b> -> a - b)
 
+def switch_scalar mode xval =
+  let tmp = <xval, 2> in
+  let y = 10 in
+  match mode with
+  | 1 ->
+      let z = y + 5 in
+      (match tmp with
+       | <a, b> -> a + b + z)
+  | 2 when xval == 4 ->
+      (match tmp with
+       | <a, b> -> a * b)
+  | 2 ->
+      (match tmp with
+       | <a, b> -> a + b)
+  | _ -> y + 100
+
+def switch_scalar_nested mode xval =
+  let tmp = <xval, 2> in
+  match mode with
+  | 1 ->
+      if true then
+        (match tmp with
+         | <a, b> -> a + b)
+      else 0
+  | 2 ->
+      (match tmp with
+       | <a, b> -> a * b)
+  | _ -> 99
+
+def switch_region mode tag =
+  let tmp = <1, tag> in
+  let y = 10 in
+  match mode with
+  | 1 ->
+      let z = y + 5 in
+      (match tmp with
+       | <a, b> when id_bool true ->
+           b ++ ":" ++ prim("int.to_bytes", a + z)
+       | _ -> "no")
+  | 2 when id_bool true ->
+      (match tmp with
+       | <a, b> when id_bool true ->
+           b ++ ":" ++ prim("int.to_bytes", a + y)
+       | _ -> "no")
+  | _ -> "switch_region_inert:" ++ prim("int.to_bytes", y)
+
+def switch_region_alloc mode tag =
+  let tmp = <1, tag> in
+  match mode with
+  | 1 ->
+      let spare = <"s1", tag> in
+      (match tmp with
+       | <a, b> when id_bool true ->
+           (match spare with
+            | <s, t> ->
+                s ++ ":" ++ t ++ ":" ++ prim("int.to_bytes", a))
+       | _ -> "no")
+  | 2 ->
+      let spare = <"s2", tag> in
+      (match spare with
+       | <s, t> -> s ++ ":" ++ t)
+  | _ -> "none"
+
+def switch_scrut_escape =
+  let tmp = <1, 2> in
+  match (match tmp with
+         | <a, b> -> a)
+  with
+  | 1 -> "switch_scrut:one"
+  | _ -> "switch_scrut:other"
+
+def switch_guard_escape =
+  let tmp = <1, 2> in
+  match 1 with
+  | 1 when (match tmp with
+            | <a, b> -> a == 1) -> "switch_guard:yes"
+  | _ -> "switch_guard:no"
+
+def switch_arm_escape mode =
+  let tmp = <1, "ok"> in
+  match mode with
+  | 1 -> (match tmp with
+          | <a, b> -> b)
+  | _ -> tmp
+
+def switch_guard_capture =
+  let tmp = <1, 2> in
+  match 1 with
+  | 1 when (let f = fn q -> tmp in true) -> "switch_capture:yes"
+  | _ -> "switch_capture:no"
+
+def switch_pattern_shadow =
+  let tmp = <1, 2> in
+  match 1 with
+  | tmp -> prim("int.to_bytes", 7)
+
+def switch_arm_shadow =
+  let tmp = <1, 2> in
+  match 1 with
+  | _ ->
+      let tmp = <3, 4> in
+      (match tmp with
+       | <a, b> -> prim("int.to_bytes", a + b))
+
 export def main mode =
   if mode == "stack" then
     "stack:" ++ prim("int.to_bytes", stack_pairs 40 0 ["a"; "b"])
@@ -335,6 +439,39 @@ export def main mode =
     "branch_nested:" ++ prim("int.to_bytes", branch_nested true false 3)
   else if mode == "branch_nested_f" then
     "branch_nested:" ++ prim("int.to_bytes", branch_nested false true 3)
+  else if mode == "switch_scalar_1" then
+    "switch_scalar:" ++ prim("int.to_bytes", switch_scalar 1 4)
+  else if mode == "switch_scalar_2g" then
+    "switch_scalar:" ++ prim("int.to_bytes", switch_scalar 2 4)
+  else if mode == "switch_scalar_2f" then
+    "switch_scalar:" ++ prim("int.to_bytes", switch_scalar 2 3)
+  else if mode == "switch_scalar_inert" then
+    "switch_scalar:" ++ prim("int.to_bytes", switch_scalar 9 4)
+  else if mode == "switch_scalar_nested" then
+    "switch_scalar_nested:" ++ prim("int.to_bytes", switch_scalar_nested 1 4)
+  else if mode == "switch_region_1" then
+    "switch_region:" ++ switch_region 1 "uv"
+  else if mode == "switch_region_2" then
+    "switch_region:" ++ switch_region 2 "uv"
+  else if mode == "switch_region_inert" then
+    "switch_region:" ++ switch_region 9 "uv"
+  else if mode == "switch_region_alloc_1" then
+    "switch_region_alloc:" ++ switch_region_alloc 1 "uv"
+  else if mode == "switch_region_alloc_2" then
+    "switch_region_alloc:" ++ switch_region_alloc 2 "uv"
+  else if mode == "switch_scrut_escape" then
+    switch_scrut_escape
+  else if mode == "switch_guard_escape" then
+    switch_guard_escape
+  else if mode == "switch_arm_escape_2" then
+    let v = switch_arm_escape 2 in
+    "switch_arm_escape:ok"
+  else if mode == "switch_guard_capture" then
+    switch_guard_capture
+  else if mode == "switch_pattern_shadow" then
+    "switch_pattern_shadow:" ++ switch_pattern_shadow
+  else if mode == "switch_arm_shadow" then
+    "switch_arm_shadow:" ++ switch_arm_shadow
   else if mode == "literal" then
     let <"tag", x> = <"tag", "ok"> in
     "literal:" ++ x

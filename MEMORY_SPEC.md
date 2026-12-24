@@ -281,7 +281,7 @@ three-way baseline/region/scalar benchmark measuring GC events, deterministic
 allocation-operation counts, and wall-time speedup.
 
 Proof-carrying certificate registry
-(`examples/memory_certificate_obligations.tsv`) currently has **48 proved /
+(`examples/memory_certificate_obligations.tsv`) currently has **60 proved /
 0 open** laws modelling the trusted checker: valid direct/named certificate
 acceptance, rejected-site and escaping-binding fallback, missing/wrong-witness/
 duplicate/unknown/malformed obligation rejection, false-claim/wrong-strategy/
@@ -289,15 +289,18 @@ malformed-certificate/kind-mismatch fallback, heap/region-stack behavior of
 accepted vs fallback dispatch, multi-statement named blocks (valid zero/one/two
 intervening lets keep region acceptance; escaping/capturing/shadowing
 intervening lets, missing witness, and tampered witness force GC fallback and GC
-heap allocation), and branch-local control flow (both-consume, one-inert, and
+heap allocation), branch-local control flow (both-consume, one-inert, and
 nested valid branch plans preserve region heap/rollback; condition escape,
 branch escape/capture/shadow, missing/tampered branch-flow witness force GC
-fallback). `test-memory-proofs` kernel-checks this
+fallback), and multi-arm match switch control flow (all-consume, guard+inert,
+and nested arm plans preserve region heap/rollback; scrutinee/guard escape,
+pattern-binder shadow, arm escape/capture/shadow, missing/tampered match-flow
+witness force GC fallback). `test-memory-proofs` kernel-checks this
 registry and runs deterministic structural checks for the checker's obligation
 replay and AOT verify-before-emit fallback wiring.
 
 Scalar-replacement / unboxed-leaf registry
-(`examples/memory_scalar_obligations.tsv`) currently has **76 proved / 0 open**
+(`examples/memory_scalar_obligations.tsv`) currently has **89 proved / 0 open**
 laws: nested leaf-slot order and immediate integer sum value preservation;
 fixed-length `p_list` length/order/projections and slot writes; `p_num`
 multi-arm dispatch and mismatch fallback; unboxed local/arithmetic integer-leaf
@@ -310,9 +313,13 @@ site/obligations/claims/guards, missing int-leaf-plan/scalar-guards, tampered
 guards, wrong strategy/kind, malformed certificate, multi-statement
 intervening-let blocks (valid one/two chained lets preserve scalar heap/region/
 slots; escape/capture/shadow/missing/tampered witnesses force GC allocation),
-and branch-local control flow (both-consume, one-inert, nested valid branch plans
+branch-local control flow (both-consume, one-inert, nested valid branch plans
 preserve scalar heap/region/slots; condition escape, branch escape/capture/
-shadow, missing/tampered branch-flow witness force GC allocation).
+shadow, missing/tampered branch-flow witness force GC allocation), and
+multi-arm switch control flow (all-consume, guard+inert, nested arm plans
+preserve scalar heap/region/slots; scrutinee/guard escape, pattern-binder
+shadow, arm escape/capture/shadow, missing/tampered match-flow witness force GC
+allocation).
 `test-memory-proofs`
 kernel-checks this registry and runs source-contract checks that scalar emission
 contains no heap/region allocation calls or temporary node stores/rollback,
@@ -333,8 +340,9 @@ Beyond the closed memory obligation registry (future work):
   machine bytes (the current refinement checker proves the emitted
   instruction-list builder contracts against the kernel-checked model).
 - Broader specialized strategy coverage (general/interprocedural escape and
-  lifetime analysis, control flow beyond certified local if/two-arm branches
-  and simple non-escaping intervening let chains, general scalar
+  lifetime analysis, control flow beyond certified local if/two-arm branches,
+  multi-arm match switches, and simple non-escaping intervening let chains,
+  general scalar
   replacement/unboxed aggregate layouts beyond irrefutable leaf patterns,
   non-AOT execution) and full emitted-code refinement for the first AOT
   scalar/region strategy.
@@ -377,24 +385,27 @@ production runtime heap, which is bump-allocation plus copying GC.
    - The AOT escape/region analysis emits structured certificates with
      deterministic AST witnesses and explicit obligations (`constructor-tree`,
      `consumes-tree`, `pure-pattern`, `region-window`, `body-match`,
-     `arms-consume-tree`, `branch-flow`, `intervening-lets`, `no-escape`).
+     `arms-consume-tree`, `branch-flow`, `match-flow`, `intervening-lets`,
+     `no-escape`).
    - Named bindings may be interleaved with a chain of simple non-escaping
-     intervening `let y = rhs` bindings or a certified boolean `if`/two-arm
-     branch plan (including nested branches and branch-local lets) before a
-     consuming `match`; the trusted checker recomputes the ordered binding and
-     branch-flow plan witnesses and rejects condition/branch escape, capture,
-     shadowing, pattern-shadowing, or tampered/missing witness. Leaves are
-     evaluated before plan lets (preserving lexical scope); conditions and
-     branch-local lets execute before any per-branch region window, and each
-     consuming match saves/rolls back its own region base so rollback cannot
-     clobber persistent heap allocations. Inert branches allocate no region
-     constructor at all.
+     intervening `let y = rhs` bindings, a certified boolean `if`/two-arm branch
+     plan, or a multi-arm `match` switch plan (scrutinee, per-arm patterns,
+     optional guards, arm-local lets, and nested if/match composition) before a
+     consuming `match`; the trusted checker recomputes ordered binding,
+     branch-flow, and conditional switch `match-flow` witnesses and rejects
+     scrutinee/condition/guard/arm escape, capture, shadowing,
+     pattern-shadowing, or tampered/missing witness. Leaves are evaluated
+     before plan lets (preserving lexical scope); scrutinees, conditions,
+     guards, and arm-local lets execute before any per-consuming-arm region
+     window, and each consuming match saves/rolls back its own region base so
+     rollback cannot clobber persistent heap allocations. Inert arms/branches
+     allocate no region constructor at all.
    - The small trusted pure-Tuna checker in `core/memory_cert` independently
      replays predicates/witnesses and rejects missing, duplicate, unknown,
      malformed, tampered, unsafe, or wrong-kind certificates with mandatory
      `#gc` fallback before region emission.
    - Kernel-checked certificate registry
-     (`examples/memory_certificate_obligations.tpf`/`.tsv`, **48 proved / 0
+     (`examples/memory_certificate_obligations.tpf`/`.tsv`, **60 proved / 0
      open**), conformance (`examples/memory_certificate_check.tuna`), and
      source-contract refinement checks are wired into `test-memory-proofs` and
      `test-memory-strategy` (`MEMORY_STRATEGY.md`).
@@ -413,14 +424,15 @@ production runtime heap, which is bump-allocation plus copying GC.
      constructors stay on the region path.
    - The trusted checker boundary emits `#scalar` certificates with
      `scalar-pattern`, `leaf-plan`, `int-leaf-plan`, `scalar-body`,
-     `scalar-guards`, `branch-flow`, and `intervening-lets` obligations plus
-     mandatory `#scalar` -> `#region` -> `#gc` fallback on any failed/malformed
-     certificate; named scalar blocks support chains of simple non-escaping
-     intervening lets and certified boolean branch plans with leaf-first
-     evaluation, branch-local environment propagation, and zero constructor
-     allocation/rollback.
+     `scalar-guards`, `branch-flow`, conditional switch `match-flow`, and
+     `intervening-lets` obligations plus mandatory `#scalar` -> `#region` ->
+     `#gc` fallback on any failed/malformed certificate; named scalar blocks
+     support chains of simple non-escaping intervening lets, certified boolean
+     branch plans, and multi-arm match switch plans with leaf-first evaluation,
+     arm-local environment propagation, and zero constructor allocation/
+     rollback.
    - Kernel-checked scalar registry
-     (`examples/memory_scalar_obligations.tpf`/`.tsv`, **76 proved / 0 open**),
+     (`examples/memory_scalar_obligations.tpf`/`.tsv`, **89 proved / 0 open**),
      conformance, VM/AOT GC-stress parity, and three-way baseline/region/scalar
      benchmark (GC events 2/1/0, deterministic allocation operations
      4.4M/2.2M/0, scalar wall-time speedup) are wired into

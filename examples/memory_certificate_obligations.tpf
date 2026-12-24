@@ -786,3 +786,113 @@
          (rstate heap region) node)
        (rstate (fork node heap) region)))
   (reduce))
+
+;; --- Multi-arm local match control-flow slice ---
+;; Switch-flow shapes:
+;;   leaf                     multi-arm all consume x (valid)
+;;   stem leaf                multi-arm guard + inert arm (valid)
+;;   stem (stem leaf)         nested if/match inside an arm (valid)
+;;   fork leaf leaf           scrutinee references/captures x
+;;   fork leaf (stem leaf)    arm guard references/captures x
+;;   fork (stem leaf) leaf    arm pattern binder shadows x
+;;   fork (stem leaf) (stem leaf) arm escapes/captures/shadow x
+;; Accepted switch flow requires the deterministic match-flow witness;
+;; missing/tampered witness or scrutinee/guard/pattern/arm rejection uses GC.
+
+(defn ms-shape-ok (shape)
+  (match shape
+    (leaf (stem leaf))
+    (stem s
+      (match s
+        (leaf (stem leaf))
+        (stem t
+          (match t
+            (leaf (stem leaf))
+            (stem u leaf)
+            (fork x y leaf)))
+        (fork x y leaf)))
+    (fork x y leaf)))
+
+(defn ms-flow-witness (shape)
+  (stem shape))
+
+(defn ms-flow-verify (shape w)
+  (mc-and (ms-shape-ok shape)
+          (iteq w (ms-flow-witness shape))))
+
+(defn ms-verdict (shape w)
+  (match (ms-flow-verify shape w)
+    (leaf leaf)
+    (stem u (stem (stem leaf)))
+    (fork x y leaf)))
+
+(defn ms-run (shape w s node)
+  (mc-alloc-verdict (ms-verdict shape w) s node))
+
+(theorem mc-switch-valid-all-consume-selects-region
+  (= (ms-verdict leaf (ms-flow-witness leaf)) (stem (stem leaf)))
+  (reduce))
+
+(theorem mc-switch-valid-guard-inert-selects-region
+  (= (ms-verdict (stem leaf) (ms-flow-witness (stem leaf)))
+     (stem (stem leaf)))
+  (reduce))
+
+(theorem mc-switch-valid-nested-arm-selects-region
+  (= (ms-verdict (stem (stem leaf)) (ms-flow-witness (stem (stem leaf))))
+     (stem (stem leaf)))
+  (reduce))
+
+(theorem mc-switch-scrutinee-escape-falls-back-gc
+  (= (ms-verdict (fork leaf leaf) (ms-flow-witness (fork leaf leaf))) leaf)
+  (reduce))
+
+(theorem mc-switch-guard-escape-falls-back-gc
+  (= (ms-verdict (fork leaf (stem leaf))
+       (ms-flow-witness (fork leaf (stem leaf))))
+     leaf)
+  (reduce))
+
+(theorem mc-switch-pattern-shadow-falls-back-gc
+  (= (ms-verdict (fork (stem leaf) leaf)
+       (ms-flow-witness (fork (stem leaf) leaf)))
+     leaf)
+  (reduce))
+
+(theorem mc-switch-arm-escape-falls-back-gc
+  (= (ms-verdict (fork (stem leaf) (stem leaf))
+       (ms-flow-witness (fork (stem leaf) (stem leaf))))
+     leaf)
+  (reduce))
+
+(theorem mc-switch-missing-flow-witness-falls-back-gc
+  (= (ms-verdict leaf leaf) leaf)
+  (reduce))
+
+(theorem mc-switch-tampered-flow-witness-falls-back-gc
+  (= (ms-verdict leaf (ms-flow-witness (stem leaf))) leaf)
+  (reduce))
+
+(theorem mc-switch-accepted-preserves-heap
+  (forall (heap region node)
+    (= (rheap
+         (ms-run leaf (ms-flow-witness leaf)
+           (rstate heap region) node))
+       heap))
+  (reduce))
+
+(theorem mc-switch-accepted-rolls-back-region
+  (forall (heap region node)
+    (= (region-reset
+         (ms-run leaf (ms-flow-witness leaf)
+           (rstate heap region) node)
+         region)
+       (rstate heap region)))
+  (reduce))
+
+(theorem mc-switch-scrutinee-escape-run-uses-gc
+  (forall (heap region node)
+    (= (ms-run (fork leaf leaf) (ms-flow-witness (fork leaf leaf))
+         (rstate heap region) node)
+       (rstate (fork node heap) region)))
+  (reduce))

@@ -478,6 +478,13 @@ ordered("aot-scalar-emit", scalar_emit, [
     'emit_scalar_plan emit_e ctx env lfns leaf_base types next_slot fb_lbl val target_ty is_tail tp a_test (l1 + 2)',
     'let a_then_j = x_jmp join_lbl :: a_then in',
     'emit_scalar_plan emit_e ctx env lfns leaf_base types next_slot fb_lbl val target_ty is_tail ep a_else_start l_then',
+    '| <"switch" | scrut, arms> ->',
+    'let <a_s, l_s, ts> = emit_e ctx env lfns next_slot false scrut acc lid in',
+    'emit_pat lit_tbl fb_lbl pat scrut_slot ts env (scrut_slot + 1) next_lbl a (l + 1)',
+    'plan_guard_code emit_e ctx env2 lfns ns2 next_lbl guard a_pat l1',
+    'emit_scalar_plan emit_e ctx env2 lfns leaf_base types ns2 fb_lbl val target_ty is_tail bp a_grd l2',
+    'let irref = plan_arm_irrefutable pat guard in',
+    'go arms a_store (l_s + 2)',
     '| <"inert" | expr> ->',
     'let a1c = emit_coerce te target_ty fb_lbl a1 in',
     'let plan = named_block_plan name body in',
@@ -567,6 +574,17 @@ ordered("aot-block-region-emit", aot_block_emit, [
     'let <a1, l1, tv> = emit_e ctx env0 lfns slot false rhs a l in',
     'go rest (slot + 1) (map_put bname (<slot, tv>) env0) a2 l1',
 ])
+aot_plan_helpers = region(aot_src, 'def plan_guard_code emit_e ctx env lfns next_slot next_lbl guard a lid =',
+                          'def rec emit_scalar_plan', "aot-plan-guard-helper")
+ordered("aot-plan-guard-helper", aot_plan_helpers, [
+    'match guard with',
+    '| <> -> <a, lid>',
+    '| <g> ->',
+    'let agb = emit_coerce tg #bool next_lbl ag in',
+    '<rev_prepend [x_test_rr rax rax; x_jz next_lbl] agb, lg>',
+    'def plan_arm_irrefutable pat guard =',
+    'is_irrefutable_pat pat',
+])
 aot_scalar_branch = region(aot_src, 'def rec emit_scalar_plan',
                            'def emit_scalar_named', "aot-branch-scalar-plan")
 ordered("aot-branch-scalar-plan", aot_scalar_branch, [
@@ -606,6 +624,11 @@ ordered("aot-branch-region-plan", aot_region_branch, [
     'let a_then_j = x_jmp join_lbl :: a_then in',
     'emit_region_plan emit_e ctx env lfns leaf_base base_slot scrut_slot next_slot val fb_lbl target_ty is_tail ep a_else_start l_then',
     '<x_label join_lbl :: a_else, l_else, target_ty>',
+    '| <"switch" | scrut, arms> ->',
+    'let <a_s, l_s, ts> = emit_e ctx env lfns next_slot false scrut acc lid in',
+    'emit_pat lit_tbl fb_lbl pat scrut_slot ts env (scrut_slot + 1) next_lbl a (l + 1)',
+    'emit_region_plan emit_e ctx env2 lfns leaf_base base_slot scrut_slot ns2 val fb_lbl target_ty is_tail bp a_grd l2',
+    'go arms a_store (l_s + 2)',
     '| <"inert" | expr> ->',
 ])
 aot_region_named = region(aot_src, 'def emit_region_named',
@@ -619,5 +642,65 @@ ordered("aot-branch-region-named", aot_region_named, [
     'let plan_slot = scrut_slot + 1 in',
     'emit_region_eval_leaves emit_e ctx env lfns next_slot plan_slot val acc lid',
     'emit_region_plan emit_e ctx env lfns next_slot base_slot scrut_slot plan_slot val fb_lbl target_ty is_tail plan a_leaf l_leaf',
+])
+cert_switch_decode = region(cert_src, 'def mc_switch_guard_ok name guard =',
+                            'export def mc_named_block_plan name body =',
+                            "cert-switch-decode")
+ordered("cert-switch-decode", cert_switch_decode, [
+    'def mc_switch_guard_ok name guard =',
+    'if mc_expr_refs_name name g then <"bad" | "guard-escape">',
+    'else if mc_expr_binds_name name g then <"bad" | "guard-shadow">',
+    'if mc_expr_refs_name name scrut then <"bad" | "scrut-escape">',
+    'else if mc_expr_binds_name name scrut then <"bad" | "scrut-shadow">',
+    'else if list_len arms == 0 then <"bad" | "switch-no-arms">',
+    'if mc_pat_binds_name name pat then <"bad" | "pattern-shadow">',
+    'match mc_decode_plan name true body with',
+    '<"plan-arm" | pat, grd, bp> :: bps>',
+    '<"ok" | <"switch" | scrut, bps>>',
+])
+cert_switch_witness = region(cert_src, 'def mc_plan_guard_key guard =',
+                             'def mc_named_id_known id =',
+                             "cert-switch-witness")
+ordered("cert-switch-witness", cert_switch_witness, [
+    'def mc_plan_guard_key guard =',
+    '| <"switch" | scrut, arms> ->',
+    '<"plan-arm" | mc_pat_key pat, mc_plan_guard_key guard,',
+    '<"plan-switch" | mc_expr_key scrut, go arms>',
+    'def rec mc_plan_has_switch plan =',
+    '| <"switch" | _, _> -> true',
+    'def mc_match_flow_witness name body =',
+    '<"match-flow" | name, mc_plan_key (mc_named_block_plan name body)>',
+    'def mc_require_match_flow name body obs =',
+    'if mc_plan_has_switch plan then',
+    'mc_require_obl "match-flow" (mc_match_flow_witness name body) obs',
+    'else not (mc_obl_has_id "match-flow" obs)',
+])
+cert_switch_validate = region(cert_src, 'def rec mc_plan_region_ok name val plan =',
+                              'export def mc_named_let_region_ok name val body =',
+                              "cert-switch-region-validate")
+ordered("cert-switch-region-validate", cert_switch_validate, [
+    '| <"switch" | scrut, arms> ->',
+    'not (mc_pat_binds_name name pat)',
+    'not (mc_expr_refs_name name scrut)',
+    '&& not (mc_expr_binds_name name scrut)',
+    '&& list_len arms > 0',
+])
+aot_switch_size = region(aot_src, 'def rec named_plan_max_slots ems cur plan =',
+                         'def rec expr_max_slots cur expr =',
+                         "aot-switch-slots")
+ordered("aot-switch-slots", aot_switch_size, [
+    '| <"switch" | scrut, arms> ->',
+    'let c2 = cur + 1 + pat_slot_count pat in',
+    'let cg = match guard with | <g> -> ems c2 g | _ -> c2 in',
+    'let cb = named_plan_max_slots ems c2 bp in',
+    'max2 a (go arms cur)',
+])
+aot_switch_target = region(aot_src, 'def rec quick_plan_target_ty consts std_map env sigs plan =',
+                           'def rec emit_list_build', "aot-switch-target-ty")
+ordered("aot-switch-target-ty", aot_switch_target, [
+    '| <"switch" | _, arms> ->',
+    'let tb = quick_plan_target_ty consts std_map env sigs bp in',
+    '<"some" | c> -> <"some" | unify_rep c tb>',
+    'go arms (<"none" |>)',
 ])
 print(f"memory refinement checks passed (checks={checks})")

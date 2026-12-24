@@ -94,7 +94,8 @@ Certificate shape:
   deterministic digest/key derived from the program AST (`tree`, `consume`,
   `pure`, `window`, `body-match`, `arms-consume`, `no-escape`, `scalar-pattern`,
   `leaf-plan`, `int-leaf-plan`, `scalar-body`, `scalar-guards`,
-  `branch-flow`, `intervening-lets`, `scalar-tree`, `scalar-window`);
+  `branch-flow`, `match-flow`, `intervening-lets`, `scalar-tree`,
+  `scalar-window`);
 - rejected region analysis sites emit `<"memcert-rejected" | kind, reason>`;
 - scalar-ineligible sites emit `<"memcert-not-applicable" | kind>` so the AOT
   selector proceeds to the region certificate; malformed scalar certificates
@@ -105,7 +106,8 @@ Region obligations:
 - **direct** — `constructor-tree`, `consumes-tree`, `pure-pattern`,
   `region-window`;
 - **named** — `constructor-tree`, `body-match`, `arms-consume-tree`,
-  `branch-flow`, `intervening-lets`, `no-escape`, `region-window`.
+  `branch-flow`, `match-flow` (conditional on a multi-arm switch plan),
+  `intervening-lets`, `no-escape`, `region-window`.
 
 Scalar obligations:
 
@@ -113,7 +115,8 @@ Scalar obligations:
   `leaf-plan`, `int-leaf-plan`;
 - **named** — `constructor-tree`, `region-window`, `scalar-pattern` (all arm
   patterns), `leaf-plan`, `int-leaf-plan`, `body-match`, `scalar-body`,
-  `scalar-guards`, `branch-flow`, `intervening-lets`, `no-escape`.
+  `scalar-guards`, `branch-flow`, `match-flow` (conditional on a multi-arm
+  switch plan), `intervening-lets`, `no-escape`.
 
 `leaf-plan` records leaf count plus immediate integer/scalar counts;
 `int-leaf-plan` records leaf count, immediate integer count, and syntactic
@@ -126,12 +129,17 @@ that references/captures `x`, any intervening binder that shadows `x`, and
 non-simple intervening forms (`let rec`, function-bind, `let <pat>`, `let try`),
 and the match arms must not bind `x` either. `branch-flow` records the complete
 decoded consumer plan tree — ordered intervening `let` bindings (including
-branch-local ones), boolean `if`/two-arm branch conditions, nested branch plans,
-consuming `match x` nodes, and inert branch expressions that neither reference
-nor shadow `x`. The decoder requires branch conditions and inert branches to
-neither reference/capture nor shadow `x`; each consuming branch must locally
-match `x` with pure/region-safe or scalar-safe patterns and arms that do not
-reference or bind `x`.
+branch/arm-local ones), boolean `if`/two-arm branch conditions, multi-arm match
+switch nodes (scrutinee, per-arm patterns, optional guards, nested arm plans),
+nested branch/switch plans, consuming `match x` nodes, and inert branch/arm
+expressions that neither reference nor shadow `x`. The decoder requires branch
+conditions, switch scrutinees, arm guards, and inert arms to neither
+reference/capture nor shadow `x`, and rejects pattern binders that shadow `x`;
+each consuming arm must locally match `x` with pure/region-safe or scalar-safe
+patterns and arms that do not reference or bind `x`. `match-flow` is a
+mandatory obligation whenever the plan contains a multi-arm switch node,
+carrying its deterministic AST plan witness; missing or tampered `match-flow`
+(or `branch-flow`) witnesses force `#gc`.
 
 `mc_verify_direct`, `mc_verify_named`, `mc_verify_direct_scalar`, and
 `mc_verify_named_scalar` independently recompute the AST predicates and
@@ -182,12 +190,15 @@ extend the frame environment; consuming `match` nodes bind pattern variables to
 the reserved leaf slots with zero node writes/rollback; boolean branch nodes
 emit the condition with the normal GC-capable expression emitter, dispatch
 `x_test_rr rax rax; x_jz else_lbl` to recursively emitted branch plans, and
-join both branch results; inert branch expressions are emitted normally and
-coerced to the join representation type. This preserves lexical scope if an
-intervening let shadows a variable used by a leaf expression, supports
-branch-local lets and nested branches, and still introduces no heap/region
-allocation for the promoted constructor/leaf binding itself (the condition or an
-inert branch may still allocate normally with the GC baseline).
+join both branch results; multi-arm `match` switch nodes evaluate the
+scrutinee, run normal pattern/guard dispatch per arm, and recursively emit each
+arm's plan; inert branch/arm expressions are emitted normally and coerced to
+the join representation type. This preserves lexical scope if an intervening
+let shadows a variable used by a leaf expression, supports branch/arm-local
+lets and nested if/match plans, and still introduces no heap/region allocation
+for the promoted constructor/leaf binding itself (the condition, scrutinee,
+guards, or inert branches/arms may still allocate normally with the GC
+baseline).
 
 ### 3.2 Multi-node region block and branch planning
 
@@ -198,16 +209,18 @@ scoped region block that:
    evaluates/coerces **all leaves first** in the surrounding environment,
    storing their handles in reserved frame slots so they remain valid across
    branch/rollback;
-2. runs the decoded named plan (`emit_region_plan`): top-level and branch-local
-   intervening `let y = rhs` bindings are emitted sequentially into frame slots
-   before any consuming match in that path; boolean branch conditions are
-   evaluated by the normal emitter (persistent GC allocations safe below any
-   later region window) and dispatch to recursively emitted branch plans; inert
-   branches that do not reference/shadow `x` are emitted without allocating any
-   region tree;
-3. at each consuming `match x` node, saves the current `vm_off_top` as the
-   region base in a frame slot **after** all preceding lets/condition
-   allocations have completed;
+2. runs the decoded named plan (`emit_region_plan`): top-level and branch/arm-
+   local intervening `let y = rhs` bindings are emitted sequentially into frame
+   slots before any consuming match in that path; boolean branch conditions,
+   multi-arm switch scrutinees, and arm guards are evaluated by the normal
+   emitter (persistent GC allocations safe below any later region window) and
+   dispatch to recursively emitted branch/arm plans; pattern matching for
+   switch arms uses the normal frame-slot pattern emitter; inert branches/arms
+   that do not reference/shadow `x` are emitted without allocating any region
+   tree;
+3. at each consuming `match x` node (one per consuming branch/arm path), saves
+   the current `vm_off_top` as the region base in a frame slot **after** all
+   preceding lets/scrutinee/guard allocations have completed;
 4. builds the constructor tree bottom-up with `emit_region_build`: each
    `e_fork`/`e_cons`/`e_stem` node is written directly into
    `nodes[vm_off_top]` and bumps `vm_off_top` by one; if the node arena is full
@@ -261,7 +274,7 @@ Three registries are wired into `test-memory-proofs`:
   the old heap as tail.
 
 2. `examples/memory_certificate_obligations.tpf` / `.tsv` —
-   **48 proved / 0 open** proof-carrying certificate obligations modelling the
+   **60 proved / 0 open** proof-carrying certificate obligations modelling the
    trusted checker:
    - valid direct and named certificates select region allocation and preserve
      the persistent heap / roll back exactly;
@@ -280,11 +293,15 @@ Three registries are wired into `test-memory-proofs`:
    - branch-local control flow: both-consume, one-consume/one-inert, and nested
      branch plans select region allocation/rollback; condition reference/capture,
      branch escape/capture/shadow, missing branch-flow witness, and tampered
-     witness all fall back to GC and GC heap allocation.
+     witness all fall back to GC and GC heap allocation;
+   - multi-arm match switch control flow: all-consume, guard+inert, and nested
+     arm plans select region allocation/rollback; scrutinee/guard escape/
+     capture, pattern-binder shadowing, arm escape/capture/shadow, missing or
+     tampered `match-flow` witness all fall back to GC and GC heap allocation.
 
 3. `examples/memory_scalar_obligations.tpf` / `.tsv` —
-   **76 proved / 0 open** scalar-replacement / unboxed-leaf / guarded-arm /
-   multi-statement-block / branch-flow obligations:
+   **89 proved / 0 open** scalar-replacement / unboxed-leaf / guarded-arm /
+   multi-statement-block / branch-flow / switch-flow obligations:
    - nested constructor trees destructure into exact ordered leaf slots and
      immediate integer leaf sums preserve arithmetic values;
    - fixed-length `p_list` values preserve length/order and slot projections;
@@ -310,6 +327,10 @@ Three registries are wired into `test-memory-proofs`:
      plans preserve scalar heap/region/slots; condition escape, branch escape/
      capture/shadow, missing branch-flow witness, and tampered witness force GC
      allocation;
+   - scalar multi-arm switch flow: all-consume, guard+inert, and nested arm
+     plans preserve scalar heap/region/slots; scrutinee/guard escape/capture,
+     pattern-binder shadow, arm escape/capture/shadow, missing or tampered
+     `match-flow` witness force GC allocation;
    - accepted scalar runs preserve heap/region, rejected/malformed runs use GC
      allocation.
 
@@ -349,6 +370,11 @@ emitted Tuna builders/source, not an independent binary proof.
   modes `branch_cond_escape`, `branch_escape_*`, `branch_capture_*`, and
   `branch_shadow_*` exercise rejection of condition/branch reference, capture,
   or shadowing back to GC;
+- `switch_scalar_*`, `switch_region_*`, `switch_region_alloc_*`,
+  `switch_scalar_nested`, and `switch_arm_*` exercise certified multi-arm match
+  switch plans with guards, arm-local lets, nested if/match composition,
+  per-arm region rollback with persistent arm-local allocations, inert arms,
+  and negative scrutinee/guard/arm escape, capture, and shadowing fallback;
 - `gc`, `literal`, and `fallback` exercise safe GC fallback paths;
 - `store` stores a named local constructor in an escaping constructor and
   `escape` returns a named binding, exercising conservative escape rejection
@@ -371,8 +397,10 @@ guard expressions, scalar-ineligible/tampered/malformed scalar certificates,
 valid intervening-let scalar/region certificates (including chained lets),
 escaping/capturing/shadowing/pattern-shadowing intervening lets, valid branch
 flow scalar/region/inert certificates, condition/branch escape, capture,
-binding shadow, pattern shadow, and missing or tampered `intervening-lets`/
-`branch-flow` witnesses.
+binding shadow, pattern shadow, valid multi-arm switch scalar/region/nested
+certificates, scrutinee/guard escape, pattern-binder shadow, arm escape/capture/
+shadow, and missing or tampered `intervening-lets`/`branch-flow`/`match-flow`
+witnesses.
 
 It also performs a deterministic before/after three-way benchmark on a
 2,200,000-iteration workload (all variants return the identical result):
@@ -408,12 +436,13 @@ first scalar/unboxing performance slice, not the full adaptive memory system:
 - escape analysis is syntactic and intentionally local: it recognizes direct
   destructuring and named constructor bindings consumed by a match either
   immediately, after a bounded chain of simple non-recursive intervening
-  `let y = rhs` bindings, or through certified boolean `if`/two-arm branch plans
-  (including nested branches and branch-local lets) where conditions and inert
-  branches neither reference/capture nor shadow the bound name and every
-  consuming branch locally matches it; general interprocedural/control-flow
-  escape and lifetime analysis, non-boolean/guarded branch control flow,
-  loops over temporary regions, and exceptions remain future work;
+  `let y = rhs` bindings, or through certified branch/switch plans (boolean
+  `if`/two-arm branches and multi-arm `match` switches, including arm guards,
+  arm-local lets, and nested if/match composition) where scrutinees, guards,
+  and inert arms neither reference/capture nor shadow the bound name and every
+  consuming arm locally matches it; general interprocedural/control-flow escape
+  and lifetime analysis, loops over temporary regions, call/cc-style control
+  flow, and exceptions remain future work;
 - scalar replacement is intentionally conservative: patterns cover irrefutable
   binders, fixed-length `p_list`, and no-allocation refutable
   `p_num`/`p_bool`/`p_leaf` leaves; named scalar promotion covers multi-arm
