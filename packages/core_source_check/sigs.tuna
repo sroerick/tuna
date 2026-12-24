@@ -23,6 +23,15 @@ def poly2 ty = <"scheme" | [-1; -2], ty>
 def poly3 ty = <"scheme" | [-1; -2; -3], ty>
 def poly4 ty = <"scheme" | [-1; -2; -3; -4], ty>
 def poly5 ty = <"scheme" | [-1; -2; -3; -4; -5], ty>
+def poly6 ty = <"scheme" | [-1; -2; -3; -4; -5; -6], ty>
+def poly7 ty = <"scheme" | [-1; -2; -3; -4; -5; -6; -7], ty>
+def poly8 ty = <"scheme" | [-1; -2; -3; -4; -5; -6; -7; -8], ty>
+def poly9 ty = <"scheme" | [-1; -2; -3; -4; -5; -6; -7; -8; -9], ty>
+def poly10 ty = <"scheme" | [-1; -2; -3; -4; -5; -6; -7; -8; -9; -10], ty>
+def poly11 ty = <"scheme" | [-1; -2; -3; -4; -5; -6; -7; -8; -9; -10; -11], ty>
+def poly12 ty = <"scheme" | [-1; -2; -3; -4; -5; -6; -7; -8; -9; -10; -11; -12], ty>
+def poly13 ty = <"scheme" | [-1; -2; -3; -4; -5; -6; -7; -8; -9; -10; -11; -12; -13], ty>
+def poly14 ty = <"scheme" | [-1; -2; -3; -4; -5; -6; -7; -8; -9; -10; -11; -12; -13; -14], ty>
 
 def std_list_sigs = [
   <"list_len", poly1 (fn1 (ty_list ta) ty_nat)>;
@@ -619,6 +628,97 @@ def flashcards_sigs = [
   <"tcvm_pp_flashcards_version", poly1 (ty_fun ta ty_nat)>
 ]
 
+def workout_sigs = [
+  <"tcvm_pp_workout_abandon_session", mono (ty_fun ty_string (ty_fun ty_string (ty_fun ty_string (ty_fun ty_tree ty_tree))))>;
+  <"tcvm_pp_workout_block_exercise", mono (ty_fun ty_tree ty_string)>;
+  <"tcvm_pp_workout_block_gate_ref", mono (ty_fun ty_tree ty_string)>;
+  <"tcvm_pp_workout_block_kind", mono (ty_fun ty_tree ty_string)>;
+  <"tcvm_pp_workout_block_label", mono (ty_fun ty_tree ty_string)>;
+  <"tcvm_pp_workout_block_load", mono (ty_fun ty_tree ty_nat)>;
+  <"tcvm_pp_workout_block_reps_max", mono (ty_fun ty_tree ty_nat)>;
+  <"tcvm_pp_workout_block_reps_min", mono (ty_fun ty_tree ty_nat)>;
+  <"tcvm_pp_workout_block_rest", mono (ty_fun ty_tree ty_nat)>;
+  <"tcvm_pp_workout_block_rpe_cap", mono (ty_fun ty_tree ty_nat)>;
+  <"tcvm_pp_workout_block_sets", mono (ty_fun ty_tree ty_nat)>;
+  <"tcvm_pp_workout_bodyweight_summary", mono (ty_fun (ty_list ty_tree) (ty_fun ty_string (ty_fun ty_string (ty_fun ty_nat ty_tree))))>;
+  <"tcvm_pp_workout_bw_date", mono (ty_fun ty_tree ty_string)>;
+  <"tcvm_pp_workout_bw_id", mono (ty_fun ty_tree ty_string)>;
+  <"tcvm_pp_workout_bw_key", mono (ty_fun ty_tree ty_string)>;
+  <"tcvm_pp_workout_bw_load", mono (ty_fun ty_tree ty_nat)>;
+  <"tcvm_pp_workout_bw_notes", mono (ty_fun ty_tree ty_string)>;
+  <"tcvm_pp_workout_bw_orig", mono (ty_fun ty_tree ty_nat)>;
+  <"tcvm_pp_workout_bw_parts", mono (ty_fun ty_tree ty_tree)>;
+  <"tcvm_pp_workout_bw_summary_parts", mono (ty_fun ty_tree ty_tree)>;
+  <"tcvm_pp_workout_bw_unit", mono (ty_fun ty_tree ty_string)>;
+  <"tcvm_pp_workout_canon_exercise", mono (ty_fun ty_string ty_string)>;
+  <"tcvm_pp_workout_complete_session", mono (ty_fun ty_string (ty_fun ty_string (ty_fun ty_nat (ty_fun ty_tree ty_tree))))>;
+  <"tcvm_pp_workout_error_tag", mono (ty_fun ty_nat ty_string)>;
+  <"tcvm_pp_workout_eval_gate", poly1 (ty_fun ta (ty_fun ty_tree (ty_fun (ty_list ty_tree) (ty_fun (ty_list ty_tree) (ty_fun (ty_list ty_tree) (ty_fun ty_string (ty_fun ty_nat (ty_fun ty_nat ty_tree))))))))>;
+  <"tcvm_pp_workout_fact_date", mono (ty_fun ty_tree ty_string)>;
+  <"tcvm_pp_workout_fact_exercise", mono (ty_fun ty_tree ty_string)>;
+  <"tcvm_pp_workout_fact_id", mono (ty_fun ty_tree ty_string)>;
+  <"tcvm_pp_workout_fact_index", mono (ty_fun ty_tree ty_nat)>;
+  <"tcvm_pp_workout_fact_key", mono (ty_fun ty_tree ty_string)>;
+  <"tcvm_pp_workout_fact_load", mono (ty_fun ty_tree ty_nat)>;
+  <"tcvm_pp_workout_fact_notes", mono (ty_fun ty_tree ty_string)>;
+  <"tcvm_pp_workout_fact_orig_load", mono (ty_fun ty_tree ty_nat)>;
+  <"tcvm_pp_workout_fact_reps", mono (ty_fun ty_tree ty_nat)>;
+  <"tcvm_pp_workout_fact_rir", mono (ty_fun ty_tree ty_string)>;
+  <"tcvm_pp_workout_fact_rpe", mono (ty_fun ty_tree ty_nat)>;
+  <"tcvm_pp_workout_fact_session", mono (ty_fun ty_tree ty_string)>;
+  <"tcvm_pp_workout_fact_tempo", mono (ty_fun ty_tree ty_string)>;
+  <"tcvm_pp_workout_fact_unit", mono (ty_fun ty_tree ty_string)>;
+  <"tcvm_pp_workout_gate_crit_of", mono (ty_fun ty_tree ty_tree)>;
+  <"tcvm_pp_workout_gate_id_of", mono (ty_fun ty_tree ty_string)>;
+  <"tcvm_pp_workout_gate_next_reps", mono (ty_fun ty_tree ty_nat)>;
+  <"tcvm_pp_workout_gate_result_parts", mono (ty_fun ty_tree ty_tree)>;
+  <"tcvm_pp_workout_gate_step_inc", mono (ty_fun ty_tree ty_nat)>;
+  <"tcvm_pp_workout_gate_step_kind", mono (ty_fun ty_tree ty_string)>;
+  <"tcvm_pp_workout_gate_step_value", mono (ty_fun ty_tree ty_nat)>;
+  <"tcvm_pp_workout_log_bodyweight", mono (ty_fun ty_string (ty_fun ty_tree (ty_fun ty_tree ty_tree)))>;
+  <"tcvm_pp_workout_log_set", mono (ty_fun ty_string (ty_fun ty_tree (ty_fun ty_tree ty_tree)))>;
+  <"tcvm_pp_workout_make_block", poly9 (ty_fun ta (ty_fun tb (ty_fun ty_string (ty_fun tc (ty_fun td (ty_fun te (ty_fun (ty_var (-6)) (ty_fun (ty_var (-7)) (ty_fun (ty_var (-8)) (ty_fun (ty_var (-9)) ty_tree))))))))))>;
+  <"tcvm_pp_workout_make_bw_fact", poly7 (ty_fun ta (ty_fun tb (ty_fun tc (ty_fun td (ty_fun te (ty_fun (ty_var (-6)) (ty_fun (ty_var (-7)) ty_tree)))))))>;
+  <"tcvm_pp_workout_make_gate_def", poly6 (ty_fun ta (ty_fun tb (ty_fun tc (ty_fun td (ty_fun te (ty_fun (ty_var (-6)) ty_tree))))))>;
+  <"tcvm_pp_workout_make_program", poly5 (ty_fun ta (ty_fun tb (ty_fun tc (ty_fun td (ty_fun te ty_tree)))))>;
+  <"tcvm_pp_workout_make_session", poly8 (ty_fun ta (ty_fun tb (ty_fun tc (ty_fun td (ty_fun te (ty_fun (ty_var (-6)) (ty_fun (ty_var (-7)) (ty_fun (ty_var (-8)) ty_tree))))))))>;
+  <"tcvm_pp_workout_make_set_fact", poly13 (ty_fun ta (ty_fun tb (ty_fun tc (ty_fun ty_string (ty_fun td (ty_fun te (ty_fun (ty_var (-6)) (ty_fun (ty_var (-7)) (ty_fun (ty_var (-8)) (ty_fun (ty_var (-9)) (ty_fun (ty_var (-10)) (ty_fun (ty_var (-11)) (ty_fun (ty_var (-12)) (ty_fun (ty_var (-13)) ty_tree))))))))))))))>;
+  <"tcvm_pp_workout_normalize_mass", mono (ty_fun ty_nat (ty_fun ty_string ty_tree))>;
+  <"tcvm_pp_workout_open_session", mono (ty_fun ty_string (ty_fun ty_string (ty_fun ty_string (ty_fun ty_string (ty_fun ty_string (ty_fun ty_tree ty_tree))))))>;
+  <"tcvm_pp_workout_parse_program", mono (ty_fun ty_tree ty_tree)>;
+  <"tcvm_pp_workout_plan_parts", mono (ty_fun ty_tree ty_tree)>;
+  <"tcvm_pp_workout_plan_session", mono (ty_fun ty_tree (ty_fun (ty_list ty_tree) ty_tree))>;
+  <"tcvm_pp_workout_planned_block_parts", mono (ty_fun ty_tree ty_tree)>;
+  <"tcvm_pp_workout_pr_parts", mono (ty_fun ty_tree ty_tree)>;
+  <"tcvm_pp_workout_pr_summary", poly1 (ty_fun (ty_list ty_tree) (ty_fun ta (ty_fun ty_string ty_tree)))>;
+  <"tcvm_pp_workout_prescription_parts", mono (ty_fun ty_tree ty_tree)>;
+  <"tcvm_pp_workout_program_blocks", poly1 (ty_fun ty_tree (ty_list ta))>;
+  <"tcvm_pp_workout_program_gates", mono (ty_fun (ty_list ty_tree) (ty_list ty_tree))>;
+  <"tcvm_pp_workout_program_id", mono (ty_fun ty_tree ty_string)>;
+  <"tcvm_pp_workout_program_intensity", mono (ty_fun ty_tree ty_string)>;
+  <"tcvm_pp_workout_program_params", poly1 (ty_fun ty_tree (ty_list ta))>;
+  <"tcvm_pp_workout_program_version", mono (ty_fun ty_tree ty_nat)>;
+  <"tcvm_pp_workout_put_program", mono (ty_fun ty_string (ty_fun ty_tree (ty_fun ty_tree ty_tree)))>;
+  <"tcvm_pp_workout_reopen_session", mono (ty_fun ty_string (ty_fun ty_string (ty_fun ty_string (ty_fun ty_tree ty_tree))))>;
+  <"tcvm_pp_workout_session_date", mono (ty_fun ty_tree ty_string)>;
+  <"tcvm_pp_workout_session_doc_hash", mono (ty_fun ty_tree ty_string)>;
+  <"tcvm_pp_workout_session_duration", mono (ty_fun ty_tree ty_nat)>;
+  <"tcvm_pp_workout_session_id", mono (ty_fun ty_tree ty_string)>;
+  <"tcvm_pp_workout_session_intensity", mono (ty_fun ty_tree ty_string)>;
+  <"tcvm_pp_workout_session_notes", mono (ty_fun ty_tree ty_string)>;
+  <"tcvm_pp_workout_session_parts", mono (ty_fun ty_tree ty_tree)>;
+  <"tcvm_pp_workout_session_program", mono (ty_fun ty_tree ty_string)>;
+  <"tcvm_pp_workout_session_state", mono (ty_fun ty_tree ty_string)>;
+  <"tcvm_pp_workout_set_parts", mono (ty_fun ty_tree ty_tree)>;
+  <"tcvm_pp_workout_smoke", poly1 (ty_fun ta ty_tree)>;
+  <"tcvm_pp_workout_state_parts", mono (ty_fun ty_tree ty_tree)>;
+  <"tcvm_pp_workout_store_load", mono (ty_fun ty_string ty_tree)>;
+  <"tcvm_pp_workout_validate_date", mono (ty_fun ty_string ty_tree)>;
+  <"tcvm_pp_workout_verify_journal", mono (ty_fun (ty_list ty_tree) ty_tree)>;
+  <"tcvm_pp_workout_volume_rollup", mono (ty_fun (ty_list ty_tree) (ty_fun (ty_list ty_tree) (ty_fun ty_string (ty_fun ty_string (ty_fun ty_string (ty_fun ty_nat (ty_fun ty_bool ty_tree)))))))>;
+  <"tcvm_pp_workout_volume_rollup_parts", mono (ty_fun ty_tree ty_tree)>
+]
+
 export def core_pkg_sigs pkg =
   match pkg with
   | "core/std" ->
@@ -640,6 +740,7 @@ export def core_pkg_sigs pkg =
   | "pkg/tcvm_pp_pads" -> <"some" | pads_sigs>
   | "pkg/tcvm_pp_filmstrip" -> <"some" | filmstrip_sigs>
   | "pkg/tcvm_pp_flashcards" -> <"some" | flashcards_sigs>
+  | "pkg/tcvm_pp_workout" -> <"some" | workout_sigs>
   | _ -> <"none" |>
 
 -- Primitive descriptors: <"some" | arity, helper_var_name, return_ty>
