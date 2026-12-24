@@ -555,6 +555,7 @@ def filmstrip_sigs = [
   <"tcvm_pp_filmstrip_move_pane", mono (fn3 ty_tree ty_nat ty_string ty_tree)>;
   <"tcvm_pp_filmstrip_rail_select", mono (fn3 ty_tree ty_string ty_string ty_tree)>;
   <"tcvm_pp_filmstrip_render_shell", mono (fn1 ty_tree ty_tree)>;
+  <"tcvm_pp_filmstrip_render_rail", mono (fn1 ty_tree ty_tree)>;
   <"tcvm_pp_filmstrip_handle_hotkey", mono (fn2 ty_tree ty_string ty_tree)>
 ]
 
