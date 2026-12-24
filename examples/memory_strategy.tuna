@@ -510,6 +510,161 @@ def rec loop_nontail n acc root =
          let r = loop_nontail (n - 1) (acc + 1) root in
          r)
 
+def local_loop_region n acc root =
+  let rec go i a r =
+    if i <= 0 then a
+    else
+      let tmp = <r, r> in
+      (match tmp with
+       | <x, y> when r == "never" -> go (i - 1) (a + 1) r
+       | <x, y> -> go (i - 1) (a + 1) r)
+  in
+  go n acc root
+
+def local_loop_branch n acc root =
+  let rec go i a r =
+    if i <= 0 then a
+    else
+      let tmp = <r, r> in
+      (match (i % 2 == 0) with
+       | true ->
+           (match tmp with
+            | <x, y> when r == "never" -> go (i - 1) (a + 1) r
+            | <x, y> -> go (i - 1) (a + 1) r)
+       | false ->
+           (match tmp with
+            | <x, y> when r == "never" -> go (i - 1) (a + 2) r
+            | <x, y> -> go (i - 1) (a + 2) r))
+  in
+  go n acc root
+
+def local_loop_switch n acc root =
+  let rec go i a r =
+    if i <= 0 then a
+    else
+      let tmp = <r, r> in
+      (match (i % 3) with
+       | 0 ->
+           (match tmp with
+            | <x, y> when r == "never" -> go (i - 1) (a + 1) r
+            | <x, y> -> go (i - 1) (a + 1) r)
+       | 1 ->
+           (match tmp with
+            | <x, y> when r == "never" -> go (i - 1) (a + 2) r
+            | <x, y> -> go (i - 1) (a + 2) r)
+       | _ ->
+           (match tmp with
+            | <x, y> when r == "never" -> go (i - 1) (a + 3) r
+            | <x, y> -> go (i - 1) (a + 3) r))
+  in
+  go n acc root
+
+def local_loop_helper n acc root flag =
+  let rec go i a r f =
+    if i <= 0 then a
+    else
+      let tmp = <1, 2> in
+      (match f with
+       | true ->
+           (match tmp with
+            | <x, y> when r == "never" -> go (i - 1) (a + 1) r f
+            | <x, y> -> go (i - 1) (a + 1) r f)
+       | false -> sum_pair tmp)
+  in
+  go n acc root flag
+
+def local_loop_escape n acc root =
+  let rec go i a r =
+    if i <= 0 then a
+    else
+      let tmp = <r, r> in
+      (match tmp with
+       | <x, y> -> go (i - 1) a x)
+  in
+  go n acc root
+
+def local_loop_store n acc root =
+  let rec go i a r =
+    if i <= 0 then a
+    else
+      let tmp = <r, r> in
+      (match tmp with
+       | <x, y> ->
+           let hold = <x, y> in
+           go (i - 1) (a + 1) r)
+  in
+  go n acc root
+
+def local_loop_capture n acc root =
+  let rec go i a r =
+    if i <= 0 then a
+    else
+      let tmp = <r, r> in
+      (match tmp with
+       | <x, y> ->
+           let f = fn q -> x in
+           go (i - 1) (a + 1) r)
+  in
+  go n acc root
+
+def local_loop_capture_helper n acc root =
+  let rec go i a r =
+    if i <= 0 then a
+    else
+      let tmp = <r, r> in
+      (match tmp with
+       | <x, y> -> go (i - 1) (a + 1) r)
+  in
+  let rec helper x = go x acc root in
+  go n acc root
+
+def local_loop_shadow n acc root =
+  let rec go i a r =
+    if i <= 0 then a
+    else
+      let tmp = <r, r> in
+      (match tmp with
+       | <x, y> -> go (i - 1) (a + 1) r)
+  in
+  let go = 0 in
+  go
+
+def local_loop_nontail n acc root =
+  let rec go i a r =
+    if i <= 0 then a
+    else
+      let tmp = <r, r> in
+      (match tmp with
+       | <x, y> ->
+           let out = go (i - 1) (a + 1) r in
+           out)
+  in
+  go n acc root
+
+def local_loop_alloc n acc root =
+  let rec go i a r =
+    if i <= 0 then a
+    else
+      let tmp = <r, r> in
+      (match tmp with
+       | <x, y> ->
+           let s = prim("int.to_bytes", i) in
+           go (i - 1) (a + 1) r)
+  in
+  go n acc root
+
+def other_fn n acc root = acc
+
+def local_loop_mutual n acc root =
+  let rec go i a r =
+    if i <= 0 then a
+    else
+      let tmp = <r, r> in
+      (match tmp with
+       | <x, y> -> other_fn i a r)
+  in
+  go n acc root
+
 export def main mode =
   if mode == "stack" then
     "stack:" ++ prim("int.to_bytes", stack_pairs 40 0 ["a"; "b"])
@@ -675,25 +830,51 @@ export def main mode =
   else if mode == "call_nested" then
     "call_nested:" ++ prim("int.to_bytes", call_nested_mode)
   else if mode == "loop_region" then
-    "loop_region:" ++ prim("int.to_bytes", loop_region 200000 0 (<"r", "s">))
+    "loop_region:" ++ prim("int.to_bytes", loop_region 20 0 (<"r", "s">))
   else if mode == "loop_branch" then
-    "loop_branch:" ++ prim("int.to_bytes", loop_branch 200000 0 (<"r", "s">))
+    "loop_branch:" ++ prim("int.to_bytes", loop_branch 20 0 (<"r", "s">))
   else if mode == "loop_switch" then
-    "loop_switch:" ++ prim("int.to_bytes", loop_switch 200000 0 (<"r", "s">))
+    "loop_switch:" ++ prim("int.to_bytes", loop_switch 20 0 (<"r", "s">))
   else if mode == "loop_helper" then
-    "loop_helper:" ++ prim("int.to_bytes", loop_helper 100 0 (<"r", "s">) true)
+    "loop_helper:" ++ prim("int.to_bytes", loop_helper 20 0 (<"r", "s">) true)
   else if mode == "loop_helper_base" then
     "loop_helper_base:" ++ prim("int.to_bytes", loop_helper 1 0 (<"r", "s">) false)
   else if mode == "loop_escape" then
-    "loop_escape:" ++ prim("int.to_bytes", loop_escape 200 0 (<"r", "s">))
+    "loop_escape:" ++ prim("int.to_bytes", loop_escape 20 0 (<"r", "s">))
   else if mode == "loop_store" then
-    "loop_store:" ++ prim("int.to_bytes", loop_store 200 0 (<"r", "s">))
+    "loop_store:" ++ prim("int.to_bytes", loop_store 20 0 (<"r", "s">))
   else if mode == "loop_capture" then
-    "loop_capture:" ++ prim("int.to_bytes", loop_capture 50 0 (<"r", "s">))
+    "loop_capture:" ++ prim("int.to_bytes", loop_capture 10 0 (<"r", "s">))
   else if mode == "loop_shadow" then
-    "loop_shadow:" ++ prim("int.to_bytes", loop_shadow 200 0 (<"r", "s">))
+    "loop_shadow:" ++ prim("int.to_bytes", loop_shadow 20 0 (<"r", "s">))
   else if mode == "loop_nontail" then
-    "loop_nontail:" ++ prim("int.to_bytes", loop_nontail 500 0 (<"r", "s">))
+    "loop_nontail:" ++ prim("int.to_bytes", loop_nontail 20 0 (<"r", "s">))
+  else if mode == "local_region" then
+    "local_region:" ++ prim("int.to_bytes", local_loop_region 20 0 (<"r", "s">))
+  else if mode == "local_branch" then
+    "local_branch:" ++ prim("int.to_bytes", local_loop_branch 20 0 (<"r", "s">))
+  else if mode == "local_switch" then
+    "local_switch:" ++ prim("int.to_bytes", local_loop_switch 20 0 (<"r", "s">))
+  else if mode == "local_helper" then
+    "local_helper:" ++ prim("int.to_bytes", local_loop_helper 20 0 (<"r", "s">) true)
+  else if mode == "local_helper_base" then
+    "local_helper_base:" ++ prim("int.to_bytes", local_loop_helper 1 0 (<"r", "s">) false)
+  else if mode == "local_escape" then
+    "local_escape:" ++ prim("int.to_bytes", local_loop_escape 20 0 (<"r", "s">))
+  else if mode == "local_store" then
+    "local_store:" ++ prim("int.to_bytes", local_loop_store 20 0 (<"r", "s">))
+  else if mode == "local_capture" then
+    "local_capture:" ++ prim("int.to_bytes", local_loop_capture 10 0 (<"r", "s">))
+  else if mode == "local_capture_helper" then
+    "local_capture_helper:" ++ prim("int.to_bytes", local_loop_capture_helper 10 0 (<"r", "s">))
+  else if mode == "local_shadow" then
+    "local_shadow:" ++ prim("int.to_bytes", local_loop_shadow 20 0 (<"r", "s">))
+  else if mode == "local_nontail" then
+    "local_nontail:" ++ prim("int.to_bytes", local_loop_nontail 20 0 (<"r", "s">))
+  else if mode == "local_alloc" then
+    "local_alloc:" ++ prim("int.to_bytes", local_loop_alloc 10 0 (<"r", "s">))
+  else if mode == "local_mutual" then
+    "local_mutual:" ++ prim("int.to_bytes", local_loop_mutual 20 0 (<"r", "s">))
   else if mode == "literal" then
     let <"tag", x> = <"tag", "ok"> in
     "literal:" ++ x

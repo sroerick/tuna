@@ -67,7 +67,8 @@ import "core/memory_cert" [
   mc_named_scalar_ok_helpers, mc_emit_named_cert_helpers,
   mc_emit_named_scalar_cert_helpers, mc_verify_named_helpers,
   mc_verify_named_scalar_helpers, mc_emit_loop_cert_helpers,
-  mc_verify_loop_helpers
+  mc_verify_loop_helpers, mc_emit_local_loop_cert_helpers,
+  mc_verify_local_loop_helpers
 ]
 
 -- ── 1. O(log N) Integer Radix Map & TPK3 Export Merkle-Hash Extractor ───────
@@ -1354,7 +1355,7 @@ def rec expr_max_slots cur expr =
         max2 (expr_max_slots cur val) (expr_max_slots (cur + 1) body)
   | <"e_let" | _, _, params, val, body> ->
       let k = list_len params in
-      let after_val = expr_max_slots (cur + k) val in
+      let after_val = expr_max_slots (cur + k + 1) val in
       expr_max_slots after_val body
   | <"e_let_pat" | pat, val, body> ->
       if site_is_region val pat || scalar_direct_ok val pat then
@@ -2757,6 +2758,15 @@ def emit_safepoint_gc cur_id env acc lid =
     let a3 = pop_roots slots 0 a2 in
     <x_label skip_lbl :: a3, lid + 1>
 
+def apply_local_loop_reset lreset acc =
+  match lreset with
+  | <"active" | bslot> ->
+      rev_prepend [
+        x_load_disp rcx rbp (slot_disp bslot);
+        x_store_disp r15 vm_off_top rcx
+      ] acc
+  | _ -> acc
+
 def emit_call emit_e ctx env lfns next_slot is_tail fname args acc lid =
   let <tail_name, cur_id, <tail_base, _>, fn_ids, sigs, std_map, _, consts, fb_lbl, loop_lbl> = ctx in
   let arity = list_len args in
@@ -2771,7 +2781,7 @@ def emit_call emit_e ctx env lfns next_slot is_tail fname args acc lid =
   in
   -- 1. Check local `let rec` / helper functions first!
   match kv_get fname lfns with
-  | <"some" | <"lfn" | base_slot, lptypes, rty, entry_lbl, lloop_lbl>> ->
+  | <"some" | <"lfn" | base_slot, lptypes, rty, entry_lbl, lloop_lbl, lreset>> ->
       if is_tail && fname == tail_name then
         let <a_p, l1> = eval_push_typed lptypes args acc lid in
         let rec pop_slots i a =
@@ -2779,7 +2789,8 @@ def emit_call emit_e ctx env lfns next_slot is_tail fname args acc lid =
           else pop_slots (i - 1) (rev_prepend [x_pop rax; x_store_disp rbp (slot_disp (base_slot + i)) rax] a)
         in
         let a_pop = pop_slots (arity - 1) a_p in
-        let <a_gc, l2> = emit_safepoint_gc cur_id env a_pop l1 in
+        let a_reset = apply_local_loop_reset lreset a_pop in
+        let <a_gc, l2> = emit_safepoint_gc cur_id env a_reset l1 in
         <rev_prepend [x_sub_ri r12 1; x_jle fb_lbl; x_jmp lloop_lbl] a_gc, l2, rty>
       else
         -- Non-tail call to local fn: if currently inside fname, save/restore its param slots!
@@ -3369,6 +3380,12 @@ def rec emit_scalar_leaves emit_e ctx env lfns eval_slot leaf_base leaves idx ac
       emit_scalar_leaves emit_e ctx env lfns eval_slot leaf_base rest
         (idx + 1) a2 l1 (ty :: trev)
 
+def mem_local_loop_reset_ok helpers is_rec name params val body =
+  if not is_rec then false
+  else
+    let lcert = mc_emit_local_loop_cert_helpers helpers name params val body in
+    mc_verify_local_loop_helpers helpers name params val body lcert == #region
+
 def emit_scalar_direct emit_e ctx env lfns next_slot fb_lbl val pat body is_tail acc lid =
   let lc = scalar_leaf_count val in
   let after = next_slot + lc + 2 in
@@ -3718,12 +3735,16 @@ def rec emit_expr ctx env lfns next_slot is_tail expr acc lid =
         let <a1, l1, tv> = emit_expr ctx env lfns next_slot false val acc lid in
         let a2 = x_store_disp rbp (slot_disp next_slot) rax :: a1 in
         emit_expr ctx (map_put name (<next_slot, tv>) env) lfns (next_slot + 1) is_tail body a2 l1
-  | <"e_let" | name, _, params, val, body> ->
+  | <"e_let" | name, is_rec, params, val, body> ->
       -- Compile local `let rec` / helper as in-frame subroutine sharing rbp!
       let lptypes = infer_local_fn_ptypes std_map params val in
       let k = list_len lptypes in
       let base_slot = next_slot in
-      let after_val_slot = expr_max_slots (base_slot + k) val in
+      let helpers = named_helpers consts in
+      let loop_reset_ok = mem_local_loop_reset_ok helpers is_rec name params val body in
+      let loop_base_slot = base_slot + k in
+      let val_start = if loop_reset_ok then loop_base_slot + 1 else base_slot + k in
+      let after_val_slot = expr_max_slots val_start val in
       let entry_lbl = "_al_" ++ int_to_bytes cur_id ++ "_" ++ int_to_bytes lid in
       let lloop_lbl = "_al_" ++ int_to_bytes cur_id ++ "_" ++ int_to_bytes (lid + 1) in
       let after_lbl = "_al_" ++ int_to_bytes cur_id ++ "_" ++ int_to_bytes (lid + 2) in
@@ -3734,11 +3755,22 @@ def rec emit_expr ctx env lfns next_slot is_tail expr acc lid =
       in
       let lenv = bind_lps lptypes 0 env in
       let lrty = if is_tail then cur_rty else #tree in
-      let lfn_entry = <"lfn" | base_slot, lptypes, lrty, entry_lbl, lloop_lbl> in
+      let lreset =
+        if loop_reset_ok then <"active" | loop_base_slot> else <"inactive" |>
+      in
+      let lfn_entry = <"lfn" | base_slot, lptypes, lrty, entry_lbl, lloop_lbl, lreset> in
       let lfns2 = map_put name lfn_entry lfns in
       let lctx = <name, cur_id, <base_slot, lrty>, fn_ids, sigs, std_map, lit_tbl, consts, fb_lbl, lloop_lbl> in
-      let a0 = rev_prepend [x_jmp after_lbl; x_label entry_lbl; x_sub_ri rsp 8; x_label lloop_lbl] acc in
-      let <a_val, l1, tv> = emit_expr lctx lenv lfns2 (base_slot + k) true val a0 (lid + 3) in
+      let prolog_items =
+        if loop_reset_ok then
+          [x_jmp after_lbl; x_label entry_lbl; x_sub_ri rsp 8; x_label lloop_lbl;
+           x_load_disp rax r15 vm_off_top;
+           x_store_disp rbp (slot_disp loop_base_slot) rax]
+        else
+          [x_jmp after_lbl; x_label entry_lbl; x_sub_ri rsp 8; x_label lloop_lbl]
+      in
+      let a0 = rev_prepend prolog_items acc in
+      let <a_val, l1, tv> = emit_expr lctx lenv lfns2 val_start true val a0 (lid + 3) in
       let a_valc = emit_coerce tv lrty fb_lbl a_val in
       let a_after = rev_prepend [x_add_ri rsp 8; x_ret; x_label after_lbl] a_valc in
       emit_expr ctx env lfns2 after_val_slot is_tail body a_after l1

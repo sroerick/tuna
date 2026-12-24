@@ -13,7 +13,10 @@ import "core/memory_cert" [
   mc_callee_summary, mc_verify_callee_summary,
   mc_emit_loop_cert, mc_emit_loop_cert_helpers, mc_verify_loop,
   mc_verify_loop_helpers, mc_loop_body_ok, mc_loop_body_ok_helpers,
-  mc_loop_cert_with_obs
+  mc_loop_cert_with_obs, mc_emit_local_loop_cert,
+  mc_emit_local_loop_cert_helpers, mc_verify_local_loop,
+  mc_verify_local_loop_helpers, mc_local_loop_ok,
+  mc_local_loop_outer_ok, mc_local_loop_cert_with_obs
 ]
 
 def dval = <"e_fork" |
@@ -128,6 +131,9 @@ def loop_shell site =
 
 def loop_body =
   loop_shell (loop_site (loop_consume loop_pat loop_tail))
+
+def loop_outer_call =
+  mk_call3 "spin" <"e_var" | "n"> <"e_var" | "acc"> <"e_var" | "root">
 
 def cert_claims c =
   match c with
@@ -732,6 +738,125 @@ export def main mode =
     let bad = mc_loop_cert_with_obs c
       (drop_obl_entry "loop-reset" (cert_obs c)) in
     if mc_verify_loop "spin" loop_params loop_body bad == #gc then "gc" else "bad"
+  else if mode == "local_loop_valid" then
+    let c = mc_emit_local_loop_cert "spin" loop_params loop_body loop_outer_call in
+    let tc = mc_emit_loop_cert "spin" loop_params loop_body in
+    if mc_verify_local_loop "spin" loop_params loop_body loop_outer_call c == #region
+       && mc_local_loop_ok "spin" loop_params loop_body loop_outer_call == true
+       && mc_verify_loop "spin" loop_params loop_body c == #gc
+       && mc_verify_local_loop "spin" loop_params loop_body loop_outer_call tc == #gc
+       then "region" else "gc"
+  else if mode == "local_loop_valid_branch" then
+    let c1 = loop_consume loop_pat loop_tail in
+    let c2 = loop_consume loop_pat loop_tail in
+    let cond = <"e_binop" | ">=", <"e_var" | "acc">, <"e_num" | 0>> in
+    let plan = <"e_match" | cond,
+      [<"arm" | <"p_bool" | true>, <>, c1>;
+       <"arm" | <"p_bool" | false>, <>, c2>]> in
+    let body = loop_shell (loop_site plan) in
+    let c = mc_emit_local_loop_cert "spin" loop_params body loop_outer_call in
+    if mc_verify_local_loop "spin" loop_params body loop_outer_call c == #region
+       then "region" else "gc"
+  else if mode == "local_loop_valid_switch" then
+    let c1 = loop_consume loop_pat loop_tail in
+    let c2 = loop_consume loop_pat loop_tail in
+    let scrut = <"e_binop" | "%", <"e_var" | "acc">, <"e_num" | 2>> in
+    let plan = <"e_match" | scrut,
+      [<"arm" | <"p_num" | 0>, <>, c1>;
+       <"arm" | <"p_wild" |>, <>, c2>]> in
+    let body = loop_shell (loop_site plan) in
+    let c = mc_emit_local_loop_cert "spin" loop_params body loop_outer_call in
+    if mc_verify_local_loop "spin" loop_params body loop_outer_call c == #region
+       then "region" else "gc"
+  else if mode == "local_loop_valid_helper" then
+    let params4 = ["n"; "acc"; "root"; "flag"] in
+    let tail4 = mk_call4 "spin"
+      <"e_binop" | "-", <"e_var" | "n">, <"e_num" | 1>>
+      <"e_var" | "acc"> <"e_var" | "root"> <"e_var" | "flag"> in
+    let c1 = loop_consume loop_pat tail4 in
+    let hcall = <"e_app" | <"e_var" | "sum_pair">, <"e_var" | "tmp">> in
+    let plan = <"e_match" | <"e_var" | "flag">,
+      [<"arm" | <"p_bool" | true>, <>, c1>;
+       <"arm" | <"p_bool" | false>, <>, hcall>]> in
+    let body = loop_shell (loop_site plan) in
+    let outer = mk_call4 "spin" <"e_var" | "n"> <"e_var" | "acc">
+      <"e_var" | "root"> <"e_var" | "flag"> in
+    let helpers = [mk_sum_helper "sum_pair" "p" "a" "b"] in
+    let c = mc_emit_local_loop_cert_helpers helpers "spin" params4 body outer in
+    if mc_verify_local_loop_helpers helpers "spin" params4 body outer c == #region
+       then "region" else "gc"
+  else if mode == "local_loop_handle_escape" then
+    let outer = <"e_var" | "spin"> in
+    let c = mc_emit_local_loop_cert "spin" loop_params loop_body outer in
+    if mc_verify_local_loop "spin" loop_params loop_body outer c == #gc
+       && mc_local_loop_outer_ok "spin" outer == false
+       then "gc" else "bad"
+  else if mode == "local_loop_handle_store" then
+    let outer = mk_let_body "hold"
+      <"e_fork" | <"e_var" | "spin">, <"e_var" | "spin">> loop_outer_call in
+    let c = mc_emit_local_loop_cert "spin" loop_params loop_body outer in
+    if mc_verify_local_loop "spin" loop_params loop_body outer c == #gc
+       then "gc" else "bad"
+  else if mode == "local_loop_handle_capture" then
+    let fnv = <"e_fn" | ["q"], mk_call3 "spin" <"e_var" | "q"> <"e_num" | 0> <"e_var" | "root">> in
+    let outer = mk_let_body "f" fnv loop_outer_call in
+    let c = mc_emit_local_loop_cert "spin" loop_params loop_body outer in
+    if mc_verify_local_loop "spin" loop_params loop_body outer c == #gc
+       then "gc" else "bad"
+  else if mode == "local_loop_handle_shadow" then
+    let outer = mk_let_body "spin" <"e_num" | 0> <"e_var" | "spin"> in
+    let c = mc_emit_local_loop_cert "spin" loop_params loop_body outer in
+    if mc_verify_local_loop "spin" loop_params loop_body outer c == #gc
+       then "gc" else "bad"
+  else if mode == "local_loop_no_outer_call" then
+    let outer = <"e_num" | 0> in
+    let c = mc_emit_local_loop_cert "spin" loop_params loop_body outer in
+    if mc_verify_local_loop "spin" loop_params loop_body outer c == #gc
+       then "gc" else "bad"
+  else if mode == "local_loop_mutual" then
+    let bad_tail = mk_call3 "other" <"e_var" | "n"> <"e_var" | "acc"> <"e_var" | "root"> in
+    let body = loop_shell (loop_site (loop_consume loop_pat bad_tail)) in
+    let c = mc_emit_local_loop_cert "spin" loop_params body loop_outer_call in
+    if mc_verify_local_loop "spin" loop_params body loop_outer_call c == #gc
+       then "gc" else "bad"
+  else if mode == "local_loop_helper_capture" then
+    let helper_val = mk_call3 "spin" <"e_var" | "x"> <"e_num" | 0> <"e_var" | "root"> in
+    let outer = <"e_let" | "helper", true, ["x"], helper_val, loop_outer_call> in
+    let c = mc_emit_local_loop_cert "spin" loop_params loop_body outer in
+    if mc_verify_local_loop "spin" loop_params loop_body outer c == #gc
+       then "gc" else "bad"
+  else if mode == "local_loop_nontail" then
+    let bad_tail = <"e_binop" | "+", <"e_var" | "acc">, loop_tail> in
+    let body = loop_shell (loop_site (loop_consume loop_pat bad_tail)) in
+    let c = mc_emit_local_loop_cert "spin" loop_params body loop_outer_call in
+    if mc_verify_local_loop "spin" loop_params body loop_outer_call c == #gc
+       then "gc" else "bad"
+  else if mode == "local_loop_carried_escape" then
+    let bad_tail = mk_call3 "spin"
+      <"e_binop" | "-", <"e_var" | "n">, <"e_num" | 1>>
+      <"e_var" | "a"> <"e_var" | "root"> in
+    let body = loop_shell (loop_site (loop_consume loop_pat bad_tail)) in
+    let c = mc_emit_local_loop_cert "spin" loop_params body loop_outer_call in
+    if mc_verify_local_loop "spin" loop_params body loop_outer_call c == #gc
+       then "gc" else "bad"
+  else if mode == "local_loop_tampered_reset" then
+    let c = mc_emit_local_loop_cert "spin" loop_params loop_body loop_outer_call in
+    let bad = mc_local_loop_cert_with_obs c
+      (replace_obl_witness "loop-reset" <"tampered" |> (cert_obs c)) in
+    if mc_verify_local_loop "spin" loop_params loop_body loop_outer_call bad == #gc
+       then "gc" else "bad"
+  else if mode == "local_loop_tampered_handle" then
+    let c = mc_emit_local_loop_cert "spin" loop_params loop_body loop_outer_call in
+    let bad = mc_local_loop_cert_with_obs c
+      (replace_obl_witness "loop-handle" <"tampered" |> (cert_obs c)) in
+    if mc_verify_local_loop "spin" loop_params loop_body loop_outer_call bad == #gc
+       then "gc" else "bad"
+  else if mode == "local_loop_missing_handle" then
+    let c = mc_emit_local_loop_cert "spin" loop_params loop_body loop_outer_call in
+    let bad = mc_local_loop_cert_with_obs c
+      (drop_obl_entry "loop-handle" (cert_obs c)) in
+    if mc_verify_local_loop "spin" loop_params loop_body loop_outer_call bad == #gc
+       then "gc" else "bad"
   else if mode == "reject_direct_pat" then
     let c = mc_emit_direct_cert dval <"p_str" | "literal"> in
     if mc_verify_direct dval <"p_str" | "literal"> c == #gc then "gc" else "region"

@@ -1083,3 +1083,102 @@
          (rstate heap region) node)
        (rstate (fork node heap) region)))
   (reduce))
+
+;; --- Local self-tail-recursive loop region-reset certificates ---
+
+(defn mll-shape-ok (shape)
+  (match shape
+    (leaf (stem leaf))
+    (stem s
+      (match s
+        (leaf (stem leaf))
+        (stem u leaf)
+        (fork x y leaf)))
+    (fork x y leaf)))
+
+(defn mll-witness (shape)
+  (fork (stem leaf) (stem shape)))
+
+(defn mll-verify (shape w)
+  (mc-and (mll-shape-ok shape)
+          (iteq w (mll-witness shape))))
+
+(defn mll-verdict (shape w)
+  (match (mll-verify shape w)
+    (leaf leaf)
+    (stem u (stem (stem leaf)))
+    (fork x y leaf)))
+
+(defn mll-run (shape w s node)
+  (match (mll-verdict shape w)
+    (leaf (gc-alloc s node))
+    (stem u
+      (match u
+        (leaf (region-alloc s node))
+        (stem v
+          (match v
+            (leaf (ml-reset-run s node))
+            (stem x (gc-alloc s node))
+            (fork x y (gc-alloc s node))))
+        (fork x y (gc-alloc s node))))
+    (fork x y (gc-alloc s node))))
+
+(theorem mc-local-loop-valid-simple-selects-loop-region
+  (= (mll-verdict leaf (mll-witness leaf)) (stem (stem leaf)))
+  (reduce))
+
+(theorem mc-local-loop-valid-plan-selects-loop-region
+  (= (mll-verdict (stem leaf) (mll-witness (stem leaf)))
+     (stem (stem leaf)))
+  (reduce))
+
+(theorem mc-local-loop-handle-escape-falls-back-gc
+  (= (mll-verdict (fork leaf leaf) (mll-witness (fork leaf leaf))) leaf)
+  (reduce))
+
+(theorem mc-local-loop-handle-shadow-mutual-falls-back-gc
+  (= (mll-verdict (fork (stem leaf) leaf)
+       (mll-witness (fork (stem leaf) leaf)))
+     leaf)
+  (reduce))
+
+(theorem mc-local-loop-carried-nontail-falls-back-gc
+  (= (mll-verdict (fork (stem (stem leaf)) leaf)
+       (mll-witness (fork (stem (stem leaf)) leaf)))
+     leaf)
+  (reduce))
+
+(theorem mc-local-loop-missing-witness-falls-back-gc
+  (= (mll-verdict leaf leaf) leaf)
+  (reduce))
+
+(theorem mc-local-loop-tampered-witness-falls-back-gc
+  (= (mll-verdict leaf (mll-witness (stem leaf))) leaf)
+  (reduce))
+
+(theorem mc-local-loop-accepted-preserves-heap
+  (forall (heap region node)
+    (= (rheap (mll-run leaf (mll-witness leaf)
+               (rstate heap region) node))
+       heap))
+  (reduce))
+
+(theorem mc-local-loop-accepted-resets-region-window
+  (forall (heap region node)
+    (= (rregion (mll-run leaf (mll-witness leaf)
+                  (rstate heap region) node))
+       region))
+  (reduce))
+
+(theorem mc-local-loop-accepted-run-is-identity-state
+  (forall (heap region node)
+    (= (mll-run leaf (mll-witness leaf) (rstate heap region) node)
+       (rstate heap region)))
+  (reduce))
+
+(theorem mc-local-loop-rejected-run-uses-gc
+  (forall (heap region node)
+    (= (mll-run (fork leaf leaf) (mll-witness (fork leaf leaf))
+         (rstate heap region) node)
+       (rstate (fork node heap) region)))
+  (reduce))

@@ -229,7 +229,7 @@ Closed (previously open):
   actor/mailbox, non-handle-meta, arena-bounds, and lazy-bit model laws, plus
   the deterministic refinement checker `examples/memory_refinement_check.py`
   invoked by `test-memory-proofs`. The checker validates the emitted x86-64
-  instruction-list contracts (637 ordered/absence checks total, including GC
+  instruction-list contracts (731 ordered/absence checks total, including GC
   and certificate/AOT contracts) in
   `core_tcvm_heap_x64`, `core_tcvm_vm_x64`, and `core_tcvm_rim_x64`:
   - `_gc_remap_one` reserved/live/stale bounds, forwarding shift/store, tag_ext
@@ -282,7 +282,7 @@ three-way baseline/region/scalar benchmark measuring GC events, deterministic
 allocation-operation counts, and wall-time speedup.
 
 Proof-carrying certificate registry
-(`examples/memory_certificate_obligations.tsv`) currently has **81 proved /
+(`examples/memory_certificate_obligations.tsv`) currently has **92 proved /
 0 open** laws modelling the trusted checker: valid direct/named certificate
 acceptance, rejected-site and escaping-binding fallback, missing/wrong-witness/
 duplicate/unknown/malformed obligation rejection, false-claim/wrong-strategy/
@@ -304,13 +304,19 @@ back to GC and GC heap allocation), and tail-recursive loop region reset (valid
 simple/plan loops select loop-region reset and restore heap/region state
 exactly with O(1) region and zero persistent allocation; loop-carried escapes,
 stores, captures, shadowing, non-tail recursion, missing loop sites, and
-missing/tampered loop-reset witnesses fall back to GC and GC heap allocation).
+missing/tampered loop-reset witnesses fall back to GC and GC heap allocation),
+and local self-tail-recursive loop reset (valid simple/plan local loops select
+local loop-region reset and restore heap/region state exactly with O(1) region
+and zero persistent allocation; captured/escaping/stored/shadowed local loop
+handles, mutual recursion/missing outer call, loop-carried escapes/stores/
+captures/non-tail recursion, and missing/tampered loop-reset or loop-handle
+witnesses fall back to GC and GC heap allocation).
 `test-memory-proofs` kernel-checks this
 registry and runs deterministic structural checks for the checker's obligation
 replay and AOT verify-before-emit fallback wiring.
 
 Scalar-replacement / unboxed-leaf registry
-(`examples/memory_scalar_obligations.tsv`) currently has **109 proved / 0 open**
+(`examples/memory_scalar_obligations.tsv`) currently has **119 proved / 0 open**
 laws: nested leaf-slot order and immediate integer sum value preservation;
 fixed-length `p_list` length/order/projections and slot writes; `p_num`
 multi-arm dispatch and mismatch fallback; unboxed local/arithmetic integer-leaf
@@ -336,7 +342,12 @@ missing/tampered-summary calls fall back to GC and GC heap allocation), and
 tail-recursive loop reset fallback (valid simple/plan loops restore state with
 O(1) region and zero persistent allocation; loop-carried escapes, stores,
 captures, shadowing, non-tail recursion, missing loop sites, and missing/
-tampered loop-reset witnesses fall back to GC and GC heap allocation).
+tampered loop-reset witnesses fall back to GC and GC heap allocation), and
+local self-tail loop reset fallback (valid simple/plan local loops restore
+state with O(1) region and zero persistent allocation; captured/escaping/
+stored/shadowed local handles, mutual recursion/missing outer call, loop-
+carried escapes/stores/captures/non-tail recursion, and missing/tampered
+loop-reset or loop-handle witnesses fall back to GC and GC heap allocation).
 `test-memory-proofs`
 kernel-checks this registry and runs source-contract checks that scalar emission
 contains no heap/region allocation calls or temporary node stores/rollback,
@@ -359,10 +370,10 @@ Beyond the closed memory obligation registry (future work):
 - Broader specialized strategy coverage (general/interprocedural escape and
   lifetime analysis beyond single-hop pure non-escaping helper calls, control
   flow beyond certified local if/two-arm branches, multi-arm match switches,
-  and simple non-escaping intervening let chains, tail-loop reset beyond
-  top-level self-tail-recursive functions with allocation-free loop/tail
-  expressions and no loop-carried handle escape; local `let rec`/mutually
-  recursive/general loops over temporary regions remain future work), general
+  and simple non-escaping intervening let chains, tail-loop reset beyond top-
+  level and local `let rec` self-tail-recursive functions with allocation-free
+  loop/tail expressions and no loop-carried handle escape; mutually recursive
+  and general loops over temporary regions remain future work), general
   scalar replacement/unboxed aggregate layouts beyond irrefutable leaf
   patterns, non-AOT execution) and full emitted-code refinement for the first
   AOT scalar/region strategy.
@@ -409,7 +420,9 @@ production runtime heap, which is bump-allocation plus copying GC.
      `callee-summary`, `no-escape`); plus a separate `<"loopcert" |
      <"tail-region" |>, #region, <"claims" | true, true>, obligations>`
      family with `loop-tail`, `loop-site`, `loop-reset`, and
-     `no-loop-carried-escape` obligations.
+     `no-loop-carried-escape` obligations, plus `<"loopcert" |
+     <"local-tail-region" |>, ...>` for local self-tail loops with those four
+     obligations plus `loop-handle`.
    - Named bindings may be interleaved with a chain of simple non-escaping
      intervening `let y = rhs` bindings, a certified boolean `if`/two-arm branch
      plan, or a multi-arm `match` switch plan (scrutinee, per-arm patterns,
@@ -440,7 +453,7 @@ production runtime heap, which is bump-allocation plus copying GC.
      malformed, tampered, unsafe, or wrong-kind certificates with mandatory
      `#gc` fallback before region emission.
    - Kernel-checked certificate registry
-     (`examples/memory_certificate_obligations.tpf`/`.tsv`, **81 proved / 0
+     (`examples/memory_certificate_obligations.tpf`/`.tsv`, **92 proved / 0
      open**), conformance (`examples/memory_certificate_check.tuna`), and
      source-contract refinement checks are wired into `test-memory-proofs` and
      `test-memory-strategy` (`MEMORY_STRATEGY.md`).
@@ -470,9 +483,13 @@ production runtime heap, which is bump-allocation plus copying GC.
      with a certified loop-reset certificate reuse a per-iteration region
      base saved at loop entry and restored before the self-tail-call back-edge;
      this is verified in the scalar fallback model as O(1) region reset with
-     zero persistent allocation, while rejected loops fall back to GC.
+     zero persistent allocation, while rejected loops fall back to GC. Local
+     `let rec` loops get the same reset with a local base slot and handle-use
+     validation; captured/escaping/stored/shadowed loop handles, mutual/non-self
+     calls, non-tail recursion, and allocating tail/loop expressions remain on
+     the normal local-function/GC fallback.
    - Kernel-checked scalar registry
-     (`examples/memory_scalar_obligations.tpf`/`.tsv`, **109 proved / 0 open**),
+     (`examples/memory_scalar_obligations.tpf`/`.tsv`, **119 proved / 0 open**),
      conformance, VM/AOT GC-stress parity, and three-way baseline/region/scalar
      benchmark (GC events 2/1/0, deterministic allocation operations
      4.4M/2.2M/0, scalar wall-time speedup) are wired into

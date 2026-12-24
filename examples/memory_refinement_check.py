@@ -342,7 +342,7 @@ ordered("cert-emit-named", emit_named, [
 # AOT must verify before region emission and retain the GC baseline else path.
 aot_named = region(aot_src,
                    '-- Roadmap Steps 4-5: proof-carrying certificate checked by the trusted',
-                   '| <"e_let" | name, _, params, val, body> ->',
+                   '| <"e_let" | name, is_rec, params, val, body> ->',
                    "aot-cert-named-wiring")
 ordered("aot-cert-named-wiring", aot_named, [
     'let strat = mem_scalar_strategy_named ctx env lfns name val body in',
@@ -922,5 +922,144 @@ ordered("aot-loop-backedge", aot_loop_backedge, [
     '| _ -> a_pop',
     'let <a_gc, l2> = emit_safepoint_gc cur_id env a_reset l1 in',
     '<rev_prepend [x_sub_ri r12 1; x_jle fb_lbl; x_jmp loop_lbl] a_gc, l2, rty>',
+])
+cert_local_handle = region(cert_src,
+                           'export def rec mc_local_outer_scan lname expr =',
+                           'export def mc_local_loop_ok_helpers',
+                           "cert-local-handle")
+ordered("cert-local-handle", cert_local_handle, [
+    'export def rec mc_local_outer_scan lname expr =',
+    'let rec combine a b =',
+    'let rec scan_list xs =',
+    '| <"e_var" | v> ->',
+    'if v == lname then <"bad" | "loop-handle-escape">',
+    '| <"e_app" | f, a> ->',
+    '| <"call" | callee, args> ->',
+    'if callee == lname then',
+    '| <"ok" | _> -> <"ok" | true>',
+    '| <"e_fn" | params, body> ->',
+    'if mc_params_bind_name lname params then',
+    '<"bad" | "loop-handle-shadow">',
+    'else if mc_expr_refs_name lname body then',
+    '<"bad" | "loop-handle-capture">',
+    '| <"e_let" | bname, _, params, val, body> ->',
+    'else if list_len params > 0 && mc_expr_refs_name lname val then',
+    '| <"e_let_pat" | pat, val, body> ->',
+    'if mc_pat_binds_name lname pat then',
+    '| <"e_let_try" | binder, val, body> ->',
+    '| <"e_match" | scrut, arms> ->',
+    'if mc_pat_binds_name lname pat then',
+    '<"bad" | "loop-handle-shadow">',
+    'go arms',
+    'export def mc_local_loop_outer_ok lname outer =',
+    'match mc_local_outer_scan lname outer with',
+    '| <"ok" | true> -> true',
+    '| _ -> false',
+])
+cert_local_chooser = region(cert_src,
+                            'export def mc_local_loop_ok_helpers',
+                            '-- ── Deterministic AST witnesses',
+                            "cert-local-check")
+ordered("cert-local-check", cert_local_chooser, [
+    'export def mc_local_loop_ok_helpers helpers fname params fbody outer =',
+    'mc_loop_body_ok_helpers helpers fname params fbody',
+    '&& mc_local_loop_outer_ok fname outer',
+])
+cert_local_witness = region(cert_src, 'def mc_local_loop_id_known id =',
+                            'export def mc_local_loop_cert_with_obs cert obs =',
+                            "cert-local-witness")
+ordered("cert-local-witness", cert_local_witness, [
+    'def mc_local_loop_id_known id =',
+    '|| id == "loop-handle"',
+    'def rec mc_local_loop_obs_shape_ok obs =',
+    'not (mc_obl_has_id id rest)',
+    'def mc_local_loop_tail_witness fname params fbody outer =',
+    'def mc_local_loop_site_witness fname params fbody outer =',
+    'def mc_local_loop_reset_witness fname params fbody outer =',
+    'def mc_local_loop_carry_witness fname params fbody outer =',
+    'def mc_local_loop_handle_witness fname params fbody outer =',
+    'def mc_local_loop_obligations fname params fbody outer = [',
+    '<"obligation" | "loop-reset",',
+    '<"obligation" | "loop-handle",',
+])
+cert_local_verify = region(cert_src, 'export def mc_verify_local_loop_helpers',
+                           'export def mc_verify_local_loop fname params fbody outer cert =',
+                           "cert-local-verify")
+ordered("cert-local-verify", cert_local_verify, [
+    'export def mc_verify_local_loop_helpers helpers fname params fbody outer cert =',
+    '| <"loopcert" | <"local-tail-region" |>, #region,',
+    'if ne == true && bd == true',
+    '&& mc_local_loop_ok_helpers helpers fname params fbody outer',
+    '&& mc_local_loop_obs_shape_ok obs',
+    '&& mc_require_obl "loop-tail"',
+    '&& mc_require_obl "loop-site"',
+    '&& mc_require_obl "loop-reset"',
+    '&& mc_require_obl "no-loop-carried-escape"',
+    '&& mc_require_obl "loop-handle"',
+    'then #region',
+    'else #gc',
+])
+aot_local_chooser = region(aot_src, 'def mem_local_loop_reset_ok helpers is_rec name params val body =',
+                           'def emit_scalar_direct', "aot-local-check")
+ordered("aot-local-check", aot_local_chooser, [
+    'def mem_local_loop_reset_ok helpers is_rec name params val body =',
+    'if not is_rec then false',
+    'let lcert = mc_emit_local_loop_cert_helpers helpers name params val body in',
+    'mc_verify_local_loop_helpers helpers name params val body lcert == #region',
+])
+aot_local_slots = region(aot_src, 'def rec expr_max_slots cur expr =',
+                         '| <"e_match" | <"e_leaf" |>, arms> -> arms_max_slots expr_max_slots cur arms',
+                         "aot-local-slots")
+ordered("aot-local-slots", aot_local_slots, [
+    '| <"e_let" | _, _, params, val, body> ->',
+    'let after_val = expr_max_slots (cur + k + 1) val in',
+    'expr_max_slots after_val body',
+])
+aot_local_save = region(aot_src, '| <"e_let" | name, is_rec, params, val, body> ->',
+                        '| <"e_let_pat" | pat, val, body> ->', "aot-local-save")
+ordered("aot-local-save", aot_local_save, [
+    'let lptypes = infer_local_fn_ptypes std_map params val in',
+    'let k = list_len lptypes in',
+    'let base_slot = next_slot in',
+    'let helpers = named_helpers consts in',
+    'let loop_reset_ok = mem_local_loop_reset_ok helpers is_rec name params val body in',
+    'let loop_base_slot = base_slot + k in',
+    'let val_start = if loop_reset_ok then loop_base_slot + 1 else base_slot + k in',
+    'let after_val_slot = expr_max_slots val_start val in',
+    'let lreset =',
+    'if loop_reset_ok then <"active" | loop_base_slot> else <"inactive" |>',
+    'let lfn_entry = <"lfn" | base_slot, lptypes, lrty, entry_lbl, lloop_lbl, lreset> in',
+    'let prolog_items =',
+    'if loop_reset_ok then',
+    '[x_jmp after_lbl; x_label entry_lbl; x_sub_ri rsp 8; x_label lloop_lbl;',
+    'x_load_disp rax r15 vm_off_top;',
+    'x_store_disp rbp (slot_disp loop_base_slot) rax]',
+    'let a0 = rev_prepend prolog_items acc in',
+    'let <a_val, l1, tv> = emit_expr lctx lenv lfns2 val_start true val a0 (lid + 3) in',
+    'let a_after = rev_prepend [x_add_ri rsp 8; x_ret; x_label after_lbl] a_valc in',
+    'emit_expr ctx env lfns2 after_val_slot is_tail body a_after l1',
+])
+aot_local_reset = region(aot_src, 'def apply_local_loop_reset lreset acc =',
+                         'def emit_call emit_e', "aot-local-reset-helper")
+ordered("aot-local-reset-helper", aot_local_reset, [
+    'def apply_local_loop_reset lreset acc =',
+    'match lreset with',
+    '| <"active" | bslot> ->',
+    'rev_prepend [',
+    'x_load_disp rcx rbp (slot_disp bslot);',
+    'x_store_disp r15 vm_off_top rcx',
+    '] acc',
+    '| _ -> acc',
+])
+aot_local_backedge = region(aot_src,
+                            '| <"some" | <"lfn" | base_slot, lptypes, rty, entry_lbl, lloop_lbl, lreset>> ->',
+                            '-- Non-tail call to local fn:',
+                            "aot-local-backedge")
+ordered("aot-local-backedge", aot_local_backedge, [
+    'if is_tail && fname == tail_name then',
+    'let a_pop = pop_slots (arity - 1) a_p in',
+    'let a_reset = apply_local_loop_reset lreset a_pop in',
+    'let <a_gc, l2> = emit_safepoint_gc cur_id env a_reset l1 in',
+    '<rev_prepend [x_sub_ri r12 1; x_jle fb_lbl; x_jmp lloop_lbl] a_gc, l2, rty>',
 ])
 print(f"memory refinement checks passed (checks={checks})")

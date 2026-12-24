@@ -180,7 +180,8 @@ Loop-reset certificate obligations:
   `#gc`/disable loop reset.
 
 The trusted loop checker `mc_loop_body_ok_helpers` / `mc_verify_loop_helpers`
-accepts only top-level self-tail-recursive `f(params)` loops where every
+accepts self-tail-recursive `f(params)` loop bodies (used by both top-level
+`def rec` and local `let rec` certificates) where every
 reference to `f` is a direct tail-position self-call with exact arity, at
 least one such call is reached through a certified region named-binding site,
 and the site is consumed by any existing certified plan (match/branch/switch/
@@ -194,6 +195,24 @@ binders are allowed), and no non-tail recursive reference. Any violation makes
 `mc_verify_loop_helpers` return `#gc`, so the AOT compiler leaves the normal
 per-site/GC emission path unchanged and never enables the loop-reset
 specialization.
+
+Local self-tail-recursive loops (`let rec f(params) = fbody in outer`) are
+certified by `mc_emit_local_loop_cert_helpers` / `mc_verify_local_loop_helpers`
+(shape `<"loopcert" | <"local-tail-region" |>, #region, obligations>`). The
+checker reuses the loop-body predicates above for `fbody` and separately scans
+`outer` (`mc_local_outer_scan`): the local loop handle name may appear only as
+the callee of a direct call in `outer` (at least one direct call is required);
+a bare handle reference, storing it in a constructor/list/record, passing it
+as an argument, capturing it in a closure or nested local function, or
+shadowing it with any let/pattern/function parameter rejects the certificate
+(`loop-handle-escape`, `loop-handle-store`, `loop-handle-capture`,
+`loop-handle-shadow`). Mutual/non-self calls inside the loop body, non-tail
+recursion, loop-carried escapes/stores/captures/shadowing, missing loop sites,
+and missing/tampered `loop-reset` or `loop-handle` witnesses all force `#gc`
+(no local-loop-reset activation). The local certificate binds five
+deterministic witnesses (`loop-tail`, `loop-site`, `loop-reset`,
+`no-loop-carried-escape`, `loop-handle`) over the function name, parameter
+arity, inner body key, and outer continuation key.
 
 `mc_verify_direct`, `mc_verify_named`, `mc_verify_direct_scalar`, and
 `mc_verify_named_scalar` independently recompute the AST predicates and
@@ -311,7 +330,7 @@ canonical GC reduction, so even an unexpected runtime edge case preserves
 semantics. Capacity exhaustion is handled by arena growth, preserving handle
 indices.
 
-### 3.3 Tail-recursive loop per-iteration region reset
+### 3.3 Tail-recursive loop per-iteration region reset (top-level and local)
 
 For a top-level self-tail-recursive function whose loop-reset certificate
 verifies (`mc_verify_loop_helpers ... == #region`), `emit_fn_asm` reserves one
@@ -326,6 +345,21 @@ boundary each iteration, so a certified loop with only tree-handle/static
 leaves runs in constant region space and performs zero persistent GC
 allocations; any loop-resistant/unsafe/tampered case keeps the ordinary
 per-site/GC path (no loop-reset activation), preserving total fallback.
+
+For a local `let rec f(params) = fbody in outer` (`is_rec == true`), `emit_expr`
+verifies the local loop certificate before lowering the local function. On
+acceptance it reserves a frame slot `base_slot + params` for the local loop's
+region base (parent frame slot sizing always reserves one extra slot for local
+function lowering), starts the local function body at `base_slot + params + 1`,
+records `<"active" | loop_base_slot>` in the local-function environment entry,
+and emits a save of `vm_off_top` at the local loop entry label (`_al_<id>_<lid>`,
+after entry/`sub rsp 8`). The local self-tail-call branch in `emit_call`
+restores that base slot before the safepoint/fuel check and local back-edge
+(`x_jmp` to the local loop label), while a call from the outer body enters the
+local function normally. Rejected local loops (mutual/non-self calls, handle
+escape/store/capture/shadow, missing outer call, non-tail recursion, allocating
+loop/tail expressions, or tampered witnesses) keep the normal local-function
+path and do not enable local loop reset, preserving GC fallback.
 
 ## 4. Kernel-checked strategy, certificate, and scalar obligations
 
@@ -356,7 +390,7 @@ Three registries are wired into `test-memory-proofs`:
   the old heap as tail.
 
 2. `examples/memory_certificate_obligations.tpf` / `.tsv` —
-   **81 proved / 0 open** proof-carrying certificate obligations modelling the
+   **92 proved / 0 open** proof-carrying certificate obligations modelling the
    trusted checker:
    - valid direct and named certificates select region allocation and preserve
      the persistent heap / roll back exactly;
@@ -391,10 +425,17 @@ Three registries are wired into `test-memory-proofs`:
      per-iteration region window and heap/region state exactly (O(1) region,
      zero persistent allocation); loop-carried escapes, stores, captures,
      shadowing, non-tail recursion, missing loop sites, and missing/tampered
-     loop-reset witnesses fall back to GC and GC heap allocation.
+     loop-reset witnesses fall back to GC and GC heap allocation;
+   - local self-tail-recursive loop reset: valid simple and plan loops select
+     local loop-region reset, preserve the persistent heap, restore the
+     per-iteration region window/state exactly (O(1) region, zero persistent
+     allocation); captured/escaping/stored/shadowed loop handles, mutual
+     recursion/missing outer call, loop-carried escapes/stores/captures/
+     non-tail recursion, and missing/tampered loop-reset or loop-handle
+     witnesses fall back to GC and GC heap allocation.
 
 3. `examples/memory_scalar_obligations.tpf` / `.tsv` —
-   **109 proved / 0 open** scalar-replacement / unboxed-leaf / guarded-arm /
+   **119 proved / 0 open** scalar-replacement / unboxed-leaf / guarded-arm /
    multi-statement-block / branch-flow / switch-flow / helper-call-fallback /
    loop-reset-fallback obligations:
    - nested constructor trees destructure into exact ordered leaf slots and
@@ -436,6 +477,12 @@ Three registries are wired into `test-memory-proofs`:
      region, zero persistent allocation); loop-carried escapes, stores,
      captures, shadowing, non-tail recursion, missing loop sites, and missing/
      tampered loop-reset witnesses fall back to GC and GC heap allocation;
+   - local self-tail loop reset fallback: valid simple/plan local loops use the
+     local loop-region reset path and preserve heap/slots/exact state (O(1)
+     region, zero persistent allocation); captured/escaping/stored/shadowed
+     loop handles, mutual recursion/missing outer call, loop-carried escapes/
+     stores/captures/non-tail recursion, and missing/tampered loop-reset or
+     loop-handle witnesses fall back to GC and GC heap allocation;
    - accepted scalar runs preserve heap/region, rejected/malformed runs use GC
      allocation.
 
@@ -494,6 +541,13 @@ emitted Tuna builders/source, not an independent binary proof.
   negative modes `loop_escape`, `loop_store`, `loop_capture`, `loop_shadow`,
   and `loop_nontail` exercise loop-carried escape/store/capture/shadow/
   non-tail rejection with parity;
+- `local_region`, `local_branch`, `local_switch`, and `local_helper`/
+  `local_helper_base` exercise local `let rec` self-tail-recursive loops with
+  per-iteration local loop-reset and zero persistent GC allocation; negative
+  modes `local_escape`, `local_store`, `local_capture`,
+  `local_capture_helper`, `local_shadow`, `local_nontail`, `local_alloc`, and
+  `local_mutual` exercise loop-carried escape/store/capture/helper-capture/
+  shadow/non-tail/allocating-tail/non-self-call rejection with parity;
 - `gc`, `literal`, and `fallback` exercise safe GC fallback paths;
 - `store` stores a named local constructor in an escaping constructor and
   `escape` returns a named binding, exercising conservative escape rejection
@@ -523,8 +577,11 @@ branch/switch arms) and rejected unknown/recursive/escaping/storing/capturing/
 higher-order/internal-binding/missing-summary/tampered-summary helper calls,
 valid loop-region/branch/switch/helper loop certificates, loop-carried escape/
 store/capture/shadow/non-tail/arity/no-site rejection, missing/tampered
-`loop-reset` witnesses, and missing or tampered `intervening-lets`/`branch-flow`/
-`match-flow`/`callee-summary` witnesses.
+`loop-reset` witnesses, valid local loop-region/branch/switch/helper loop
+certificates, local loop handle escape/store/capture/shadow, missing outer
+call, mutual recursion, helper capture, local non-tail/carried escape,
+missing/tampered `loop-reset`/`loop-handle` witnesses, and missing or tampered
+`intervening-lets`/`branch-flow`/`match-flow`/`callee-summary` witnesses.
 
 It also performs a deterministic before/after three-way benchmark on a
 2,200,000-iteration workload (all variants return the identical result):
@@ -560,6 +617,10 @@ and resets the iteration region window before the self-tail-call back-edge, so
 the live region depth is constant (`region_depth = 1`, O(1) region space),
 persistent allocation operations are `0`, and measured GC events are `0`; the
 result is `2200000` with wall time reported alongside the three-way benchmark.
+A matching `local_loop_work` benchmark runs the same 2,200,000-iteration
+workload as a local `let rec` self-tail loop; the local loop-reset path also
+reports `region_writes = 2,200,000`, `region_depth = 1`, `gc_events = 0`, and
+`allocs = 0`.
 
 ## 6. Honest limits / next work
 
@@ -579,12 +640,14 @@ first scalar/unboxing performance slice, not the full adaptive memory system:
   scalar arms and caller-compatible leaf patterns; helpers with guards, nested
   matches, calls, closures, recursion, internal subtree bindings, or
   interprocedural chains/mutual recursion remain rejected; tail-recursive loop
-  region reset is certified only for top-level self-tail-recursive functions
-  with a certified region named site consumed by a match/branch/switch/pure
-  helper plan, allocation-free loop/tail expressions, and no loop-carried
-  temp/pattern-handle escape, store, capture, shadowing, or non-tail recursion
-  (local `let rec` loops, mutually recursive functions, loops carrying region
-  handles, and general interprocedural/control-flow escape and lifetime
+  region reset is certified for self-tail-recursive loop bodies (top-level
+  `def rec` and local `let rec`) with a certified region named site consumed by
+  a match/branch/switch/pure helper plan, allocation-free loop/tail
+  expressions, and no loop-carried temp/pattern-handle escape, store, capture,
+  shadowing, or non-tail recursion; local loops additionally require the outer
+  body to call the local loop directly with no handle escape/store/capture/
+  shadow or mutual/non-self calls (mutually recursive functions, loops carrying
+  region handles, general interprocedural/control-flow escape and lifetime
   analysis, arbitrary loops over temporary regions, call/cc-style control flow,
   and exceptions remain future work);
 - scalar replacement is intentionally conservative: patterns cover irrefutable

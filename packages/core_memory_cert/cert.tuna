@@ -1300,6 +1300,131 @@ def mc_loop_reject_reason helpers fname params body =
     | <"ok" | true> -> "ok"
     | _ -> "loop-no-tail-call"
 
+
+-- ── Local self-tail-recursive loop handle/escape analysis ───────────────────
+
+export def rec mc_local_outer_scan lname expr =
+  let rec combine a b =
+    match a with
+    | <"bad" | _> -> a
+    | <"ok" | ha> ->
+        (match b with
+         | <"bad" | _> -> b
+         | <"ok" | hb> -> <"ok" | ha || hb>
+         | _ -> <"bad" | "local-loop-scan">)
+    | _ -> <"bad" | "local-loop-scan">
+  in
+  let rec scan_list xs =
+    match xs with
+    | [] -> <"ok" | false>
+    | h :: t -> combine (mc_local_outer_scan lname h) (scan_list t)
+  in
+  let rec scan_fields fs =
+    match fs with
+    | [] -> <"ok" | false>
+    | <_, v> :: rest ->
+        combine (mc_local_outer_scan lname v) (scan_fields rest)
+    | _ :: rest -> scan_fields rest
+  in
+  match expr with
+  | <"e_var" | v> ->
+      if v == lname then <"bad" | "loop-handle-escape">
+      else <"ok" | false>
+  | <"e_num" | _> -> <"ok" | false>
+  | <"e_bool" | _> -> <"ok" | false>
+  | <"e_str" | _> -> <"ok" | false>
+  | <"e_kw" | _> -> <"ok" | false>
+  | <"e_leaf" |> -> <"ok" | false>
+  | <"e_neg" | a> -> mc_local_outer_scan lname a
+  | <"e_not" | a> -> mc_local_outer_scan lname a
+  | <"e_stem" | a> -> mc_local_outer_scan lname a
+  | <"e_field" | a, _> -> mc_local_outer_scan lname a
+  | <"e_fork" | a, b> ->
+      combine (mc_local_outer_scan lname a) (mc_local_outer_scan lname b)
+  | <"e_cons" | a, b> ->
+      combine (mc_local_outer_scan lname a) (mc_local_outer_scan lname b)
+  | <"e_binop" | _, a, b> ->
+      combine (mc_local_outer_scan lname a) (mc_local_outer_scan lname b)
+  | <"e_list" | xs> -> scan_list xs
+  | <"e_rose" | _, xs> -> scan_list xs
+  | <"e_record" | fields> -> scan_fields fields
+  | <"e_prim" | _, args> -> scan_list args
+  | <"e_app" | f, a> ->
+      (match mc_loop_collect_app expr with
+       | <"call" | callee, args> ->
+           if callee == lname then
+             (match scan_list args with
+              | <"ok" | _> -> <"ok" | true>
+              | other -> other)
+           else
+             combine (mc_local_outer_scan lname f) (scan_list args)
+       | _ ->
+           combine (mc_local_outer_scan lname f)
+             (mc_local_outer_scan lname a))
+  | <"e_fn" | params, body> ->
+      if mc_params_bind_name lname params then
+        <"bad" | "loop-handle-shadow">
+      else if mc_expr_refs_name lname body then
+        <"bad" | "loop-handle-capture">
+      else mc_local_outer_scan lname body
+  | <"e_let" | bname, _, params, val, body> ->
+      if bname == lname || mc_params_bind_name lname params then
+        <"bad" | "loop-handle-shadow">
+      else if list_len params > 0 && mc_expr_refs_name lname val then
+        <"bad" | "loop-handle-capture">
+      else
+        combine (mc_local_outer_scan lname val)
+          (mc_local_outer_scan lname body)
+  | <"e_let_pat" | pat, val, body> ->
+      if mc_pat_binds_name lname pat then
+        <"bad" | "loop-handle-shadow">
+      else
+        combine (mc_local_outer_scan lname val)
+          (mc_local_outer_scan lname body)
+  | <"e_let_try" | binder, val, body> ->
+      if mc_pat_binds_name lname binder then
+        <"bad" | "loop-handle-shadow">
+      else
+        combine (mc_local_outer_scan lname val)
+          (mc_local_outer_scan lname body)
+  | <"e_match" | scrut, arms> ->
+      let sr = mc_local_outer_scan lname scrut in
+      (match sr with
+       | <"bad" | r> -> <"bad" | r>
+       | <"ok" | hs> ->
+           let rec go xs =
+             match xs with
+             | [] -> <"ok" | hs>
+             | <"arm" | pat, guard, body> :: rest ->
+                 if mc_pat_binds_name lname pat then
+                   <"bad" | "loop-handle-shadow">
+                 else
+                   let gr =
+                     match guard with
+                     | <> -> <"ok" | false>
+                     | <g> -> mc_local_outer_scan lname g
+                     | _ -> <"bad" | "local-loop-guard">
+                   in
+                   combine (combine gr
+                     (mc_local_outer_scan lname body)) (go rest)
+             | _ :: rest -> go rest
+           in
+           go arms
+       | _ -> <"bad" | "local-loop-scan">)
+  | _ -> <"bad" | "local-loop-unsupported">
+
+export def mc_local_loop_outer_ok lname outer =
+  match mc_local_outer_scan lname outer with
+  | <"ok" | true> -> true
+  | _ -> false
+
+export def mc_local_loop_ok_helpers helpers fname params fbody outer =
+  mc_loop_body_ok_helpers helpers fname params fbody
+  && mc_local_loop_outer_ok fname outer
+
+export def mc_local_loop_ok fname params fbody outer =
+  mc_local_loop_ok_helpers [] fname params fbody outer
+
 -- ── Deterministic AST witnesses bound into certificate obligations ──────────
 
 def rec mc_node_key x =
@@ -1788,6 +1913,100 @@ export def mc_verify_loop_helpers helpers fname params body cert =
 
 export def mc_verify_loop fname params body cert =
   mc_verify_loop_helpers [] fname params body cert
+
+-- ── Local loop handle obligations, witnesses, and trusted checking ──────────
+
+def mc_local_loop_id_known id =
+  id == "loop-tail"
+  || id == "loop-site"
+  || id == "loop-reset"
+  || id == "no-loop-carried-escape"
+  || id == "loop-handle"
+
+def rec mc_local_loop_obs_shape_ok obs =
+  match obs with
+  | [] -> true
+  | <"obligation" | id, _> :: rest ->
+      mc_local_loop_id_known id
+      && not (mc_obl_has_id id rest)
+      && mc_local_loop_obs_shape_ok rest
+  | _ -> false
+
+def mc_local_loop_tail_witness fname params fbody outer =
+  <"local-loop-tail" | fname, list_len params,
+    mc_node_key fbody, mc_node_key outer>
+
+def mc_local_loop_site_witness fname params fbody outer =
+  <"local-loop-site" | fname, list_len params,
+    mc_node_key fbody, mc_node_key outer>
+
+def mc_local_loop_reset_witness fname params fbody outer =
+  <"local-loop-reset" | fname, list_len params,
+    mc_node_key fbody, mc_node_key outer>
+
+def mc_local_loop_carry_witness fname params fbody outer =
+  <"local-loop-carry" | fname, list_len params,
+    mc_node_key fbody, mc_node_key outer>
+
+def mc_local_loop_handle_witness fname params fbody outer =
+  <"local-loop-handle" | fname, list_len params,
+    mc_node_key fbody, mc_node_key outer>
+
+def mc_local_loop_obligations fname params fbody outer = [
+  <"obligation" | "loop-tail",
+    mc_local_loop_tail_witness fname params fbody outer>;
+  <"obligation" | "loop-site",
+    mc_local_loop_site_witness fname params fbody outer>;
+  <"obligation" | "loop-reset",
+    mc_local_loop_reset_witness fname params fbody outer>;
+  <"obligation" | "no-loop-carried-escape",
+    mc_local_loop_carry_witness fname params fbody outer>;
+  <"obligation" | "loop-handle",
+    mc_local_loop_handle_witness fname params fbody outer>
+]
+
+export def mc_local_loop_cert_with_obs cert obs =
+  match cert with
+  | <"loopcert" | kind, strat, claims, _> ->
+      <"loopcert" | kind, strat, claims, obs>
+  | _ -> cert
+
+export def mc_emit_local_loop_cert_helpers helpers fname params fbody outer =
+  if mc_local_loop_ok_helpers helpers fname params fbody outer then
+    <"loopcert" | <"local-tail-region" |>, #region,
+      <"claims" | true, true>,
+      mc_local_loop_obligations fname params fbody outer>
+  else
+    <"loopcert-rejected" | <"local-tail-region" |>,
+      "local-loop-not-certified">
+
+export def mc_emit_local_loop_cert fname params fbody outer =
+  mc_emit_local_loop_cert_helpers [] fname params fbody outer
+
+export def mc_verify_local_loop_helpers helpers fname params fbody outer cert =
+  match cert with
+  | <"loopcert" | <"local-tail-region" |>, #region,
+    <"claims" | ne, bd>, obs> ->
+      if ne == true && bd == true
+         && mc_local_loop_ok_helpers helpers fname params fbody outer
+         && mc_local_loop_obs_shape_ok obs
+         && mc_require_obl "loop-tail"
+              (mc_local_loop_tail_witness fname params fbody outer) obs
+         && mc_require_obl "loop-site"
+              (mc_local_loop_site_witness fname params fbody outer) obs
+         && mc_require_obl "loop-reset"
+              (mc_local_loop_reset_witness fname params fbody outer) obs
+         && mc_require_obl "no-loop-carried-escape"
+              (mc_local_loop_carry_witness fname params fbody outer) obs
+         && mc_require_obl "loop-handle"
+              (mc_local_loop_handle_witness fname params fbody outer) obs
+      then #region
+      else #gc
+  | <"loopcert" | _, #gc, _, _> -> #gc
+  | _ -> #gc
+
+export def mc_verify_local_loop fname params fbody outer cert =
+  mc_verify_local_loop_helpers [] fname params fbody outer cert
 
 -- ── Scalar certificate witnesses, obligations, and trusted checking ─────────
 
@@ -2515,3 +2734,96 @@ spec mc_verify_loop_helpers
     let tampered = mc_loop_cert_with_obs good_cert tampered_obs in
     mc_verify_loop "spin" bp bad_body bad_cert == #gc
     && mc_verify_loop "spin" bp good_body tampered == #gc
+
+spec mc_verify_local_loop
+  "Small trusted checker for local self-tail-recursive loop region-reset certificates (caps [])."
+  status implemented
+  caps []
+  accept "valid local tail-recursive region loop certificate is accepted" =
+    let bp = ["n"; "acc"; "root"] in
+    let val = <"e_fork" | <"e_var" | "root">, <"e_var" | "root">> in
+    let pat = <"p_fork" | <"p_var" | "a">, <"p_var" | "b">> in
+    let call = <"e_app" |
+      <"e_app" | <"e_app" | <"e_var" | "spin">,
+        <"e_binop" | "-", <"e_var" | "n">, <"e_num" | 1>>>,
+        <"e_var" | "acc">>,
+      <"e_var" | "root">> in
+    let arm = <"arm" | pat, <>, call> in
+    let sb = <"e_match" | <"e_var" | "tmp">, [arm]> in
+    let site = <"e_let" | "tmp", false, [], val, sb> in
+    let base_arm = <"arm" | <"p_bool" | true>, <>, <"e_var" | "acc">> in
+    let loop_arm = <"arm" | <"p_bool" | false>, <>, site> in
+    let fbody = <"e_match" |
+      <"e_binop" | "<=", <"e_var" | "n">, <"e_num" | 0>>,
+      [base_arm; loop_arm]> in
+    let outer = call in
+    let c = mc_emit_local_loop_cert "spin" bp fbody outer in
+    mc_local_loop_ok "spin" bp fbody outer == true
+    && mc_verify_local_loop "spin" bp fbody outer c == #region
+  accept "local loop handle escape, store, capture, and shadow reject certificates" =
+    let bp = ["n"; "acc"; "root"] in
+    let val = <"e_fork" | <"e_var" | "root">, <"e_var" | "root">> in
+    let pat = <"p_fork" | <"p_var" | "a">, <"p_var" | "b">> in
+    let call = <"e_app" |
+      <"e_app" | <"e_app" | <"e_var" | "spin">,
+        <"e_binop" | "-", <"e_var" | "n">, <"e_num" | 1>>>,
+        <"e_var" | "acc">>,
+      <"e_var" | "root">> in
+    let arm = <"arm" | pat, <>, call> in
+    let sb = <"e_match" | <"e_var" | "tmp">, [arm]> in
+    let site = <"e_let" | "tmp", false, [], val, sb> in
+    let base_arm = <"arm" | <"p_bool" | true>, <>, <"e_var" | "acc">> in
+    let loop_arm = <"arm" | <"p_bool" | false>, <>, site> in
+    let fbody = <"e_match" |
+      <"e_binop" | "<=", <"e_var" | "n">, <"e_num" | 0>>,
+      [base_arm; loop_arm]> in
+    let outer = call in
+    let esc = <"e_var" | "spin"> in
+    let store = <"e_let" | "hold", false, [],
+      <"e_fork" | <"e_var" | "spin">, <"e_var" | "spin">>, outer> in
+    let capfn = <"e_fn" | ["q"], call> in
+    let capture = <"e_let" | "f", false, [], capfn, outer> in
+    let shadow = <"e_let" | "spin", false, [], <"e_num" | 0>, <"e_var" | "spin">> in
+    let c1 = mc_emit_local_loop_cert "spin" bp fbody esc in
+    let c2 = mc_emit_local_loop_cert "spin" bp fbody store in
+    let c3 = mc_emit_local_loop_cert "spin" bp fbody capture in
+    let c4 = mc_emit_local_loop_cert "spin" bp fbody shadow in
+    mc_verify_local_loop "spin" bp fbody esc c1 == #gc
+    && mc_verify_local_loop "spin" bp fbody store c2 == #gc
+    && mc_verify_local_loop "spin" bp fbody capture c3 == #gc
+    && mc_verify_local_loop "spin" bp fbody shadow c4 == #gc
+  accept "local loop mutual recursion, missing outer call, and tampered witnesses reject to gc" =
+    let bp = ["n"; "acc"; "root"] in
+    let val = <"e_fork" | <"e_var" | "root">, <"e_var" | "root">> in
+    let pat = <"p_fork" | <"p_var" | "a">, <"p_var" | "b">> in
+    let call = <"e_app" |
+      <"e_app" | <"e_app" | <"e_var" | "spin">,
+        <"e_binop" | "-", <"e_var" | "n">, <"e_num" | 1>>>,
+        <"e_var" | "acc">>,
+      <"e_var" | "root">> in
+    let arm = <"arm" | pat, <>, call> in
+    let sb = <"e_match" | <"e_var" | "tmp">, [arm]> in
+    let site = <"e_let" | "tmp", false, [], val, sb> in
+    let base_arm = <"arm" | <"p_bool" | true>, <>, <"e_var" | "acc">> in
+    let loop_arm = <"arm" | <"p_bool" | false>, <>, site> in
+    let fbody = <"e_match" |
+      <"e_binop" | "<=", <"e_var" | "n">, <"e_num" | 0>>,
+      [base_arm; loop_arm]> in
+    let outer = call in
+    let good = mc_emit_local_loop_cert "spin" bp fbody outer in
+    let nocall = <"e_num" | 0> in
+    let mutual = <"e_app" | <"e_var" | "helper">, <"e_var" | "n">> in
+    let marm = <"arm" | pat, <>, mutual> in
+    let msb = <"e_match" | <"e_var" | "tmp">, [marm]> in
+    let msite = <"e_let" | "tmp", false, [], val, msb> in
+    let mbody = <"e_match" |
+      <"e_binop" | "<=", <"e_var" | "n">, <"e_num" | 0>>,
+      [base_arm; <"arm" | <"p_bool" | false>, <>, msite>]> in
+    let c1 = mc_emit_local_loop_cert "spin" bp fbody nocall in
+    let c2 = mc_emit_local_loop_cert "spin" bp mbody outer in
+    let bad_obs =
+      [<"obligation" | "loop-handle", <"tampered" | 0>>] in
+    let tampered = mc_local_loop_cert_with_obs good bad_obs in
+    mc_verify_local_loop "spin" bp fbody nocall c1 == #gc
+    && mc_verify_local_loop "spin" bp mbody outer c2 == #gc
+    && mc_verify_local_loop "spin" bp fbody outer tampered == #gc
