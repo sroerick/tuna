@@ -1,0 +1,168 @@
+;; Kernel-checked bounded 2-hop pure helper call chain obligations.
+;; Model laws for core/memory_cert chain-target/summary checking and
+;; core/aot_x64 caller-scoped region rollback across nested helper calls.
+
+(defn mc-and (a b)
+  (match a
+    (leaf leaf)
+    (stem u b)
+    (fork x y leaf)))
+(defn rec iteq (a b)
+  (match a
+    (leaf
+      (match b
+        (leaf (stem leaf))
+        (stem x leaf)
+        (fork x y leaf)))
+    (stem a1
+      (match b
+        (leaf leaf)
+        (stem b1 (iteq a1 b1))
+        (fork x y leaf)))
+    (fork a1 a2
+      (match b
+        (leaf leaf)
+        (stem x leaf)
+        (fork b1 b2 (mc-and (iteq a1 b1) (iteq a2 b2)))))))
+(defn rstate (heap region) (fork heap region))
+(defn rheap (s)
+  (match s
+    (leaf leaf)
+    (stem x leaf)
+    (fork heap region heap)))
+(defn rregion (s)
+  (match s
+    (leaf leaf)
+    (stem x leaf)
+    (fork heap region region)))
+(defn gc-alloc (s node)
+  (match s
+    (leaf leaf)
+    (stem x leaf)
+    (fork heap region (fork (fork node heap) region))))
+(defn region-alloc (s node)
+  (match s
+    (leaf leaf)
+    (stem x leaf)
+    (fork heap region (fork heap (fork node region)))))
+(defn region-reset (s base)
+  (match s
+    (leaf leaf)
+    (stem x leaf)
+    (fork heap region (fork heap base))))
+(defn mc-alloc-verdict (verdict s node)
+  (match verdict
+    (leaf (gc-alloc s node))
+    (stem v1
+      (match v1
+        (leaf (region-alloc s node))
+        (stem v2
+          (match v2
+            (leaf (region-alloc s node))
+            (stem x leaf)
+            (fork x y leaf)))
+        (fork x y leaf)))
+    (fork x y leaf)))
+;; --- Bounded 2-hop chain laws ---
+
+(defn ch-key (shape)
+  (match shape
+    (leaf (fork (stem (stem leaf)) (stem leaf)))
+    (stem s
+      (match s
+        (leaf (fork (stem (stem (stem leaf))) (stem leaf)))
+        (stem u
+          (match u
+            (leaf (fork (stem (stem (stem (stem leaf)))) (stem leaf)))
+            (stem x leaf)
+            (fork x y leaf)))
+        (fork x y leaf)))
+    (fork x y leaf)))
+
+(defn ch-shape-ok (shape)
+  (match shape
+    (leaf (stem leaf))
+    (stem s
+      (match s
+        (leaf (stem leaf))
+        (stem x leaf)
+        (fork x y leaf)))
+    (fork x y leaf)))
+
+(defn ch-witness (shape)
+  (fork (stem leaf) (fork shape (ch-key shape))))
+
+(defn ch-verify (shape w)
+  (mc-and (ch-shape-ok shape)
+          (iteq w (ch-witness shape))))
+
+(defn ch-verdict (shape w)
+  (match (ch-verify shape w)
+    (leaf leaf)
+    (stem u (stem (stem leaf)))
+    (fork x y leaf)))
+
+(defn ch-run (shape w s node)
+  (mc-alloc-verdict (ch-verdict shape w) s node))
+
+(theorem mc-chain-arity2-selects-region
+  (= (ch-verdict leaf (ch-witness leaf)) (stem (stem leaf)))
+  (reduce))
+
+(theorem mc-chain-arity3-selects-region
+  (= (ch-verdict (stem leaf) (ch-witness (stem leaf))) (stem (stem leaf)))
+  (reduce))
+
+(theorem mc-chain-recursion-falls-back-gc
+  (= (ch-verdict (fork leaf leaf) (ch-witness (fork leaf leaf))) leaf)
+  (reduce))
+
+(theorem mc-chain-over-two-hop-falls-back-gc
+  (= (ch-verdict (fork (stem leaf) leaf)
+       (ch-witness (fork (stem leaf) leaf)))
+     leaf)
+  (reduce))
+
+(theorem mc-chain-helper-shadow-falls-back-gc
+  (= (ch-verdict (fork (stem (stem leaf)) leaf)
+       (ch-witness (fork (stem (stem leaf)) leaf)))
+     leaf)
+  (reduce))
+
+(theorem mc-chain-extra-arg-escape-falls-back-gc
+  (= (ch-verdict (fork (stem (stem (stem leaf))) leaf)
+       (ch-witness (fork (stem (stem (stem leaf))) leaf)))
+     leaf)
+  (reduce))
+
+(theorem mc-chain-missing-witness-falls-back-gc
+  (= (ch-verdict leaf leaf) leaf)
+  (reduce))
+
+(theorem mc-chain-tampered-witness-falls-back-gc
+  (= (ch-verdict leaf (ch-witness (stem leaf))) leaf)
+  (reduce))
+
+(theorem mc-chain-accepted-preserves-heap
+  (forall (heap region node)
+    (= (rheap
+         (ch-run leaf (ch-witness leaf)
+           (rstate heap region) node))
+       heap))
+  (reduce))
+
+(theorem mc-chain-accepted-rolls-back-region
+  (forall (heap region node)
+    (= (region-reset
+         (ch-run leaf (ch-witness leaf)
+           (rstate heap region) node)
+         region)
+       (rstate heap region)))
+  (reduce))
+
+(theorem mc-chain-rejected-run-uses-gc
+  (forall (heap region node)
+    (= (ch-run (fork leaf leaf) (ch-witness (fork leaf leaf))
+         (rstate heap region) node)
+       (rstate (fork node heap) region)))
+  (reduce))

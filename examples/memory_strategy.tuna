@@ -405,6 +405,51 @@ def arity2_shadow p k =
       let k = a in
       b
 
+def chain_inner p k =
+  match p with
+  | <a, b> when a == k -> a + b
+  | <a, b> -> a * 10 + b
+
+def chain_outer p k =
+  match p with
+  | <a, b> -> chain_inner p k
+
+def chain_mid p k =
+  match p with
+  | <a, b> -> chain_inner p k
+
+def chain_top p k =
+  match p with
+  | <a, b> -> chain_mid p k
+
+def chain_outer_bad_arg p k =
+  match p with
+  | <a, b> -> chain_inner p (<k, k>)
+
+def chain_outer_param_escape p k =
+  match p with
+  | <a, b> -> chain_inner p p
+
+def chain_outer_capture p k =
+  match p with
+  | <a, b> ->
+      let f = fn q -> p in
+      chain_inner p k
+
+def rec chain_outer_rec p k =
+  match p with
+  | <a, b> when a == k -> a + b
+  | <a, b> -> chain_outer_rec p k
+
+def chain_inner_impure p k =
+  match p with
+  | <a, b> when id_bool (a == k) -> a + b
+  | <a, b> -> a * 10 + b
+
+def chain_outer_impure p k =
+  match p with
+  | <a, b> -> chain_inner_impure p k
+
 def escape_param p =
   match p with
   | <a, b> -> p
@@ -538,6 +583,47 @@ def call_arity2_extra_escape_mode =
 def call_arity2_extra_store_mode =
   let tmp = <1, 2> in
   arity2_pair tmp (<"x", tmp>)
+
+def call_chain_true_mode =
+  let tmp = <1, 2> in
+  chain_outer tmp 1
+
+def call_chain_false_mode =
+  let tmp = <1, 2> in
+  chain_outer tmp 9
+
+def call_chain_bad_arg_mode =
+  let tmp = <1, 2> in
+  chain_outer_bad_arg tmp 1
+
+def call_chain_param_escape_mode =
+  let tmp = <1, 2> in
+  chain_outer_param_escape tmp 1
+
+def call_chain_capture_mode =
+  let tmp = <1, 2> in
+  chain_outer_capture tmp 1
+
+def call_chain_too_long_mode =
+  let tmp = <1, 2> in
+  chain_top tmp 1
+
+def call_chain_direct_rec_mode =
+  let tmp = <1, 2> in
+  chain_outer_rec tmp 1
+
+def call_chain_impure_mode =
+  let tmp = <1, 2> in
+  chain_outer_impure tmp 1
+
+def call_chain_shadow_mode flag =
+  let tmp = <1, 2> in
+  if flag then
+    (match 0 with
+     | chain_outer -> 99
+     | _ -> chain_outer tmp 1)
+  else
+    chain_outer tmp 2
 
 def rec loop_region n acc root =
   if n <= 0 then acc
@@ -1190,6 +1276,26 @@ export def main mode =
     "call_arity2_extra_escape:" ++ prim("int.to_bytes", call_arity2_extra_escape_mode)
   else if mode == "call_arity2_extra_store" then
     "call_arity2_extra_store:" ++ prim("int.to_bytes", call_arity2_extra_store_mode)
+  else if mode == "call_chain_true" then
+    "call_chain_true:" ++ prim("int.to_bytes", call_chain_true_mode)
+  else if mode == "call_chain_false" then
+    "call_chain_false:" ++ prim("int.to_bytes", call_chain_false_mode)
+  else if mode == "call_chain_bad_arg" then
+    "call_chain_bad_arg:" ++ prim("int.to_bytes", call_chain_bad_arg_mode)
+  else if mode == "call_chain_param_escape" then
+    "call_chain_param_escape:" ++ prim("int.to_bytes", call_chain_param_escape_mode)
+  else if mode == "call_chain_capture" then
+    "call_chain_capture:" ++ prim("int.to_bytes", call_chain_capture_mode)
+  else if mode == "call_chain_too_long" then
+    "call_chain_too_long:" ++ prim("int.to_bytes", call_chain_too_long_mode)
+  else if mode == "call_chain_direct_rec" then
+    "call_chain_direct_rec:" ++ prim("int.to_bytes", call_chain_direct_rec_mode)
+  else if mode == "call_chain_impure" then
+    "call_chain_impure:" ++ prim("int.to_bytes", call_chain_impure_mode)
+  else if mode == "call_chain_shadow_t" then
+    "call_chain_shadow_t:" ++ prim("int.to_bytes", call_chain_shadow_mode true)
+  else if mode == "call_chain_shadow_f" then
+    "call_chain_shadow_f:" ++ prim("int.to_bytes", call_chain_shadow_mode false)
   else if mode == "loop_region" then
     "loop_region:" ++ prim("int.to_bytes", loop_region 20 0 (<"r", "s">))
   else if mode == "loop_branch" then

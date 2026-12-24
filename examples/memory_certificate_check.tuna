@@ -12,6 +12,7 @@ import "core/memory_cert" [
   mc_emit_named_cert_helpers, mc_verify_named_helpers,
   mc_emit_named_scalar_cert_helpers, mc_verify_named_scalar_helpers,
   mc_callee_summary, mc_verify_callee_summary,
+  mc_callee_summary_helpers, mc_verify_callee_summary_helpers,
   mc_emit_loop_cert, mc_emit_loop_cert_helpers, mc_verify_loop,
   mc_verify_loop_helpers, mc_loop_body_ok, mc_loop_body_ok_helpers,
   mc_loop_cert_with_obs, mc_loop_site_keys, mc_loop_nested_keys,
@@ -924,6 +925,166 @@ export def main mode =
         (cert_obs c)) in
     if mc_verify_named_helpers helpers "tmp" nval call bad == #gc
        && mc_verify_named_helpers helpers2 "tmp" nval call c == #gc
+       then "gc" else "bad"
+  else if mode == "call_chain_valid" then
+    let hp = <"p_fork" | <"p_var" | "a">, <"p_var" | "b">> in
+    let g = <"e_binop" | "==", <"e_var" | "a">, <"e_var" | "k">> in
+    let bx = <"e_binop" | "+", <"e_var" | "a">, <"e_var" | "b">> in
+    let inner = <"e_match" | <"e_var" | "p">,
+      [<"arm" | hp, <g>, bx>; <"arm" | hp, <>, <"e_var" | "b">>]> in
+    let call_inner = mk_call2 "inner2" <"e_var" | "p"> <"e_var" | "k"> in
+    let outer = <"e_match" | <"e_var" | "p">,
+      [<"arm" | hp, <>, call_inner>]> in
+    let h_in = <"helper2" | "inner2", "p", "k", inner> in
+    let h_out = <"helper2" | "outer2", "p", "k", outer> in
+    let helpers = [h_in; h_out] in
+    let call = mk_call2 "outer2" <"e_var" | "tmp"> <"e_var" | "k"> in
+    let c = mc_emit_named_cert_helpers helpers "tmp" nval call in
+    if mc_verify_named_helpers helpers "tmp" nval call c == #region
+       && mc_verify_callee_summary_helpers helpers "outer2" ["p"; "k"]
+            outer
+            (mc_callee_summary_helpers helpers "outer2" ["p"; "k"] outer) == true
+       then "region" else "gc"
+  else if mode == "call_chain_arity3_valid" then
+    let hp = <"p_fork" | <"p_var" | "a">, <"p_var" | "b">> in
+    let g = <"e_binop" | "&&",
+      <"e_binop" | "==", <"e_var" | "a">, <"e_var" | "k">>,
+      <"e_binop" | "==", <"e_var" | "b">, <"e_var" | "m">>> in
+    let bx = <"e_binop" | "+", <"e_var" | "a">, <"e_var" | "b">> in
+    let inner = <"e_match" | <"e_var" | "p">,
+      [<"arm" | hp, <g>, bx>; <"arm" | hp, <>, <"e_var" | "b">>]> in
+    let call_inner = mk_call3 "inner3" <"e_var" | "p"> <"e_var" | "k"> <"e_var" | "m"> in
+    let outer = <"e_match" | <"e_var" | "p">,
+      [<"arm" | hp, <>, call_inner>]> in
+    let h_in = <"helper3" | "inner3", "p", "k", "m", inner> in
+    let h_out = <"helper3" | "outer3", "p", "k", "m", outer> in
+    let helpers = [h_in; h_out] in
+    let call = mk_call3 "outer3" <"e_var" | "tmp"> <"e_var" | "k"> <"e_var" | "m"> in
+    let c = mc_emit_named_cert_helpers helpers "tmp" nval call in
+    if mc_verify_named_helpers helpers "tmp" nval call c == #region
+       then "region" else "gc"
+  else if mode == "call_chain_direct_rec" then
+    let hp = <"p_fork" | <"p_var" | "a">, <"p_var" | "b">> in
+    let rec_call = mk_call2 "rec2" <"e_var" | "p"> <"e_var" | "k"> in
+    let body = <"e_match" | <"e_var" | "p">, [<"arm" | hp, <>, rec_call>]> in
+    let h = <"helper2" | "rec2", "p", "k", body> in
+    let call = mk_call2 "rec2" <"e_var" | "tmp"> <"e_var" | "k"> in
+    let c = mc_emit_named_cert_helpers [h] "tmp" nval call in
+    if mc_verify_named_helpers [h] "tmp" nval call c == #gc
+       && mc_verify_callee_summary_helpers [h] "rec2" ["p"; "k"] body
+            (mc_callee_summary_helpers [h] "rec2" ["p"; "k"] body) == false
+       then "gc" else "bad"
+  else if mode == "call_chain_mutual" then
+    let hp = <"p_fork" | <"p_var" | "a">, <"p_var" | "b">> in
+    let call_g = mk_call2 "g2" <"e_var" | "p"> <"e_var" | "k"> in
+    let call_f = mk_call2 "f2" <"e_var" | "p"> <"e_var" | "k"> in
+    let body_f = <"e_match" | <"e_var" | "p">, [<"arm" | hp, <>, call_g>]> in
+    let body_g = <"e_match" | <"e_var" | "p">, [<"arm" | hp, <>, call_f>]> in
+    let hf = <"helper2" | "f2", "p", "k", body_f> in
+    let hg = <"helper2" | "g2", "p", "k", body_g> in
+    let helpers = [hf; hg] in
+    let call = mk_call2 "f2" <"e_var" | "tmp"> <"e_var" | "k"> in
+    let c = mc_emit_named_cert_helpers helpers "tmp" nval call in
+    if mc_verify_named_helpers helpers "tmp" nval call c == #gc then "gc" else "bad"
+  else if mode == "call_chain_too_long" then
+    let hp = <"p_fork" | <"p_var" | "a">, <"p_var" | "b">> in
+    let bx = <"e_binop" | "+", <"e_var" | "a">, <"e_var" | "b">> in
+    let inner = <"e_match" | <"e_var" | "p">, [<"arm" | hp, <>, bx>]> in
+    let call_in = mk_call2 "inner2" <"e_var" | "p"> <"e_var" | "k"> in
+    let mid = <"e_match" | <"e_var" | "p">, [<"arm" | hp, <>, call_in>]> in
+    let call_mid = mk_call2 "mid2" <"e_var" | "p"> <"e_var" | "k"> in
+    let top = <"e_match" | <"e_var" | "p">, [<"arm" | hp, <>, call_mid>]> in
+    let hi = <"helper2" | "inner2", "p", "k", inner> in
+    let hm = <"helper2" | "mid2", "p", "k", mid> in
+    let ht = <"helper2" | "top2", "p", "k", top> in
+    let helpers = [hi; hm; ht] in
+    let call_mid_top = mk_call2 "mid2" <"e_var" | "tmp"> <"e_var" | "k"> in
+    let call_top = mk_call2 "top2" <"e_var" | "tmp"> <"e_var" | "k"> in
+    let cm = mc_emit_named_cert_helpers helpers "tmp" nval call_mid_top in
+    let ct = mc_emit_named_cert_helpers helpers "tmp" nval call_top in
+    if mc_verify_named_helpers helpers "tmp" nval call_mid_top cm == #region
+       && mc_verify_named_helpers helpers "tmp" nval call_top ct == #gc
+       then "gc" else "bad"
+  else if mode == "call_chain_helper_shadow" then
+    let hp = <"p_fork" | <"p_var" | "a">, <"p_var" | "b">> in
+    let bx = <"e_binop" | "+", <"e_var" | "a">, <"e_var" | "b">> in
+    let inner = <"e_match" | <"e_var" | "p">, [<"arm" | hp, <>, bx>]> in
+    let call_in = mk_call2 "inner2" <"e_var" | "p"> <"e_var" | "inner2"> in
+    let outer = <"e_match" | <"e_var" | "p">, [<"arm" | hp, <>, call_in>]> in
+    let hi = <"helper2" | "inner2", "p", "k", inner> in
+    let ho = <"helper2" | "outer_sh", "p", "inner2", outer> in
+    let helpers = [hi; ho] in
+    let call = mk_call2 "outer_sh" <"e_var" | "tmp"> <"e_var" | "k"> in
+    let c = mc_emit_named_cert_helpers helpers "tmp" nval call in
+    if mc_verify_named_helpers helpers "tmp" nval call c == #gc then "gc" else "bad"
+  else if mode == "call_chain_extra_escape" then
+    let hp = <"p_fork" | <"p_var" | "a">, <"p_var" | "b">> in
+    let bx = <"e_binop" | "+", <"e_var" | "a">, <"e_var" | "b">> in
+    let inner = <"e_match" | <"e_var" | "p">, [<"arm" | hp, <>, bx>]> in
+    let call_in = mk_call2 "inner2" <"e_var" | "p"> <"e_var" | "p"> in
+    let outer = <"e_match" | <"e_var" | "p">, [<"arm" | hp, <>, call_in>]> in
+    let helpers = [<"helper2" | "inner2", "p", "k", inner>;
+                   <"helper2" | "outer2", "p", "k", outer>] in
+    let call = mk_call2 "outer2" <"e_var" | "tmp"> <"e_var" | "k"> in
+    let c = mc_emit_named_cert_helpers helpers "tmp" nval call in
+    if mc_verify_named_helpers helpers "tmp" nval call c == #gc then "gc" else "bad"
+  else if mode == "call_chain_extra_alloc" then
+    let hp = <"p_fork" | <"p_var" | "a">, <"p_var" | "b">> in
+    let bx = <"e_binop" | "+", <"e_var" | "a">, <"e_var" | "b">> in
+    let inner = <"e_match" | <"e_var" | "p">, [<"arm" | hp, <>, bx>]> in
+    let extra = <"e_fork" | <"e_var" | "k">, <"e_var" | "k">> in
+    let call_in = mk_call2 "inner2" <"e_var" | "p"> extra in
+    let outer = <"e_match" | <"e_var" | "p">, [<"arm" | hp, <>, call_in>]> in
+    let helpers = [<"helper2" | "inner2", "p", "k", inner>;
+                   <"helper2" | "outer2", "p", "k", outer>] in
+    let call = mk_call2 "outer2" <"e_var" | "tmp"> <"e_var" | "k"> in
+    let c = mc_emit_named_cert_helpers helpers "tmp" nval call in
+    if mc_verify_named_helpers helpers "tmp" nval call c == #gc then "gc" else "bad"
+  else if mode == "call_chain_missing_witness" then
+    let hp = <"p_fork" | <"p_var" | "a">, <"p_var" | "b">> in
+    let bx = <"e_binop" | "+", <"e_var" | "a">, <"e_var" | "b">> in
+    let inner = <"e_match" | <"e_var" | "p">, [<"arm" | hp, <>, bx>]> in
+    let call_in = mk_call2 "inner2" <"e_var" | "p"> <"e_var" | "k"> in
+    let outer = <"e_match" | <"e_var" | "p">, [<"arm" | hp, <>, call_in>]> in
+    let helpers = [<"helper2" | "inner2", "p", "k", inner>;
+                   <"helper2" | "outer2", "p", "k", outer>] in
+    let call = mk_call2 "outer2" <"e_var" | "tmp"> <"e_var" | "k"> in
+    let c = mc_emit_named_cert_helpers helpers "tmp" nval call in
+    let bad = cert_with_obs c
+      (drop_obl_entry "callee-summary" (cert_obs c)) in
+    if mc_verify_named_helpers helpers "tmp" nval call bad == #gc then "gc" else "bad"
+  else if mode == "call_chain_tampered_witness" then
+    let hp = <"p_fork" | <"p_var" | "a">, <"p_var" | "b">> in
+    let bx = <"e_binop" | "+", <"e_var" | "a">, <"e_var" | "b">> in
+    let g = <"e_binop" | "==", <"e_var" | "a">, <"e_var" | "k">> in
+    let inner = <"e_match" | <"e_var" | "p">, [<"arm" | hp, <>, bx>]> in
+    let inner2 = <"e_match" | <"e_var" | "p">, [<"arm" | hp, <g>, bx>]> in
+    let call_in = mk_call2 "inner2" <"e_var" | "p"> <"e_var" | "k"> in
+    let outer = <"e_match" | <"e_var" | "p">, [<"arm" | hp, <>, call_in>]> in
+    let helpers = [<"helper2" | "inner2", "p", "k", inner>;
+                   <"helper2" | "outer2", "p", "k", outer>] in
+    let helpers2 = [<"helper2" | "inner2", "p", "k", inner2>;
+                    <"helper2" | "outer2", "p", "k", outer>] in
+    let call = mk_call2 "outer2" <"e_var" | "tmp"> <"e_var" | "k"> in
+    let c = mc_emit_named_cert_helpers helpers "tmp" nval call in
+    let bad = cert_with_obs c
+      (replace_obl_witness "callee-summary" <"tampered" |>
+        (cert_obs c)) in
+    if mc_verify_named_helpers helpers "tmp" nval call bad == #gc
+       && mc_verify_named_helpers helpers2 "tmp" nval call c == #gc
+       then "gc" else "bad"
+  else if mode == "call_chain_scalar_fallback" then
+    let hp = <"p_fork" | <"p_var" | "a">, <"p_var" | "b">> in
+    let bx = <"e_binop" | "+", <"e_var" | "a">, <"e_var" | "b">> in
+    let inner = <"e_match" | <"e_var" | "p">, [<"arm" | hp, <>, bx>]> in
+    let call_in = mk_call2 "inner2" <"e_var" | "p"> <"e_var" | "k"> in
+    let outer = <"e_match" | <"e_var" | "p">, [<"arm" | hp, <>, call_in>]> in
+    let helpers = [<"helper2" | "inner2", "p", "k", inner>;
+                   <"helper2" | "outer2", "p", "k", outer>] in
+    let call = mk_call2 "outer2" <"e_var" | "tmp"> <"e_var" | "k"> in
+    let sc = mc_emit_named_scalar_cert_helpers helpers "tmp" nval call in
+    if sc == <"memcert-not-applicable" | <"named" |>>
+       && mc_verify_named_scalar_helpers helpers "tmp" nval call sc == #gc
        then "gc" else "bad"
   else if mode == "loop_valid" then
     let c = mc_emit_loop_cert "spin" loop_params loop_body in
