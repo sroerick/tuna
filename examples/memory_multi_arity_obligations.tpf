@@ -1,0 +1,176 @@
+;; Kernel-checked bounded multi-arity (arity 1..3) helper call obligations.
+;; Model laws for core/memory_cert params/arity/extra-argument checking and
+;; core/aot_x64 caller-scoped multi-argument helper call/rollback.
+
+;; Kernel-checked scalar-pure guarded pure helper call obligations.
+;; Focused model laws for core/memory_cert helper guard checking and
+;; core/aot_x64 caller-scoped region call/rollback behavior.
+
+(defn mc-and (a b)
+  (match a
+    (leaf leaf)
+    (stem u b)
+    (fork x y leaf)))
+(defn rec iteq (a b)
+  (match a
+    (leaf
+      (match b
+        (leaf (stem leaf))
+        (stem x leaf)
+        (fork x y leaf)))
+    (stem a1
+      (match b
+        (leaf leaf)
+        (stem b1 (iteq a1 b1))
+        (fork x y leaf)))
+    (fork a1 a2
+      (match b
+        (leaf leaf)
+        (stem x leaf)
+        (fork b1 b2 (mc-and (iteq a1 b1) (iteq a2 b2)))))))
+(defn rstate (heap region) (fork heap region))
+(defn rheap (s)
+  (match s
+    (leaf leaf)
+    (stem x leaf)
+    (fork heap region heap)))
+(defn rregion (s)
+  (match s
+    (leaf leaf)
+    (stem x leaf)
+    (fork heap region region)))
+(defn gc-alloc (s node)
+  (match s
+    (leaf leaf)
+    (stem x leaf)
+    (fork heap region (fork (fork node heap) region))))
+(defn region-alloc (s node)
+  (match s
+    (leaf leaf)
+    (stem x leaf)
+    (fork heap region (fork heap (fork node region)))))
+(defn region-reset (s base)
+  (match s
+    (leaf leaf)
+    (stem x leaf)
+    (fork heap region (fork heap base))))
+(defn mc-alloc-verdict (verdict s node)
+  (match verdict
+    (leaf (gc-alloc s node))
+    (stem v1
+      (match v1
+        (leaf (region-alloc s node))
+        (stem v2
+          (match v2
+            (leaf (region-alloc s node))
+            (stem x leaf)
+            (fork x y leaf)))
+        (fork x y leaf)))
+    (fork x y leaf)))
+;; --- Bounded multi-arity (arity 1..3) pure/guarded helper call laws ---
+
+(defn ma-key (shape)
+  (match shape
+    (leaf (fork (stem leaf) (stem leaf)))
+    (stem s
+      (match s
+        (leaf (fork (stem (stem leaf)) (stem leaf)))
+        (stem u
+          (match u
+            (leaf (fork (stem (stem (stem leaf))) (stem leaf)))
+            (stem x leaf)
+            (fork x y leaf)))
+        (fork x y leaf)))
+    (fork x y leaf)))
+
+(defn ma-shape-ok (shape)
+  (match shape
+    (leaf (stem leaf))
+    (stem s
+      (match s
+        (leaf (stem leaf))
+        (stem u
+          (match u
+            (leaf (stem leaf))
+            (stem x leaf)
+            (fork x y leaf)))
+        (fork x y leaf)))
+    (fork x y leaf)))
+
+(defn ma-witness (shape)
+  (fork (stem leaf) (fork shape (ma-key shape))))
+
+(defn ma-verify (shape w)
+  (mc-and (ma-shape-ok shape)
+          (iteq w (ma-witness shape))))
+
+(defn ma-verdict (shape w)
+  (match (ma-verify shape w)
+    (leaf leaf)
+    (stem u (stem (stem leaf)))
+    (fork x y leaf)))
+
+(defn ma-run (shape w s node)
+  (mc-alloc-verdict (ma-verdict shape w) s node))
+
+(theorem mc-multi-arity2-plain-selects-region
+  (= (ma-verdict leaf (ma-witness leaf)) (stem (stem leaf)))
+  (reduce))
+
+(theorem mc-multi-arity2-guarded-selects-region
+  (= (ma-verdict (stem leaf) (ma-witness (stem leaf)))
+     (stem (stem leaf)))
+  (reduce))
+
+(theorem mc-multi-arity3-guarded-selects-region
+  (= (ma-verdict (stem (stem leaf)) (ma-witness (stem (stem leaf))))
+     (stem (stem leaf)))
+  (reduce))
+
+(theorem mc-multi-arity-extra-arg-escape-falls-back-gc
+  (= (ma-verdict (fork leaf leaf) (ma-witness (fork leaf leaf))) leaf)
+  (reduce))
+
+(theorem mc-multi-arity-arity-mismatch-falls-back-gc
+  (= (ma-verdict (fork (stem leaf) leaf)
+       (ma-witness (fork (stem leaf) leaf)))
+     leaf)
+  (reduce))
+
+(theorem mc-multi-arity-param-escape-shadow-falls-back-gc
+  (= (ma-verdict (fork (stem (stem leaf)) leaf)
+       (ma-witness (fork (stem (stem leaf)) leaf)))
+     leaf)
+  (reduce))
+
+(theorem mc-multi-arity-missing-summary-witness-falls-back-gc
+  (= (ma-verdict leaf leaf) leaf)
+  (reduce))
+
+(theorem mc-multi-arity-tampered-summary-witness-falls-back-gc
+  (= (ma-verdict leaf (ma-witness (stem leaf))) leaf)
+  (reduce))
+
+(theorem mc-multi-arity-accepted-preserves-heap
+  (forall (heap region node)
+    (= (rheap
+         (ma-run leaf (ma-witness leaf)
+           (rstate heap region) node))
+       heap))
+  (reduce))
+
+(theorem mc-multi-arity-accepted-rolls-back-region
+  (forall (heap region node)
+    (= (region-reset
+         (ma-run leaf (ma-witness leaf)
+           (rstate heap region) node)
+         region)
+       (rstate heap region)))
+  (reduce))
+
+(theorem mc-multi-arity-rejected-run-uses-gc
+  (forall (heap region node)
+    (= (ma-run (fork leaf leaf) (ma-witness (fork leaf leaf))
+         (rstate heap region) node)
+       (rstate (fork node heap) region)))
+  (reduce))

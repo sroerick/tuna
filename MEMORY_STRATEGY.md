@@ -149,35 +149,50 @@ carrying its deterministic AST plan witness; missing or tampered `match-flow`
 (or `branch-flow`) witnesses force `#gc`.
 
 Single-hop helper calls are represented in the shared plan decoder by a
-`<"call" | fname>` node, recognized only for a direct sole-variable application
-`f(x)` (the callee must be a variable name, the argument must be the bound
-`x`, and `fname != x`). The certificate's `callee-summary` obligation carries a
-deterministic witness listing, for every call node in the plan, either
-`<"call-summary" | fname, summary>` or `<"call-summary-unknown" | fname>`,
-where `summary` is
-`<"callee-summary" | fname, param, <"pure-scalar" | guard-keys>, expr-key(body)>`.
-`guard-keys` is the ordered arm guard digest list (`<"no-guard" |>` or
-`<"guard" | expr-key(g)>`), making guard contents explicit in the witness as
-well as in `expr-key(body)`. The helper table is part of the trusted checker's
-input (the AOT compiler builds it from eligible local top-level arity-1
-definitions whose bodies pass `mc_callee_body_ok`); it is **not** reconstructed
+`<"call" | fname, extra-args>` node, recognized for an application
+`f(x, e1, ..., ek)` with total arity `1..3` where the first argument must be
+the bound variable `x` (`fname != x`), and each `0..2` extra argument must be a
+pure non-allocating scalar expression over literals, caller variables (not
+`x` or `fname`), unary neg/not, and scalar binary operators (no lets,
+constructors, closures, calls, or string/keyword literals). The certificate's
+`callee-summary` obligation carries a deterministic witness listing, for every
+call node in the plan, either
+`<"call-summary" | fname, extra-arg-keys, summary>` or
+`<"call-summary-unknown" | fname, extra-arg-keys>`, where `summary` is
+`<"callee-summary" | fname, params, <"pure-scalar" | guard-keys>, expr-key(body)>`.
+`params` is the ordered helper parameter list (arity `1..3`, distinct names,
+none equal to the helper name); `guard-keys` is the ordered arm guard digest
+list (`<"no-guard" |>` or `<"guard" | expr-key(g)>`), making guard contents
+explicit in the witness as well as in `expr-key(body)`. The helper table is
+part of the trusted checker's input (the AOT compiler builds it from eligible
+local top-level arity-1..3 definitions whose bodies pass
+`mc_callee_body_ok_params`, using `<"helper" | name, p0, body>`,
+`<"helper2" | name, p0, p1, body>`, and
+`<"helper3" | name, p0, p1, p2, body>` entries); it is **not** reconstructed
 from the call node or trusted on name alone. A call plan is region-certified
-only when the helper is known, its body is a local `match` on its sole
-parameter with arm patterns that neither shadow the parameter/helper name nor
-bind the parameter internally, every arm guard is absent or scalar-pure over
-the arm's pattern binders and neither references/binds the helper parameter or
-callee name nor captures an outer variable (no calls, lets, constructors,
-strings, or other non-scalar guard forms), every arm body references neither
-the parameter nor the callee name and is pure/non-allocating scalar code over
-the arm's pattern binders (literals, local variables, unary neg/not, scalar
-binary operators, and simple non-recursive intervening lets), and every arm
-pattern is compatible with the caller's constructor-tree value shape (leaf
-destructuring/wildcards only; binding an internal subtree is rejected). Unknown
-helpers, higher-order/recursive callees, callees that call another function,
-escaping/storing/closure-capturing bodies, impure/escaping/capturing/shadowing
-guards, pattern mismatches, and missing or tampered summaries all force
-`#gc`. AOT additionally checks that `fname` is not shadowed by a local
-environment variable or local function before trusting the call plan.
+only when the helper is known, its arity matches the call's total argument
+count, its body is a local `match` on its first parameter with arm patterns
+that neither shadow any helper parameter/helper name nor bind a helper
+parameter internally, every arm guard is absent or scalar-pure over the arm's
+pattern binders and extra parameters and neither references/binds the matched
+tree parameter or callee name nor captures an outer variable (no calls, lets,
+constructors, strings, or other non-scalar guard forms), every arm body
+references neither the matched tree parameter nor the callee name, does not
+bind/shadow any helper parameter or helper name, and is pure/non-allocating
+scalar code over the arm's pattern binders and extra parameters (literals,
+local variables, unary neg/not, scalar binary operators, and simple
+non-recursive intervening lets), and every arm pattern is compatible with the
+caller's constructor-tree value shape (leaf destructuring/wildcards only;
+binding an internal subtree is rejected). Unknown helpers, higher-order/
+recursive callees, callees that call another function, escaping/storing/
+closure-capturing bodies, impure/escaping/capturing/shadowing guards, extra
+arguments escaping/storing/capturing/shadowing `x` or `fname`, arity
+mismatches/over-arity calls, pattern mismatches, and missing or tampered
+summaries all force `#gc`. AOT additionally checks that `fname` is not shadowed
+by a local environment variable or local function before trusting the call
+plan; it evaluates the `0..2` extra arguments left-to-right with `#int`/
+`#bool`/`#tree` coercion, pushes `rdi`/`rsi`/`rdx` in contract order, calls the
+helper, and rolls back the caller-scoped region window after return.
 
 Loop-reset certificate obligations:
 
@@ -457,8 +472,9 @@ Three registries are wired into `test-memory-proofs`:
   the old heap as tail.
 
 2. `examples/memory_certificate_obligations.tpf` / `.tsv` (with focused
-   helper-guard laws in `examples/memory_guard_obligations.tpf`) —
-   **124 proved / 0 open** proof-carrying certificate obligations modelling the
+   helper-guard laws in `examples/memory_guard_obligations.tpf` and bounded
+   multi-arity helper laws in `examples/memory_multi_arity_obligations.tpf`) —
+   **135 proved / 0 open** proof-carrying certificate obligations modelling the
    trusted checker:
    - valid direct and named certificates select region allocation and preserve
      the persistent heap / roll back exactly;
@@ -491,7 +507,12 @@ Three registries are wired into `test-memory-proofs`:
      shadowing, pattern mismatches, unknown helpers, higher-order/recursive/
      nested-call callees, escaping/storing/closure-capturing bodies, and
      missing or tampered callee-summary or guard-key witnesses fall back to GC
-     and GC heap allocation;
+     and GC heap allocation; bounded multi-arity (arity 1..3) plain/guarded
+     helper calls select caller-scoped region allocation/rollback and preserve
+     heap, while extra-argument escape/store/capture/shadow, arity
+     mismatches/over-arity, helper extra-parameter escape/store/capture/shadow,
+     and missing/tampered arity/argument summary witnesses fall back to GC and
+     GC heap allocation;
    - tail-recursive loop region reset: valid simple and plan-consuming loops
      select loop-region reset, preserve the persistent heap, restore the
      per-iteration region window and heap/region state exactly (O(1) region,
@@ -521,8 +542,10 @@ Three registries are wired into `test-memory-proofs`:
      GC heap allocation.
 
 3. `examples/memory_scalar_obligations.tpf` / `.tsv` (with focused guarded
-   helper laws in `examples/memory_scalar_guard_obligations.tpf`) —
-   **149 proved / 0 open** scalar-replacement / unboxed-leaf / guarded-arm /
+   helper laws in `examples/memory_scalar_guard_obligations.tpf` and bounded
+   multi-arity fallback laws in
+   `examples/memory_scalar_multi_arity_obligations.tpf`) —
+   **160 proved / 0 open** scalar-replacement / unboxed-leaf / guarded-arm /
    multi-statement-block / branch-flow / switch-flow / helper-call-fallback /
    loop-reset-fallback obligations:
    - nested constructor trees destructure into exact ordered leaf slots and
@@ -559,7 +582,12 @@ Three registries are wired into `test-memory-proofs`:
      caller-scoped region path (preserving heap and scalar slots), while
      impure/escaping/capturing/shadowing guards, unknown, higher-order/
      recursive/nested-call, escaping/storing/capturing, and missing/tampered-
-     summary calls fall back to GC and GC heap allocation;
+     summary calls fall back to GC and GC heap allocation; bounded multi-arity
+     (arity 1..3) plain/guarded helper calls also fall back to the region path
+     preserving heap/slots, while extra-argument escape/store/capture/shadow,
+     arity mismatches, helper extra-parameter escape/store/capture/shadow, and
+     missing/tampered arity/argument summary witnesses fall back to GC and GC
+     heap allocation;
    - tail-recursive loop reset fallback: valid simple/plan loops use the
      loop-region reset path and preserve heap/slots and exact state (O(1)
      region, zero persistent allocation); loop-carried escapes, stores,
@@ -636,7 +664,13 @@ emitted Tuna builders/source, not an independent binary proof.
   `call_guard_escape`, `call_guard_capture`, `call_guard_store`, and
   `call_guard_shadow` exercise rejected helper summaries and impure/escaping/
   capturing/storing/shadowing guards falling back to GC/region/fallback with
-  parity;
+  parity; `call_arity2_true`/`call_arity2_false`/`call_arity3_true`/
+  `call_arity3_false` exercise certified arity-2/3 guarded helper calls in the
+  caller-scoped region window, while negative modes
+  `call_arity2_impure`/`call_arity2_capture`/`call_arity2_shadow`/
+  `call_arity2_extra_escape`/`call_arity2_extra_store` exercise rejected
+  multi-arity summaries and extra-argument escapes/stores/captures/shadowing
+  with parity;
 - `loop_region`, `loop_branch`, `loop_switch`, and `loop_helper`/
   `loop_helper_base` exercise certified top-level tail-recursive loops with
   match/branch/switch/helper consuming plans, guarded scalar-pure region
@@ -690,7 +724,10 @@ shadow, valid single-hop helper call region certificates (simple, nested,
 branch/switch arms, scalar-pure guarded single- and multi-arm helpers) and
 rejected unknown/recursive/escaping/storing/capturing/higher-order/internal-
 binding/impure-guard/guard-escape/guard-capture/guard-store/guard-shadow/missing-
-summary/tampered-summary helper calls,
+summary/tampered-summary helper calls, valid arity-2/3 plain and guarded
+multi-argument helper call certificates, and rejected multi-arity extra-arg
+escape/allocation/capture/shadow, arity mismatch, helper param shadow, guard
+escape, and missing/tampered summary witnesses,
 valid loop-region/branch/switch/helper loop certificates, loop-carried escape/
 store/capture/shadow/non-tail/arity/no-site rejection, missing/tampered
 `loop-reset` witnesses, valid local loop-region/branch/switch/helper loop
@@ -758,7 +795,12 @@ and identical result `3300000`. A guarded-helper call benchmark
 region pair and invoking a scalar-pure guarded pure helper through the
 caller-scoped region call window and rollback; it reports
 `region_writes = 2,200,000`, `region_depth = 1`, `gc_events = 0`, `allocs = 0`,
-and identical result `2200000`.
+and identical result `2200000`. A bounded multi-arity guarded-helper call
+benchmark (`multi_arity_call_benchmark`) runs 2,200,000 iterations of an
+arity-3 guarded helper call with two extra caller arguments through the
+caller-scoped region window, reporting `region_writes = 2,200,000`,
+`region_depth = 1`, `gc_events = 0`, `allocs = 0`, and identical result
+`2200000`.
 
 ## 6. Honest limits / next work
 
@@ -775,11 +817,13 @@ first scalar/unboxing performance slice, not the full adaptive memory system:
   consuming arm locally matches it; single-hop helper calls are certified only
   for a direct sole-variable call `f(x)` to a known non-recursive local arity-1
   helper whose body is a local match on its parameter with pure/non-allocating
-  scalar arms (including scalar-pure guards over arm pattern binders) and
-  caller-compatible leaf patterns; helpers with impure/escaping/capturing/
-  shadowing guards, nested matches, calls, closures, recursion, internal
-  subtree bindings, or interprocedural chains/mutual recursion remain rejected;
-  tail-recursive loop
+  scalar arms (including scalar-pure guards over arm pattern binders and
+  extra parameter binders) for arity 1..3, bounded pure scalar extra arguments
+  (no lets/calls/constructors/closures/strings), and caller-compatible leaf
+  patterns; helpers with impure/escaping/capturing/shadowing guards, extra
+  argument escape/store/capture/shadow, arity mismatches or arity >3, nested
+  matches, calls, closures, recursion, internal subtree bindings, or
+  interprocedural chains/mutual recursion remain rejected; tail-recursive loop
   region reset is certified for self-tail-recursive loop bodies (top-level
   `def rec` and local `let rec`) with a certified region named site consumed by
   a match/branch/switch/pure helper plan, allocation-free loop/tail
@@ -801,8 +845,9 @@ first scalar/unboxing performance slice, not the full adaptive memory system:
   `p_num`/`p_bool`/`p_leaf` leaves; named scalar promotion covers multi-arm
   matches with scalar-pure guards (guards with calls/lets/constructors remain
   region-only), helper call plans are never scalar-certified (including
-  scalar-pure guarded helper plans, which may use the region call window or
-  GC; impure/escaping/capturing/shadowing guards force GC), while
+  scalar-pure guarded and bounded arity-2/3 helper plans, which may use the
+  region call window or GC; impure/escaping/capturing/shadowing guards or
+  extra arguments and arity mismatches force GC), while
   string-literal/rose patterns and
   variable-length lists stay on the region/GC paths; loop-reset certification
   is region-strategy evidence (scalar loops may still be selected by the
@@ -815,8 +860,10 @@ first scalar/unboxing performance slice, not the full adaptive memory system:
   proof kernel checks the abstract certificate/fallback/scalar laws in
   `examples/memory_certificate_obligations.tpf`,
   `examples/memory_guard_obligations.tpf`,
-  `examples/memory_scalar_obligations.tpf`, and
-  `examples/memory_scalar_guard_obligations.tpf`; a formal refinement proof that the
+  `examples/memory_multi_arity_obligations.tpf`,
+  `examples/memory_scalar_obligations.tpf`,
+  `examples/memory_scalar_guard_obligations.tpf`, and
+  `examples/memory_scalar_multi_arity_obligations.tpf`; a formal refinement proof that the
   checker and emitters equal their abstract models remains future work
   (currently bridged by package spec cases, conformance workloads, and
   deterministic source contract checks); the helper summary is passed as a

@@ -1,0 +1,460 @@
+;; Kernel-checked scalar-model bounded multi-arity helper fallback laws.
+;; Multi-arity helper call plans never take the scalar fast path; they use
+;; the certified caller-scoped region window or the GC baseline.
+
+;; Kernel-checked scalar-model guarded helper call obligations.
+;; Helper call plans never take the scalar fast path; scalar-pure guarded helpers
+;; stay on the certified region fallback or GC baseline.
+
+(defn mc-and (a b)
+  (match a
+    (leaf leaf)
+    (stem u b)
+    (fork x y leaf)))
+(defn mc-or (a b)
+  (match a
+    (leaf b)
+    (stem u (stem leaf))
+    (fork x y leaf)))
+(defn rec iteq (a b)
+  (match a
+    (leaf
+      (match b
+        (leaf (stem leaf))
+        (stem x leaf)
+        (fork x y leaf)))
+    (stem a1
+      (match b
+        (leaf leaf)
+        (stem b1 (iteq a1 b1))
+        (fork x y leaf)))
+    (fork a1 a2
+      (match b
+        (leaf leaf)
+        (stem x leaf)
+        (fork b1 b2 (mc-and (iteq a1 b1) (iteq a2 b2)))))))
+(defn rec sadd (a b)
+  (match a
+    (leaf b)
+    (stem a1 (stem (sadd a1 b)))
+    (fork x y leaf)))
+(defn rec sappend (xs ys)
+  (match xs
+    (leaf ys)
+    (stem x (stem (sappend x ys)))
+    (fork h t (fork h (sappend t ys)))))
+(defn rec sleaves (t)
+  (match t
+    (leaf (fork leaf leaf))
+    (stem x (fork (stem x) leaf))
+    (fork a b (sappend (sleaves a) (sleaves b)))))
+(defn rec slist-ref (i xs)
+  (match i
+    (leaf
+      (match xs
+        (leaf leaf)
+        (stem x leaf)
+        (fork h t h)))
+    (stem ip
+      (match xs
+        (leaf leaf)
+        (stem x leaf)
+        (fork h t (slist-ref ip t))))
+    (fork x y leaf)))
+(defn rec ssum-list (xs)
+  (match xs
+    (leaf leaf)
+    (stem x (stem (ssum-list x)))
+    (fork h t (sadd h (ssum-list t)))))
+(defn sstate (heap region slots) (fork heap (fork region slots)))
+(defn sheap (s)
+  (match s
+    (leaf leaf)
+    (stem x leaf)
+    (fork h rest h)))
+(defn sregion (s)
+  (match s
+    (leaf leaf)
+    (stem x leaf)
+    (fork h rest
+      (match rest
+        (leaf leaf)
+        (stem x leaf)
+        (fork r slots r)))))
+(defn sslots (s)
+  (match s
+    (leaf leaf)
+    (stem x leaf)
+    (fork h rest
+      (match rest
+        (leaf leaf)
+        (stem x leaf)
+        (fork r sl sl)))))
+(defn gc-alloc-node (s node)
+  (match s
+    (leaf leaf)
+    (stem x leaf)
+    (fork heap rest
+      (match rest
+        (leaf leaf)
+        (stem x leaf)
+        (fork region slots (fork (fork node heap) (fork region slots)))))))
+(defn region-alloc-node (s node)
+  (match s
+    (leaf leaf)
+    (stem x leaf)
+    (fork heap rest
+      (match rest
+        (leaf leaf)
+        (stem x leaf)
+        (fork region slots (fork heap (fork (fork node region) slots)))))))
+(defn scalar-alloc-tree (s tree)
+  (match s
+    (leaf leaf)
+    (stem x leaf)
+    (fork heap rest
+      (match rest
+        (leaf leaf)
+        (stem x leaf)
+        (fork region slots (fork heap (fork region (sleaves tree))))))))
+(defn salloc-verdict (verdict s tree)
+  (match verdict
+    (leaf (gc-alloc-node s tree))
+    (stem v1
+      (match v1
+        (leaf (region-alloc-node s tree))
+        (stem v2
+          (match v2
+            (leaf (scalar-alloc-tree s tree))
+            (stem x (gc-alloc-node s tree))
+            (fork x y (gc-alloc-node s tree))))
+        (fork x y (gc-alloc-node s tree))))
+    (fork x y (gc-alloc-node s tree))))
+(defn scert (kind strategy claims obs)
+  (fork kind (fork strategy (fork claims obs))))
+(defn scert-wellformed (c)
+  (match c
+    (leaf leaf)
+    (stem x leaf)
+    (fork kind rest
+      (match rest
+        (leaf leaf)
+        (stem x leaf)
+        (fork strat rest2
+          (match rest2
+            (leaf leaf)
+            (stem x leaf)
+            (fork claims obs (stem leaf))))))))
+(defn scert-kind (c)
+  (match c
+    (leaf leaf)
+    (stem x leaf)
+    (fork kind rest kind)))
+(defn scert-strategy (c)
+  (match c
+    (leaf leaf)
+    (stem x leaf)
+    (fork kind rest
+      (match rest
+        (leaf leaf)
+        (stem x leaf)
+        (fork strat rest2 strat)))))
+(defn scert-claims (c)
+  (match c
+    (leaf leaf)
+    (stem x leaf)
+    (fork kind rest
+      (match rest
+        (leaf leaf)
+        (stem x leaf)
+        (fork strat rest2
+          (match rest2
+            (leaf leaf)
+            (stem x leaf)
+            (fork claims obs claims)))))))
+(defn scert-obs (c)
+  (match c
+    (leaf leaf)
+    (stem x leaf)
+    (fork kind rest
+      (match rest
+        (leaf leaf)
+        (stem x leaf)
+        (fork strat rest2
+          (match rest2
+            (leaf leaf)
+            (stem x leaf)
+            (fork claims obs obs)))))))
+(defn sc-verify (site-ok obs-ok cert)
+  (mc-and (scert-wellformed cert)
+    (mc-and (iteq (scert-kind cert) leaf)
+      (mc-and (iteq (scert-strategy cert) (stem (stem leaf)))
+        (mc-and (iteq (scert-claims cert) (fork (stem leaf) (stem leaf)))
+          (mc-and site-ok obs-ok))))))
+(defn sc-select (site-ok obs-ok cert)
+  (match (sc-verify site-ok obs-ok cert)
+    (leaf leaf)
+    (stem u (stem (stem leaf)))
+    (fork x y leaf)))
+(defn sc-run (site-ok obs-ok cert s tree)
+  (salloc-verdict (sc-select site-ok obs-ok cert) s tree))
+(defn sc-valid-cert (obs) (scert leaf (stem (stem leaf)) (fork (stem leaf) (stem leaf)) obs))
+(defn slist-three (a b c) (fork a (fork b (fork c leaf))))
+(defn rec slist-values (t)
+  (match t
+    (leaf leaf)
+    (stem x leaf)
+    (fork h t (fork h (slist-values t)))))
+(defn rec slist-len (t)
+  (match t
+    (leaf leaf)
+    (stem x leaf)
+    (fork h t (stem (slist-len t)))))
+(defn rec slist-ref (i t)
+  (match i
+    (leaf
+      (match t
+        (leaf leaf)
+        (stem x leaf)
+        (fork h t h)))
+    (stem ip
+      (match t
+        (leaf leaf)
+        (stem x leaf)
+        (fork h t (slist-ref ip t))))
+    (fork x y leaf)))
+(defn sdispatch-two (v)
+  (match (iteq v (stem leaf))
+    (leaf
+      (match (iteq v (stem (stem leaf)))
+        (leaf leaf)
+        (stem u (stem (stem (stem leaf))))
+        (fork x y leaf)))
+    (stem u (stem (stem leaf)))
+    (fork x y leaf)))
+(defn s_arith_leaves (x y)
+  (fork (sadd x (stem leaf)) (sadd y y)))
+(defn slist-alloc (s vals)
+  (match s
+    (leaf leaf)
+    (stem x leaf)
+    (fork heap rest
+      (match rest
+        (leaf leaf)
+        (stem x leaf)
+        (fork region slots (fork heap (fork region vals)))))))
+(defn sguard_dispatch (v)
+  (match (iteq v (stem (stem leaf)))
+    (leaf
+      (match (iteq v (stem (stem (stem leaf))))
+        (leaf leaf)
+        (stem u (stem (stem (stem leaf))))
+        (fork x y leaf)))
+    (stem u (stem (stem leaf)))
+    (fork x y leaf)))
+(defn sguard_verdict (v)
+  (match (sguard_dispatch v)
+    (leaf leaf)
+    (stem u (stem (stem leaf)))
+    (fork x y leaf)))
+(defn sguard_run (v s tree)
+  (salloc-verdict (sguard_verdict v) s tree))
+(defn sblk-shape-ok (shape)
+  (match shape
+    (leaf (stem leaf))
+    (stem s
+      (match s
+        (leaf (stem leaf))
+        (stem t
+          (match t
+            (leaf (stem leaf))
+            (stem u leaf)
+            (fork x y leaf)))
+        (fork x y leaf)))
+    (fork x y leaf)))
+(defn sblk-witness (shape)
+  (stem shape))
+(defn sblk-verify (shape w)
+  (mc-and (sblk-shape-ok shape)
+          (iteq w (sblk-witness shape))))
+(defn sblk-verdict (shape w)
+  (match (sblk-verify shape w)
+    (leaf leaf)
+    (stem u (stem (stem leaf)))
+    (fork x y leaf)))
+(defn sblk-run (shape w s tree)
+  (salloc-verdict (sblk-verdict shape w) s tree))
+(defn sbr-shape-ok (shape)
+  (match shape
+    (leaf (stem leaf))
+    (stem s
+      (match s
+        (leaf (stem leaf))
+        (stem t
+          (match t
+            (leaf (stem leaf))
+            (stem u leaf)
+            (fork x y leaf)))
+        (fork x y leaf)))
+    (fork x y leaf)))
+(defn sbr-witness (shape)
+  (stem shape))
+(defn sbr-verify (shape w)
+  (mc-and (sbr-shape-ok shape)
+          (iteq w (sbr-witness shape))))
+(defn sbr-verdict (shape w)
+  (match (sbr-verify shape w)
+    (leaf leaf)
+    (stem u (stem (stem leaf)))
+    (fork x y leaf)))
+(defn sbr-run (shape w s tree)
+  (salloc-verdict (sbr-verdict shape w) s tree))
+(defn sms-shape-ok (shape)
+  (match shape
+    (leaf (stem leaf))
+    (stem s
+      (match s
+        (leaf (stem leaf))
+        (stem t
+          (match t
+            (leaf (stem leaf))
+            (stem u leaf)
+            (fork x y leaf)))
+        (fork x y leaf)))
+    (fork x y leaf)))
+(defn sms-flow-witness (shape)
+  (stem shape))
+(defn sms-flow-verify (shape w)
+  (mc-and (sms-shape-ok shape)
+          (iteq w (sms-flow-witness shape))))
+(defn sms-verdict (shape w)
+  (match (sms-flow-verify shape w)
+    (leaf leaf)
+    (stem u (stem (stem leaf)))
+    (fork x y leaf)))
+(defn sms-run (shape w s tree)
+  (salloc-verdict (sms-verdict shape w) s tree))
+(defn shc-shape-ok (shape)
+  (match shape
+    (leaf (stem leaf))
+    (stem s
+      (match s
+        (leaf (stem leaf))
+        (stem u leaf)
+        (fork x y leaf)))
+    (fork x y leaf)))
+(defn shc-witness (shape)
+  (fork (stem leaf) (stem shape)))
+(defn shc-verify (shape w)
+  (mc-and (shc-shape-ok shape)
+          (iteq w (shc-witness shape))))
+(defn shc-verdict (shape w)
+  (match (shc-verify shape w)
+    (leaf leaf)
+    (stem u (stem leaf))
+    (fork x y leaf)))
+(defn shc-run (shape w s tree)
+  (salloc-verdict (shc-verdict shape w) s tree))
+;; --- Bounded multi-arity guarded helper fallback laws in scalar model ---
+
+(defn sma-key (shape)
+  (match shape
+    (leaf (fork (stem leaf) (stem leaf)))
+    (stem s
+      (match s
+        (leaf (fork (stem (stem leaf)) (stem leaf)))
+        (stem u
+          (match u
+            (leaf (fork (stem (stem (stem leaf))) (stem leaf)))
+            (stem x leaf)
+            (fork x y leaf)))
+        (fork x y leaf)))
+    (fork x y leaf)))
+
+(defn sma-shape-ok (shape)
+  (match shape
+    (leaf (stem leaf))
+    (stem s
+      (match s
+        (leaf (stem leaf))
+        (stem u
+          (match u
+            (leaf (stem leaf))
+            (stem x leaf)
+            (fork x y leaf)))
+        (fork x y leaf)))
+    (fork x y leaf)))
+
+(defn sma-witness (shape)
+  (fork (stem leaf) (fork shape (sma-key shape))))
+
+(defn sma-verify (shape w)
+  (mc-and (sma-shape-ok shape)
+          (iteq w (sma-witness shape))))
+
+(defn sma-verdict (shape w)
+  (match (sma-verify shape w)
+    (leaf leaf)
+    (stem u (stem leaf))
+    (fork x y leaf)))
+
+(defn sma-run (shape w s tree)
+  (salloc-verdict (sma-verdict shape w) s tree))
+
+(theorem scalar-multi-arity2-plain-falls-back-region
+  (= (sma-verdict leaf (sma-witness leaf)) (stem leaf))
+  (reduce))
+
+(theorem scalar-multi-arity2-guarded-falls-back-region
+  (= (sma-verdict (stem leaf) (sma-witness (stem leaf))) (stem leaf))
+  (reduce))
+
+(theorem scalar-multi-arity3-guarded-falls-back-region
+  (= (sma-verdict (stem (stem leaf)) (sma-witness (stem (stem leaf))))
+     (stem leaf))
+  (reduce))
+
+(theorem scalar-multi-arity-extra-arg-escape-falls-back-gc
+  (= (sma-verdict (fork leaf leaf) (sma-witness (fork leaf leaf))) leaf)
+  (reduce))
+
+(theorem scalar-multi-arity-arity-mismatch-falls-back-gc
+  (= (sma-verdict (fork (stem leaf) leaf)
+       (sma-witness (fork (stem leaf) leaf)))
+     leaf)
+  (reduce))
+
+(theorem scalar-multi-arity-param-escape-shadow-falls-back-gc
+  (= (sma-verdict (fork (stem (stem leaf)) leaf)
+       (sma-witness (fork (stem (stem leaf)) leaf)))
+     leaf)
+  (reduce))
+
+(theorem scalar-multi-arity-missing-summary-witness-falls-back-gc
+  (= (sma-verdict leaf leaf) leaf)
+  (reduce))
+
+(theorem scalar-multi-arity-tampered-summary-witness-falls-back-gc
+  (= (sma-verdict leaf (sma-witness (stem leaf))) leaf)
+  (reduce))
+
+(theorem scalar-multi-arity-region-fallback-preserves-heap
+  (forall (heap region slots tree)
+    (= (sheap (sma-run leaf (sma-witness leaf)
+                 (sstate heap region slots) tree))
+       heap))
+  (reduce))
+
+(theorem scalar-multi-arity-region-fallback-preserves-slots
+  (forall (heap region slots tree)
+    (= (sslots (sma-run leaf (sma-witness leaf)
+                  (sstate heap region slots) tree))
+       slots))
+  (reduce))
+
+(theorem scalar-multi-arity-rejected-run-uses-gc
+  (forall (heap region slots tree)
+    (= (sma-run (fork leaf leaf) (sma-witness (fork leaf leaf))
+         (sstate heap region slots) tree)
+       (sstate (fork tree heap) region slots)))
+  (reduce))

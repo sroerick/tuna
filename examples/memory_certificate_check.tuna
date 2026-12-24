@@ -99,6 +99,11 @@ def mk_sum_helper fname pname arg1 arg2 =
   let hbody = <"e_match" | <"e_var" | pname>, [arm]> in
   <"helper" | fname, pname, hbody>
 
+def mk_call2 fname a b =
+  <"e_app" |
+    <"e_app" | <"e_var" | fname>, a>,
+    b>
+
 def mk_call3 fname a b c =
   <"e_app" |
     <"e_app" | <"e_app" | <"e_var" | fname>, a>,
@@ -806,6 +811,117 @@ export def main mode =
     let hbody2 = <"e_match" | <"e_var" | "p">,
       [<"arm" | hp, <g2>, bx>]> in
     let helpers2 = [<"helper" | "guard_pair", "p", hbody2>] in
+    if mc_verify_named_helpers helpers "tmp" nval call bad == #gc
+       && mc_verify_named_helpers helpers2 "tmp" nval call c == #gc
+       then "gc" else "bad"
+  else if mode == "call_helper_arity2_valid" then
+    let hp = <"p_fork" | <"p_var" | "a">, <"p_var" | "b">> in
+    let g = <"e_binop" | "==", <"e_var" | "a">, <"e_var" | "k">> in
+    let bx = <"e_binop" | "+", <"e_var" | "a">, <"e_var" | "b">> in
+    let arm1 = <"arm" | hp, <g>, bx> in
+    let arm2 = <"arm" | hp, <>, <"e_var" | "b">> in
+    let hbody = <"e_match" | <"e_var" | "p">, [arm1; arm2]> in
+    let helpers = [<"helper2" | "add2", "p", "k", hbody>] in
+    let call = mk_call2 "add2" <"e_var" | "tmp"> <"e_var" | "k"> in
+    let c = mc_emit_named_cert_helpers helpers "tmp" nval call in
+    if mc_verify_named_helpers helpers "tmp" nval call c == #region
+       then "region" else "gc"
+  else if mode == "call_helper_arity3_valid" then
+    let hp = <"p_fork" | <"p_var" | "a">, <"p_var" | "b">> in
+    let g = <"e_binop" | "&&",
+      <"e_binop" | "==", <"e_var" | "a">, <"e_var" | "k">>,
+      <"e_binop" | "==", <"e_var" | "b">, <"e_var" | "m">>> in
+    let bx = <"e_binop" | "+", <"e_var" | "a">, <"e_var" | "b">> in
+    let hbody = <"e_match" | <"e_var" | "p">,
+      [<"arm" | hp, <g>, bx>; <"arm" | hp, <>, <"e_var" | "b">>]> in
+    let helpers = [<"helper3" | "add3", "p", "k", "m", hbody>] in
+    let call = mk_call3 "add3" <"e_var" | "tmp"> <"e_var" | "k"> <"e_var" | "m"> in
+    let c = mc_emit_named_cert_helpers helpers "tmp" nval call in
+    if mc_verify_named_helpers helpers "tmp" nval call c == #region
+       then "region" else "gc"
+  else if mode == "call_helper_arity2_extra_escape" then
+    let hp = <"p_fork" | <"p_var" | "a">, <"p_var" | "b">> in
+    let bx = <"e_binop" | "+", <"e_var" | "a">, <"e_var" | "b">> in
+    let hbody = <"e_match" | <"e_var" | "p">, [<"arm" | hp, <>, bx>]> in
+    let helpers = [<"helper2" | "add2", "p", "k", hbody>] in
+    let call = mk_call2 "add2" <"e_var" | "tmp"> <"e_var" | "tmp"> in
+    let c = mc_emit_named_cert_helpers helpers "tmp" nval call in
+    if mc_verify_named_helpers helpers "tmp" nval call c == #gc then "gc" else "bad"
+  else if mode == "call_helper_arity2_extra_alloc" then
+    let hp = <"p_fork" | <"p_var" | "a">, <"p_var" | "b">> in
+    let bx = <"e_binop" | "+", <"e_var" | "a">, <"e_var" | "b">> in
+    let hbody = <"e_match" | <"e_var" | "p">, [<"arm" | hp, <>, bx>]> in
+    let helpers = [<"helper2" | "add2", "p", "k", hbody>] in
+    let extra = <"e_fork" | <"e_var" | "root">, <"e_var" | "root">> in
+    let call = mk_call2 "add2" <"e_var" | "tmp"> extra in
+    let c = mc_emit_named_cert_helpers helpers "tmp" nval call in
+    if mc_verify_named_helpers helpers "tmp" nval call c == #gc then "gc" else "bad"
+  else if mode == "call_helper_arity2_extra_capture" then
+    let hp = <"p_fork" | <"p_var" | "a">, <"p_var" | "b">> in
+    let bx = <"e_binop" | "+", <"e_var" | "a">, <"e_var" | "b">> in
+    let hbody = <"e_match" | <"e_var" | "p">, [<"arm" | hp, <>, bx>]> in
+    let helpers = [<"helper2" | "add2", "p", "k", hbody>] in
+    let extra = <"e_fn" | ["q"], <"e_var" | "root">> in
+    let call = mk_call2 "add2" <"e_var" | "tmp"> extra in
+    let c = mc_emit_named_cert_helpers helpers "tmp" nval call in
+    if mc_verify_named_helpers helpers "tmp" nval call c == #gc then "gc" else "bad"
+  else if mode == "call_helper_arity2_arity_mismatch" then
+    let hp = <"p_fork" | <"p_var" | "a">, <"p_var" | "b">> in
+    let bx = <"e_binop" | "+", <"e_var" | "a">, <"e_var" | "b">> in
+    let hbody = <"e_match" | <"e_var" | "p">, [<"arm" | hp, <>, bx>]> in
+    let helpers = [<"helper2" | "add2", "p", "k", hbody>] in
+    let call = mk_call3 "add2" <"e_var" | "tmp"> <"e_var" | "k"> <"e_var" | "m"> in
+    let c = mc_emit_named_cert_helpers helpers "tmp" nval call in
+    if mc_verify_named_helpers helpers "tmp" nval call c == #gc then "gc" else "bad"
+  else if mode == "call_helper_arity3_arity_mismatch" then
+    let hp = <"p_fork" | <"p_var" | "a">, <"p_var" | "b">> in
+    let bx = <"e_binop" | "+", <"e_var" | "a">, <"e_var" | "b">> in
+    let hbody = <"e_match" | <"e_var" | "p">, [<"arm" | hp, <>, bx>]> in
+    let helpers = [<"helper3" | "add3", "p", "k", "m", hbody>] in
+    let call = mk_call2 "add3" <"e_var" | "tmp"> <"e_var" | "k"> in
+    let c = mc_emit_named_cert_helpers helpers "tmp" nval call in
+    if mc_verify_named_helpers helpers "tmp" nval call c == #gc then "gc" else "bad"
+  else if mode == "call_helper_arity2_helper_shadow" then
+    let hp = <"p_fork" | <"p_var" | "a">, <"p_var" | "b">> in
+    let bx = <"e_binop" | "+", <"e_var" | "a">, <"e_var" | "b">> in
+    let sh = <"e_let" | "k", false, [], <"e_num" | 0>, bx> in
+    let hbody = <"e_match" | <"e_var" | "p">, [<"arm" | hp, <>, sh>]> in
+    let helpers = [<"helper2" | "add2", "p", "k", hbody>] in
+    let call = mk_call2 "add2" <"e_var" | "tmp"> <"e_var" | "k"> in
+    let c = mc_emit_named_cert_helpers helpers "tmp" nval call in
+    if mc_verify_named_helpers helpers "tmp" nval call c == #gc then "gc" else "bad"
+  else if mode == "call_helper_arity2_guard_escape" then
+    let hp = <"p_fork" | <"p_var" | "a">, <"p_var" | "b">> in
+    let g = <"e_binop" | "==", <"e_var" | "p">, <"e_var" | "k">> in
+    let bx = <"e_binop" | "+", <"e_var" | "a">, <"e_var" | "b">> in
+    let hbody = <"e_match" | <"e_var" | "p">, [<"arm" | hp, <g>, bx>]> in
+    let helpers = [<"helper2" | "add2", "p", "k", hbody>] in
+    let call = mk_call2 "add2" <"e_var" | "tmp"> <"e_var" | "k"> in
+    let c = mc_emit_named_cert_helpers helpers "tmp" nval call in
+    if mc_verify_named_helpers helpers "tmp" nval call c == #gc then "gc" else "bad"
+  else if mode == "call_helper_arity2_missing_witness" then
+    let hp = <"p_fork" | <"p_var" | "a">, <"p_var" | "b">> in
+    let bx = <"e_binop" | "+", <"e_var" | "a">, <"e_var" | "b">> in
+    let hbody = <"e_match" | <"e_var" | "p">, [<"arm" | hp, <>, bx>]> in
+    let helpers = [<"helper2" | "add2", "p", "k", hbody>] in
+    let call = mk_call2 "add2" <"e_var" | "tmp"> <"e_var" | "k"> in
+    let c = mc_emit_named_cert_helpers helpers "tmp" nval call in
+    let bad = cert_with_obs c
+      (drop_obl_entry "callee-summary" (cert_obs c)) in
+    if mc_verify_named_helpers helpers "tmp" nval call bad == #gc then "gc" else "bad"
+  else if mode == "call_helper_arity2_tampered_witness" then
+    let hp = <"p_fork" | <"p_var" | "a">, <"p_var" | "b">> in
+    let bx = <"e_binop" | "+", <"e_var" | "a">, <"e_var" | "b">> in
+    let g = <"e_binop" | "==", <"e_var" | "a">, <"e_var" | "k">> in
+    let hbody = <"e_match" | <"e_var" | "p">, [<"arm" | hp, <>, bx>]> in
+    let hbody2 = <"e_match" | <"e_var" | "p">, [<"arm" | hp, <g>, bx>]> in
+    let helpers = [<"helper2" | "add2", "p", "k", hbody>] in
+    let helpers2 = [<"helper2" | "add2", "p", "k", hbody2>] in
+    let call = mk_call2 "add2" <"e_var" | "tmp"> <"e_var" | "k"> in
+    let c = mc_emit_named_cert_helpers helpers "tmp" nval call in
+    let bad = cert_with_obs c
+      (replace_obl_witness "callee-summary" <"tampered" |>
+        (cert_obs c)) in
     if mc_verify_named_helpers helpers "tmp" nval call bad == #gc
        && mc_verify_named_helpers helpers2 "tmp" nval call c == #gc
        then "gc" else "bad"

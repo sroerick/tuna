@@ -349,11 +349,60 @@ def mc_if_parts arms =
       <"if" | te, ee>
   | _ -> <"no" |>
 
+def mc_callee_op_pure op =
+  op == "+" || op == "-" || op == "*" || op == "/" || op == "%"
+  || op == "==" || op == "!=" || op == "<" || op == "<="
+  || op == ">" || op == ">=" || op == "&&" || op == "||"
+
+def mc_call_collect_app expr =
+  let rec go e acc =
+    match e with
+    | <"e_app" | f, a> -> go f (a :: acc)
+    | <"e_var" | name> -> <"call" | name, acc>
+    | _ -> <"other" |>
+  in
+  go expr []
+
+def rec mc_call_extra_arg_ok x fname expr =
+  match expr with
+  | <"e_num" | _> -> true
+  | <"e_bool" | _> -> true
+  | <"e_leaf" |> -> true
+  | <"e_var" | v> -> v != x && v != fname
+  | <"e_neg" | a> -> mc_call_extra_arg_ok x fname a
+  | <"e_not" | a> -> mc_call_extra_arg_ok x fname a
+  | <"e_binop" | op, a, b> ->
+      mc_callee_op_pure op
+      && mc_call_extra_arg_ok x fname a
+      && mc_call_extra_arg_ok x fname b
+  | _ -> false
+
 def mc_other_branch_result name allow_inert body =
-  match body with
-  | <"e_app" | <"e_var" | fname>, <"e_var" | v>> when v == name ->
-      if fname == name then <"bad" | "branch-shadow">
-      else <"ok" | <"call" | fname>>
+  match mc_call_collect_app body with
+  | <"call" | fname, args> ->
+      (match args with
+       | <"e_var" | v> :: extras ->
+           if v == name then
+             if fname == name then <"bad" | "branch-shadow">
+             else if list_len args > 3 then <"bad" | "call-arity">
+             else
+               let rec go xs =
+                 match xs with
+                 | [] -> true
+                 | a :: rest ->
+                     mc_call_extra_arg_ok name fname a && go rest
+               in
+               if go extras then <"ok" | <"call" | fname, extras>>
+               else <"bad" | "branch-escape">
+           else if mc_expr_refs_name name body then <"bad" | "branch-escape">
+           else if mc_expr_binds_name name body then <"bad" | "branch-shadow">
+           else if allow_inert then <"ok" | <"inert" | body>>
+           else <"bad" | "binding-not-consumed">
+       | _ ->
+           if mc_expr_refs_name name body then <"bad" | "branch-escape">
+           else if mc_expr_binds_name name body then <"bad" | "branch-shadow">
+           else if allow_inert then <"ok" | <"inert" | body>>
+           else <"bad" | "binding-not-consumed">)
   | _ ->
       if mc_expr_refs_name name body then <"bad" | "branch-escape">
       else if mc_expr_binds_name name body then <"bad" | "branch-shadow">
@@ -487,11 +536,6 @@ def rec mc_pat_var_names pat =
       go ps
   | _ -> []
 
-def mc_callee_op_pure op =
-  op == "+" || op == "-" || op == "*" || op == "/" || op == "%"
-  || op == "==" || op == "!=" || op == "<" || op == "<="
-  || op == ">" || op == ">=" || op == "&&" || op == "||"
-
 export def rec mc_callee_expr_pure allowed expr =
   match expr with
   | <"e_num" | _> -> true
@@ -532,73 +576,137 @@ export def mc_guard_option_scalar_ok guard =
   | <g> -> mc_scalar_guard_ok g
   | _ -> false
 
-export def mc_callee_guard_ok fname param pat guard =
-  match guard with
-  | <> -> true
-  | <g> ->
-      mc_scalar_guard_ok g
-      && mc_callee_expr_pure (mc_pat_var_names pat) g
-      && not (mc_expr_refs_name param g)
-      && not (mc_expr_refs_name fname g)
-      && not (mc_expr_binds_name param g)
-      && not (mc_expr_binds_name fname g)
-  | _ -> false
+def rec mc_names_distinct xs =
+  match xs with
+  | [] -> true
+  | h :: t -> not (mc_name_in h t) && mc_names_distinct t
 
-def mc_callee_arm_ok fname param pat guard body =
-  mc_callee_guard_ok fname param pat guard
-  && not (mc_pat_binds_name param pat)
-  && not (mc_pat_binds_name fname pat)
-  && not (mc_expr_refs_name param body)
-  && not (mc_expr_binds_name param body)
-  && not (mc_expr_refs_name fname body)
-  && mc_callee_expr_pure (mc_pat_var_names pat) body
+def mc_helper_params_ok fname params =
+  match params with
+  | [] -> false
+  | _ ->
+      list_len params <= 3
+      && not (mc_name_in fname params)
+      && mc_names_distinct params
+
+def rec mc_helper_pat_binds_any names pat =
+  match names with
+  | [] -> false
+  | n :: rest -> mc_pat_binds_name n pat || mc_helper_pat_binds_any rest pat
+
+def rec mc_helper_binds_any names expr =
+  match names with
+  | [] -> false
+  | n :: rest -> mc_expr_binds_name n expr || mc_helper_binds_any rest expr
+
+export def mc_callee_guard_ok_params fname params pat guard =
+  match params with
+  | [] -> false
+  | param :: extras ->
+      (match guard with
+       | <> -> true
+       | <g> ->
+           mc_scalar_guard_ok g
+           && mc_callee_expr_pure
+                (list_concat [mc_pat_var_names pat; extras]) g
+           && not (mc_expr_refs_name param g)
+           && not (mc_expr_refs_name fname g)
+           && not (mc_helper_binds_any params g)
+           && not (mc_expr_binds_name fname g)
+       | _ -> false)
+
+export def mc_callee_guard_ok fname param pat guard =
+  mc_callee_guard_ok_params fname [param] pat guard
+
+def mc_callee_arm_ok_params fname params pat guard body =
+  match params with
+  | [] -> false
+  | param :: extras ->
+      mc_callee_guard_ok_params fname params pat guard
+      && not (mc_helper_pat_binds_any params pat)
+      && not (mc_pat_binds_name fname pat)
+      && not (mc_expr_refs_name param body)
+      && not (mc_helper_binds_any params body)
+      && not (mc_expr_binds_name fname body)
+      && not (mc_expr_refs_name fname body)
+      && mc_callee_expr_pure (list_concat [mc_pat_var_names pat; extras]) body
+
+export def mc_callee_body_ok_params fname params body =
+  if not (mc_helper_params_ok fname params) then false
+  else
+    match params with
+    | [] -> false
+    | param :: _ ->
+        match body with
+        | <"e_match" | <"e_var" | v>, arms> ->
+            if v != param || list_len arms == 0 then false
+            else
+              let rec go xs =
+                match xs with
+                | [] -> true
+                | <"arm" | pat, guard, abody> :: rest ->
+                    mc_callee_arm_ok_params fname params pat guard abody
+                    && go rest
+                | _ :: rest -> false
+              in
+              go arms
+        | _ -> false
 
 export def mc_callee_body_ok fname param body =
-  match body with
-  | <"e_match" | <"e_var" | v>, arms> ->
-      if v != param || list_len arms == 0 then false
-      else
-        let rec go xs =
-          match xs with
-          | [] -> true
-          | <"arm" | pat, guard, abody> :: rest ->
-              mc_callee_arm_ok fname param pat guard abody && go rest
-          | _ :: rest -> false
-        in
-        go arms
-  | _ -> false
+  mc_callee_body_ok_params fname [param] body
+
+def mc_callee_reject_reason_params fname params body =
+  if not (mc_helper_params_ok fname params) then "callee-bad-params"
+  else
+    match params with
+    | [] -> "callee-bad-params"
+    | param :: extras ->
+        match body with
+        | <"e_match" | <"e_var" | v>, arms> ->
+            if v != param then "callee-not-local-match-on-param"
+            else if list_len arms == 0 then "callee-no-arms"
+            else
+              let rec go xs =
+                match xs with
+                | [] -> "ok"
+                | <"arm" | pat, guard, abody> :: rest ->
+                    if not (mc_callee_guard_ok_params fname params pat guard) then
+                      "callee-guard-unsupported"
+                    else if mc_helper_pat_binds_any params pat then
+                      "callee-pattern-shadows-param"
+                    else if mc_pat_binds_name fname pat then
+                      "callee-pattern-shadows-helper"
+                    else if mc_expr_refs_name param abody then
+                      "callee-param-escape"
+                    else if mc_helper_binds_any params abody then
+                      "callee-param-shadow"
+                    else if mc_expr_binds_name fname abody then
+                      "callee-helper-shadow"
+                    else if mc_expr_refs_name fname abody then
+                      "callee-higher-order-or-recursive"
+                    else if not (mc_callee_expr_pure
+                                   (list_concat [mc_pat_var_names pat; extras])
+                                   abody) then
+                      "callee-not-pure-nonallocating"
+                    else go rest
+                | _ :: rest -> "callee-malformed-arm"
+              in
+              go arms
+        | _ -> "callee-not-local-match-on-param"
 
 def mc_callee_reject_reason fname param body =
-  match body with
-  | <"e_match" | <"e_var" | v>, arms> ->
-      if v != param then "callee-not-local-match-on-param"
-      else if list_len arms == 0 then "callee-no-arms"
-      else
-        let rec go xs =
-          match xs with
-          | [] -> "ok"
-          | <"arm" | pat, guard, abody> :: rest ->
-              if not (mc_callee_guard_ok fname param pat guard) then
-                "callee-guard-unsupported"
-              else if mc_pat_binds_name param pat then "callee-pattern-shadows-param"
-              else if mc_pat_binds_name fname pat then "callee-pattern-shadows-helper"
-              else if mc_expr_refs_name param abody then "callee-param-escape"
-              else if mc_expr_binds_name param abody then "callee-param-shadow"
-              else if mc_expr_refs_name fname abody then "callee-higher-order-or-recursive"
-              else if not (mc_callee_expr_pure (mc_pat_var_names pat) abody) then
-                "callee-not-pure-nonallocating"
-              else go rest
-          | _ :: rest -> "callee-malformed-arm"
-        in
-        go arms
-  | _ -> "callee-not-local-match-on-param"
+  mc_callee_reject_reason_params fname [param] body
 
 def mc_find_helper helpers fname =
   let rec go xs =
     match xs with
     | [] -> <"none" |>
-    | <"helper" | hname, param, body> :: rest ->
-        if hname == fname then <"some" | param, body> else go rest
+    | <"helper" | hname, p0, body> :: rest ->
+        if hname == fname then <"some" | [p0], body> else go rest
+    | <"helper2" | hname, p0, p1, body> :: rest ->
+        if hname == fname then <"some" | [p0; p1], body> else go rest
+    | <"helper3" | hname, p0, p1, p2, body> :: rest ->
+        if hname == fname then <"some" | [p0; p1; p2], body> else go rest
     | _ :: rest -> go rest
   in
   go helpers
@@ -647,14 +755,26 @@ def mc_callee_matches_val val param body =
         go arms
   | _ -> false
 
-export def mc_plan_call_region_ok helpers name val fname =
+def rec mc_call_extras_ok x fname extras =
+  match extras with
+  | [] -> true
+  | a :: rest ->
+      mc_call_extra_arg_ok x fname a && mc_call_extras_ok x fname rest
+
+export def mc_plan_call_region_ok helpers name val fname extras =
   if fname == name || not (mc_region_node_expr val) then false
+  else if list_len extras > 2 then false
+  else if not (mc_call_extras_ok name fname extras) then false
   else
     match mc_find_helper helpers fname with
     | <"none" |> -> false
-    | <"some" | param, cbody> ->
-        mc_callee_body_ok fname param cbody
-        && mc_callee_matches_val val param cbody
+    | <"some" | params, cbody> ->
+        list_len params == list_len extras + 1
+        && (match params with
+            | p0 :: _ ->
+                mc_callee_body_ok_params fname params cbody
+                && mc_callee_matches_val val p0 cbody
+            | [] -> false)
     | _ -> false
 
 def rec mc_plan_first_match plan =
@@ -742,7 +862,8 @@ def rec mc_plan_region_ok helpers name val plan =
       && not (mc_expr_binds_name name scrut)
       && list_len arms > 0
       && go arms
-  | <"call" | fname> -> mc_plan_call_region_ok helpers name val fname
+  | <"call" | fname, extras> ->
+      mc_plan_call_region_ok helpers name val fname extras
   | <"inert" | expr> ->
       not (mc_expr_refs_name name expr)
       && not (mc_expr_binds_name name expr)
@@ -781,7 +902,7 @@ def rec mc_plan_region_candidate name val plan =
       && not (mc_expr_binds_name name scrut)
       && list_len arms > 0
       && go arms
-  | <"call" | fname> -> fname != name && mc_region_node_expr val
+  | <"call" | fname, _> -> fname != name && mc_region_node_expr val
   | <"inert" | expr> ->
       not (mc_expr_refs_name name expr)
       && not (mc_expr_binds_name name expr)
@@ -977,7 +1098,7 @@ def rec mc_plan_scalar_ok helpers name val plan =
       && not (mc_expr_binds_name name scrut)
       && list_len arms > 0
       && go arms
-  | <"call" | _> -> false
+  | <"call" | _, _> -> false
   | <"inert" | expr> ->
       not (mc_expr_refs_name name expr)
       && not (mc_expr_binds_name name expr)
@@ -1371,9 +1492,16 @@ def rec mc_loop_expr_safe_l helpers fname prot names locals is_tail under_site e
               | <"ok" | ha> -> <"ok" | hs || ha>
               | other -> other)
          | other -> other)
-    | <"call" | callee> ->
+    | <"call" | callee, extras> ->
         if callee == fname then <"bad" | "non-tail-recursion">
-        else <"ok" | false>
+        else
+          let rec go_args xs =
+            match xs with
+            | [] -> true
+            | a :: rest -> mc_loop_arg_safe fname names a && go_args rest
+          in
+          if go_args extras then <"ok" | false>
+          else <"bad" | "loop-carried-escape-or-unsafe-arg">
     | <"inert" | iexpr> ->
         mc_loop_expr_safe_l helpers fname prot names locals is_tail under_site iexpr
     | _ -> <"bad" | "loop-plan-malformed">
@@ -1670,17 +1798,24 @@ def mc_callee_body_guard_keys body =
   | <"e_match" | _, arms> -> mc_callee_guard_keys arms
   | _ -> []
 
-export def mc_callee_summary fname param body =
-  if mc_callee_body_ok fname param body then
-    <"callee-summary" | fname, param,
+export def mc_callee_summary_params fname params body =
+  if mc_callee_body_ok_params fname params body then
+    <"callee-summary" | fname, params,
       <"pure-scalar" | mc_callee_body_guard_keys body>,
       mc_expr_key body>
   else
-    <"callee-rejected" | fname, mc_callee_reject_reason fname param body>
+    <"callee-rejected" | fname,
+      mc_callee_reject_reason_params fname params body>
+
+export def mc_verify_callee_summary_params fname params body summary =
+  mc_callee_body_ok_params fname params body
+  && summary == mc_callee_summary_params fname params body
+
+export def mc_callee_summary fname param body =
+  mc_callee_summary_params fname [param] body
 
 export def mc_verify_callee_summary fname param body summary =
-  mc_callee_body_ok fname param body
-  && summary == mc_callee_summary fname param body
+  mc_verify_callee_summary_params fname [param] body summary
 
 def rec mc_arms_key arms =
   match arms with
@@ -1732,7 +1867,13 @@ def rec mc_plan_key plan =
         | _ :: rest -> <"bad-arm" |> :: go rest
       in
       <"plan-switch" | mc_expr_key scrut, go arms>
-  | <"call" | fname> -> <"plan-call" | fname>
+  | <"call" | fname, extras> ->
+      let rec go xs =
+        match xs with
+        | [] -> []
+        | a :: rest -> mc_expr_key a :: go rest
+      in
+      <"plan-call" | fname, go extras>
   | <"inert" | expr> -> <"plan-inert" | mc_expr_key expr>
   | <"bad-plan" | r> -> <"plan-bad" | r>
   | _ -> <"plan-bad" | "malformed">
@@ -1759,14 +1900,20 @@ def rec mc_plan_has_call plan =
         | _ :: rest -> go rest
       in
       go arms
-  | <"call" | _> -> true
+  | <"call" | _, _> -> true
   | _ -> false
 
-def mc_call_summary_entry helpers fname =
+def mc_call_summary_entry helpers fname extras =
+  let rec arg_keys xs =
+    match xs with
+    | [] -> []
+    | a :: rest -> mc_expr_key a :: arg_keys rest
+  in
   match mc_find_helper helpers fname with
-  | <"some" | param, cbody> ->
-      <"call-summary" | fname, mc_callee_summary fname param cbody>
-  | _ -> <"call-summary-unknown" | fname>
+  | <"some" | params, cbody> ->
+      <"call-summary" | fname, arg_keys extras,
+        mc_callee_summary_params fname params cbody>
+  | _ -> <"call-summary-unknown" | fname, arg_keys extras>
 
 def rec mc_plan_call_summaries helpers plan =
   match plan with
@@ -1783,7 +1930,7 @@ def rec mc_plan_call_summaries helpers plan =
         | _ :: rest -> go rest
       in
       go arms
-  | <"call" | fname> -> [mc_call_summary_entry helpers fname]
+  | <"call" | fname, extras> -> [mc_call_summary_entry helpers fname extras]
   | _ -> []
 
 def mc_callee_summary_witness helpers name body =
@@ -2966,6 +3113,56 @@ spec mc_verify_named_scalar
     let summary = mc_callee_summary "guarded_bad" "p" hbody in
     mc_verify_named_helpers helpers "tmp" val call c == #gc
     && mc_verify_callee_summary "guarded_bad" "p" hbody summary == false
+  accept "multi-arity guarded helper call region certificates are valid" =
+    let val = <"e_fork" | <"e_var" | "root">, <"e_var" | "root">> in
+    let hp = <"p_fork" | <"p_var" | "a">, <"p_var" | "b">> in
+    let g2 = <"e_binop" | "==", <"e_var" | "a">, <"e_var" | "k">> in
+    let bx = <"e_binop" | "+", <"e_var" | "a">, <"e_var" | "b">> in
+    let h2 = <"e_match" | <"e_var" | "p">, [<"arm" | hp, <g2>, bx>]> in
+    let helpers2 = [<"helper2" | "add2", "p", "k", h2>] in
+    let call2 = <"e_app" |
+      <"e_app" | <"e_var" | "add2">, <"e_var" | "tmp">>,
+      <"e_var" | "k">> in
+    let c2 = mc_emit_named_cert_helpers helpers2 "tmp" val call2 in
+    let g3 = <"e_binop" | "&&",
+      <"e_binop" | "==", <"e_var" | "a">, <"e_var" | "k">>,
+      <"e_binop" | "==", <"e_var" | "b">, <"e_var" | "m">>> in
+    let h3 = <"e_match" | <"e_var" | "p">, [<"arm" | hp, <g3>, bx>]> in
+    let helpers3 = [<"helper3" | "add3", "p", "k", "m", h3>] in
+    let call3 = <"e_app" |
+      <"e_app" |
+        <"e_app" | <"e_var" | "add3">, <"e_var" | "tmp">>,
+        <"e_var" | "k">>,
+      <"e_var" | "m">> in
+    let c3 = mc_emit_named_cert_helpers helpers3 "tmp" val call3 in
+    mc_verify_named_helpers helpers2 "tmp" val call2 c2 == #region
+    && mc_verify_named_helpers helpers3 "tmp" val call3 c3 == #region
+  accept "multi-arity extra-arg escape, shadow, and arity mismatch reject" =
+    let val = <"e_fork" | <"e_var" | "root">, <"e_var" | "root">> in
+    let hp = <"p_fork" | <"p_var" | "a">, <"p_var" | "b">> in
+    let bx = <"e_binop" | "+", <"e_var" | "a">, <"e_var" | "b">> in
+    let h2 = <"e_match" | <"e_var" | "p">, [<"arm" | hp, <>, bx>]> in
+    let helpers2 = [<"helper2" | "add2", "p", "k", h2>] in
+    let bad_arg = <"e_app" |
+      <"e_app" | <"e_var" | "add2">, <"e_var" | "tmp">>,
+      <"e_var" | "tmp">> in
+    let bad_arity = <"e_app" |
+      <"e_app" |
+        <"e_app" | <"e_var" | "add2">, <"e_var" | "tmp">>,
+        <"e_var" | "k">>,
+      <"e_var" | "m">> in
+    let sh_body = <"e_let" | "k", false, [], <"e_num" | 0>, bx> in
+    let h2s = <"e_match" | <"e_var" | "p">, [<"arm" | hp, <>, sh_body>]> in
+    let helpers2s = [<"helper2" | "add2", "p", "k", h2s>] in
+    let good = <"e_app" |
+      <"e_app" | <"e_var" | "add2">, <"e_var" | "tmp">>,
+      <"e_var" | "k">> in
+    let c1 = mc_emit_named_cert_helpers helpers2 "tmp" val bad_arg in
+    let c2 = mc_emit_named_cert_helpers helpers2 "tmp" val bad_arity in
+    let c3 = mc_emit_named_cert_helpers helpers2s "tmp" val good in
+    mc_verify_named_helpers helpers2 "tmp" val bad_arg c1 == #gc
+    && mc_verify_named_helpers helpers2 "tmp" val bad_arity c2 == #gc
+    && mc_verify_named_helpers helpers2s "tmp" val good c3 == #gc
   accept "unsafe or unknown helper calls reject region certificates" =
     let val = <"e_fork" | <"e_var" | "root">, <"e_var" | "root">> in
     let hp = <"p_fork" | <"p_var" | "a">, <"p_var" | "b">> in

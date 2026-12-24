@@ -66,7 +66,7 @@ import "core/memory_cert" [
   mc_named_let_region_candidate, mc_named_let_region_ok_helpers,
   mc_named_scalar_ok_helpers, mc_emit_named_cert_helpers,
   mc_emit_named_scalar_cert_helpers, mc_verify_named_helpers,
-  mc_callee_body_ok,
+  mc_callee_body_ok_params,
   mc_verify_named_scalar_helpers, mc_emit_loop_cert_helpers,
   mc_verify_loop_helpers, mc_emit_local_loop_cert_helpers,
   mc_verify_local_loop_helpers
@@ -1335,7 +1335,9 @@ def rec named_plan_max_slots ems cur plan =
         | _ :: rest -> go rest m
       in
       max2 a (go arms cur)
-  | <"call" | _> -> cur
+  | <"call" | _, extras> ->
+      let a = list_max_slots ems cur extras in
+      max2 a (cur + list_len extras)
   | <"inert" | expr> -> ems cur expr
   | _ -> cur
 
@@ -2970,7 +2972,7 @@ def rec quick_plan_target_ty consts std_map env sigs plan =
         | _ :: rest -> go rest cur
       in
       go arms (<"none" |>)
-  | <"call" | fname> ->
+  | <"call" | fname, _> ->
       (match kv_get fname sigs with
        | <"some" | <"sig" | _, rty>> -> rty
        | _ -> #tree)
@@ -3200,7 +3202,7 @@ def mem_scalar_strategy_direct val pat =
 
 def rec plan_calls_shadowed env lfns plan =
   match plan with
-  | <"call" | fname> ->
+  | <"call" | fname, _> ->
       kv_get fname env != <"none" |> || kv_get fname lfns != <"none" |>
   | <"lets" | _, next> -> plan_calls_shadowed env lfns next
   | <"branch" | _, tp, ep> ->
@@ -3505,7 +3507,7 @@ def rec emit_scalar_plan emit_e ctx env lfns leaf_base types next_slot fb_lbl va
         | _ -> <rev_prepend [x_jmp fb_lbl; x_label end_lbl] a, l, target_ty>
       in
       go arms a_store (l_s + 2)
-  | <"call" | _> -> <x_jmp fb_lbl :: acc, lid, #tree>
+  | <"call" | _, _> -> <x_jmp fb_lbl :: acc, lid, #tree>
   | <"inert" | expr> ->
       let <a1, l1, te> = emit_e ctx env lfns next_slot is_tail expr acc lid in
       let a1c = emit_coerce te target_ty fb_lbl a1 in
@@ -3528,34 +3530,78 @@ def emit_scalar_named emit_e ctx env lfns next_slot fb_lbl name val body is_tail
   in
   emit_scalar_plan emit_e ctx env lfns next_slot types lets_start fb_lbl val target_ty is_tail plan a0 l0
 
-def emit_region_call ctx fname arg_slot acc lid =
+def emit_region_pop_args arity fb_lbl acc =
+  match arity with
+  | 1 -> x_pop rdi :: acc
+  | 2 -> rev_prepend [x_pop rsi; x_pop rdi] acc
+  | 3 -> rev_prepend [x_pop rdx; x_pop rsi; x_pop rdi] acc
+  | _ -> x_jmp fb_lbl :: acc
+
+def emit_region_invoke callee_lbl fb_lbl rty arity acc lid =
+  let a1 = emit_region_pop_args arity fb_lbl acc in
+  let a2 = rev_prepend [
+    x_mov_abs64 r10 "_aot_call_depth";
+    x_load_disp r11 r10 0; x_add_ri r11 1; x_store_disp r10 0 r11;
+    x_call callee_lbl;
+    x_mov_abs64 r10 "_aot_call_depth";
+    x_load_disp r11 r10 0; x_sub_ri r11 1; x_store_disp r10 0 r11;
+    x_test_rr rdx rdx; x_jnz fb_lbl
+  ] a1 in
+  <a2, lid, rty>
+
+def emit_region_load_arg arg_slot pt fb_lbl acc =
+  emit_coerce #tree pt fb_lbl
+    (x_load_disp rax rbp (slot_disp arg_slot) :: acc)
+
+def emit_region_push_arg emit_e ctx env lfns slot expr pt fb_lbl acc lid =
+  let <a1, l1, t1> = emit_e ctx env lfns slot false expr acc lid in
+  let a2 = emit_coerce t1 pt fb_lbl a1 in
+  <x_push rax :: a2, l1>
+
+def emit_region_call emit_e ctx env lfns fname arg_slot next_slot extras acc lid =
   let <_, _, _, fn_ids, sigs, _, _, _, fb_lbl, _> = ctx in
   match kv_get fname sigs with
   | <"some" | <"sig" | ptypes, rty>> ->
-      (match ptypes with
-       | [<_, pt>] ->
-           let callee_id =
-             match kv_get fname fn_ids with
-             | <"some" | cid> -> cid
-             | _ -> -1
-           in
-           if callee_id < 0 then <x_jmp fb_lbl :: acc, lid, rty>
-           else
-             let callee_lbl = "_aot_fn_" ++ int_to_bytes callee_id in
-             let a0 = emit_coerce #tree pt fb_lbl
-               (x_load_disp rax rbp (slot_disp arg_slot) :: acc) in
-             let a1 = x_push rax :: a0 in
-             let a2 = x_pop rdi :: a1 in
-             let a3 = rev_prepend [
-               x_mov_abs64 r10 "_aot_call_depth";
-               x_load_disp r11 r10 0; x_add_ri r11 1; x_store_disp r10 0 r11;
-               x_call callee_lbl;
-               x_mov_abs64 r10 "_aot_call_depth";
-               x_load_disp r11 r10 0; x_sub_ri r11 1; x_store_disp r10 0 r11;
-               x_test_rr rdx rdx; x_jnz fb_lbl
-             ] a2 in
-             <a3, lid, rty>
-       | _ -> <x_jmp fb_lbl :: acc, lid, #tree>)
+      let callee_id =
+        match kv_get fname fn_ids with
+        | <"some" | cid> -> cid
+        | _ -> -1
+      in
+      if callee_id < 0 then <x_jmp fb_lbl :: acc, lid, rty>
+      else
+        let callee_lbl = "_aot_fn_" ++ int_to_bytes callee_id in
+        (match ptypes with
+         | [<_, pt0>] ->
+             (match extras with
+              | [] ->
+                  let a0 = emit_region_load_arg arg_slot pt0 fb_lbl acc in
+                  emit_region_invoke callee_lbl fb_lbl rty 1 (x_push rax :: a0) lid
+              | _ -> <x_jmp fb_lbl :: acc, lid, rty>)
+         | [<_, pt0>; <_, pt1>] ->
+             (match extras with
+              | [e1] ->
+                  let a0 = emit_region_load_arg arg_slot pt0 fb_lbl acc in
+                  let <a2, l2> =
+                    emit_region_push_arg emit_e ctx env lfns next_slot
+                      e1 pt1 fb_lbl (x_push rax :: a0) lid
+                  in
+                  emit_region_invoke callee_lbl fb_lbl rty 2 a2 l2
+              | _ -> <x_jmp fb_lbl :: acc, lid, rty>)
+         | [<_, pt0>; <_, pt1>; <_, pt2>] ->
+             (match extras with
+              | [e1; e2] ->
+                  let a0 = emit_region_load_arg arg_slot pt0 fb_lbl acc in
+                  let <a2, l2> =
+                    emit_region_push_arg emit_e ctx env lfns next_slot
+                      e1 pt1 fb_lbl (x_push rax :: a0) lid
+                  in
+                  let <a3, l3> =
+                    emit_region_push_arg emit_e ctx env lfns (next_slot + 1)
+                      e2 pt2 fb_lbl a2 l2
+                  in
+                  emit_region_invoke callee_lbl fb_lbl rty 3 a3 l3
+              | _ -> <x_jmp fb_lbl :: acc, lid, rty>)
+         | _ -> <x_jmp fb_lbl :: acc, lid, rty>)
   | _ -> <x_jmp fb_lbl :: acc, lid, #tree>
 
 def rec emit_region_plan emit_e ctx env lfns leaf_base base_slot scrut_slot next_slot val fb_lbl target_ty is_tail plan acc lid =
@@ -3616,12 +3662,13 @@ def rec emit_region_plan emit_e ctx env lfns leaf_base base_slot scrut_slot next
         | _ -> <rev_prepend [x_jmp fb_lbl; x_label end_lbl] a, l, target_ty>
       in
       go arms a_store (l_s + 2)
-  | <"call" | fname> ->
+  | <"call" | fname, extras> ->
       let <a_alloc, l_alloc, _> =
         emit_region_alloc ctx fb_lbl leaf_base val scrut_slot base_slot acc lid
       in
       let <a_call, l_call, rty> =
-        emit_region_call ctx fname scrut_slot a_alloc l_alloc
+        emit_region_call emit_e ctx env lfns fname scrut_slot next_slot
+          extras a_alloc l_alloc
       in
       let a_rb = region_rollback_code base_slot a_call in
       let a_c = emit_coerce rty target_ty fb_lbl a_rb in
@@ -4011,17 +4058,29 @@ def parse_manifest_export_hashes manifest =
     in
     go (start + 6) []
 
+def make_aot_helper name pnames body =
+  match pnames with
+  | [p0] -> <"some" | <"helper" | name, p0, body>>
+  | [p0; p1] -> <"some" | <"helper2" | name, p0, p1, body>>
+  | [p0; p1; p2] -> <"some" | <"helper3" | name, p0, p1, p2, body>>
+  | _ -> <"none" |>
+
 def collect_aot_helpers elig_defs =
   let rec go xs acc =
     match xs with
     | [] -> list_rev acc
     | <"elig" | _, name, _, ptypes, _, body> :: rest ->
-        (match ptypes with
-         | [<pn, _>] ->
-             if mc_callee_body_ok name pn body then
-               go rest (<"helper" | name, pn, body> :: acc)
-             else go rest acc
-         | _ -> go rest acc)
+        let pnames = ptype_names ptypes in
+        let n = list_len pnames in
+        let acc2 =
+          if n < 1 || n > 3 then acc
+          else if not (mc_callee_body_ok_params name pnames body) then acc
+          else
+            (match make_aot_helper name pnames body with
+             | <"some" | h> -> h :: acc
+             | _ -> acc)
+        in
+        go rest acc2
     | _ :: rest -> go rest acc
   in
   go elig_defs []

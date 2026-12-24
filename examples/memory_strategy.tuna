@@ -378,6 +378,33 @@ def guarded_pair_shadow p =
   | <a, b> when (let p = true in p) -> a
   | <a, b> -> b
 
+def arity2_pair p k =
+  match p with
+  | <a, b> when a == k -> a + b
+  | <a, b> -> a * 10 + b
+
+def arity3_pair p k m =
+  match p with
+  | <a, b> when a == k && b == m -> 1
+  | <a, b> -> 2
+
+def arity2_impure p k =
+  match p with
+  | <a, b> when id_bool (a == k) -> a
+  | <a, b> -> b
+
+def arity2_capture p k =
+  match p with
+  | <a, b> ->
+      let f = fn q -> k in
+      b
+
+def arity2_shadow p k =
+  match p with
+  | <a, b> ->
+      let k = a in
+      b
+
 def escape_param p =
   match p with
   | <a, b> -> p
@@ -475,6 +502,42 @@ def call_guard_store_mode =
 def call_guard_shadow_mode =
   let tmp = <1, 2> in
   guarded_pair_shadow tmp
+
+def call_arity2_true_mode =
+  let tmp = <1, 2> in
+  arity2_pair tmp 1
+
+def call_arity2_false_mode =
+  let tmp = <1, 2> in
+  arity2_pair tmp 9
+
+def call_arity3_true_mode =
+  let tmp = <1, 2> in
+  arity3_pair tmp 1 2
+
+def call_arity3_false_mode =
+  let tmp = <1, 2> in
+  arity3_pair tmp 1 9
+
+def call_arity2_impure_mode =
+  let tmp = <1, 2> in
+  arity2_impure tmp 1
+
+def call_arity2_capture_mode =
+  let tmp = <1, 2> in
+  arity2_capture tmp 1
+
+def call_arity2_shadow_mode =
+  let tmp = <1, 2> in
+  arity2_shadow tmp 1
+
+def call_arity2_extra_escape_mode =
+  let tmp = <1, 2> in
+  arity2_pair tmp tmp
+
+def call_arity2_extra_store_mode =
+  let tmp = <1, 2> in
+  arity2_pair tmp (<"x", tmp>)
 
 def rec loop_region n acc root =
   if n <= 0 then acc
@@ -1109,6 +1172,24 @@ export def main mode =
     "call_guard_store:" ++ prim("int.to_bytes", call_guard_store_mode)
   else if mode == "call_guard_shadow" then
     "call_guard_shadow:" ++ prim("int.to_bytes", call_guard_shadow_mode)
+  else if mode == "call_arity2_true" then
+    "call_arity2_true:" ++ prim("int.to_bytes", call_arity2_true_mode)
+  else if mode == "call_arity2_false" then
+    "call_arity2_false:" ++ prim("int.to_bytes", call_arity2_false_mode)
+  else if mode == "call_arity3_true" then
+    "call_arity3_true:" ++ prim("int.to_bytes", call_arity3_true_mode)
+  else if mode == "call_arity3_false" then
+    "call_arity3_false:" ++ prim("int.to_bytes", call_arity3_false_mode)
+  else if mode == "call_arity2_impure" then
+    "call_arity2_impure:" ++ prim("int.to_bytes", call_arity2_impure_mode)
+  else if mode == "call_arity2_capture" then
+    "call_arity2_capture:" ++ prim("int.to_bytes", call_arity2_capture_mode)
+  else if mode == "call_arity2_shadow" then
+    "call_arity2_shadow:" ++ prim("int.to_bytes", call_arity2_shadow_mode)
+  else if mode == "call_arity2_extra_escape" then
+    "call_arity2_extra_escape:" ++ prim("int.to_bytes", call_arity2_extra_escape_mode)
+  else if mode == "call_arity2_extra_store" then
+    "call_arity2_extra_store:" ++ prim("int.to_bytes", call_arity2_extra_store_mode)
   else if mode == "loop_region" then
     "loop_region:" ++ prim("int.to_bytes", loop_region 20 0 (<"r", "s">))
   else if mode == "loop_branch" then
