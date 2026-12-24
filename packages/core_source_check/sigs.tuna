@@ -783,6 +783,46 @@ def songs_sigs = [
   <"tcvm_pp_songs_smoke", poly1 (ty_fun ta ty_tree)>
 ]
 
+def structed_sigs = [
+  <"tcvm_pp_structed_error_tag", mono (ty_fun ty_tree ty_string)>;
+  <"tcvm_pp_structed_make_adapter", mono (ty_fun ty_string ty_tree)>;
+  <"tcvm_pp_structed_outline_adapter", poly1 (ty_fun ta ty_tree)>;
+  <"tcvm_pp_structed_ast_adapter", poly1 (ty_fun ta ty_tree)>;
+  <"tcvm_pp_structed_check_well_formed", mono (ty_fun ty_tree (ty_fun ty_tree ty_tree))>;
+  <"tcvm_pp_structed_cursor_id", poly1 (ty_fun ta ty_tree)>;
+  <"tcvm_pp_structed_cursor_path", poly1 (ty_fun ta ty_tree)>;
+  <"tcvm_pp_structed_resolve_cursor", mono (ty_fun ty_tree (ty_fun ty_tree (ty_fun ty_tree ty_tree)))>;
+  <"tcvm_pp_structed_undo_apply", poly1 (ty_fun ty_tree (ty_fun ta (ty_fun ty_tree ty_tree)))>;
+  <"tcvm_pp_structed_history_new", mono (ty_fun ty_nat ty_tree)>;
+  <"tcvm_pp_structed_history_push", poly1 (ty_fun ty_tree (ty_fun ta ty_tree))>;
+  <"tcvm_pp_structed_history_undo", poly1 (ty_fun ty_tree (ty_fun ta (ty_fun ty_tree ty_tree)))>;
+  <"tcvm_pp_structed_history_redo", poly1 (ty_fun ty_tree (ty_fun ta (ty_fun ty_tree ty_tree)))>;
+  <"tcvm_pp_structed_slurp_forward", mono (ty_fun ty_tree (ty_fun ty_tree (ty_fun ty_tree ty_tree)))>;
+  <"tcvm_pp_structed_slurp_backward", mono (ty_fun ty_tree (ty_fun ty_tree (ty_fun ty_tree ty_tree)))>;
+  <"tcvm_pp_structed_barf_forward", mono (ty_fun ty_tree (ty_fun ty_tree (ty_fun ty_tree ty_tree)))>;
+  <"tcvm_pp_structed_barf_backward", mono (ty_fun ty_tree (ty_fun ty_tree (ty_fun ty_tree ty_tree)))>;
+  <"tcvm_pp_structed_wrap", poly1 (ty_fun ty_tree (ty_fun ty_tree (ty_fun ty_tree (ty_fun ta (ty_fun ty_string ty_tree)))))>;
+  <"tcvm_pp_structed_splice", mono (ty_fun ty_tree (ty_fun ty_tree (ty_fun ty_tree ty_tree)))>;
+  <"tcvm_pp_structed_raise", mono (ty_fun ty_tree (ty_fun ty_tree (ty_fun ty_tree ty_tree)))>;
+  <"tcvm_pp_structed_split", poly1 (ty_fun ty_tree (ty_fun ty_tree (ty_fun ty_tree (ty_fun ty_nat (ty_fun ta (ty_fun ty_string ty_tree))))))>;
+  <"tcvm_pp_structed_join", mono (ty_fun ty_tree (ty_fun ty_tree (ty_fun ty_tree ty_tree)))>;
+  <"tcvm_pp_structed_transpose", mono (ty_fun ty_tree (ty_fun ty_tree (ty_fun ty_tree (ty_fun ty_string ty_tree))))>;
+  <"tcvm_pp_structed_promote", mono (ty_fun ty_tree (ty_fun ty_tree (ty_fun ty_tree (ty_fun ty_string ty_tree))))>;
+  <"tcvm_pp_structed_demote", mono (ty_fun ty_tree (ty_fun ty_tree (ty_fun ty_tree ty_tree)))>;
+  <"tcvm_pp_structed_move_up", mono (ty_fun ty_tree (ty_fun ty_tree (ty_fun ty_tree ty_tree)))>;
+  <"tcvm_pp_structed_move_down", mono (ty_fun ty_tree (ty_fun ty_tree (ty_fun ty_tree ty_tree)))>;
+  <"tcvm_pp_structed_cycle_state", poly1 (ty_fun ty_tree (ty_fun ty_tree (ty_fun ty_tree (ty_fun (ty_list ta) ty_tree))))>;
+  <"tcvm_pp_structed_insert_child", mono (ty_fun ty_tree (ty_fun ty_tree (ty_fun ty_tree (ty_fun ty_tree (ty_fun ty_nat ty_tree)))))>;
+  <"tcvm_pp_structed_insert_sibling", mono (ty_fun ty_tree (ty_fun ty_tree (ty_fun ty_tree (ty_fun ty_tree (ty_fun ty_string ty_tree)))))>;
+  <"tcvm_pp_structed_delete_node", mono (ty_fun ty_tree (ty_fun ty_tree (ty_fun ty_tree ty_tree)))>;
+  <"tcvm_pp_structed_encode_cmd", poly2 (ty_fun ty_string (ty_fun ta (ty_fun (ty_list tb) ty_tree)))>;
+  <"tcvm_pp_structed_decode_cmd", mono (ty_fun ty_tree (ty_fun ty_tree (ty_fun ty_tree ty_tree)))>;
+  <"tcvm_pp_structed_apply_op", mono (ty_fun ty_tree (ty_fun ty_tree (ty_fun ty_tree ty_tree)))>;
+  <"tcvm_pp_structed_apply_batch", mono (ty_fun ty_tree (ty_fun ty_tree (ty_fun (ty_list ty_tree) (ty_fun ty_nat ty_tree))))>;
+  <"tcvm_pp_structed_unwrap_or_unchanged", poly2 (ty_fun ta (ty_fun tb (ty_fun ty_tree ty_tree)))>;
+  <"tcvm_pp_structed_smoke", poly1 (ty_fun ta ty_tree)>
+]
+
 export def core_pkg_sigs pkg =
   match pkg with
   | "core/std" ->
@@ -807,6 +847,7 @@ export def core_pkg_sigs pkg =
   | "pkg/tcvm_pp_workout" -> <"some" | workout_sigs>
   | "pkg/tcvm_pp_dabar" -> <"some" | dabar_sigs>
   | "pkg/tcvm_pp_songs" -> <"some" | songs_sigs>
+  | "pkg/tcvm_pp_structed" -> <"some" | structed_sigs>
   | _ -> <"none" |>
 
 -- Primitive descriptors: <"some" | arity, helper_var_name, return_ty>
