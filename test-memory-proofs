@@ -8,6 +8,7 @@ registries=(
   examples/memory_obligations.tsv
   examples/memory_interface_obligations.tsv
   examples/memory_strategy_obligations.tsv
+  examples/memory_certificate_obligations.tsv
 )
 
 for registry in "${registries[@]}"; do
@@ -57,5 +58,6 @@ check_registry() {
 check_registry examples/memory_obligations.tsv "Memory proof obligation checks passed"
 check_registry examples/memory_interface_obligations.tsv "Memory interface obligation checks passed"
 check_registry examples/memory_strategy_obligations.tsv "Memory strategy obligation checks passed"
+check_registry examples/memory_certificate_obligations.tsv "Memory certificate obligation checks passed"
 
 python3 examples/memory_refinement_check.py

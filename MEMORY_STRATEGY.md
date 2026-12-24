@@ -1,10 +1,11 @@
-# Tuna Inferred Non-Escaping Region/Stack Strategy (Roadmap Step 3)
+# Tuna Inferred Non-Escaping Region/Stack Strategy (Roadmap Steps 3–4)
 
-Status: **pre-alpha specialized memory strategy**. This document records the
-implemented strategy, its automatic certificate/selection boundary, safe GC
-fallback, proof obligations, and conformance/cost checks. It builds directly on
-the strategy-neutral interface in [`MEMORY_INTERFACE.md`](MEMORY_INTERFACE.md)
-and the baseline GC model in `examples/memory_obligations.tpf`.
+Status: **pre-alpha specialized memory strategy with proof-carrying
+certificates**. This document records the implemented strategy, its structured
+certificate/trusted-checker boundary (Roadmap Step 4), safe GC fallback, proof
+obligations, and conformance/cost checks. It builds directly on the
+strategy-neutral interface in [`MEMORY_INTERFACE.md`](MEMORY_INTERFACE.md) and
+the baseline GC model in `examples/memory_obligations.tpf`.
 
 ## 1. Scope of the implemented strategy
 
@@ -47,27 +48,51 @@ All other cases — general named `let` bindings consumed later, escaping values
 literal/wildcard patterns, unknown shapes, unsupported patterns, and every
 non-AOT execution — stay on the **GC baseline** path.
 
-## 2. Automatic certificate and selection
+## 2. Analysis, proof-carrying certificates, and trusted checking
 
-The AOT compiler implements the certificate boundary from
-`MEMORY_INTERFACE.md`:
+The analysis and checker live in the pure-Tuna package
+`packages/core_memory_cert/cert.tuna`. The AOT compiler does **not** trust a
+bare boolean eligibility flag: for each candidate site it constructs an
+explicit structured certificate and then replays the certificate obligations
+against the actual AST before enabling scoped region emission.
+
+Certificate shape:
 
 ```text
-mem_cert strategy nonescape bounded = <strategy, <nonescape, bounded>>
+<"memcert" | kind, strategy, <"claims" | nonescape, bounded>, obligations>
 ```
 
-`mem_site_cert val pat` and `mem_named_cert name val body` emit a certificate
-for each allocation site:
+- `kind` is `#direct` or `#named`; `strategy` is `#region` or `#gc`;
+- every obligation is `<"obligation" | id, witness>`, where the witness is a
+  deterministic digest/key derived from the program AST (`tree`, `consume`,
+  `pure`, `window`, `body-match`, `arms-consume`, `no-escape`);
+- rejected analysis sites emit `<"memcert-rejected" | kind, reason>`.
 
-- eligible non-escaping direct destructuring or locally consumed named
-  binding: `strategy = #region`, `nonescape = true`, `bounded = true`;
-- everything else: `strategy = #gc`, `nonescape = false`, `bounded = false`.
+Required obligations:
 
-`mem_cert_safe` accepts GC, stack-if-nonescape, and region-if-bounded;
-`mem_select_strategy` returns the specialized strategy only when the relevant
-safety bit is true and otherwise returns `#gc`. Unknown strategy tags also
-return `#gc`. Thus any unsafe, failed, or unknown certificate has a mandatory
-GC fallback.
+- **direct destructuring** — `constructor-tree`, `consumes-tree`,
+  `pure-pattern`, `region-window`;
+- **named local binding** — `constructor-tree`, `body-match`,
+  `arms-consume-tree`, `no-escape`, `region-window`.
+
+`mc_verify_direct` and `mc_verify_named` are small trusted checkers that
+independently recompute the AST predicates and witnesses, require the claimed
+strategy and `nonescape`/`bounded` bits to be exact, reject unknown ids,
+duplicate obligations, malformed obligation entries, malformed certificate
+shapes, and wrong certificate kinds, and return `#gc` on **every** failure path.
+The AOT `emit_expr` branches do:
+
+```text
+let cert = mc_emit_direct_cert val pat in
+let strat = mc_verify_direct val pat cert in
+if strat == #region then <scoped region emission> else <GC baseline>
+```
+
+(and analogously for named bindings with `mc_emit_named_cert` /
+`mc_verify_named`). Thus even a buggy analysis, tampered witness, missing
+obligation, or malformed certificate can only fall back to the intact GC
+baseline. The abstract `mem_cert` / `mem_select_strategy` boundary from
+`MEMORY_INTERFACE.md` is retained as the strategy-neutral interface model.
 
 ## 3. Multi-node region block contract
 
@@ -99,10 +124,12 @@ canonical GC reduction, so even an unexpected runtime edge case preserves
 semantics. Capacity exhaustion is handled by arena growth, preserving handle
 indices.
 
-## 4. Kernel-checked strategy obligations
+## 4. Kernel-checked strategy and certificate obligations
 
-`examples/memory_strategy_obligations.tpf` / `.tsv` currently prove
-**41 proved / 0 open** obligations, wired into `test-memory-proofs`:
+Two registries are wired into `test-memory-proofs`:
+
+1. `examples/memory_strategy_obligations.tpf` / `.tsv` —
+   **41 proved / 0 open** strategy obligations:
 
 - scoped region allocation leaves the persistent heap unchanged and records
   only temporary nodes in the region stack;
@@ -125,6 +152,26 @@ indices.
   stored, closure-captured, and unknown escape shapes fall back to GC and keep
   the old heap as tail.
 
+2. `examples/memory_certificate_obligations.tpf` / `.tsv` —
+   **26 proved / 0 open** proof-carrying certificate obligations modelling the
+   trusted checker:
+   - valid direct and named certificates select region allocation and preserve
+     the persistent heap / roll back exactly;
+   - rejected direct sites and escaping named bindings fall back to GC and
+     place the node at the persistent heap head;
+   - missing, wrong-witness, duplicate, unknown, and malformed obligations all
+     force GC fallback;
+   - false `nonescape` / `bounded` claims, wrong strategy tags, malformed
+     certificate trees, and direct/named kind confusion all force GC fallback;
+   - GC fallback preserves any outer region stack, while region dispatch leaves
+     the persistent heap unchanged.
+
+`examples/memory_refinement_check.py` additionally checks the source-level
+contract of the trusted checker (obligation replay, all fallback branches) and
+that `core_aot_x64` emits and verifies certificates before region emission while
+retaining the GC baseline `else` path. These are deterministic structural checks
+over the emitted Tuna builders/source, not an independent binary proof.
+
 ## 5. End-to-end conformance and before/after cost check
 
 `examples/memory_strategy.tuna` is the annotation-free conformance workload:
@@ -141,6 +188,14 @@ indices.
 `test-memory-strategy` runs the workload built both non-AOT (pure GC baseline)
 and `--aot` under normal execution and under all `TCVM_GC_MODE=0|1|2` modes
 with `TCVM_GC_STRESS=1`, asserting byte-for-byte identical observable outputs.
+
+It also builds and runs `examples/memory_certificate_check.tuna` under both VM
+and AOT. That workload constructs valid direct/named certificates (asserted
+`#region`) and deliberately rejected/malformed ones (asserted `#gc`):
+rejected pattern, escaping/store/closure-captured named bindings, wrong witness,
+missing obligation, duplicate obligation, unknown obligation, malformed
+obligation, false claims, wrong strategy, malformed certificate, and direct/named
+kind mismatch.
 
 It also performs a deterministic before/after allocation/GC-cost check on a
 representative 2,200,000-iteration workload:
@@ -159,16 +214,24 @@ representative 2,200,000-iteration workload:
 
 ## 6. Honest limits / next work
 
-This is a first specialized strategy, not the full adaptive memory system:
+This is a pre-alpha specialized strategy with a proof-carrying certificate
+checker, not the full adaptive memory system:
 
 - escape analysis is syntactic and intentionally local: it recognizes only
   direct destructuring and immediately matched named bindings of constructor
   trees; general interprocedural/control-flow escape and lifetime analysis, and
   arbitrary multi-statement region blocks, remain future work;
+- the trusted checker is small pure-Tuna code over compiler ASTs, while the
+  proof kernel checks the abstract certificate/fallback laws in
+  `examples/memory_certificate_obligations.tpf`; a formal refinement proof that
+  the checker implementation equals its abstract model remains future work
+  (currently bridged by package spec cases, conformance workloads, and
+  deterministic source contract checks);
 - non-AOT execution remains on the GC baseline;
 - stack/region laws are kernel-checked over the abstract model and the compiler
-  emits the certified path, while conformance/GC-stress tests and the
-  deterministic refinement checks bridge to implementation behavior; full
-  emitted-code refinement for this strategy remains future work;
-- any unsupported or uncertified site intentionally remains on the intact GC
-  baseline, preserving the "GC is the total fallback" invariant.
+  emits the certified path, while conformance/GC-stress tests and deterministic
+  refinement checks bridge to implementation behavior; full emitted-code
+  refinement for this strategy remains future work;
+- any unsupported, uncertified, or malformed-certificate site intentionally
+  remains on the intact GC baseline, preserving the "GC is the total fallback"
+  invariant.

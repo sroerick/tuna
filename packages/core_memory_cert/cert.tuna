@@ -1,0 +1,539 @@
+-- core/memory_cert: Small Trusted Proof-Carrying Memory Certificate Checker
+--
+-- Roadmap Step 4 (MEMORY_SPEC.md §8): the AOT escape/region analysis emits an
+-- explicit structured certificate for each candidate allocation site.  Before
+-- enabling scoped region emission the compiler replays the certificate's
+-- obligations against the actual AST with the small trusted checker below.
+-- Any malformed, missing, duplicated, tampered, unsafe, or unknown certificate
+-- returns #gc, preserving the mandatory GC baseline fallback.
+--
+-- Certificate shape:
+--   <"memcert" | kind, strategy, <"claims" | nonescape, bounded>, obligations>
+--   kind = <"direct" | > or <"named" | >
+--   strategy = #region or #gc
+--   obligations = list of <"obligation" | id, witness>
+-- Rejected analysis sites emit:
+--   <"memcert-rejected" | kind, reason>
+--
+-- Each obligation carries a deterministic witness derived from the actual
+-- program AST.  The checker independently recomputes both the safety predicate
+-- and the witness, rejects unknown obligation ids / duplicates / malformed
+-- entries, and requires the claimed strategy bits to agree with the proof.
+
+import "core/std" [list_len, list_concat]
+
+-- ── AST predicates (shared by analysis and independent verification) ────────
+
+export def mc_region_node_expr expr =
+  match expr with
+  | <"e_fork" | _, _> -> true
+  | <"e_cons" | _, _> -> true
+  | <"e_stem" | _> -> true
+  | _ -> false
+
+export def rec mc_region_leaves expr =
+  match expr with
+  | <"e_fork" | a, b> -> list_concat [mc_region_leaves a; mc_region_leaves b]
+  | <"e_cons" | a, b> -> list_concat [mc_region_leaves a; mc_region_leaves b]
+  | <"e_stem" | a> -> mc_region_leaves a
+  | _ -> [expr]
+
+export def mc_region_leaf_count expr = list_len (mc_region_leaves expr)
+
+def rec mc_region_node_count expr =
+  match expr with
+  | <"e_fork" | a, b> -> 1 + mc_region_node_count a + mc_region_node_count b
+  | <"e_cons" | a, b> -> 1 + mc_region_node_count a + mc_region_node_count b
+  | <"e_stem" | a> -> 1 + mc_region_node_count a
+  | _ -> 0
+
+export def rec mc_pat_region_pure pat =
+  match pat with
+  | <"p_wild" |> -> true
+  | <"p_var" | _> -> true
+  | <"p_leaf" |> -> true
+  | <"p_bool" | _> -> true
+  | <"p_num" | _> -> true
+  | <"p_stem" | p> -> mc_pat_region_pure p
+  | <"p_fork" | a, b> -> mc_pat_region_pure a && mc_pat_region_pure b
+  | <"p_cons" | a, b> -> mc_pat_region_pure a && mc_pat_region_pure b
+  | <"p_list" | ps> ->
+      let rec go xs =
+        match xs with
+        | [] -> true
+        | h :: t -> mc_pat_region_pure h && go t
+      in
+      go ps
+  | _ -> false
+
+export def rec mc_pat_consumes_tree val pat =
+  if not (mc_pat_region_pure pat) then false
+  else
+    let v = match val with
+      | <"e_cons" | a, b> -> <"e_fork" | a, b>
+      | _ -> val
+    in
+    match v with
+    | <"e_fork" | a, b> ->
+        (match pat with
+         | <"p_wild" |> -> true
+         | <"p_fork" | pa, pb> ->
+             mc_pat_consumes_tree a pa && mc_pat_consumes_tree b pb
+         | <"p_cons" | pa, pb> ->
+             mc_pat_consumes_tree a pa && mc_pat_consumes_tree b pb
+         | <"p_list" | ps> ->
+             (match ps with
+              | [] -> false
+              | h :: t ->
+                  mc_pat_consumes_tree a h
+                  && mc_pat_consumes_tree b (<"p_list" | t>))
+         | _ -> false)
+    | <"e_stem" | a> ->
+        (match pat with
+         | <"p_wild" |> -> true
+         | <"p_stem" | child> -> mc_pat_consumes_tree a child
+         | _ -> false)
+    | _ -> true
+
+export def mc_site_is_region val pat =
+  mc_region_node_expr val
+  && mc_pat_region_pure pat
+  && mc_pat_consumes_tree val pat
+
+-- Conservative free-reference scan used to reject escaping named lets.
+export def rec mc_expr_refs_name name expr =
+  match expr with
+  | <"e_var" | v> -> v == name
+  | <"e_num" | _> -> false
+  | <"e_bool" | _> -> false
+  | <"e_str" | _> -> false
+  | <"e_kw" | _> -> false
+  | <"e_leaf" |> -> false
+  | <"e_neg" | a> -> mc_expr_refs_name name a
+  | <"e_not" | a> -> mc_expr_refs_name name a
+  | <"e_stem" | a> -> mc_expr_refs_name name a
+  | <"e_fork" | a, b> ->
+      mc_expr_refs_name name a || mc_expr_refs_name name b
+  | <"e_cons" | a, b> ->
+      mc_expr_refs_name name a || mc_expr_refs_name name b
+  | <"e_field" | a, _> -> mc_expr_refs_name name a
+  | <"e_binop" | _, a, b> ->
+      mc_expr_refs_name name a || mc_expr_refs_name name b
+  | <"e_app" | f, a> ->
+      mc_expr_refs_name name f || mc_expr_refs_name name a
+  | <"e_prim" | _, args> ->
+      let rec go xs =
+        match xs with
+        | [] -> false
+        | x :: rest -> mc_expr_refs_name name x || go rest
+      in
+      go args
+  | <"e_list" | xs> ->
+      let rec go ys =
+        match ys with
+        | [] -> false
+        | y :: rest -> mc_expr_refs_name name y || go rest
+      in
+      go xs
+  | <"e_rose" | _, xs> ->
+      let rec go ys =
+        match ys with
+        | [] -> false
+        | y :: rest -> mc_expr_refs_name name y || go rest
+      in
+      go xs
+  | <"e_record" | fields> ->
+      let rec go fs =
+        match fs with
+        | [] -> false
+        | <_, v> :: rest -> mc_expr_refs_name name v || go rest
+        | _ :: rest -> go rest
+      in
+      go fields
+  | <"e_let" | _, _, _, val, body> ->
+      mc_expr_refs_name name val || mc_expr_refs_name name body
+  | <"e_let_pat" | _, val, body> ->
+      mc_expr_refs_name name val || mc_expr_refs_name name body
+  | <"e_let_try" | _, val, body> ->
+      mc_expr_refs_name name val || mc_expr_refs_name name body
+  | <"e_match" | scrut, arms> ->
+      mc_expr_refs_name name scrut
+      || (let rec go xs =
+            match xs with
+            | [] -> false
+            | <"arm" | _, guard, body> :: rest ->
+                let hit =
+                  match guard with
+                  | <> -> mc_expr_refs_name name body
+                  | <g> ->
+                      mc_expr_refs_name name g || mc_expr_refs_name name body
+                in
+                hit || go rest
+            | _ :: rest -> go rest
+          in
+          go arms)
+  | <"e_fn" | _, body> -> mc_expr_refs_name name body
+  | _ -> false
+
+export def rec mc_arms_refs_name name arms =
+  match arms with
+  | [] -> false
+  | <"arm" | _, guard, body> :: rest ->
+      let hit =
+        match guard with
+        | <> -> mc_expr_refs_name name body
+        | <g> -> mc_expr_refs_name name g || mc_expr_refs_name name body
+      in
+      hit || mc_arms_refs_name name rest
+  | _ :: rest -> mc_arms_refs_name name rest
+
+export def rec mc_arms_region_ok val arms =
+  match arms with
+  | [] -> true
+  | <"arm" | pat, _, _> :: rest ->
+      mc_pat_region_pure pat
+      && mc_pat_consumes_tree val pat
+      && mc_arms_region_ok val rest
+  | _ :: rest -> mc_arms_region_ok val rest
+
+def mc_arms_of_body body =
+  match body with
+  | <"e_match" | _, arms> -> arms
+  | _ -> []
+
+def mc_body_is_match_on name body =
+  match body with
+  | <"e_match" | <"e_var" | v>, arms> ->
+      v == name && list_len arms > 0
+  | _ -> false
+
+export def mc_named_let_region_ok name val body =
+  mc_region_node_expr val
+  && mc_body_is_match_on name body
+  && not (mc_arms_refs_name name (mc_arms_of_body body))
+  && mc_arms_region_ok val (mc_arms_of_body body)
+
+-- ── Deterministic AST witnesses bound into certificate obligations ──────────
+
+def rec mc_node_key x =
+  match x with
+  | <"e_num" | n> -> <"num" | n>
+  | <"e_bool" | b> -> <"bool" | b>
+  | <"e_str" | s> -> <"str" | s>
+  | <"e_kw" | s> -> <"kw" | s>
+  | <"e_leaf" |> -> <"leaf" |>
+  | <"e_var" | v> -> <"var" | v>
+  | <"e_neg" | a> -> <"neg" | mc_node_key a>
+  | <"e_not" | a> -> <"not" | mc_node_key a>
+  | <"e_stem" | a> -> <"stem" | mc_node_key a>
+  | <"e_fork" | a, b> -> <"fork" | mc_node_key a, mc_node_key b>
+  | <"e_cons" | a, b> -> <"cons" | mc_node_key a, mc_node_key b>
+  | <"e_list" | xs> ->
+      let rec go ys =
+        match ys with
+        | [] -> []
+        | y :: rest -> mc_node_key y :: go rest
+      in
+      <"list" | go xs>
+  | <"e_rose" | tag, xs> ->
+      let rec go ys =
+        match ys with
+        | [] -> []
+        | y :: rest -> mc_node_key y :: go rest
+      in
+      <"rose" | tag, go xs>
+  | <"e_record" | fields> ->
+      let rec go fs =
+        match fs with
+        | [] -> []
+        | <k, v> :: rest -> <k, mc_node_key v> :: go rest
+        | _ :: rest -> go rest
+      in
+      <"record" | go fields>
+  | <"e_field" | a, f> -> <"field" | mc_node_key a, f>
+  | <"e_binop" | op, a, b> ->
+      <"binop" | op, mc_node_key a, mc_node_key b>
+  | <"e_app" | f, a> -> <"app" | mc_node_key f, mc_node_key a>
+  | <"e_prim" | pname, args> ->
+      let rec go ys =
+        match ys with
+        | [] -> []
+        | y :: rest -> mc_node_key y :: go rest
+      in
+      <"prim" | pname, go args>
+  | <"e_let" | name, isrec, params, val, body> ->
+      <"let" | name, isrec, params, mc_node_key val, mc_node_key body>
+  | <"e_let_pat" | pat, val, body> ->
+      <"let_pat" | mc_node_key pat, mc_node_key val, mc_node_key body>
+  | <"e_let_try" | name, val, body> ->
+      <"let_try" | name, mc_node_key val, mc_node_key body>
+  | <"e_match" | scrut, arms> ->
+      let rec go xs =
+        match xs with
+        | [] -> []
+        | a :: rest -> mc_node_key a :: go rest
+      in
+      <"match" | mc_node_key scrut, go arms>
+  | <"e_fn" | params, body> ->
+      <"fn" | params, mc_node_key body>
+  | <"p_wild" |> -> <"wild" |>
+  | <"p_var" | v> -> <"pvar" | v>
+  | <"p_leaf" |> -> <"pleaf" |>
+  | <"p_bool" | b> -> <"pbool" | b>
+  | <"p_num" | n> -> <"pnum" | n>
+  | <"p_str" | s> -> <"pstr" | s>
+  | <"p_kw" | s> -> <"pkw" | s>
+  | <"p_stem" | p> -> <"pstem" | mc_node_key p>
+  | <"p_fork" | a, b> -> <"pfork" | mc_node_key a, mc_node_key b>
+  | <"p_cons" | a, b> -> <"pcons" | mc_node_key a, mc_node_key b>
+  | <"p_list" | ps> ->
+      let rec go xs =
+        match xs with
+        | [] -> []
+        | h :: t -> mc_node_key h :: go t
+      in
+      <"plist" | go ps>
+  | <"arm" | pat, guard, body> ->
+      let gk = match guard with
+        | <> -> <>
+        | <g> -> <"guard" | mc_node_key g>
+      in
+      <"armkey" | mc_node_key pat, gk, mc_node_key body>
+  | _ -> <"other" |>
+
+def mc_expr_key expr = mc_node_key expr
+
+def mc_pat_key pat = mc_node_key pat
+
+def rec mc_arms_key arms =
+  match arms with
+  | [] -> []
+  | a :: rest -> mc_node_key a :: mc_arms_key rest
+
+def mc_tree_witness val =
+  <"tree" | mc_expr_key val,
+    mc_region_leaf_count val,
+    mc_region_node_count val>
+
+def mc_consume_witness val pat =
+  <"consume" | mc_tree_witness val, mc_pat_key pat>
+
+def mc_pure_witness pat =
+  <"pure" | mc_pat_key pat>
+
+def mc_window_witness val =
+  <"window" | mc_region_leaf_count val, mc_region_node_count val>
+
+def mc_body_match_witness name body =
+  <"body-match" | name, list_len (mc_arms_of_body body)>
+
+def mc_arms_consume_witness val body =
+  <"arms-consume" | mc_tree_witness val, mc_arms_key (mc_arms_of_body body)>
+
+def mc_escape_witness name body =
+  <"no-escape" | name, mc_arms_key (mc_arms_of_body body)>
+
+-- ── Obligation list validation and lookup ───────────────────────────────────
+
+def rec mc_obl_has_id id obs =
+  match obs with
+  | [] -> false
+  | <"obligation" | oid, _> :: rest ->
+      oid == id || mc_obl_has_id id rest
+  | _ :: rest -> mc_obl_has_id id rest
+
+def mc_obl_lookup id obs =
+  let rec go xs count hit =
+    match xs with
+    | [] ->
+        if count == 1 then hit else <"none" |>
+    | <"obligation" | oid, witness> :: rest ->
+        if oid == id then go rest (count + 1) <"some" | witness>
+        else go rest count hit
+    | _ :: rest -> <"malformed" |>
+  in
+  go obs 0 <"none" |>
+
+def mc_require_obl id expected obs =
+  match mc_obl_lookup id obs with
+  | <"some" | witness> -> witness == expected
+  | _ -> false
+
+def mc_direct_id_known id =
+  id == "constructor-tree"
+  || id == "consumes-tree"
+  || id == "pure-pattern"
+  || id == "region-window"
+
+def rec mc_direct_obs_shape_ok obs =
+  match obs with
+  | [] -> true
+  | <"obligation" | id, _> :: rest ->
+      mc_direct_id_known id
+      && not (mc_obl_has_id id rest)
+      && mc_direct_obs_shape_ok rest
+  | _ -> false
+
+def mc_named_id_known id =
+  id == "constructor-tree"
+  || id == "body-match"
+  || id == "arms-consume-tree"
+  || id == "no-escape"
+  || id == "region-window"
+
+def rec mc_named_obs_shape_ok obs =
+  match obs with
+  | [] -> true
+  | <"obligation" | id, _> :: rest ->
+      mc_named_id_known id
+      && not (mc_obl_has_id id rest)
+      && mc_named_obs_shape_ok rest
+  | _ -> false
+
+-- ── Certificate construction (analysis) and trusted verification ────────────
+
+def mc_direct_obligations val pat = [
+  <"obligation" | "constructor-tree", mc_tree_witness val>;
+  <"obligation" | "consumes-tree", mc_consume_witness val pat>;
+  <"obligation" | "pure-pattern", mc_pure_witness pat>;
+  <"obligation" | "region-window", mc_window_witness val>
+]
+
+def mc_named_obligations name val body = [
+  <"obligation" | "constructor-tree", mc_tree_witness val>;
+  <"obligation" | "body-match", mc_body_match_witness name body>;
+  <"obligation" | "arms-consume-tree", mc_arms_consume_witness val body>;
+  <"obligation" | "no-escape", mc_escape_witness name body>;
+  <"obligation" | "region-window", mc_window_witness val>
+]
+
+export def mc_emit_direct_cert val pat =
+  if mc_site_is_region val pat then
+    <"memcert" | <"direct" |>, #region,
+      <"claims" | true, true>, mc_direct_obligations val pat>
+  else
+    <"memcert-rejected" | <"direct" |>, "site-not-region-safe">
+
+def mc_named_reject_reason name val body =
+  match body with
+  | <"e_match" | <"e_var" | v>, arms> ->
+      if v != name then "binding-not-consumed"
+      else if not (mc_region_node_expr val) then "value-not-constructor-tree"
+      else if list_len arms == 0 then "no-match-arms"
+      else if mc_arms_refs_name name arms then "binding-escapes"
+      else if not (mc_arms_region_ok val arms) then "arms-not-pure-consume"
+      else "ok"
+  | _ -> "binding-not-locally-consumed"
+
+export def mc_emit_named_cert name val body =
+  if mc_named_let_region_ok name val body then
+    <"memcert" | <"named" |>, #region,
+      <"claims" | true, true>, mc_named_obligations name val body>
+  else
+    <"memcert-rejected" | <"named" |>, mc_named_reject_reason name val body>
+
+export def mc_verify_direct val pat cert =
+  match cert with
+  | <"memcert" | <"direct" |>, #region, <"claims" | ne, bd>, obs> ->
+      if ne == true && bd == true
+         && mc_site_is_region val pat
+         && mc_direct_obs_shape_ok obs
+         && mc_require_obl "constructor-tree" (mc_tree_witness val) obs
+         && mc_require_obl "consumes-tree" (mc_consume_witness val pat) obs
+         && mc_require_obl "pure-pattern" (mc_pure_witness pat) obs
+         && mc_require_obl "region-window" (mc_window_witness val) obs
+      then #region
+      else #gc
+  | <"memcert" | _, #gc, _, _> -> #gc
+  | _ -> #gc
+
+export def mc_verify_named name val body cert =
+  match cert with
+  | <"memcert" | <"named" |>, #region, <"claims" | ne, bd>, obs> ->
+      if ne == true && bd == true
+         && mc_named_let_region_ok name val body
+         && mc_named_obs_shape_ok obs
+         && mc_require_obl "constructor-tree" (mc_tree_witness val) obs
+         && mc_require_obl "body-match" (mc_body_match_witness name body) obs
+         && mc_require_obl "arms-consume-tree"
+              (mc_arms_consume_witness val body) obs
+         && mc_require_obl "no-escape" (mc_escape_witness name body) obs
+         && mc_require_obl "region-window" (mc_window_witness val) obs
+      then #region
+      else #gc
+  | <"memcert" | _, #gc, _, _> -> #gc
+  | _ -> #gc
+
+spec mc_verify_direct
+  "Small trusted proof-carrying certificate checker for inferred memory regions (caps [])."
+  status implemented
+  caps []
+  accept "valid direct certificate selects region" =
+    let v = <"e_fork" | <"e_var" | "x">,
+                   <"e_fork" | <"e_var" | "y">, <"e_var" | "z">>> in
+    let p = <"p_fork" | <"p_var" | "a">,
+                     <"p_fork" | <"p_var" | "b">, <"p_var" | "c">>> in
+    let c = mc_emit_direct_cert v p in
+    mc_verify_direct v p c == #region
+  accept "rejected direct site falls back to gc" =
+    let v = <"e_fork" | <"e_var" | "x">, <"e_var" | "y">> in
+    let p = <"p_str" | "literal"> in
+    let c = mc_emit_direct_cert v p in
+    mc_verify_direct v p c == #gc
+  accept "tampered direct certificate claims are rejected" =
+    let v = <"e_fork" | <"e_var" | "x">, <"e_var" | "y">> in
+    let p = <"p_fork" | <"p_var" | "a">, <"p_var" | "b">> in
+    let good = mc_emit_direct_cert v p in
+    let obs = match good with
+      | <"memcert" | _, _, _, os> -> os
+      | _ -> []
+    in
+    let bad = <"memcert" | <"direct" |>, #region,
+                 <"claims" | false, true>, obs> in
+    let missing = <"memcert" | <"direct" |>, #region,
+                     <"claims" | true, true>, []> in
+    mc_verify_direct v p good == #region
+    && mc_verify_direct v p bad == #gc
+    && mc_verify_direct v p missing == #gc
+
+spec mc_verify_named
+  "Trusted checker for escape-checked named local binding certificates (caps [])."
+  status implemented
+  caps []
+  accept "valid named certificate selects region" =
+    let v = <"e_fork" | <"e_var" | "root">, <"e_var" | "root">> in
+    let body = <"e_match" | <"e_var" | "tmp">, [
+      <"arm" | <"p_fork" | <"p_var" | "x">, <"p_var" | "y">>, <>,
+        <"e_var" | "x">>
+    ]> in
+    let c = mc_emit_named_cert "tmp" v body in
+    mc_verify_named "tmp" v body c == #region
+  accept "escaping named binding certificate is rejected" =
+    let v = <"e_fork" | <"e_var" | "root">, <"e_var" | "root">> in
+    let body = <"e_match" | <"e_var" | "tmp">, [
+      <"arm" | <"p_fork" | <"p_var" | "x">, <"p_var" | "y">>, <>,
+        <"e_var" | "tmp">>
+    ]> in
+    let c = mc_emit_named_cert "tmp" v body in
+    mc_verify_named "tmp" v body c == #gc
+  accept "malformed non-boolean claims fall back to gc" =
+    let v = <"e_fork" | <"e_var" | "x">, <"e_var" | "y">> in
+    let p = <"p_fork" | <"p_var" | "a">, <"p_var" | "b">> in
+    let good = mc_emit_direct_cert v p in
+    let obs = match good with
+      | <"memcert" | _, _, _, os> -> os
+      | _ -> []
+    in
+    let bad = <"memcert" | <"direct" |>, #region,
+                 <"claims" | "bogus", <>>, obs> in
+    mc_verify_direct v p bad == #gc
+  accept "malformed named certificate falls back to gc" =
+    let v = <"e_fork" | <"e_var" | "root">, <"e_var" | "root">> in
+    let body = <"e_match" | <"e_var" | "tmp">, [
+      <"arm" | <"p_fork" | <"p_var" | "x">, <"p_var" | "y">>, <>,
+        <"e_var" | "x">>
+    ]> in
+    let c = <"memcert" | <"named" |>, #region,
+               <"claims" | true, true>,
+               [<"obligation" | "unknown", <>>]> in
+    mc_verify_named "tmp" v body c == #gc

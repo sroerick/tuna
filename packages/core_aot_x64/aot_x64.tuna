@@ -10,9 +10,12 @@
 --   * Automatically inferred non-escaping region/stack allocation: local
 --     `let <pattern> = <fork/stem constructor> in ...` roots whose constructor
 --     node is consumed by a pure structural pattern are allocated in a scoped
---     bump region and rolled back immediately after destructuring; certified
---     unsafe/unknown sites stay on the GC baseline path, and region capacity /
---     shape guards fall back to canonical GC reduction via -2.
+--     bump region and rolled back immediately after destructuring.  Each
+--     candidate site emits an explicit proof-carrying certificate checked by
+--     the small trusted `core/memory_cert` verifier before region emission;
+--     failed, unsafe, tampered, or malformed certificates stay on the GC
+--     baseline path, and region capacity / shape guards fall back to canonical
+--     GC reduction via -2.
 --   * Direct native fast-calls for `core/std` (`list_len`, `list_rev`, `kv_get`, `kv_has`,
 --     `kv_set`, `list_mem`, `bytes_cmp`, `list_append`, `bytes_len`, `bytes_at`,
 --     `bytes_slice`, `int_to_bytes`) + 0-arg top-level constant folding
@@ -49,6 +52,14 @@ import "core/tcvm_heap_x64" [
 ]
 import "core/source_check_parse" [parse_source_items]
 import "core/tcvm_rim_x64" [compile_tuna_exe_aot]
+import "core/memory_cert" [
+  mc_emit_direct_cert, mc_emit_named_cert,
+  mc_verify_direct, mc_verify_named,
+  mc_region_node_expr, mc_region_leaves, mc_region_leaf_count,
+  mc_pat_region_pure, mc_pat_consumes_tree, mc_site_is_region,
+  mc_expr_refs_name, mc_arms_refs_name, mc_arms_region_ok,
+  mc_named_let_region_ok
+]
 
 -- ── 1. O(log N) Integer Radix Map & TPK3 Export Merkle-Hash Extractor ───────
 
@@ -1178,171 +1189,31 @@ def solve_eligible_sigs consts std_map cands =
 -- ── 4. Exact Frame Slot Sizing ──────────────────────────────────────────────
 
 -- ── Syntactic region/escape helpers shared by slot sizing and codegen ───────
+-- The analysis predicates and certificate checker live in core/memory_cert so
+-- slot sizing, certificate emission, and independent verification agree on AST
+-- shapes.  These thin wrappers preserve the AOT-local names.
 
-def region_node_expr expr =
-  match expr with
-  | <"e_fork" | _, _> -> true
-  | <"e_cons" | _, _> -> true
-  | <"e_stem" | _> -> true
-  | _ -> false
+def region_node_expr expr = mc_region_node_expr expr
 
-def rec region_leaves expr =
-  match expr with
-  | <"e_fork" | a, b> -> list_concat [region_leaves a; region_leaves b]
-  | <"e_cons" | a, b> -> list_concat [region_leaves a; region_leaves b]
-  | <"e_stem" | a> -> region_leaves a
-  | _ -> [expr]
+def region_leaves expr = mc_region_leaves expr
 
-def region_leaf_count expr = list_len (region_leaves expr)
+def region_leaf_count expr = mc_region_leaf_count expr
 
 def region_temp_slots expr = region_leaf_count expr + 2
 
-def rec pat_region_pure pat =
-  match pat with
-  | <"p_wild" |> -> true
-  | <"p_var" | _> -> true
-  | <"p_leaf" |> -> true
-  | <"p_bool" | _> -> true
-  | <"p_num" | _> -> true
-  | <"p_stem" | p> -> pat_region_pure p
-  | <"p_fork" | a, b> -> pat_region_pure a && pat_region_pure b
-  | <"p_cons" | a, b> -> pat_region_pure a && pat_region_pure b
-  | <"p_list" | ps> ->
-      let rec go xs =
-        match xs with
-        | [] -> true
-        | h :: t -> pat_region_pure h && go t
-      in
-      go ps
-  | _ -> false
+def pat_region_pure pat = mc_pat_region_pure pat
 
--- Pattern statically consumes the root constructor tree without binding any
--- region-allocated constructor node (leaf bindings are baseline handles).
-def rec pat_consumes_tree val pat =
-  if not (pat_region_pure pat) then false
-  else
-    let v = match val with
-      | <"e_cons" | a, b> -> <"e_fork" | a, b>
-      | _ -> val
-    in
-    match v with
-    | <"e_fork" | a, b> ->
-        (match pat with
-         | <"p_wild" |> -> true
-         | <"p_fork" | pa, pb> -> pat_consumes_tree a pa && pat_consumes_tree b pb
-         | <"p_cons" | pa, pb> -> pat_consumes_tree a pa && pat_consumes_tree b pb
-         | <"p_list" | ps> ->
-             (match ps with
-              | [] -> false
-              | h :: t -> pat_consumes_tree a h && pat_consumes_tree b (<"p_list" | t>))
-         | _ -> false)
-    | <"e_stem" | a> ->
-        (match pat with
-         | <"p_wild" |> -> true
-         | <"p_stem" | child> -> pat_consumes_tree a child
-         | _ -> false)
-    | _ -> true
+def pat_consumes_tree val pat = mc_pat_consumes_tree val pat
 
-def site_is_region val pat =
-  region_node_expr val && pat_region_pure pat && pat_consumes_tree val pat
+def site_is_region val pat = mc_site_is_region val pat
 
--- Conservative free-reference check used to reject escaping named lets.
-def rec expr_refs_name name expr =
-  match expr with
-  | <"e_var" | v> -> v == name
-  | <"e_num" | _> -> false
-  | <"e_bool" | _> -> false
-  | <"e_str" | _> -> false
-  | <"e_kw" | _> -> false
-  | <"e_leaf" |> -> false
-  | <"e_neg" | a> -> expr_refs_name name a
-  | <"e_not" | a> -> expr_refs_name name a
-  | <"e_stem" | a> -> expr_refs_name name a
-  | <"e_fork" | a, b> -> expr_refs_name name a || expr_refs_name name b
-  | <"e_cons" | a, b> -> expr_refs_name name a || expr_refs_name name b
-  | <"e_field" | a, _> -> expr_refs_name name a
-  | <"e_binop" | _, a, b> -> expr_refs_name name a || expr_refs_name name b
-  | <"e_app" | f, a> -> expr_refs_name name f || expr_refs_name name a
-  | <"e_prim" | _, args> ->
-      let rec go xs =
-        match xs with
-        | [] -> false
-        | x :: rest -> expr_refs_name name x || go rest
-      in
-      go args
-  | <"e_list" | xs> ->
-      let rec go ys =
-        match ys with
-        | [] -> false
-        | y :: rest -> expr_refs_name name y || go rest
-      in
-      go xs
-  | <"e_rose" | _, xs> ->
-      let rec go ys =
-        match ys with
-        | [] -> false
-        | y :: rest -> expr_refs_name name y || go rest
-      in
-      go xs
-  | <"e_record" | fields> ->
-      let rec go fs =
-        match fs with
-        | [] -> false
-        | <_, v> :: rest -> expr_refs_name name v || go rest
-        | _ :: rest -> go rest
-      in
-      go fields
-  | <"e_let" | _, _, _, val, body> ->
-      expr_refs_name name val || expr_refs_name name body
-  | <"e_let_pat" | _, val, body> ->
-      expr_refs_name name val || expr_refs_name name body
-  | <"e_let_try" | _, val, body> ->
-      expr_refs_name name val || expr_refs_name name body
-  | <"e_match" | scrut, arms> ->
-      expr_refs_name name scrut ||
-      (let rec go xs =
-         match xs with
-         | [] -> false
-         | <"arm" | _, guard, body> :: rest ->
-             (match guard with
-              | <> -> expr_refs_name name body || go rest
-              | <g> -> expr_refs_name name g || expr_refs_name name body || go rest)
-         | _ :: rest -> go rest
-       in
-       go arms)
-  | <"e_fn" | _, body> -> expr_refs_name name body
-  | _ -> false
+def expr_refs_name name expr = mc_expr_refs_name name expr
 
-def rec arms_refs_name name arms =
-  match arms with
-  | [] -> false
-  | <"arm" | _, guard, body> :: rest ->
-      let hit =
-        match guard with
-        | <> -> expr_refs_name name body
-        | <g> -> expr_refs_name name g || expr_refs_name name body
-      in
-      hit || arms_refs_name name rest
-  | _ :: rest -> arms_refs_name name rest
+def arms_refs_name name arms = mc_arms_refs_name name arms
 
-def rec arms_region_ok val arms =
-  match arms with
-  | [] -> true
-  | <"arm" | pat, _, _> :: rest ->
-      pat_region_pure pat && pat_consumes_tree val pat && arms_region_ok val rest
-  | _ :: rest -> arms_region_ok val rest
+def arms_region_ok val arms = mc_arms_region_ok val arms
 
--- Named let consumed immediately by a local match: tmp is not returned,
--- closed over, stored/used by arms/guards, and crosses no GC safepoint.
-def named_let_region_ok name val body =
-  match body with
-  | <"e_match" | <"e_var" | v>, arms> ->
-      v == name
-      && region_node_expr val
-      && list_len arms > 0
-      && not (arms_refs_name name arms)
-      && arms_region_ok val arms
-  | _ -> false
+def named_let_region_ok name val body = mc_named_let_region_ok name val body
 
 def max2 a b = if a >= b then a else b
 
@@ -3231,8 +3102,11 @@ def rec emit_expr ctx env lfns next_slot is_tail expr acc lid =
   | <"e_prim" | pname, args> ->
       emit_prim emit_expr ctx env lfns next_slot pname args acc lid
   | <"e_let" | name, false, [], val, body> ->
-      let cert = mem_named_cert name val body in
-      if mem_select_strategy cert == #region then
+      -- Roadmap Step 4: analysis emits an explicit certificate; the trusted
+      -- verifier replays its obligations before region emission.  Any failure
+      -- or malformed certificate yields #gc and preserves the baseline path.
+      let cert = mc_emit_named_cert name val body in
+      if mc_verify_named name val body cert == #region then
         let lc = region_leaf_count val in
         let base_slot = next_slot + lc in
         let scrut_slot = base_slot + 1 in
@@ -3276,8 +3150,10 @@ def rec emit_expr ctx env lfns next_slot is_tail expr acc lid =
       let a_after = rev_prepend [x_add_ri rsp 8; x_ret; x_label after_lbl] a_valc in
       emit_expr ctx env lfns2 after_val_slot is_tail body a_after l1
   | <"e_let_pat" | pat, val, body> ->
-      let cert = mem_site_cert val pat in
-      let strat = mem_select_strategy cert in
+      -- Roadmap Step 4: proof-carrying certificate checked before region use;
+      -- malformed/failed obligations fall back to the GC baseline emitter.
+      let cert = mc_emit_direct_cert val pat in
+      let strat = mc_verify_direct val pat cert in
       if strat == #region then
         let lc = region_leaf_count val in
         let base_slot = next_slot + lc in

@@ -270,11 +270,24 @@ and locally consumed named constructor temporaries, escape-checked named
 binding fallback, region rollback preserving the persistent heap,
 GC-baseline allocation laws, and certificate/fallback dispatch (see
 [`MEMORY_STRATEGY.md`](MEMORY_STRATEGY.md)). The AOT compiler automatically
-emits the certificate and selects the scoped allocator only for certified-safe
-non-escaping sites; unsafe/unknown sites and all non-AOT execution keep the GC
-baseline. `test-memory-strategy` verifies parity under normal and GC-stress
-modes and checks a representative before/after workload (zero GC events on the
-inferred strategy vs a baseline full collection).
+emits a structured certificate and selects the scoped allocator only after the
+small trusted checker in `packages/core_memory_cert/cert.tuna` replays its
+obligations; malformed, tampered, unsafe, or unknown sites and all non-AOT
+execution keep the GC baseline. `test-memory-strategy` verifies parity under
+normal and GC-stress modes, exercises valid and rejected/malformed certificate
+conformance (`examples/memory_certificate_check.tuna`), and checks a
+representative before/after workload (zero GC events on the inferred strategy
+vs a baseline full collection).
+
+Proof-carrying certificate registry
+(`examples/memory_certificate_obligations.tsv`) currently has **26 proved /
+0 open** laws modelling the trusted checker: valid direct/named certificate
+acceptance, rejected-site and escaping-binding fallback, missing/wrong-witness/
+duplicate/unknown/malformed obligation rejection, false-claim/wrong-strategy/
+malformed-certificate/kind-mismatch fallback, and heap/region-stack behavior
+of accepted vs fallback dispatch. `test-memory-proofs` kernel-checks this
+registry and runs deterministic structural checks for the checker's obligation
+replay and AOT verify-before-emit fallback wiring.
 
 Adjacent slice/sequence model obligations (`examples/numeric_obligations.tpf`)
 currently prove 27 laws, including `take`/`drop` reassembly, raw direct byte
@@ -291,6 +304,10 @@ Beyond the closed memory obligation registry (future work):
   lifetime analysis, arbitrary multi-statement region blocks, stack scalar
   replacement, non-AOT execution) and full emitted-code refinement for the first
   AOT region strategy.
+- Full formal refinement of the small trusted certificate checker against its
+  kernel-checked abstract model (currently bridged by package spec cases,
+  conformance workloads, and deterministic source contract checks) and
+  kernel-constructed AST certificate proofs.
 - Reference-counted/unboxed strategies and their selection certificates.
 - General runtime strategy switching/deoptimization soundness.
 
@@ -318,9 +335,23 @@ production runtime heap, which is bump-allocation plus copying GC.
      `test-memory-strategy`.
    - Future expansion: general escape/lifetime analysis, arbitrary region blocks,
      stack scalar replacement, and non-AOT specialization.
-4. **Proof-carrying analysis certificates**
-   - Escape/lifetime/sharing analyses emit obligations checked by the proof
-     kernel or a small trusted checker; failures fall back to GC.
+4. **Proof-carrying analysis certificates (implemented with trusted checker)**
+   - The AOT escape/region analysis emits structured certificates with
+     deterministic AST witnesses and explicit obligations (`constructor-tree`,
+     `consumes-tree`, `pure-pattern`, `region-window`, `body-match`,
+     `arms-consume-tree`, `no-escape`).
+   - The small trusted pure-Tuna checker in `core/memory_cert` independently
+     replays predicates/witnesses and rejects missing, duplicate, unknown,
+     malformed, tampered, unsafe, or wrong-kind certificates with mandatory
+     `#gc` fallback before region emission.
+   - Kernel-checked certificate registry
+     (`examples/memory_certificate_obligations.tpf`/`.tsv`, **26 proved / 0
+     open**), conformance (`examples/memory_certificate_check.tuna`), and
+     source-contract refinement checks are wired into `test-memory-proofs` and
+     `test-memory-strategy` (`MEMORY_STRATEGY.md`).
+   - Honest limit: the checker implementation is bridged to its abstract model
+     by spec/conformance/source checks; a full formal refinement proof and
+     kernel-constructed AST certificates remain future work.
 5. **Performance realization**
    - Unboxed layouts, static specialization, stack promotion, inlining, and
      no-allocation fast paths; benchmark against Rust-level targets.

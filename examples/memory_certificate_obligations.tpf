@@ -1,0 +1,583 @@
+;; Proof-carrying memory certificate obligations (Roadmap Step 4).
+;;
+;; Model-level laws for the small trusted certificate checker implemented in
+;; packages/core_memory_cert/cert.tuna and used by core_aot_x64 before scoped
+;; region emission.  Tree encodings follow MEMORY_INTERFACE.md:
+;;   leaf = false / 0; stem leaf = true / 1; fork = pair/list cons.
+;; Obligation ids are Peano codes:
+;;   0 constructor-tree, 1 consumes-tree, 2 pure-pattern, 3 region-window,
+;;   4 body-match, 5 arms-consume-tree, 6 no-escape.
+;; Certificate = fork kind (fork strategy (fork nonescape (fork bounded obs))):
+;;   kind: leaf = direct, stem leaf = named, other = malformed;
+;;   strategy: leaf = gc, stem leaf = stack, stem(stem leaf) = region.
+
+;; --- Boolean / structural equality helpers ---
+
+(defn mc-and (a b)
+  (match a
+    (leaf leaf)
+    (stem u b)
+    (fork x y leaf)))
+
+(defn mc-not (a)
+  (match a
+    (leaf (stem leaf))
+    (stem u leaf)
+    (fork x y leaf)))
+
+(defn mc-or (a b)
+  (match a
+    (leaf b)
+    (stem u (stem leaf))
+    (fork x y leaf)))
+
+(defn mc-add1 (n) (stem n))
+
+(defn rec iteq (a b)
+  (match a
+    (leaf
+      (match b
+        (leaf (stem leaf))
+        (stem x leaf)
+        (fork x y leaf)))
+    (stem a1
+      (match b
+        (leaf leaf)
+        (stem b1 (iteq a1 b1))
+        (fork x y leaf)))
+    (fork a1 a2
+      (match b
+        (leaf leaf)
+        (stem x leaf)
+        (fork b1 b2 (mc-and (iteq a1 b1) (iteq a2 b2)))))))
+
+;; --- Certificate shape and field extractors ---
+
+(defn mc-cert (kind strategy nonescape bounded obs)
+  (fork kind (fork strategy (fork nonescape (fork bounded obs)))))
+
+(defn mc-cert-wellformed (c)
+  (match c
+    (leaf leaf)
+    (stem x leaf)
+    (fork kind rest
+      (match rest
+        (leaf leaf)
+        (stem x leaf)
+        (fork strat rest2
+          (match rest2
+            (leaf leaf)
+            (stem x leaf)
+            (fork ne rest3
+              (match rest3
+                (leaf leaf)
+                (stem x leaf)
+                (fork bd obs (stem leaf))))))))))
+
+(defn mc-cert-kind (c)
+  (match c
+    (leaf leaf)
+    (stem x leaf)
+    (fork kind rest kind)))
+
+(defn mc-cert-strategy (c)
+  (match c
+    (leaf leaf)
+    (stem x leaf)
+    (fork kind rest
+      (match rest
+        (leaf leaf)
+        (stem x leaf)
+        (fork strat rest2 strat)))))
+
+(defn mc-cert-nonescape (c)
+  (match c
+    (leaf leaf)
+    (stem x leaf)
+    (fork kind rest
+      (match rest
+        (leaf leaf)
+        (stem x leaf)
+        (fork strat rest2
+          (match rest2
+            (leaf leaf)
+            (stem x leaf)
+            (fork ne rest3 ne)))))))
+
+(defn mc-cert-bounded (c)
+  (match c
+    (leaf leaf)
+    (stem x leaf)
+    (fork kind rest
+      (match rest
+        (leaf leaf)
+        (stem x leaf)
+        (fork strat rest2
+          (match rest2
+            (leaf leaf)
+            (stem x leaf)
+            (fork ne rest3
+              (match rest3
+                (leaf leaf)
+                (stem x leaf)
+                (fork bd obs bd)))))))))
+
+(defn mc-cert-obs (c)
+  (match c
+    (leaf leaf)
+    (stem x leaf)
+    (fork kind rest
+      (match rest
+        (leaf leaf)
+        (stem x leaf)
+        (fork strat rest2
+          (match rest2
+            (leaf leaf)
+            (stem x leaf)
+            (fork ne rest3
+              (match rest3
+                (leaf leaf)
+                (stem x leaf)
+                (fork bd obs obs)))))))))
+
+;; --- Obligation list lookup / wellformedness model ---
+
+(defn rec mc-obl-lookup (id obs)
+  (match obs
+    (leaf leaf)
+    (stem x leaf)
+    (fork e rest
+      (match e
+        (leaf leaf)
+        (stem x leaf)
+        (fork oid w
+          (match (iteq oid id)
+            (leaf (mc-obl-lookup id rest))
+            (stem u (stem w))
+            (fork x y leaf)))))))
+
+(defn rec mc-obl-count (id obs)
+  (match obs
+    (leaf leaf)
+    (stem x leaf)
+    (fork e rest
+      (match e
+        (leaf leaf)
+        (stem x leaf)
+        (fork oid w
+          (match (iteq oid id)
+            (leaf (mc-obl-count id rest))
+            (stem u (stem (mc-obl-count id rest)))
+            (fork x y leaf)))))))
+
+(defn rec mc-obl-present (id obs)
+  (match obs
+    (leaf leaf)
+    (stem x leaf)
+    (fork e rest
+      (match e
+        (leaf leaf)
+        (stem x leaf)
+        (fork oid w
+          (match (iteq oid id)
+            (leaf (mc-obl-present id rest))
+            (stem u (stem leaf))
+            (fork x y leaf)))))))
+
+(defn mc-req (id expected obs)
+  (mc-and (iteq (mc-obl-lookup id obs) (stem expected))
+          (iteq (mc-obl-count id obs) (stem leaf))))
+
+(defn mc-id-direct-known (id)
+  (mc-or (iteq id leaf)
+    (mc-or (iteq id (stem leaf))
+      (mc-or (iteq id (stem (stem leaf)))
+             (iteq id (stem (stem (stem leaf))))))))
+
+(defn mc-id-named-known (id)
+  (mc-or (iteq id leaf)
+    (mc-or (iteq id (stem (stem (stem leaf))))
+      (mc-or (iteq id (stem (stem (stem (stem leaf)))))
+        (mc-or (iteq id (stem (stem (stem (stem (stem leaf))))))
+               (iteq id (stem (stem (stem (stem (stem (stem leaf))))))))))))
+
+(defn rec mc-obs-valid-direct (obs)
+  (match obs
+    (leaf (stem leaf))
+    (stem x leaf)
+    (fork e rest
+      (match e
+        (leaf leaf)
+        (stem x leaf)
+        (fork oid w
+          (mc-and (mc-id-direct-known oid)
+            (mc-and (mc-not (mc-obl-present oid rest))
+                    (mc-obs-valid-direct rest))))))))
+
+(defn rec mc-obs-valid-named (obs)
+  (match obs
+    (leaf (stem leaf))
+    (stem x leaf)
+    (fork e rest
+      (match e
+        (leaf leaf)
+        (stem x leaf)
+        (fork oid w
+          (mc-and (mc-id-named-known oid)
+            (mc-and (mc-not (mc-obl-present oid rest))
+                    (mc-obs-valid-named rest))))))))
+
+(defn mc-direct-obs-check (obs w0 w1 w2 w3)
+  (mc-and (mc-obs-valid-direct obs)
+    (mc-and (mc-req leaf w0 obs)
+      (mc-and (mc-req (stem leaf) w1 obs)
+        (mc-and (mc-req (stem (stem leaf)) w2 obs)
+               (mc-req (stem (stem (stem leaf))) w3 obs))))))
+
+(defn mc-named-obs-check (obs w0 w3 w4 w5 w6)
+  (mc-and (mc-obs-valid-named obs)
+    (mc-and (mc-req leaf w0 obs)
+      (mc-and (mc-req (stem (stem (stem leaf))) w3 obs)
+        (mc-and (mc-req (stem (stem (stem (stem leaf)))) w4 obs)
+          (mc-and (mc-req (stem (stem (stem (stem (stem leaf))))) w5 obs)
+                 (mc-req (stem (stem (stem (stem (stem (stem leaf)))))) w6 obs)))))))
+
+;; --- Trusted verifier model and strategy selection ---
+
+(defn mc-verify-direct (site-ok cert w0 w1 w2 w3)
+  (mc-and (mc-cert-wellformed cert)
+    (mc-and (iteq (mc-cert-kind cert) leaf)
+      (mc-and (iteq (mc-cert-strategy cert) (stem (stem leaf)))
+        (mc-and (iteq (mc-cert-nonescape cert) (stem leaf))
+          (mc-and (iteq (mc-cert-bounded cert) (stem leaf))
+            (mc-and site-ok
+              (mc-direct-obs-check (mc-cert-obs cert) w0 w1 w2 w3))))))))
+
+(defn mc-verify-named (site-ok cert w0 w3 w4 w5 w6)
+  (mc-and (mc-cert-wellformed cert)
+    (mc-and (iteq (mc-cert-kind cert) (stem leaf))
+      (mc-and (iteq (mc-cert-strategy cert) (stem (stem leaf)))
+        (mc-and (iteq (mc-cert-nonescape cert) (stem leaf))
+          (mc-and (iteq (mc-cert-bounded cert) (stem leaf))
+            (mc-and site-ok
+              (mc-named-obs-check (mc-cert-obs cert) w0 w3 w4 w5 w6))))))))
+
+(defn mc-select-direct (site-ok cert w0 w1 w2 w3)
+  (match (mc-verify-direct site-ok cert w0 w1 w2 w3)
+    (leaf leaf)
+    (stem u (stem (stem leaf)))
+    (fork x y leaf)))
+
+(defn mc-select-named (site-ok cert w0 w3 w4 w5 w6)
+  (match (mc-verify-named site-ok cert w0 w3 w4 w5 w6)
+    (leaf leaf)
+    (stem u (stem (stem leaf)))
+    (fork x y leaf)))
+
+;; --- Region/GC allocation model used for fallback discharge ---
+
+(defn rstate (heap region) (fork heap region))
+
+(defn rheap (s)
+  (match s
+    (leaf leaf)
+    (stem x leaf)
+    (fork heap region heap)))
+
+(defn rregion (s)
+  (match s
+    (leaf leaf)
+    (stem x leaf)
+    (fork heap region region)))
+
+(defn gc-alloc (s node)
+  (match s
+    (leaf leaf)
+    (stem x leaf)
+    (fork heap region (fork (fork node heap) region))))
+
+(defn region-alloc (s node)
+  (match s
+    (leaf leaf)
+    (stem x leaf)
+    (fork heap region (fork heap (fork node region)))))
+
+(defn region-reset (s base)
+  (match s
+    (leaf leaf)
+    (stem x leaf)
+    (fork heap region (fork heap base))))
+
+(defn mc-alloc-verdict (verdict s node)
+  (match verdict
+    (leaf (gc-alloc s node))
+    (stem v1
+      (match v1
+        (leaf (region-alloc s node))
+        (stem v2
+          (match v2
+            (leaf (region-alloc s node))
+            (stem x leaf)
+            (fork x y leaf)))
+        (fork x y leaf)))
+    (fork x y leaf)))
+
+(defn mc-run-direct (site-ok cert w0 w1 w2 w3 s node)
+  (mc-alloc-verdict (mc-select-direct site-ok cert w0 w1 w2 w3) s node))
+
+(defn mc-run-named (site-ok cert w0 w3 w4 w5 w6 s node)
+  (mc-alloc-verdict (mc-select-named site-ok cert w0 w3 w4 w5 w6) s node))
+
+;; --- Certificate constructors (model-side witnesses are concrete trees) ---
+
+(defn mc-dobs (w0 w1 w2 w3)
+  (fork (fork leaf w0)
+    (fork (fork (stem leaf) w1)
+      (fork (fork (stem (stem leaf)) w2)
+        (fork (fork (stem (stem (stem leaf))) w3) leaf)))))
+
+(defn mc-nobs (w0 w3 w4 w5 w6)
+  (fork (fork leaf w0)
+    (fork (fork (stem (stem (stem leaf))) w3)
+      (fork (fork (stem (stem (stem (stem leaf)))) w4)
+        (fork (fork (stem (stem (stem (stem (stem leaf))))) w5)
+          (fork (fork (stem (stem (stem (stem (stem (stem leaf)))))) w6)
+                leaf))))))
+
+(defn mc-cons (h t) (fork h t))
+
+(defn mc-direct-cert (ne bd obs)
+  (mc-cert leaf (stem (stem leaf)) ne bd obs))
+
+(defn mc-named-cert (ne bd obs)
+  (mc-cert (stem leaf) (stem (stem leaf)) ne bd obs))
+
+;; --- Kernel-checked valid/rejected certificate laws ---
+
+(theorem mc-cert-valid-direct-selects-region
+  (= (mc-select-direct (stem leaf)
+        (mc-direct-cert (stem leaf) (stem leaf)
+          (mc-dobs leaf (stem leaf) (stem (stem leaf)) (stem (stem (stem leaf)))))
+        leaf (stem leaf) (stem (stem leaf)) (stem (stem (stem leaf))))
+     (stem (stem leaf)))
+  (reduce))
+
+(theorem mc-cert-valid-named-selects-region
+  (= (mc-select-named (stem leaf)
+        (mc-named-cert (stem leaf) (stem leaf)
+          (mc-nobs leaf (stem leaf) (stem (stem leaf)) (stem (stem (stem leaf)))
+                   (stem (stem (stem (stem leaf))))))
+        leaf (stem leaf) (stem (stem leaf)) (stem (stem (stem leaf)))
+        (stem (stem (stem (stem leaf)))))
+     (stem (stem leaf)))
+  (reduce))
+
+(theorem mc-cert-rejected-direct-site-falls-back-gc
+  (= (mc-select-direct leaf
+        (mc-direct-cert (stem leaf) (stem leaf)
+          (mc-dobs leaf (stem leaf) (stem (stem leaf)) (stem (stem (stem leaf)))))
+        leaf (stem leaf) (stem (stem leaf)) (stem (stem (stem leaf))))
+     leaf)
+  (reduce))
+
+(theorem mc-cert-rejected-named-escape-falls-back-gc
+  (= (mc-select-named leaf
+        (mc-named-cert (stem leaf) (stem leaf)
+          (mc-nobs leaf (stem leaf) (stem (stem leaf)) (stem (stem (stem leaf)))
+                   (stem (stem (stem (stem leaf))))))
+        leaf (stem leaf) (stem (stem leaf)) (stem (stem (stem leaf)))
+        (stem (stem (stem (stem leaf)))))
+     leaf)
+  (reduce))
+
+(theorem mc-cert-missing-obligation-falls-back-gc
+  (= (mc-select-direct (stem leaf)
+        (mc-direct-cert (stem leaf) (stem leaf)
+          (fork (fork leaf leaf)
+            (fork (fork (stem leaf) (stem leaf))
+              (fork (fork (stem (stem leaf)) (stem (stem leaf))) leaf))))
+        leaf (stem leaf) (stem (stem leaf)) (stem (stem (stem leaf))))
+     leaf)
+  (reduce))
+
+(theorem mc-cert-wrong-witness-falls-back-gc
+  (= (mc-select-direct (stem leaf)
+        (mc-direct-cert (stem leaf) (stem leaf)
+          (mc-dobs leaf (stem leaf) leaf (stem (stem (stem leaf)))))
+        leaf (stem leaf) (stem (stem leaf)) (stem (stem (stem leaf))))
+     leaf)
+  (reduce))
+
+(theorem mc-cert-duplicate-obligation-falls-back-gc
+  (= (mc-select-direct (stem leaf)
+        (mc-direct-cert (stem leaf) (stem leaf)
+          (mc-cons (fork leaf leaf)
+            (mc-dobs leaf (stem leaf) (stem (stem leaf)) (stem (stem (stem leaf))))))
+        leaf (stem leaf) (stem (stem leaf)) (stem (stem (stem leaf))))
+     leaf)
+  (reduce))
+
+(theorem mc-cert-unknown-obligation-falls-back-gc
+  (= (mc-select-direct (stem leaf)
+        (mc-direct-cert (stem leaf) (stem leaf)
+          (mc-cons
+            (fork (stem (stem (stem (stem (stem (stem (stem leaf))))))) leaf)
+            (mc-dobs leaf (stem leaf) (stem (stem leaf)) (stem (stem (stem leaf))))))
+        leaf (stem leaf) (stem (stem leaf)) (stem (stem (stem leaf))))
+     leaf)
+  (reduce))
+
+(theorem mc-cert-malformed-obligation-falls-back-gc
+  (= (mc-select-direct (stem leaf)
+        (mc-direct-cert (stem leaf) (stem leaf)
+          (mc-cons leaf
+            (mc-dobs leaf (stem leaf) (stem (stem leaf)) (stem (stem (stem leaf))))))
+        leaf (stem leaf) (stem (stem leaf)) (stem (stem (stem leaf))))
+     leaf)
+  (reduce))
+
+(theorem mc-cert-false-nonescape-claim-falls-back-gc
+  (= (mc-select-direct (stem leaf)
+        (mc-direct-cert leaf (stem leaf)
+          (mc-dobs leaf (stem leaf) (stem (stem leaf)) (stem (stem (stem leaf)))))
+        leaf (stem leaf) (stem (stem leaf)) (stem (stem (stem leaf))))
+     leaf)
+  (reduce))
+
+(theorem mc-cert-false-bounded-claim-falls-back-gc
+  (= (mc-select-direct (stem leaf)
+        (mc-direct-cert (stem leaf) leaf
+          (mc-dobs leaf (stem leaf) (stem (stem leaf)) (stem (stem (stem leaf)))))
+        leaf (stem leaf) (stem (stem leaf)) (stem (stem (stem leaf))))
+     leaf)
+  (reduce))
+
+(theorem mc-cert-wrong-strategy-falls-back-gc
+  (= (mc-select-direct (stem leaf)
+        (mc-cert leaf (stem leaf) (stem leaf) (stem leaf)
+          (mc-dobs leaf (stem leaf) (stem (stem leaf)) (stem (stem (stem leaf)))))
+        leaf (stem leaf) (stem (stem leaf)) (stem (stem (stem leaf))))
+     leaf)
+  (reduce))
+
+(theorem mc-cert-malformed-direct-certificate-falls-back-gc
+  (= (mc-select-direct (stem leaf) leaf
+       leaf (stem leaf) (stem (stem leaf)) (stem (stem (stem leaf))))
+     leaf)
+  (reduce))
+
+(theorem mc-cert-malformed-named-certificate-falls-back-gc
+  (= (mc-select-named (stem leaf) (fork leaf leaf)
+       leaf (stem leaf) (stem (stem leaf)) (stem (stem (stem leaf))) leaf)
+     leaf)
+  (reduce))
+
+(theorem mc-cert-direct-verifier-rejects-named-kind
+  (= (mc-select-direct (stem leaf)
+       (mc-named-cert (stem leaf) (stem leaf)
+         (mc-nobs leaf (stem leaf) (stem (stem leaf)) (stem (stem (stem leaf)))
+                  (stem (stem (stem (stem leaf))))))
+       leaf (stem leaf) (stem (stem leaf)) (stem (stem (stem leaf))))
+     leaf)
+  (reduce))
+
+(theorem mc-cert-named-verifier-rejects-direct-kind
+  (= (mc-select-named (stem leaf)
+       (mc-direct-cert (stem leaf) (stem leaf)
+         (mc-dobs leaf (stem leaf) (stem (stem leaf)) (stem (stem (stem leaf)))))
+       leaf (stem leaf) (stem (stem leaf)) (stem (stem (stem leaf))) leaf)
+     leaf)
+  (reduce))
+
+(theorem mc-cert-rejected-named-malformed-obs-falls-back-gc
+  (= (mc-select-named (stem leaf)
+        (mc-named-cert (stem leaf) (stem leaf)
+          (mc-cons leaf
+            (mc-nobs leaf (stem leaf) (stem (stem leaf)) (stem (stem (stem leaf)))
+                     (stem (stem (stem (stem leaf)))))))
+        leaf (stem leaf) (stem (stem leaf)) (stem (stem (stem leaf)))
+        (stem (stem (stem (stem leaf)))))
+     leaf)
+  (reduce))
+
+(theorem mc-cert-accepted-direct-preserves-heap
+  (forall (heap region node)
+    (= (rheap
+         (mc-run-direct (stem leaf)
+           (mc-direct-cert (stem leaf) (stem leaf)
+             (mc-dobs leaf (stem leaf) (stem (stem leaf)) (stem (stem (stem leaf)))))
+           leaf (stem leaf) (stem (stem leaf)) (stem (stem (stem leaf)))
+           (rstate heap region) node))
+       heap))
+  (reduce))
+
+(theorem mc-cert-accepted-direct-roundtrip
+  (forall (heap region node)
+    (= (region-reset
+         (mc-run-direct (stem leaf)
+           (mc-direct-cert (stem leaf) (stem leaf)
+             (mc-dobs leaf (stem leaf) (stem (stem leaf)) (stem (stem (stem leaf)))))
+           leaf (stem leaf) (stem (stem leaf)) (stem (stem (stem leaf)))
+           (rstate heap region) node)
+         region)
+       (rstate heap region)))
+  (reduce))
+
+(theorem mc-cert-accepted-named-preserves-heap
+  (forall (heap region node)
+    (= (rheap
+         (mc-run-named (stem leaf)
+           (mc-named-cert (stem leaf) (stem leaf)
+             (mc-nobs leaf (stem leaf) (stem (stem leaf)) (stem (stem (stem leaf)))
+                      (stem (stem (stem (stem leaf))))))
+           leaf (stem leaf) (stem (stem leaf)) (stem (stem (stem leaf)))
+           (stem (stem (stem (stem leaf)))) (rstate heap region) node))
+       heap))
+  (reduce))
+
+(theorem mc-cert-rejected-direct-uses-gc
+  (forall (heap region node)
+    (= (mc-run-direct leaf
+         (mc-direct-cert (stem leaf) (stem leaf)
+           (mc-dobs leaf (stem leaf) (stem (stem leaf)) (stem (stem (stem leaf)))))
+         leaf (stem leaf) (stem (stem leaf)) (stem (stem (stem leaf)))
+         (rstate heap region) node)
+       (rstate (fork node heap) region)))
+  (reduce))
+
+(theorem mc-cert-rejected-named-uses-gc
+  (forall (heap region node)
+    (= (mc-run-named leaf
+         (mc-named-cert (stem leaf) (stem leaf)
+           (mc-nobs leaf (stem leaf) (stem (stem leaf)) (stem (stem (stem leaf)))
+                    (stem (stem (stem (stem leaf))))))
+         leaf (stem leaf) (stem (stem leaf)) (stem (stem (stem leaf)))
+         (stem (stem (stem (stem leaf)))) (rstate heap region) node)
+       (rstate (fork node heap) region)))
+  (reduce))
+
+(theorem mc-cert-malformed-uses-gc
+  (forall (heap region node)
+    (= (mc-run-direct (stem leaf) leaf
+         leaf (stem leaf) (stem (stem leaf)) (stem (stem (stem leaf)))
+         (rstate heap region) node)
+       (rstate (fork node heap) region)))
+  (reduce))
+
+(theorem mc-cert-gc-verdict-appends-heap-head
+  (forall (heap region node)
+    (= (mc-alloc-verdict leaf (rstate heap region) node)
+       (rstate (fork node heap) region)))
+  (reduce))
+
+(theorem mc-cert-region-verdict-preserves-heap
+  (forall (heap region node)
+    (= (rheap (mc-alloc-verdict (stem (stem leaf)) (rstate heap region) node))
+       heap))
+  (reduce))
+
+(theorem mc-cert-gc-fallback-preserves-region-stack
+  (forall (heap region node)
+    (= (rregion (mc-alloc-verdict leaf (rstate heap region) node))
+       region))
+  (reduce))

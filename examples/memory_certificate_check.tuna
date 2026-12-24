@@ -1,0 +1,131 @@
+-- End-to-end conformance workload for Roadmap Step 4 proof-carrying memory
+-- certificates.  Uses the same trusted checker that core_aot_x64 calls before
+-- scoped region emission; every malformed/tampered/unsafe certificate must
+-- produce the GC fallback verdict.
+
+import "core/memory_cert" [
+  mc_emit_direct_cert, mc_emit_named_cert,
+  mc_verify_direct, mc_verify_named
+]
+
+def dval = <"e_fork" |
+  <"e_var" | "x">,
+  <"e_fork" | <"e_var" | "y">, <"e_var" | "z">>>
+def dpat = <"p_fork" |
+  <"p_var" | "a">,
+  <"p_fork" | <"p_var" | "b">, <"p_var" | "c">>>
+def dpat_wrong = <"p_fork" | <"p_wild" |>, <"p_wild" |>>
+
+def nval = <"e_fork" | <"e_var" | "root">, <"e_var" | "root">>
+def nbody = <"e_match" | <"e_var" | "tmp">, [
+  <"arm" | <"p_fork" | <"p_var" | "x">, <"p_var" | "y">>, <>,
+    <"e_var" | "x">>
+]>
+def nbody_escape = <"e_match" | <"e_var" | "tmp">, [
+  <"arm" | <"p_fork" | <"p_var" | "x">, <"p_var" | "y">>, <>,
+    <"e_var" | "tmp">>
+]>
+def nbody_store = <"e_match" | <"e_var" | "tmp">, [
+  <"arm" | <"p_fork" | <"p_var" | "x">, <"p_var" | "y">>, <>,
+    <"e_fork" | <"e_var" | "tmp">, <"e_var" | "x">>>
+]>
+def nbody_capture = <"e_match" | <"e_var" | "tmp">, [
+  <"arm" | <"p_fork" | <"p_var" | "x">, <"p_var" | "y">>, <>,
+    <"e_fn" | ["q"], <"e_var" | "tmp">>>
+]>
+
+def cert_claims c =
+  match c with
+  | <"memcert" | _, _, claims, _> -> claims
+  | _ -> <"claims" | false, false>
+
+def cert_obs c =
+  match c with
+  | <"memcert" | _, _, _, obs> -> obs
+  | _ -> []
+
+def cert_with_raw_claims c claims =
+  match c with
+  | <"memcert" | kind, strat, _, obs> -> <"memcert" | kind, strat, claims, obs>
+  | _ -> c
+
+def cert_with_claims c claims =
+  match c with
+  | <"memcert" | kind, strat, _, obs> -> <"memcert" | kind, strat, claims, obs>
+  | _ -> c
+
+def cert_with_strategy c strat =
+  match c with
+  | <"memcert" | kind, _, claims, obs> -> <"memcert" | kind, strat, claims, obs>
+  | _ -> c
+
+def cert_with_obs c obs =
+  match c with
+  | <"memcert" | kind, strat, claims, _> -> <"memcert" | kind, strat, claims, obs>
+  | _ -> c
+
+def add_obs_entry obs entry =
+  match obs with
+  | [] -> [entry]
+  | h :: t -> h :: entry :: t
+
+export def main mode =
+  let dc = mc_emit_direct_cert dval dpat in
+  let nc = mc_emit_named_cert "tmp" nval nbody in
+  let dstrat = mc_verify_direct dval dpat dc in
+  let nstrat = mc_verify_named "tmp" nval nbody nc in
+  if mode == "valid_direct" then
+    if dstrat == #region then "region" else "gc"
+  else if mode == "valid_named" then
+    if nstrat == #region then "region" else "gc"
+  else if mode == "reject_direct_pat" then
+    let c = mc_emit_direct_cert dval <"p_str" | "literal"> in
+    if mc_verify_direct dval <"p_str" | "literal"> c == #gc then "gc" else "region"
+  else if mode == "reject_named_escape" then
+    let c = mc_emit_named_cert "tmp" nval nbody_escape in
+    if mc_verify_named "tmp" nval nbody_escape c == #gc then "gc" else "region"
+  else if mode == "reject_named_store" then
+    let c = mc_emit_named_cert "tmp" nval nbody_store in
+    if mc_verify_named "tmp" nval nbody_store c == #gc then "gc" else "region"
+  else if mode == "reject_named_capture" then
+    let c = mc_emit_named_cert "tmp" nval nbody_capture in
+    if mc_verify_named "tmp" nval nbody_capture c == #gc then "gc" else "region"
+  else if mode == "reject_witness" then
+    let bad = mc_emit_direct_cert dval dpat_wrong in
+    if mc_verify_direct dval dpat bad == #gc then "gc" else "region"
+  else if mode == "reject_missing" then
+    let bad = cert_with_obs dc [] in
+    if mc_verify_direct dval dpat bad == #gc then "gc" else "region"
+  else if mode == "reject_duplicate" then
+    let obs = cert_obs dc in
+    let dup = match obs with
+      | h :: _ -> h :: obs
+      | [] -> obs
+    in
+    let bad = cert_with_obs dc dup in
+    if mc_verify_direct dval dpat bad == #gc then "gc" else "region"
+  else if mode == "reject_unknown" then
+    let bad = cert_with_obs dc (add_obs_entry (cert_obs dc) <"obligation" | "bogus", <>>) in
+    if mc_verify_direct dval dpat bad == #gc then "gc" else "region"
+  else if mode == "reject_malformed_obl" then
+    let bad = cert_with_obs dc (add_obs_entry (cert_obs dc) <>) in
+    if mc_verify_direct dval dpat bad == #gc then "gc" else "region"
+  else if mode == "reject_claims" then
+    let bad = cert_with_claims dc <"claims" | false, true> in
+    if mc_verify_direct dval dpat bad == #gc then "gc" else "region"
+  else if mode == "reject_malformed_claims" then
+    let bad = cert_with_raw_claims dc <"claims" | "not-a-bool", <>> in
+    if mc_verify_direct dval dpat bad == #gc then "gc" else "region"
+  else if mode == "reject_strategy" then
+    let bad = cert_with_strategy dc #stack in
+    if mc_verify_direct dval dpat bad == #gc then "gc" else "region"
+  else if mode == "reject_malformed_cert" then
+    if mc_verify_direct dval dpat <> == #gc then "gc" else "region"
+  else if mode == "reject_kind" then
+    let bad = mc_emit_named_cert "tmp" nval nbody in
+    if mc_verify_direct dval dpat bad == #gc then "gc" else "region"
+  else if mode == "reject_named_kind" then
+    let bad = mc_emit_direct_cert dval dpat in
+    if mc_verify_named "tmp" nval nbody bad == #gc then "gc" else "region"
+  else
+    "unknown-mode"

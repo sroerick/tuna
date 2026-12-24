@@ -15,6 +15,8 @@ ROOT = Path(__file__).resolve().parent.parent
 HEAP = ROOT / "packages/core_tcvm_heap_x64/tcvm_heap_x64.tuna"
 VM = ROOT / "packages/core_tcvm_vm_x64/tcvm_vm_x64.tuna"
 RIM = ROOT / "packages/core_tcvm_rim_x64/tcvm_rim_x64.tuna"
+CERT = ROOT / "packages/core_memory_cert/cert.tuna"
+AOT = ROOT / "packages/core_aot_x64/aot_x64.tuna"
 
 checks = 0
 
@@ -279,6 +281,86 @@ absent("heap-gc-root-remap-nonhandle", remap_one + " " + gc_roots, [
     "vm_off_pending_op", "vm_off_err_ptr", "vm_off_err_len",
     "vm_off_hprim_top", "vm_off_hprim_cap", "vm_off_hprim_buf",
     "vm_off_watch", "vm_off_fuel",
+])
+
+cert_src = load(CERT)
+aot_src = load(AOT)
+
+# 5. Proof-carrying memory certificate checker (Roadmap Step 4): the trusted
+# verifier must replay constructor/pattern/escape obligations, bind witnesses,
+# reject malformed/unknown/duplicate obligations, and return #gc on every
+# failure path. AOT must emit and verify a certificate before region emission.
+direct_check = region(cert_src, 'export def mc_verify_direct val pat cert =',
+                      'export def mc_verify_named name val body cert =',
+                      "cert-direct-check")
+ordered("cert-direct-check", direct_check, [
+    'match cert with',
+    '<"memcert" | <"direct" |>, #region, <"claims" | ne, bd>, obs> ->',
+    'if ne == true && bd == true',
+    '&& mc_site_is_region val pat',
+    '&& mc_direct_obs_shape_ok obs',
+    '&& mc_require_obl "constructor-tree" (mc_tree_witness val) obs',
+    '&& mc_require_obl "consumes-tree" (mc_consume_witness val pat) obs',
+    '&& mc_require_obl "pure-pattern" (mc_pure_witness pat) obs',
+    '&& mc_require_obl "region-window" (mc_window_witness val) obs',
+    'then #region',
+    'else #gc',
+    '<"memcert" | _, #gc, _, _> -> #gc',
+    '_ -> #gc',
+])
+named_check = region(cert_src, 'export def mc_verify_named name val body cert =',
+                     'spec mc_verify_direct',
+                     "cert-named-check")
+ordered("cert-named-check", named_check, [
+    'match cert with',
+    '<"memcert" | <"named" |>, #region, <"claims" | ne, bd>, obs> ->',
+    'if ne == true && bd == true',
+    '&& mc_named_let_region_ok name val body',
+    '&& mc_named_obs_shape_ok obs',
+    '&& mc_require_obl "constructor-tree" (mc_tree_witness val) obs',
+    '&& mc_require_obl "body-match" (mc_body_match_witness name body) obs',
+    '&& mc_require_obl "arms-consume-tree" (mc_arms_consume_witness val body) obs',
+    '&& mc_require_obl "no-escape" (mc_escape_witness name body) obs',
+    '&& mc_require_obl "region-window" (mc_window_witness val) obs',
+    'then #region',
+    'else #gc',
+    '<"memcert" | _, #gc, _, _> -> #gc',
+    '_ -> #gc',
+])
+emit_named = region(cert_src, 'export def mc_emit_named_cert name val body =',
+                    'export def mc_verify_direct val pat cert =',
+                    "cert-emit-named")
+ordered("cert-emit-named", emit_named, [
+    'if mc_named_let_region_ok name val body then',
+    '<"memcert" | <"named" |>, #region,',
+    '<"claims" | true, true>, mc_named_obligations name val body>',
+    'else <"memcert-rejected" | <"named" |>, mc_named_reject_reason name val body>',
+])
+# AOT must verify before region emission and retain the GC baseline else path.
+aot_named = region(aot_src, '-- Roadmap Step 4: analysis emits an explicit certificate;',
+                   '| <"e_let" | name, _, params, val, body> ->',
+                   "aot-cert-named-wiring")
+ordered("aot-cert-named-wiring", aot_named, [
+    'let cert = mc_emit_named_cert name val body in',
+    'if mc_verify_named name val body cert == #region then',
+    'emit_region_ctor emit_expr ctx env lfns next_slot fb_lbl val scrut_slot base_slot acc lid',
+    'emit_region_match_arms emit_expr ctx env lfns scrut_slot tv after_tmp is_tail arms target_ty end_lbl base_slot a0 l0',
+    'else',
+    'let <a1, l1, tv> = emit_expr ctx env lfns next_slot false val acc lid in',
+    'emit_expr ctx (map_put name (<next_slot, tv>) env) lfns (next_slot + 1) is_tail body a2 l1',
+])
+aot_direct = region(aot_src, '-- Roadmap Step 4: proof-carrying certificate checked before region use;',
+                    '| <"e_match" | <"e_leaf" |>, arms> ->',
+                    "aot-cert-direct-wiring")
+ordered("aot-cert-direct-wiring", aot_direct, [
+    'let cert = mc_emit_direct_cert val pat in',
+    'let strat = mc_verify_direct val pat cert in',
+    'if strat == #region then',
+    'emit_region_ctor emit_expr ctx env lfns next_slot fb_lbl val scrut_slot base_slot acc lid',
+    'region_rollback_code base_slot a3',
+    'else',
+    'let <a1, l1, tv> = emit_expr ctx env lfns next_slot false val acc lid in',
+    'emit_expr ctx env2 lfns ns2 is_tail body a3 l2',
 ])
 
 print(f"memory refinement checks passed (checks={checks})")

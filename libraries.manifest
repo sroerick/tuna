@@ -1,4 +1,5 @@
 core/std          0.1.0 packages/core_std/std.tuna                   -
+core/memory_cert 0.1.0 packages/core_memory_cert/cert.tuna core/std
 core/typing_kernel 0.1.0 packages/core_typing_kernel/typing.tuna       core/std
 core/typing_infer_eval 0.1.0 packages/core_typing_infer_eval/typing.tuna core/typing_kernel
 core/typing_infer_return 0.1.0 packages/core_typing_infer_return/typing.tuna core/std,core/typing_kernel

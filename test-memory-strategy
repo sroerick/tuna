@@ -41,6 +41,40 @@ for mode in 0 1 2; do
   check_parity "gc-mode-$mode-stress" TCVM_GC_MODE="$mode" TCVM_GC_STRESS=1
 done
 
+# Roadmap Step 4 conformance: the same trusted certificate checker used by the
+# AOT compiler accepts valid direct/named certificates and rejects malformed,
+# tampered, unsafe, escaping, and wrong-kind certificates with GC fallback.
+cert_src=examples/memory_certificate_check.tuna
+bin/tuna build "$cert_src" "$work/cert_vm" >/dev/null
+bin/tuna build --aot "$cert_src" "$work/cert_aot" >/dev/null
+while IFS=: read -r cmode expect; do
+  [[ -n $cmode ]] || continue
+  a=$("$work/cert_aot" "$cmode")
+  b=$("$work/cert_vm" "$cmode")
+  [[ $a == "$expect" && $b == "$expect" ]] || {
+    echo "memory certificate check failure ($cmode): aot=$a vm=$b expected=$expect" >&2
+    exit 1
+  }
+done <<'CERTS'
+valid_direct:region
+valid_named:region
+reject_direct_pat:gc
+reject_named_escape:gc
+reject_named_store:gc
+reject_named_capture:gc
+reject_witness:gc
+reject_missing:gc
+reject_duplicate:gc
+reject_unknown:gc
+reject_malformed_obl:gc
+reject_claims:gc
+reject_malformed_claims:gc
+reject_strategy:gc
+reject_malformed_cert:gc
+reject_kind:gc
+reject_named_kind:gc
+CERTS
+
 # Before/after allocation / GC-cost check on a representative workload:
 # - `gc` stores a named local constructor into another named local (`hold`),
 #   making `tmp` escape the direct-consumption analysis; the site stays on the
