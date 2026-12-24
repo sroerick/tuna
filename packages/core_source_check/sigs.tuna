@@ -720,6 +720,38 @@ def workout_sigs = [
   <"tcvm_pp_workout_volume_rollup_parts", mono (ty_fun ty_tree ty_tree)>
 ]
 
+def dabar_sigs = [
+  <"tcvm_pp_dabar_backlinks", poly1 (ty_fun (ty_list (ty_list ta)) (ty_fun ty_string ty_tree))>;
+  <"tcvm_pp_dabar_books", poly1 (ty_fun ta (ty_list ty_tree))>;
+  <"tcvm_pp_dabar_concordance", mono (ty_fun (ty_list ty_tree) (ty_fun ty_string (ty_fun ty_nat (ty_fun ty_nat ty_tree))))>;
+  <"tcvm_pp_dabar_extract_refs", poly1 (ty_fun (ty_list ta) ty_tree)>;
+  <"tcvm_pp_dabar_fixture_corpus", poly1 (ty_fun ta (ty_list ty_tree))>;
+  <"tcvm_pp_dabar_fixture_interlinear", poly1 (ty_fun ta (ty_list ty_tree))>;
+  <"tcvm_pp_dabar_fixture_lexicon", poly1 (ty_fun ta (ty_list ty_tree))>;
+  <"tcvm_pp_dabar_fixture_notes", poly1 (ty_fun ta (ty_list (ty_list ty_tree)))>;
+  <"tcvm_pp_dabar_fixture_occs", poly1 (ty_fun ta (ty_list ty_tree))>;
+  <"tcvm_pp_dabar_format_key", mono (ty_fun ty_tree ty_string)>;
+  <"tcvm_pp_dabar_fts_search", mono (ty_fun (ty_list ty_tree) (ty_fun ty_string (ty_fun ty_string ty_tree)))>;
+  <"tcvm_pp_dabar_get_chapter", poly1 (ty_fun (ty_list ty_tree) (ty_fun ty_string (ty_fun ta (ty_fun ty_nat (ty_fun ty_nat (ty_fun ty_nat ty_tree))))))>;
+  <"tcvm_pp_dabar_get_verse", mono (ty_fun (ty_list ty_tree) (ty_fun ty_string ty_tree))>;
+  <"tcvm_pp_dabar_import_shard", poly1 (ty_fun ty_string (ty_fun ty_string (ty_fun ty_string (ty_fun ta (ty_fun ta ty_tree)))))>;
+  <"tcvm_pp_dabar_interlinear_get", mono (ty_fun (ty_list ty_tree) (ty_fun (ty_list ty_tree) (ty_fun ty_string ty_tree)))>;
+  <"tcvm_pp_dabar_lemma_lookup", mono (ty_fun (ty_list ty_tree) (ty_fun ty_string (ty_fun ty_string ty_tree)))>;
+  <"tcvm_pp_dabar_next_chapter", mono (ty_fun ty_string ty_tree)>;
+  <"tcvm_pp_dabar_normalize_key", mono (ty_fun ty_string (ty_fun ty_string ty_tree))>;
+  <"tcvm_pp_dabar_parallel_verse", mono (ty_fun (ty_list ty_tree) (ty_fun ty_string (ty_fun ty_string ty_tree)))>;
+  <"tcvm_pp_dabar_parse_key", mono (ty_fun ty_string ty_tree)>;
+  <"tcvm_pp_dabar_parse_morph", mono (ty_fun ty_string ty_tree)>;
+  <"tcvm_pp_dabar_prev_chapter", mono (ty_fun ty_string ty_tree)>;
+  <"tcvm_pp_dabar_random_verse", mono (ty_fun ty_nat ty_tree)>;
+  <"tcvm_pp_dabar_smoke", poly1 (ty_fun ta ty_tree)>;
+  <"tcvm_pp_dabar_strongs_lookup", mono (ty_fun (ty_list ty_tree) (ty_fun ty_string ty_tree))>;
+  <"tcvm_pp_dabar_strongs_normalize_str", mono (ty_fun ty_string ty_tree)>;
+  <"tcvm_pp_dabar_strongs_parse", mono (ty_fun ty_string ty_tree)>;
+  <"tcvm_pp_dabar_total_chapters", poly1 (ty_fun ta ty_nat)>;
+  <"tcvm_pp_dabar_update_backlinks", poly1 (ty_fun (ty_list ty_tree) (ty_fun (ty_list ta) ty_tree))>
+]
+
 export def core_pkg_sigs pkg =
   match pkg with
   | "core/std" ->
@@ -742,6 +774,7 @@ export def core_pkg_sigs pkg =
   | "pkg/tcvm_pp_filmstrip" -> <"some" | filmstrip_sigs>
   | "pkg/tcvm_pp_flashcards" -> <"some" | flashcards_sigs>
   | "pkg/tcvm_pp_workout" -> <"some" | workout_sigs>
+  | "pkg/tcvm_pp_dabar" -> <"some" | dabar_sigs>
   | _ -> <"none" |>
 
 -- Primitive descriptors: <"some" | arity, helper_var_name, return_ty>
