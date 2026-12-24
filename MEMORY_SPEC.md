@@ -290,12 +290,15 @@ of accepted vs fallback dispatch. `test-memory-proofs` kernel-checks this
 registry and runs deterministic structural checks for the checker's obligation
 replay and AOT verify-before-emit fallback wiring.
 
-Scalar-replacement / unboxed immediate-leaf registry
-(`examples/memory_scalar_obligations.tsv`) currently has **25 proved / 0 open**
+Scalar-replacement / unboxed-leaf registry
+(`examples/memory_scalar_obligations.tsv`) currently has **43 proved / 0 open**
 laws: nested leaf-slot order and immediate integer sum value preservation;
-scalar allocation preserving heap/region and writing slots directly; scalar,
-region, GC, and unknown verdict dispatch; and scalar-certificate acceptance/
-fallback/run behavior (valid site/claims, false site/obligations/claims,
+fixed-length `p_list` length/order/projections and slot writes; `p_num`
+multi-arm dispatch and mismatch fallback; unboxed local/arithmetic integer-leaf
+sums and heap/region preservation; scalar allocation preserving heap/region and
+writing slots directly; scalar, region, GC, and unknown verdict dispatch; and
+scalar/multi-arm certificate acceptance/fallback/run behavior (valid
+site/claims, false site/obligations/claims/guarded arms, missing int-leaf-plan,
 wrong strategy/kind, malformed certificate). `test-memory-proofs` kernel-checks
 this registry and runs source-contract checks that scalar emission contains no
 heap/region allocation calls or temporary node stores/rollback, while
@@ -370,30 +373,34 @@ production runtime heap, which is bump-allocation plus copying GC.
    - Honest limit: the checker implementation is bridged to its abstract model
      by spec/conformance/source checks; a full formal refinement proof and
      kernel-constructed AST certificates remain future work.
-5. **Performance realization (first slice implemented)**
+5. **Performance realization (extended scalar slice implemented)**
    - Implemented certified scalar replacement/no-allocation fast paths for
-     region-certified non-escaping constructor trees with irrefutable patterns:
-     leaves go directly into typed frame slots, pattern variables bind leaf
-     slots directly, temporary region node writes/rollback are eliminated, and
-     immediate integer leaves stay unboxed instead of being boxed into heap
-     `ext_int` nodes.
-   - The trusted checker boundary is extended with `#scalar` certificates and
-     scalar-specific obligations (`scalar-pattern`, `leaf-plan`, `scalar-body`)
-     plus mandatory `#gc` fallback on any scalar/region certificate failure.
+     non-escaping constructor/list trees: leaves go directly into typed frame
+     slots, pattern variables bind leaf slots directly, temporary region node
+     writes/rollback are eliminated, and immediate/local/arithmetic integer
+     leaves stay unboxed instead of being boxed into heap `ext_int` nodes.
+   - Extended scalar patterns to fixed-length `p_list` destructuring, no-
+     allocation refutable `p_num`/`p_bool`/`p_leaf` leaf checks, and unguarded
+     multi-arm named matches; guarded matches stay on the region path.
+   - The trusted checker boundary emits `#scalar` certificates with
+     `scalar-pattern`, `leaf-plan`, `int-leaf-plan`, and `scalar-body`
+     obligations plus mandatory `#scalar` -> `#region` -> `#gc` fallback on any
+     failed/malformed certificate.
    - Kernel-checked scalar registry
-     (`examples/memory_scalar_obligations.tpf`/`.tsv`, **25 proved / 0 open**),
+     (`examples/memory_scalar_obligations.tpf`/`.tsv`, **43 proved / 0 open**),
      conformance, VM/AOT GC-stress parity, and three-way baseline/region/scalar
      benchmark (GC events 2/1/0, deterministic allocation operations
      4.4M/2.2M/0, scalar wall-time speedup) are wired into
      `test-memory-proofs` and `test-memory-strategy`.
-   - Honest limits: named scalar requires a single unguarded arm; scalar
-     patterns are limited to irrefutable binders; refutable patterns stay on
-     the region path; unboxing covers leaves already represented immediately by
-     the AOT type (not general aggregate/unboxed layouts); benchmark allocation
-     counts are deterministic emitted-path operation counts validated against
-     GC events and source contracts rather than a runtime allocation counter;
-     full unboxed layouts, static specialization, inlining, and Rust-level
-     target benchmarking remain future work.
+   - Honest limits: scalar named promotion requires unguarded arms; scalar
+     patterns cover fixed-length lists and no-allocation refutable literals but
+     not variable-length lists or string/rose literal patterns; unboxing covers
+     leaves already represented by the AOT type (not general aggregate/unboxed
+     layouts); benchmark allocation counts are deterministic emitted-path
+     operation counts validated against GC events and source contracts rather
+     than a runtime allocation counter; full unboxed layouts, static
+     specialization, inlining, and Rust-level target benchmarking remain future
+     work.
 6. **Dynamic policy layer**
    - Profiling-guided GC/arena policy and guarded promotion/deoptimization,
      proven not to change observable semantics.

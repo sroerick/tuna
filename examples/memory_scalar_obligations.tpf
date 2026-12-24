@@ -398,3 +398,169 @@
          (sstate heap region slots) tree)
        (sstate (fork tree heap) region slots)))
   (reduce))
+
+;; --- Extended scalar slice: fixed p_list, p_num refutable arms, unboxed arith ---
+;; Fixed list spine: fork head tail, leaf = nil; elements are positive Peano stems.
+
+(defn slist-three (a b c) (fork a (fork b (fork c leaf))))
+
+(defn rec slist-values (t)
+  (match t
+    (leaf leaf)
+    (stem x leaf)
+    (fork h t (fork h (slist-values t)))))
+
+(defn rec slist-len (t)
+  (match t
+    (leaf leaf)
+    (stem x leaf)
+    (fork h t (stem (slist-len t)))))
+
+(defn rec slist-ref (i t)
+  (match i
+    (leaf
+      (match t
+        (leaf leaf)
+        (stem x leaf)
+        (fork h t h)))
+    (stem ip
+      (match t
+        (leaf leaf)
+        (stem x leaf)
+        (fork h t (slist-ref ip t))))
+    (fork x y leaf)))
+
+;; Fixed multi-arm scalar dispatch model: first p_num 1 arm, second p_num 2 arm,
+;; otherwise GC/fallback marker leaf. Results are distinct concrete trees.
+(defn sdispatch-two (v)
+  (match (iteq v (stem leaf))
+    (leaf
+      (match (iteq v (stem (stem leaf)))
+        (leaf leaf)
+        (stem u (stem (stem (stem leaf))))
+        (fork x y leaf)))
+    (stem u (stem (stem leaf)))
+    (fork x y leaf)))
+
+(defn s_arith_leaves (x y)
+  (fork (sadd x (stem leaf)) (sadd y y)))
+
+(defn slist-alloc (s vals)
+  (match s
+    (leaf leaf)
+    (stem x leaf)
+    (fork heap rest
+      (match rest
+        (leaf leaf)
+        (stem x leaf)
+        (fork region slots (fork heap (fork region vals)))))))
+
+(theorem scalar-plist-values-preserved
+  (= (slist-values
+       (slist-three (stem leaf) (stem (stem leaf)) (stem (stem (stem leaf)))))
+     (fork (stem leaf)
+       (fork (stem (stem leaf))
+         (fork (stem (stem (stem leaf))) leaf))))
+  (reduce))
+
+(theorem scalar-plist-length-three
+  (= (slist-len
+       (slist-three (stem leaf) (stem (stem leaf)) (stem (stem (stem leaf)))))
+     (stem (stem (stem leaf))))
+  (reduce))
+
+(theorem scalar-plist-ref-first
+  (= (slist-ref leaf
+       (slist-three (stem leaf) (stem (stem leaf)) (stem (stem (stem leaf)))))
+     (stem leaf))
+  (reduce))
+
+(theorem scalar-plist-ref-second
+  (= (slist-ref (stem leaf)
+       (slist-three (stem leaf) (stem (stem leaf)) (stem (stem (stem leaf)))))
+     (stem (stem leaf)))
+  (reduce))
+
+(theorem scalar-plist-ref-third
+  (= (slist-ref (stem (stem leaf))
+       (slist-three (stem leaf) (stem (stem leaf)) (stem (stem (stem leaf)))))
+     (stem (stem (stem leaf))))
+  (reduce))
+
+(theorem scalar-plist-alloc-preserves-heap
+  (forall (heap region slots a b c)
+    (= (sheap (slist-alloc (sstate heap region slots)
+                  (slist-values (slist-three (stem a) (stem b) (stem c)))))
+       heap))
+  (reduce))
+
+(theorem scalar-plist-alloc-preserves-region
+  (forall (heap region slots a b c)
+    (= (sregion (slist-alloc (sstate heap region slots)
+                    (slist-values (slist-three (stem a) (stem b) (stem c)))))
+       region))
+  (reduce))
+
+(theorem scalar-plist-alloc-writes-values
+  (forall (heap region slots a b c)
+    (= (slist-values
+         (sslots (slist-alloc (sstate heap region slots)
+                   (slist-values (slist-three (stem a) (stem b) (stem c))))))
+       (slist-values (slist-three (stem a) (stem b) (stem c)))))
+  (reduce))
+
+(theorem scalar-pnum-match-first-arm
+  (= (sdispatch-two (stem leaf)) (stem (stem leaf)))
+  (reduce))
+
+(theorem scalar-pnum-match-second-arm
+  (= (sdispatch-two (stem (stem leaf))) (stem (stem (stem leaf))))
+  (reduce))
+
+(theorem scalar-pnum-mismatch-falls-back
+  (= (sdispatch-two (stem (stem (stem leaf)))) leaf)
+  (reduce))
+
+(theorem scalar-arith-local-leaf-sum
+  (= (ssum-list (sleaves (s_arith_leaves (stem leaf) (stem (stem leaf)))))
+     (stem (stem (stem (stem (stem (stem leaf)))))))
+  (reduce))
+
+(theorem scalar-arith-leaf-alloc-preserves-heap
+  (forall (heap region slots x y)
+    (= (sheap (scalar-alloc-tree (sstate heap region slots)
+                  (s_arith_leaves x y)))
+       heap))
+  (reduce))
+
+(theorem scalar-arith-leaf-alloc-preserves-region
+  (forall (heap region slots x y)
+    (= (sregion (scalar-alloc-tree (sstate heap region slots)
+                    (s_arith_leaves x y)))
+       region))
+  (reduce))
+
+(theorem scalar-multiarm-cert-valid-selects-scalar
+  (= (sc-select (stem leaf) (stem leaf)
+       (scert leaf (stem (stem leaf))
+         (fork (stem leaf) (stem leaf)) (fork leaf leaf)))
+     (stem (stem leaf)))
+  (reduce))
+
+(theorem scalar-multiarm-cert-failed-obs-fallback-gc
+  (= (sc-select (stem leaf) leaf
+       (scert leaf (stem (stem leaf))
+         (fork (stem leaf) (stem leaf)) (fork leaf leaf)))
+     leaf)
+  (reduce))
+
+(theorem scalar-multiarm-cert-guarded-site-fallback-gc
+  (= (sc-select leaf (stem leaf)
+       (scert leaf (stem (stem leaf))
+         (fork (stem leaf) (stem leaf)) (fork leaf leaf)))
+     leaf)
+  (reduce))
+
+(theorem scalar-int-leaf-plan-malformed-fallback
+  (= (sc-select (stem leaf) (stem leaf) leaf) leaf)
+  (reduce))

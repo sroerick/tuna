@@ -14,7 +14,7 @@ check_parity() {
   local label=$1
   shift
   local mode a b
-  for mode in stack gc named named_ints scalar_ints stem nested chained ints literal fallback store escape; do
+  for mode in stack gc named named_ints scalar_ints stem nested chained ints list_ints list_num num_leaf arith_leaf guard_region literal fallback store escape; do
     a=$(env -i "$@" "$work/aot" "$mode")
     b=$(env -i "$@" "$work/vm" "$mode")
     [[ $a == "$b" ]] || {
@@ -31,6 +31,11 @@ check_parity() {
       nested) [[ $a == nested:xyz ]] ;;
       chained) [[ $a == chained:xyzw ]] ;;
       ints) [[ $a == ints:3 ]] ;;
+      list_ints) [[ $a == list_ints:3 ]] ;;
+      list_num) [[ $a == list_num:2 ]] ;;
+      num_leaf) [[ $a == num_leaf:ok ]] ;;
+      arith_leaf) [[ $a == arith_leaf:16 ]] ;;
+      guard_region) [[ $a == guard:g ]] ;;
       literal) [[ $a == literal:ok ]] ;;
       fallback) [[ $a == fallback:b ]] ;;
     esac
@@ -84,16 +89,23 @@ scalar_reject_missing:gc
 scalar_reject_strategy:gc
 scalar_reject_kind:gc
 scalar_reject_malformed:gc
+scalar_list:scalar
+scalar_multi_named:scalar
+scalar_arith:scalar
+scalar_reject_list_len:gc
+scalar_reject_guard:gc
+scalar_reject_int_plan:gc
 CERTS
 
 # Roadmap Step 5 before/after benchmark on a 2,200,000-iteration workload:
 # - `gc`: escaping named binding stays on the baseline GC path (one persistent
 #   fork + one boxed immediate integer per iteration).
-# - `region`: certified region-only site (literal leaf pattern p_num is not
-#   scalar-irrefutable) writes one temporary region fork and boxes the integer
-#   leaf per iteration, triggering GC on the persistent box allocations.
-# - `scalar`: certified scalar-replaced named binding writes no constructor
-#   nodes, rolls back no region state, and keeps the immediate integer leaf
+# - `region`: certified region-only guarded named binding writes one temporary
+#   region fork and boxes the integer leaf per iteration, triggering GC on the
+#   persistent box allocations.
+# - `scalar`: certified scalar-replaced multi-arm named match with a fixed
+#   p_list + refutable p_num literal pattern and unboxed arithmetic leaf writes
+#   no constructor nodes, rolls back no region state, and keeps integer leaves
 #   unboxed (zero persistent allocations, zero region writes, zero GC events).
 # Allocation-operation counts are the deterministic per-iteration emitted path
 # contract multiplied by N (verified by the source refinement checks); GC events
@@ -109,7 +121,7 @@ def rec gc_work i acc root =
           let tmp = <1, root> in
           let hold = tmp in
           (match hold with
-           | <x, y> -> gc_work (i - 1) (acc + 1) root)
+           | <x, y> -> gc_work (i - 1) (acc + 2) root)
 
 def rec region_work i acc root =
   match root with
@@ -119,7 +131,8 @@ def rec region_work i acc root =
       | false ->
           let tmp = <1, root> in
           (match tmp with
-           | <1, y> -> region_work (i - 1) (acc + 1) root)
+           | <x, y> when x == 1 -> region_work (i - 1) (acc + 2) root
+           | _ -> region_work (i - 1) acc root)
 
 def rec scalar_work i acc root =
   match root with
@@ -127,9 +140,11 @@ def rec scalar_work i acc root =
       match i <= 0 with
       | true -> acc
       | false ->
-          let tmp = <1, <root, root>> in
+          let tmp = [1; acc - acc + 2] in
           (match tmp with
-           | <x, <y, z>> -> scalar_work (i - 1) (acc + x) root)
+           | [1; x] -> scalar_work (i - 1) (acc + x) root
+           | [2; x] -> scalar_work (i - 1) (acc + x) root
+           | _ -> scalar_work (i - 1) acc root)
 
 export def main mode =
   if mode == "gc" then gc_work 2200000 0 ["a"; "b"]
@@ -141,7 +156,7 @@ bin/tuna build --aot "$work/bench.tuna" "$work/bench" >/dev/null
 declare -A gc_events alloc_ops region_writes
 for mode in gc region scalar; do
   env -i TCVM_GC_STATS=1 "$work/bench" "$mode" > "$work/$mode.out" 2> "$work/$mode.err"
-  [[ $(cat "$work/$mode.out") == 2200000 ]]
+  [[ $(cat "$work/$mode.out") == 4400000 ]]
   gc_events[$mode]=$(grep -c '^gc ' "$work/$mode.err" || true)
 done
 [[ ${gc_events[scalar]} == 0 ]]

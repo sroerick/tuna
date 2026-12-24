@@ -215,32 +215,150 @@ export def mc_named_let_region_ok name val body =
 
 -- ── Scalar replacement / no-allocation certificate analysis ────────────────
 
--- Scalar-replaceable patterns are irrefutable binders over the statically
--- constructed tree shape: no literal/leaf runtime test is needed, so children
--- can bind directly to leaf frame slots without ever materialising nodes.
+-- Scalar leaves flatten constructor/list nodes to their real leaf expressions.
+-- Lists (e_list) are treated as fixed-length constructor spines: only the
+-- element expressions are leaves, never the implicit cons cells.
+export def rec mc_scalar_leaves expr =
+  match expr with
+  | <"e_fork" | a, b> ->
+      list_concat [mc_scalar_leaves a; mc_scalar_leaves b]
+  | <"e_cons" | a, b> ->
+      list_concat [mc_scalar_leaves a; mc_scalar_leaves b]
+  | <"e_stem" | a> -> mc_scalar_leaves a
+  | <"e_list" | xs> ->
+      let rec go ys =
+        match ys with
+        | [] -> []
+        | y :: rest -> list_concat [mc_scalar_leaves y; go rest]
+      in
+      go xs
+  | _ -> [expr]
+
+export def mc_scalar_leaf_count expr = list_len (mc_scalar_leaves expr)
+
+export def rec mc_scalar_node_count expr =
+  match expr with
+  | <"e_fork" | a, b> ->
+      1 + mc_scalar_node_count a + mc_scalar_node_count b
+  | <"e_cons" | a, b> ->
+      1 + mc_scalar_node_count a + mc_scalar_node_count b
+  | <"e_stem" | a> -> 1 + mc_scalar_node_count a
+  | <"e_list" | xs> ->
+      let rec go ys =
+        match ys with
+        | [] -> 0
+        | y :: rest -> 1 + mc_scalar_node_count y + go rest
+      in
+      go xs
+  | _ -> 0
+
+export def mc_scalar_val_expr expr =
+  match expr with
+  | <"e_fork" | _, _> -> true
+  | <"e_cons" | _, _> -> true
+  | <"e_stem" | _> -> true
+  | <"e_list" | _> -> true
+  | _ -> false
+
+-- Scalar-replaceable patterns cover irrefutable binders, fixed-length p_list
+-- destructuring, and no-allocation refutable leaf tests (p_num/p_bool/p_leaf).
 export def rec mc_pat_scalar_safe pat =
   match pat with
   | <"p_wild" |> -> true
   | <"p_var" | _> -> true
+  | <"p_num" | _> -> true
+  | <"p_bool" | _> -> true
+  | <"p_leaf" |> -> true
   | <"p_stem" | p> -> mc_pat_scalar_safe p
   | <"p_fork" | a, b> -> mc_pat_scalar_safe a && mc_pat_scalar_safe b
   | <"p_cons" | a, b> -> mc_pat_scalar_safe a && mc_pat_scalar_safe b
+  | <"p_list" | ps> ->
+      let rec go xs =
+        match xs with
+        | [] -> true
+        | h :: t -> mc_pat_scalar_safe h && go t
+      in
+      go ps
   | _ -> false
 
+-- Static shape compatibility between the scalar value tree and a pattern.
+export def rec mc_scalar_shape_ok val pat =
+  let v = match val with
+    | <"e_cons" | a, b> -> <"e_fork" | a, b>
+    | _ -> val
+  in
+  match v with
+  | <"e_fork" | a, b> ->
+      (match pat with
+       | <"p_wild" |> -> true
+       | <"p_fork" | pa, pb> ->
+           mc_scalar_shape_ok a pa && mc_scalar_shape_ok b pb
+       | <"p_cons" | pa, pb> ->
+           mc_scalar_shape_ok a pa && mc_scalar_shape_ok b pb
+       | <"p_list" | ps> ->
+           (match ps with
+            | [] -> false
+            | h :: t ->
+                mc_scalar_shape_ok a h
+                && mc_scalar_shape_ok b (<"p_list" | t>))
+       | _ -> false)
+  | <"e_stem" | a> ->
+      (match pat with
+       | <"p_wild" |> -> true
+       | <"p_stem" | p> -> mc_scalar_shape_ok a p
+       | _ -> false)
+  | <"e_list" | xs> ->
+      (match pat with
+       | <"p_wild" |> -> true
+       | <"p_list" | ps> ->
+           let rec go ys qs =
+             match ys with
+             | [] -> (match qs with | [] -> true | _ -> false)
+             | y :: yt ->
+                 (match qs with
+                  | [] -> false
+                  | q :: qt -> mc_scalar_shape_ok y q && go yt qt)
+           in
+           go xs ps
+       | _ -> false)
+  | _ ->
+      (match pat with
+       | <"p_wild" |> -> true
+       | <"p_var" | _> -> true
+       | <"p_num" | _> -> true
+       | <"p_bool" | _> -> true
+       | <"p_leaf" |> -> true
+       | <"p_list" | ps> ->
+           (match ps with
+            | [] -> (match val with | <"e_leaf" |> -> true | _ -> false)
+            | _ -> false)
+       | _ -> false)
+
 export def mc_scalar_direct_ok val pat =
-  mc_site_is_region val pat && mc_pat_scalar_safe pat
+  mc_scalar_val_expr val
+  && mc_pat_scalar_safe pat
+  && mc_scalar_shape_ok val pat
+
+export def rec mc_arms_scalar_ok val arms =
+  match arms with
+  | [] -> true
+  | <"arm" | pat, guard, _> :: rest ->
+      let ok =
+        match guard with
+        | <> -> mc_pat_scalar_safe pat && mc_scalar_shape_ok val pat
+        | _ -> false
+      in
+      ok && mc_arms_scalar_ok val rest
+  | _ :: rest -> mc_arms_scalar_ok val rest
 
 export def mc_named_scalar_ok name val body =
-  mc_named_let_region_ok name val body
+  mc_scalar_val_expr val
   && (match body with
       | <"e_match" | <"e_var" | v>, arms> ->
           v == name
-          && (match arms with
-              | [<"arm" | pat, guard, _>] ->
-                  (match guard with
-                   | <> -> mc_pat_scalar_safe pat
-                   | _ -> false)
-              | _ -> false)
+          && list_len arms > 0
+          && not (mc_arms_refs_name name arms)
+          && mc_arms_scalar_ok val arms
       | _ -> false)
 
 -- ── Deterministic AST witnesses bound into certificate obligations ──────────
@@ -499,18 +617,28 @@ export def mc_verify_named name val body cert =
 def mc_scalar_pat_witness pat =
   <"scalar-pattern" | mc_pat_key pat>
 
+def mc_scalar_arms_pattern_witness arms =
+  <"scalar-patterns" | mc_arms_key arms>
+
 def mc_scalar_body_witness name body =
   <"scalar-body" | name, list_len (mc_arms_of_body body),
     mc_arms_key (mc_arms_of_body body)>
 
-def rec mc_count_int_leaves leaves =
+def mc_scalar_tree_witness val =
+  <"scalar-tree" | mc_expr_key val,
+    mc_scalar_leaf_count val, mc_scalar_node_count val>
+
+def mc_scalar_window_witness val =
+  <"scalar-window" | mc_scalar_leaf_count val, mc_scalar_node_count val>
+
+def rec mc_count_immediate_int_leaves leaves =
   match leaves with
   | [] -> 0
   | h :: t ->
       let hit = match h with | <"e_num" | _> -> 1 | _ -> 0 in
-      hit + mc_count_int_leaves t
+      hit + mc_count_immediate_int_leaves t
 
-def rec mc_count_scalar_leaves leaves =
+def rec mc_count_scalar_immediate_leaves leaves =
   match leaves with
   | [] -> 0
   | h :: t ->
@@ -520,19 +648,44 @@ def rec mc_count_scalar_leaves leaves =
         | <"e_leaf" |> -> 1
         | _ -> 0
       in
-      hit + mc_count_scalar_leaves t
+      hit + mc_count_scalar_immediate_leaves t
+
+def rec mc_int_expr_shape expr =
+  match expr with
+  | <"e_num" | _> -> true
+  | <"e_var" | _> -> true
+  | <"e_neg" | a> -> mc_int_expr_shape a
+  | <"e_binop" | op, a, b> ->
+      (op == "+" || op == "-" || op == "*" || op == "/" || op == "%")
+      && mc_int_expr_shape a && mc_int_expr_shape b
+  | _ -> false
+
+def rec mc_count_int_expr_leaves leaves =
+  match leaves with
+  | [] -> 0
+  | h :: t ->
+      let hit = if mc_int_expr_shape h then 1 else 0 in
+      hit + mc_count_int_expr_leaves t
 
 def mc_leaf_plan_witness val =
-  let leaves = mc_region_leaves val in
+  let leaves = mc_scalar_leaves val in
   <"leaf-plan" | list_len leaves,
-    mc_count_int_leaves leaves,
-    mc_count_scalar_leaves leaves>
+    mc_count_immediate_int_leaves leaves,
+    mc_count_scalar_immediate_leaves leaves,
+    mc_count_int_expr_leaves leaves>
+
+def mc_int_leaf_plan_witness val =
+  let leaves = mc_scalar_leaves val in
+  <"int-leaf-plan" | list_len leaves,
+    mc_count_immediate_int_leaves leaves,
+    mc_count_int_expr_leaves leaves>
 
 def mc_scalar_direct_id_known id =
   id == "constructor-tree"
   || id == "region-window"
   || id == "scalar-pattern"
   || id == "leaf-plan"
+  || id == "int-leaf-plan"
 
 def rec mc_scalar_direct_obs_shape_ok obs =
   match obs with
@@ -548,6 +701,7 @@ def mc_scalar_named_id_known id =
   || id == "region-window"
   || id == "scalar-pattern"
   || id == "leaf-plan"
+  || id == "int-leaf-plan"
   || id == "body-match"
   || id == "scalar-body"
   || id == "no-escape"
@@ -562,22 +716,19 @@ def rec mc_scalar_named_obs_shape_ok obs =
   | _ -> false
 
 def mc_direct_scalar_obligations val pat = [
-  <"obligation" | "constructor-tree", mc_tree_witness val>;
-  <"obligation" | "region-window", mc_window_witness val>;
+  <"obligation" | "constructor-tree", mc_scalar_tree_witness val>;
+  <"obligation" | "region-window", mc_scalar_window_witness val>;
   <"obligation" | "scalar-pattern", mc_scalar_pat_witness pat>;
-  <"obligation" | "leaf-plan", mc_leaf_plan_witness val>
+  <"obligation" | "leaf-plan", mc_leaf_plan_witness val>;
+  <"obligation" | "int-leaf-plan", mc_int_leaf_plan_witness val>
 ]
 
-def mc_scalar_first_arm_pat body =
-  match mc_arms_of_body body with
-  | [<"arm" | pat, _, _>] -> pat
-  | _ -> <"p_wild" |>
-
 def mc_named_scalar_obligations name val body = [
-  <"obligation" | "constructor-tree", mc_tree_witness val>;
-  <"obligation" | "region-window", mc_window_witness val>;
-  <"obligation" | "scalar-pattern", mc_scalar_pat_witness (mc_scalar_first_arm_pat body)>;
+  <"obligation" | "constructor-tree", mc_scalar_tree_witness val>;
+  <"obligation" | "region-window", mc_scalar_window_witness val>;
+  <"obligation" | "scalar-pattern", mc_scalar_arms_pattern_witness (mc_arms_of_body body)>;
   <"obligation" | "leaf-plan", mc_leaf_plan_witness val>;
+  <"obligation" | "int-leaf-plan", mc_int_leaf_plan_witness val>;
   <"obligation" | "body-match", mc_body_match_witness name body>;
   <"obligation" | "scalar-body", mc_scalar_body_witness name body>;
   <"obligation" | "no-escape", mc_escape_witness name body>
@@ -603,10 +754,11 @@ export def mc_verify_direct_scalar val pat cert =
       if ne == true && bd == true
          && mc_scalar_direct_ok val pat
          && mc_scalar_direct_obs_shape_ok obs
-         && mc_require_obl "constructor-tree" (mc_tree_witness val) obs
-         && mc_require_obl "region-window" (mc_window_witness val) obs
+         && mc_require_obl "constructor-tree" (mc_scalar_tree_witness val) obs
+         && mc_require_obl "region-window" (mc_scalar_window_witness val) obs
          && mc_require_obl "scalar-pattern" (mc_scalar_pat_witness pat) obs
          && mc_require_obl "leaf-plan" (mc_leaf_plan_witness val) obs
+         && mc_require_obl "int-leaf-plan" (mc_int_leaf_plan_witness val) obs
       then #scalar
       else #gc
   | <"memcert" | _, #gc, _, _> -> #gc
@@ -618,11 +770,12 @@ export def mc_verify_named_scalar name val body cert =
       if ne == true && bd == true
          && mc_named_scalar_ok name val body
          && mc_scalar_named_obs_shape_ok obs
-         && mc_require_obl "constructor-tree" (mc_tree_witness val) obs
-         && mc_require_obl "region-window" (mc_window_witness val) obs
+         && mc_require_obl "constructor-tree" (mc_scalar_tree_witness val) obs
+         && mc_require_obl "region-window" (mc_scalar_window_witness val) obs
          && mc_require_obl "scalar-pattern"
-              (mc_scalar_pat_witness (mc_scalar_first_arm_pat body)) obs
+              (mc_scalar_arms_pattern_witness (mc_arms_of_body body)) obs
          && mc_require_obl "leaf-plan" (mc_leaf_plan_witness val) obs
+         && mc_require_obl "int-leaf-plan" (mc_int_leaf_plan_witness val) obs
          && mc_require_obl "body-match" (mc_body_match_witness name body) obs
          && mc_require_obl "scalar-body" (mc_scalar_body_witness name body) obs
          && mc_require_obl "no-escape" (mc_escape_witness name body) obs
@@ -726,11 +879,18 @@ spec mc_verify_direct_scalar
     let p = <"p_fork" | <"p_var" | "a">, <"p_var" | "b">> in
     let c = mc_emit_direct_scalar_cert v p in
     mc_verify_direct_scalar v p c == #scalar
-  accept "literal leaf pattern is not scalar-applicable" =
+  accept "p_num literal leaf and p_list length mismatch handling" =
     let v = <"e_fork" | <"e_num" | 1>, <"e_var" | "root">> in
-    let p = <"p_fork" | <"p_num" | 1>, <"p_var" | "b">> in
-    let c = mc_emit_direct_scalar_cert v p in
-    mc_verify_direct_scalar v p c == #gc
+    let pnum = <"p_fork" | <"p_num" | 1>, <"p_var" | "b">> in
+    let okc = mc_emit_direct_scalar_cert v pnum in
+    let listv = <"e_list" | [<"e_num" | 1>; <"e_num" | 2>]> in
+    let listp = <"p_list" | [<"p_num" | 1>; <"p_var" | "x">]> in
+    let listok = mc_emit_direct_scalar_cert listv listp in
+    let shortp = <"p_list" | [<"p_var" | "x">]> in
+    let shortc = mc_emit_direct_scalar_cert listv shortp in
+    mc_verify_direct_scalar v pnum okc == #scalar
+    && mc_verify_direct_scalar listv listp listok == #scalar
+    && mc_verify_direct_scalar listv shortp shortc == #gc
   accept "tampered scalar certificate claims fall back to gc" =
     let v = <"e_fork" | <"e_num" | 1>, <"e_var" | "root">> in
     let p = <"p_fork" | <"p_var" | "a">, <"p_var" | "b">> in
@@ -756,6 +916,24 @@ spec mc_verify_named_scalar
     ]> in
     let c = mc_emit_named_scalar_cert "tmp" v body in
     mc_verify_named_scalar "tmp" v body c == #scalar
+  accept "multi-arm p_list/p_num match is scalar-applicable" =
+    let v = <"e_list" | [<"e_num" | 1>; <"e_num" | 2>]> in
+    let body = <"e_match" | <"e_var" | "tmp">, [
+      <"arm" | <"p_list" | [<"p_num" | 1>; <"p_var" | "x">]>, <>,
+        <"e_var" | "x">>;
+      <"arm" | <"p_list" | [<"p_num" | 2>; <"p_var" | "x">]>, <>,
+        <"e_var" | "x">>;
+      <"arm" | <"p_wild" |>, <>, <"e_num" | 0>>
+    ]> in
+    let c = mc_emit_named_scalar_cert "tmp" v body in
+    mc_verify_named_scalar "tmp" v body c == #scalar
+  accept "arithmetic local leaf plan is scalar-applicable" =
+    let e1 = <"e_binop" | "+", <"e_var" | "x">, <"e_num" | 1>> in
+    let e2 = <"e_binop" | "*", <"e_var" | "x">, <"e_num" | 2>> in
+    let v = <"e_fork" | e1, e2> in
+    let p = <"p_fork" | <"p_var" | "a">, <"p_var" | "b">> in
+    let c = mc_emit_direct_scalar_cert v p in
+    mc_verify_direct_scalar v p c == #scalar
   accept "guarded named binding is not scalar-applicable" =
     let v = <"e_fork" | <"e_num" | 1>, <"e_num" | 2>> in
     let body = <"e_match" | <"e_var" | "tmp">, [

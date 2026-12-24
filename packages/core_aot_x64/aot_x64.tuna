@@ -57,7 +57,8 @@ import "core/memory_cert" [
   mc_emit_direct_scalar_cert, mc_emit_named_scalar_cert,
   mc_verify_direct, mc_verify_named,
   mc_verify_direct_scalar, mc_verify_named_scalar,
-  mc_pat_scalar_safe,
+  mc_pat_scalar_safe, mc_scalar_leaves, mc_scalar_leaf_count,
+  mc_scalar_direct_ok, mc_named_scalar_ok, mc_scalar_shape_ok,
   mc_region_node_expr, mc_region_leaves, mc_region_leaf_count,
   mc_pat_region_pure, mc_pat_consumes_tree, mc_site_is_region,
   mc_expr_refs_name, mc_arms_refs_name, mc_arms_region_ok,
@@ -1219,6 +1220,14 @@ def arms_region_ok val arms = mc_arms_region_ok val arms
 
 def named_let_region_ok name val body = mc_named_let_region_ok name val body
 
+def scalar_leaves expr = mc_scalar_leaves expr
+
+def scalar_leaf_count expr = mc_scalar_leaf_count expr
+
+def scalar_direct_ok val pat = mc_scalar_direct_ok val pat
+
+def named_scalar_ok name val body = mc_named_scalar_ok name val body
+
 def max2 a b = if a >= b then a else b
 
 def rec pat_slot_count pat =
@@ -1269,9 +1278,12 @@ def rec expr_max_slots cur expr =
       in
       go fields cur
   | <"e_let" | name, false, [], val, body> ->
-      if named_let_region_ok name val body then
-        let base_next = cur + region_temp_slots val in
-        let leaf_max = list_max_slots expr_max_slots base_next (region_leaves val) in
+      if named_let_region_ok name val body || named_scalar_ok name val body then
+        let leaf_slots = max2 (region_leaf_count val) (scalar_leaf_count val) in
+        let base_next = cur + leaf_slots + 2 in
+        let leaf_max = max2
+          (list_max_slots expr_max_slots base_next (region_leaves val))
+          (list_max_slots expr_max_slots base_next (scalar_leaves val)) in
         let arms = match body with
           | <"e_match" | _, xs> -> xs
           | _ -> []
@@ -1285,9 +1297,12 @@ def rec expr_max_slots cur expr =
       let after_val = expr_max_slots (cur + k) val in
       expr_max_slots after_val body
   | <"e_let_pat" | pat, val, body> ->
-      if site_is_region val pat then
-        let base_next = cur + region_temp_slots val in
-        let leaf_max = list_max_slots expr_max_slots base_next (region_leaves val) in
+      if site_is_region val pat || scalar_direct_ok val pat then
+        let leaf_slots = max2 (region_leaf_count val) (scalar_leaf_count val) in
+        let base_next = cur + leaf_slots + 2 in
+        let leaf_max = max2
+          (list_max_slots expr_max_slots base_next (region_leaves val))
+          (list_max_slots expr_max_slots base_next (scalar_leaves val)) in
         let after_pat = base_next + pat_slot_count pat in
         let body_max = expr_max_slots after_pat body in
         max2 leaf_max body_max
@@ -3047,7 +3062,70 @@ def scalar_head_type xs =
   | t :: _ -> t
   | [] -> #tree
 
-def rec scalar_bind_tree val pat slot types env =
+def scalar_leaf_check fb_lbl pat slot ty acc lid =
+  match pat with
+  | <"p_num" | n> ->
+      if ty == #int then
+        let a1 = rev_prepend [
+          x_load_disp rax rbp (slot_disp slot);
+          x_mov_imm64 rcx n;
+          x_cmp_rr rax rcx; x_jnz fb_lbl
+        ] acc in
+        <a1, lid>
+      else if ty == #tree then
+        let a1 = rev_prepend [
+          x_load_disp rdi rbp (slot_disp slot);
+          x_call "_vm_coerce_int64";
+          x_test_rr rdx rdx; x_jz fb_lbl;
+          x_mov_imm64 rcx n;
+          x_cmp_rr rax rcx; x_jnz fb_lbl
+        ] acc in
+        <a1, lid>
+      else
+        <x_jmp fb_lbl :: acc, lid>
+  | <"p_bool" | true> ->
+      if ty == #bool then
+        let a1 = rev_prepend [
+          x_load_disp rax rbp (slot_disp slot);
+          x_test_rr rax rax; x_jz fb_lbl
+        ] acc in
+        <a1, lid>
+      else if ty == #tree then
+        let a1 = rev_prepend [
+          x_load_disp rdi rbp (slot_disp slot);
+          x_call "_aot_rt_coerce_bool";
+          x_test_rr rdx rdx; x_jz fb_lbl;
+          x_test_rr rax rax; x_jz fb_lbl
+        ] acc in
+        <a1, lid>
+      else <x_jmp fb_lbl :: acc, lid>
+  | <"p_bool" | false> ->
+      if ty == #bool then
+        let a1 = rev_prepend [
+          x_load_disp rax rbp (slot_disp slot);
+          x_test_rr rax rax; x_jnz fb_lbl
+        ] acc in
+        <a1, lid>
+      else if ty == #tree then
+        let a1 = rev_prepend [
+          x_load_disp rdi rbp (slot_disp slot);
+          x_call "_aot_rt_is_leaf";
+          x_test_rr rax rax; x_jz fb_lbl
+        ] acc in
+        <a1, lid>
+      else <x_jmp fb_lbl :: acc, lid>
+  | <"p_leaf" |> ->
+      if ty == #tree then
+        let a1 = rev_prepend [
+          x_load_disp rdi rbp (slot_disp slot);
+          x_call "_aot_rt_is_leaf";
+          x_test_rr rax rax; x_jz fb_lbl
+        ] acc in
+        <a1, lid>
+      else <x_jmp fb_lbl :: acc, lid>
+  | _ -> <acc, lid>
+
+def rec scalar_bind_tree fb_lbl val pat slot types env acc lid =
   let v = match val with
     | <"e_cons" | a, b> -> <"e_fork" | a, b>
     | _ -> val
@@ -3056,30 +3134,79 @@ def rec scalar_bind_tree val pat slot types env =
   | <"e_fork" | a, b> ->
       (match pat with
        | <"p_wild" |> ->
-           let n = region_leaf_count v in
-           <env, slot + n, scalar_drop_types n types>
+           let n = scalar_leaf_count v in
+           <env, slot + n, scalar_drop_types n types, acc, lid>
        | <"p_fork" | pa, pb> ->
-           let <e1, s1, t1> = scalar_bind_tree a pa slot types env in
-           scalar_bind_tree b pb s1 t1 e1
+           let <e1, s1, t1, a1, l1> =
+             scalar_bind_tree fb_lbl a pa slot types env acc lid
+           in
+           scalar_bind_tree fb_lbl b pb s1 t1 e1 a1 l1
        | <"p_cons" | pa, pb> ->
-           let <e1, s1, t1> = scalar_bind_tree a pa slot types env in
-           scalar_bind_tree b pb s1 t1 e1
-       | _ -> <env, slot, types>)
+           let <e1, s1, t1, a1, l1> =
+             scalar_bind_tree fb_lbl a pa slot types env acc lid
+           in
+           scalar_bind_tree fb_lbl b pb s1 t1 e1 a1 l1
+       | <"p_list" | ps> ->
+           (match ps with
+            | [] -> <env, slot, types, x_jmp fb_lbl :: acc, lid>
+            | h :: t ->
+                let <e1, s1, t1, a1, l1> =
+                  scalar_bind_tree fb_lbl a h slot types env acc lid
+                in
+                scalar_bind_tree fb_lbl b (<"p_list" | t>)
+                  s1 t1 e1 a1 l1)
+       | _ -> <env, slot, types, x_jmp fb_lbl :: acc, lid>)
   | <"e_stem" | a> ->
       (match pat with
        | <"p_wild" |> ->
-           let n = region_leaf_count v in
-           <env, slot + n, scalar_drop_types n types>
-       | <"p_stem" | child> -> scalar_bind_tree a child slot types env
-       | _ -> <env, slot, types>)
+           let n = scalar_leaf_count v in
+           <env, slot + n, scalar_drop_types n types, acc, lid>
+       | <"p_stem" | child> ->
+           scalar_bind_tree fb_lbl a child slot types env acc lid
+       | _ -> <env, slot, types, x_jmp fb_lbl :: acc, lid>)
+  | <"e_list" | xs> ->
+      (match pat with
+       | <"p_wild" |> ->
+           let n = scalar_leaf_count v in
+           <env, slot + n, scalar_drop_types n types, acc, lid>
+       | <"p_list" | ps> ->
+           let rec go ys qs sl ts e0 a0 l0 =
+             match ys with
+             | [] ->
+                 (match qs with
+                  | [] -> <e0, sl, ts, a0, l0>
+                  | _ -> <e0, sl, ts, x_jmp fb_lbl :: a0, l0>)
+             | y :: yt ->
+                 (match qs with
+                  | [] -> <e0, sl, ts, x_jmp fb_lbl :: a0, l0>
+                  | q :: qt ->
+                      let <e1, s1, t1, a1, l1> =
+                        scalar_bind_tree fb_lbl y q sl ts e0 a0 l0
+                      in
+                      go yt qt s1 t1 e1 a1 l1)
+           in
+           go xs ps slot types env acc lid
+       | _ -> <env, slot, types, x_jmp fb_lbl :: acc, lid>)
   | _ ->
       (match pat with
-       | <"p_wild" |> -> <env, slot + 1, scalar_drop_types 1 types>
+       | <"p_wild" |> -> <env, slot + 1, scalar_drop_types 1 types, acc, lid>
        | <"p_var" | name> ->
            let ty = scalar_head_type types in
            let rest = scalar_drop_types 1 types in
-           <map_put name (<slot, ty>) env, slot + 1, rest>
-       | _ -> <env, slot, types>)
+           let env2 = map_put name (<slot, ty>) env in
+           <env2, slot + 1, rest, acc, lid>
+       | <"p_num" | _> | <"p_bool" | _> | <"p_leaf" |> ->
+           let ty = scalar_head_type types in
+           let <a1, l1> = scalar_leaf_check fb_lbl pat slot ty acc lid in
+           <env, slot + 1, scalar_drop_types 1 types, a1, l1>
+       | <"p_list" | ps> ->
+           (match ps with
+            | [] ->
+                let ty = scalar_head_type types in
+                let <a1, l1> = scalar_leaf_check fb_lbl (<"p_leaf" |>) slot ty acc lid in
+                <env, slot + 1, scalar_drop_types 1 types, a1, l1>
+            | _ -> <env, slot, types, x_jmp fb_lbl :: acc, lid>)
+       | _ -> <env, slot, types, x_jmp fb_lbl :: acc, lid>)
 
 def rec emit_scalar_leaves emit_e ctx env lfns eval_slot leaf_base leaves idx acc l trev =
   match leaves with
@@ -3091,38 +3218,61 @@ def rec emit_scalar_leaves emit_e ctx env lfns eval_slot leaf_base leaves idx ac
         (idx + 1) a2 l1 (ty :: trev)
 
 def emit_scalar_direct emit_e ctx env lfns next_slot fb_lbl val pat body is_tail acc lid =
-  let lc = region_leaf_count val in
+  let lc = scalar_leaf_count val in
   let after = next_slot + lc + 2 in
   let <a0, l1, types> =
     emit_scalar_leaves emit_e ctx env lfns after next_slot
-      (region_leaves val) 0 acc lid []
+      (scalar_leaves val) 0 acc lid []
   in
-  let <env2, _, _> = scalar_bind_tree val pat next_slot types env in
-  emit_e ctx env2 lfns after is_tail body a0 l1
+  let <env2, _, _, a2, l2> =
+    scalar_bind_tree fb_lbl val pat next_slot types env a0 l1
+  in
+  emit_e ctx env2 lfns after is_tail body a2 l2
 
 def emit_scalar_named emit_e ctx env lfns next_slot fb_lbl val body is_tail acc lid =
-  let <_, _, <_, cur_rty>, _, sigs, std_map, _, consts, _, _> = ctx in
+  let <_, cur_id, <_, cur_rty>, _, sigs, std_map, _, consts, _, _> = ctx in
   let arms = match body with | <"e_match" | _, xs> -> xs | _ -> [] in
-  let <pat, arm_body> =
-    match arms with
-    | [<"arm" | p, _, b>] -> <p, b>
-    | <"arm" | p, _, b> :: _ -> <p, b>
-    | _ -> <<"p_wild" |>, <"e_leaf" |>>
-  in
-  let lc = region_leaf_count val in
+  let lc = scalar_leaf_count val in
   let after = next_slot + lc + 2 in
-  let <a0, l1, types> =
+  let <a0, l0, types> =
     emit_scalar_leaves emit_e ctx env lfns after next_slot
-      (region_leaves val) 0 acc lid []
+      (scalar_leaves val) 0 acc lid []
   in
-  let <env2, _, _> = scalar_bind_tree val pat next_slot types env in
   let target_ty =
     if is_tail then cur_rty
     else quick_arms_target_ty consts std_map env sigs arms
   in
-  let <a_body, l2, tb> = emit_e ctx env2 lfns after is_tail arm_body a0 l1 in
-  let a_bodyc = emit_coerce tb target_ty fb_lbl a_body in
-  <a_bodyc, l2, target_ty>
+  let end_lbl = "_al_" ++ int_to_bytes cur_id ++ "_" ++ int_to_bytes (l0 + 1) in
+  let rec go xs a l =
+    match xs with
+    | [] -> <rev_prepend [x_jmp fb_lbl; x_label end_lbl] a, l, target_ty>
+    | <"arm" | pat, guard, arm_body> :: rest ->
+        let next_lbl = "_al_" ++ int_to_bytes cur_id ++ "_" ++ int_to_bytes l in
+        let <env2, _, _, a_bind, l1> =
+          scalar_bind_tree next_lbl val pat next_slot types env a (l + 1)
+        in
+        let <a_grd, l2> =
+          match guard with
+          | <> -> <a_bind, l1>
+          | <g> ->
+              let <ag, lg, tg> = emit_e ctx env2 lfns after false g a_bind l1 in
+              let agb = emit_coerce tg #bool next_lbl ag in
+              <rev_prepend [x_test_rr rax rax; x_jz next_lbl] agb, lg>
+          | _ -> <a_bind, l1>
+        in
+        let <a_body, l3, tb> =
+          emit_e ctx env2 lfns after is_tail arm_body a_grd l2
+        in
+        let a_bodyc = emit_coerce tb target_ty fb_lbl a_body in
+        let irref = is_irrefutable_pat pat && (match guard with | <> -> true | _ -> false) in
+        if irref then
+          <x_label end_lbl :: a_bodyc, l3, target_ty>
+        else
+          let a_next = rev_prepend [x_jmp end_lbl; x_label next_lbl] a_bodyc in
+          go rest a_next l3
+    | _ -> <rev_prepend [x_jmp fb_lbl; x_label end_lbl] a, l, target_ty>
+  in
+  go arms a0 (l0 + 2)
 
 -- Main expression emitter: returns `<acc2, next_lid, rep_ty>`.
 def rec emit_expr ctx env lfns next_slot is_tail expr acc lid =

@@ -1,9 +1,9 @@
 # Tuna Inferred Non-Escaping Region/Stack Strategy (Roadmap Steps 3–5)
 
 Status: **pre-alpha specialized memory strategy with proof-carrying
-certificates and a first scalar-replacement performance slice**. This document
-records the implemented strategy, its structured certificate/trusted-checker
-boundary (Roadmap Step 4), scalar replacement/unboxed immediate leaves (Roadmap
+certificates and an extended scalar-replacement performance slice**. This
+document records the implemented strategy, its structured certificate/trusted-
+checker boundary (Roadmap Step 4), scalar replacement/unboxed leaves (Roadmap
 Step 5), safe GC fallback, proof obligations, and conformance/benchmark checks.
 It builds directly on the strategy-neutral interface in
 [`MEMORY_INTERFACE.md`](MEMORY_INTERFACE.md) and the baseline GC model in
@@ -48,18 +48,25 @@ Two syntactically checked local forms are recognized:
 
 A certified site then gets one of three outcomes:
 
-- **scalar / no-allocation** (`#scalar`): the pattern is scalar-safe
-  (`p_wild`/`p_var` binders recursively through `p_fork`/`p_cons`/`p_stem`) and
-  for named bindings the match has a single unguarded arm. The constructor tree
-  is never materialised: leaf expressions are evaluated once and written to
-  scalar frame slots, and pattern variables are bound directly to those slots.
-  Leaves keep their AOT representation type, so immediate integer leaves
-  (`e_num`) stay unboxed `#int` values and are never boxed with
-  `_vm_alloc_int`; no temporary region nodes are written or rolled back.
+- **scalar / no-allocation** (`#scalar`): scalar-safe patterns cover
+  irrefutable binders (`p_wild`/`p_var` recursively through
+  `p_fork`/`p_cons`/`p_stem`), fixed-length `p_list` destructuring, fixed
+  list-literal values (`e_list`), and refutable leaf tests with no allocation
+  (`p_num`, `p_bool`, `p_leaf`). Named bindings promote unguarded multi-arm
+  matches where every arm has a scalar-safe pattern and non-escaping body; arm
+  failure jumps to the next scalar arm without materialising nodes. The
+  constructor/list tree is never materialised: scalar leaf expressions are
+  evaluated once into typed frame slots and pattern variables bind those slots
+  directly. Leaves keep their AOT representation type, so immediate `e_num`,
+  local `#int` variables, and `#int` arithmetic expressions (`+ - * / %`, unary
+  negation) stay unboxed `#int` values and are never boxed with
+  `_vm_alloc_int`; no temporary region nodes are written or rolled back. A
+  direct refutable pattern mismatch uses the existing AOT `-2` canonical
+  fallback.
 - **region** (`#region`): the site is region-certified but not scalar-safe
-  (for example a literal/refutable leaf pattern such as `p_num`, a guarded or
-  multi-arm named match, or a `p_list` pattern). It uses the multi-node scoped
-  region block described below.
+  (for example a guarded named arm, a string-literal/rose pattern, or a
+  structurally non-scalar site). It uses the multi-node scoped region block
+  described below.
 - **GC baseline** (`#gc`): everything else, or any certificate-check failure /
   malformed certificate. Non-AOT execution always remains on the GC baseline.
 
@@ -83,7 +90,7 @@ Certificate shape:
 - every obligation is `<"obligation" | id, witness>`, where the witness is a
   deterministic digest/key derived from the program AST (`tree`, `consume`,
   `pure`, `window`, `body-match`, `arms-consume`, `no-escape`, `scalar-pattern`,
-  `leaf-plan`, `scalar-body`);
+  `leaf-plan`, `int-leaf-plan`, `scalar-body`, `scalar-tree`, `scalar-window`);
 - rejected region analysis sites emit `<"memcert-rejected" | kind, reason>`;
 - scalar-ineligible sites emit `<"memcert-not-applicable" | kind>` so the AOT
   selector proceeds to the region certificate; malformed scalar certificates
@@ -99,9 +106,15 @@ Region obligations:
 Scalar obligations:
 
 - **direct** — `constructor-tree`, `region-window`, `scalar-pattern`,
-  `leaf-plan`;
-- **named** — `constructor-tree`, `region-window`, `scalar-pattern`,
-  `leaf-plan`, `body-match`, `scalar-body`, `no-escape`.
+  `leaf-plan`, `int-leaf-plan`;
+- **named** — `constructor-tree`, `region-window`, `scalar-pattern` (all arm
+  patterns), `leaf-plan`, `int-leaf-plan`, `body-match`, `scalar-body`,
+  `no-escape`.
+
+`leaf-plan` records leaf count plus immediate integer/scalar counts;
+`int-leaf-plan` records leaf count, immediate integer count, and syntactic
+local/arithmetic integer-leaf count (`e_num`, local `e_var`, unary/binary
+integer arithmetic).
 
 `mc_verify_direct`, `mc_verify_named`, `mc_verify_direct_scalar`, and
 `mc_verify_named_scalar` independently recompute the AST predicates and
@@ -124,19 +137,24 @@ strategy-neutral interface model.
 
 ## 3. Specialized emission contracts
 
-### 3.1 Scalar replacement / unboxed immediate leaves
+### 3.1 Scalar replacement / unboxed leaves
 
-For a certified scalar site, `emit_scalar_leaves` evaluates leaves in order
-with the same expression emitter but stores each result directly in its scalar
-frame slot **without coercing to `#tree`**. `scalar_bind_tree` walks the static
-constructor tree and pattern in lockstep, mapping each `p_var` directly to the
-corresponding leaf slot plus its AOT type (`#int`, `#bool`, `#tree`, ...).
-`emit_scalar_direct` / `emit_scalar_named` then emit the body/arm directly with
-that binding environment. There are no calls to `_vm_alloc_fork`,
-`_vm_alloc_int`, or `emit_region_ctor`, no writes to `vm_off_top` /
-`nodes[]`, and no rollback. Because scalar-safe patterns are irrefutable over
-the statically constructed tree shape, no runtime leaf literal test is needed;
-sites with refutable leaf patterns stay on the region path instead.
+For a certified scalar site, `emit_scalar_leaves` evaluates scalar leaf
+expressions in order (including `e_list` elements and numeric/arithmetic
+expressions) with the same expression emitter but stores each result directly
+in its scalar frame slot **without coercing to `#tree`**. `scalar_bind_tree`
+walks the static constructor/list tree and one or more patterns in lockstep,
+mapping each `p_var` directly to the corresponding leaf slot plus its AOT type
+(`#int`, `#bool`, `#tree`, ...). Refutable `p_num`/`p_bool`/`p_leaf` leaves emit
+inline checks against the typed slot (or existing no-allocation coercion helpers
+for `#tree` leaves) that jump to the next arm or canonical fallback on mismatch.
+Fixed `p_list` patterns traverse the fixed `e_list` or explicit fork-list spine
+with exact length matching. `emit_scalar_direct` / `emit_scalar_named` emit the
+body/arm directly with that binding environment and multi-arm dispatch labels.
+There are no calls to `_vm_alloc_fork`, `_vm_alloc_int`, or
+`emit_region_ctor`, no writes to `vm_off_top` / `nodes[]`, and no rollback.
+Guarded named matches remain on the region path because guards are not yet
+certified scalar-safe.
 
 ### 3.2 Multi-node region block
 
@@ -211,17 +229,20 @@ Three registries are wired into `test-memory-proofs`:
      the persistent heap unchanged.
 
 3. `examples/memory_scalar_obligations.tpf` / `.tsv` —
-   **25 proved / 0 open** scalar-replacement / unboxed immediate-leaf
-   obligations:
+   **43 proved / 0 open** scalar-replacement / unboxed-leaf obligations:
    - nested constructor trees destructure into exact ordered leaf slots and
      immediate integer leaf sums preserve arithmetic values;
+   - fixed-length `p_list` values preserve length/order and slot projections;
+     `p_num` first/second/mismatch multi-arm dispatch selects the right arm or
+     falls back; local/arithmetic integer leaves preserve sums;
    - scalar allocation preserves the persistent heap and scoped region stack,
-     writes leaf slots directly, and preserves nested slot sums;
+     writes leaf slots directly, and preserves nested/list/arithmetic slot
+     values;
    - scalar verdict leaves heap/region unchanged and writes slots; region
      fallback preserves the heap; GC and unknown verdicts append at heap head;
-   - valid scalar certificates select the scalar fast path; false site/obs
-     predicates, wrong strategy/claims/kind, and malformed certificates fall
-     back to GC;
+   - valid scalar and multi-arm certificates select the scalar fast path; false
+     site/obs predicates, guarded arms, wrong strategy/claims/kind, and
+     malformed/missing-int-plan certificates fall back to GC;
    - accepted scalar runs preserve heap/region, rejected/malformed runs use GC
      allocation.
 
@@ -237,11 +258,14 @@ emitted Tuna builders/source, not an independent binary proof.
 `examples/memory_strategy.tuna` is the annotation-free conformance workload:
 
 - `stack`, `named`, `named_ints`, `scalar_ints`, `stem`, `nested`, `chained`,
-  and `ints` exercise automatic inferred scalar/region allocation, including
-  named local bindings, multi-node nested/chained constructor trees,
-  tree-handle leaves, and unboxed immediate integer leaves;
-- `gc`, `literal`, and `fallback` exercise safe GC fallback paths (including
-  region-only literal patterns and literal/list patterns that remain GC);
+  `ints`, `list_ints`, `list_num`, `num_leaf`, and `arith_leaf` exercise
+  automatic inferred scalar/region allocation, including named local bindings,
+  multi-node nested/chained constructor trees, tree-handle leaves, fixed-length
+  `p_list` destructuring, `p_num` literal leaf checks, multi-arm scalar matches,
+  and unboxed immediate/local/arithmetic integer leaves;
+- `guard_region` exercises a guarded named match that is not scalar-certified
+  and falls through to the inferred region path;
+- `gc`, `literal`, and `fallback` exercise safe GC fallback paths;
 - `store` stores a named local constructor in an escaping constructor and
   `escape` returns a named binding, exercising conservative escape rejection
   and the GC path.
@@ -257,7 +281,8 @@ rejected/malformed ones (asserted `#gc`): rejected pattern, escaping/store/
 closure-captured named bindings, wrong witness, missing obligation, duplicate
 obligation, unknown obligation, malformed obligation, false claims, malformed
 non-boolean claims, wrong strategy, malformed certificate, direct/named kind
-mismatch, and scalar-ineligible/tampered/malformed scalar certificates.
+mismatch, fixed-list length mismatch, guarded scalar rejection, missing
+`int-leaf-plan`, and scalar-ineligible/tampered/malformed scalar certificates.
 
 It also performs a deterministic before/after three-way benchmark on a
 2,200,000-iteration workload (all variants return the identical result):
@@ -266,16 +291,17 @@ It also performs a deterministic before/after three-way benchmark on a
   (one persistent fork + one boxed immediate integer per iteration):
   deterministic allocation-operation count `2N = 4,400,000`, measured GC events
   >0 (currently 2), slowest wall time;
-- **region (`region`)**: certified region-only site with a refutable literal
-  leaf pattern `p_num` writes one temporary region node and boxes the integer
-  leaf per iteration (`N = 2,200,000` persistent box allocations and `N` scoped
-  region node writes), triggers GC on the persistent boxes (currently 1 event),
-  and avoids persistent fork allocation;
-- **scalar (`scalar`)**: certified scalar-replaced named binding with a
-  multi-node constructor tree performs zero persistent allocations, zero region
-  node writes, and triggers zero GC events (`0`), with measured wall-time
-  speedup (currently ~4x on the test machine; asserted only to be faster than
-  both other variants to avoid timing flakiness).
+- **region (`region`)**: certified region-only guarded named binding writes one
+  temporary region node and boxes the integer leaf per iteration (`N =
+  2,200,000` persistent box allocations and `N` scoped region node writes),
+  triggers GC on the persistent boxes (currently 1 event), and avoids
+  persistent fork allocation;
+- **scalar (`scalar`)**: certified scalar-replaced multi-arm named match with a
+  fixed `p_list`, refutable `p_num` literal arm, and unboxed arithmetic leaf
+  performs zero persistent allocations, zero region node writes, and zero GC
+  events (`0`), with measured wall-time speedup (currently ~3.8x on the test
+  machine; asserted only to be faster than both other variants to avoid timing
+  flakiness).
 
 GC events and wall time are measured directly. The benchmark's allocation
 counts are the deterministic per-iteration emitted-path operation counts
@@ -292,13 +318,14 @@ first scalar/unboxing performance slice, not the full adaptive memory system:
   direct destructuring and immediately matched named bindings of constructor
   trees; general interprocedural/control-flow escape and lifetime analysis, and
   arbitrary multi-statement region blocks, remain future work;
-- scalar replacement is intentionally conservative: scalar-safe patterns are
-  limited to irrefutable `p_wild`/`p_var`/`p_fork`/`p_cons`/`p_stem` binders;
-  named scalar promotion requires a single unguarded arm; refutable patterns
-  and guarded/multi-arm matches stay on the region path; unboxing is limited to
-  scalar leaves whose AOT representation is already immediate/unboxed (notably
-  `e_num`), not general scalar replacement of arbitrary expressions or
-  vectorised/unboxed aggregate layouts;
+- scalar replacement is intentionally conservative: patterns cover irrefutable
+  binders, fixed-length `p_list`, and no-allocation refutable
+  `p_num`/`p_bool`/`p_leaf` leaves; named scalar promotion covers unguarded
+  multi-arm matches, while guarded matches, string-literal/rose patterns, and
+  variable-length lists stay on the region/GC paths; unboxing covers scalar
+  leaves whose AOT representation is already immediate/unboxed (immediate
+  `e_num`, local `e_var` typed `#int`, arithmetic integer expressions), not
+  general unboxed aggregate layouts or vectorisation;
 - the trusted checker is small pure-Tuna code over compiler ASTs, while the
   proof kernel checks the abstract certificate/fallback/scalar laws in
   `examples/memory_certificate_obligations.tpf` and

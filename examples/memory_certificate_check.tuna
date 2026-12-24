@@ -19,6 +19,21 @@ def dpat = <"p_fork" |
 def dpat_wrong = <"p_fork" | <"p_wild" |>, <"p_wild" |>>
 def ival = <"e_fork" | <"e_num" | 1>, <"e_var" | "root">>
 def ipat = <"p_fork" | <"p_num" | 1>, <"p_var" | "b">>
+def lval = <"e_list" | [<"e_num" | 1>; <"e_num" | 2>]>
+def lpat = <"p_list" | [<"p_num" | 1>; <"p_var" | "x">]>
+def lbadpat = <"p_list" | [<"p_var" | "x">]>
+def lbody = <"e_match" | <"e_var" | "tmp">, [
+  <"arm" | lpat, <>, <"e_var" | "x">>;
+  <"arm" | <"p_list" | [<"p_num" | 2>; <"p_var" | "x">]>, <>, <"e_var" | "x">>;
+  <"arm" | <"p_wild" |>, <>, <"e_num" | 0>>
+]>
+def abody_guard = <"e_match" | <"e_var" | "tmp">, [
+  <"arm" | <"p_fork" | <"p_var" | "x">, <"p_var" | "y">>, <"e_bool" | true>,
+    <"e_var" | "x">>
+]>
+def aval = <"e_fork" |
+  <"e_binop" | "+", <"e_var" | "x">, <"e_num" | 1>>,
+  <"e_binop" | "*", <"e_var" | "x">, <"e_num" | 2>>>
 
 def nval = <"e_fork" | <"e_var" | "root">, <"e_var" | "root">>
 def nbody = <"e_match" | <"e_var" | "tmp">, [
@@ -68,6 +83,14 @@ def cert_with_obs c obs =
   | <"memcert" | kind, strat, claims, _> -> <"memcert" | kind, strat, claims, obs>
   | _ -> c
 
+def rec drop_obl_entry id obs =
+  match obs with
+  | [] -> []
+  | <"obligation" | oid, w> :: rest ->
+      if oid == id then rest
+      else <"obligation" | oid, w> :: drop_obl_entry id rest
+  | h :: rest -> h :: drop_obl_entry id rest
+
 def add_obs_entry obs entry =
   match obs with
   | [] -> [entry]
@@ -89,8 +112,9 @@ export def main mode =
     let sc = mc_emit_named_scalar_cert "tmp" nval nbody in
     if mc_verify_named_scalar "tmp" nval nbody sc == #scalar then "scalar" else "gc"
   else if mode == "scalar_reject_literal" then
-    let sc = mc_emit_direct_scalar_cert ival ipat in
-    if mc_verify_direct_scalar ival ipat sc == #gc then "gc" else "scalar"
+    let sp = <"p_str" | "literal"> in
+    let sc = mc_emit_direct_scalar_cert ival sp in
+    if mc_verify_direct_scalar ival sp sc == #gc then "gc" else "scalar"
   else if mode == "scalar_reject_escape" then
     let sc = mc_emit_named_scalar_cert "tmp" nval nbody_escape in
     if mc_verify_named_scalar "tmp" nval nbody_escape sc == #gc then "gc" else "scalar"
@@ -114,6 +138,26 @@ export def main mode =
     if mc_verify_direct_scalar dval dpat sc == #gc then "gc" else "scalar"
   else if mode == "scalar_reject_malformed" then
     if mc_verify_direct_scalar dval dpat <> == #gc then "gc" else "scalar"
+  else if mode == "scalar_list" then
+    let sc = mc_emit_direct_scalar_cert lval lpat in
+    if mc_verify_direct_scalar lval lpat sc == #scalar then "scalar" else "gc"
+  else if mode == "scalar_multi_named" then
+    let sc = mc_emit_named_scalar_cert "tmp" lval lbody in
+    if mc_verify_named_scalar "tmp" lval lbody sc == #scalar then "scalar" else "gc"
+  else if mode == "scalar_arith" then
+    let p = <"p_fork" | <"p_var" | "a">, <"p_var" | "b">> in
+    let sc = mc_emit_direct_scalar_cert aval p in
+    if mc_verify_direct_scalar aval p sc == #scalar then "scalar" else "gc"
+  else if mode == "scalar_reject_list_len" then
+    let sc = mc_emit_direct_scalar_cert lval lbadpat in
+    if mc_verify_direct_scalar lval lbadpat sc == #gc then "gc" else "scalar"
+  else if mode == "scalar_reject_guard" then
+    let sc = mc_emit_named_scalar_cert "tmp" nval abody_guard in
+    if mc_verify_named_scalar "tmp" nval abody_guard sc == #gc then "gc" else "scalar"
+  else if mode == "scalar_reject_int_plan" then
+    let sc = mc_emit_direct_scalar_cert dval dpat in
+    let bad = cert_with_obs sc (drop_obl_entry "int-leaf-plan" (cert_obs sc)) in
+    if mc_verify_direct_scalar dval dpat bad == #gc then "gc" else "scalar"
   else if mode == "reject_direct_pat" then
     let c = mc_emit_direct_cert dval <"p_str" | "literal"> in
     if mc_verify_direct dval <"p_str" | "literal"> c == #gc then "gc" else "region"

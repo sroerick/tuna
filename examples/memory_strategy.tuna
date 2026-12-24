@@ -52,6 +52,16 @@ def rec stack_stem n acc root =
       let <child> = <root> in
       stack_stem (n - 1) (acc + 1) child
 
+def arith_leaf x =
+  let <a, b> = <x + 1, x * 2> in
+  a + b
+
+def guard_region tag =
+  let tmp = <1, tag> in
+  (match tmp with
+   | <1, y> when true -> "guard:" ++ y
+   | _ -> "guard:no")
+
 export def main mode =
   if mode == "stack" then
     "stack:" ++ prim("int.to_bytes", stack_pairs 40 0 ["a"; "b"])
@@ -74,6 +84,22 @@ export def main mode =
   else if mode == "ints" then
     let <a, b> = <1, 2> in
     "ints:" ++ prim("int.to_bytes", a + b)
+  else if mode == "list_ints" then
+    let [a; b] = [1; 2] in
+    "list_ints:" ++ prim("int.to_bytes", a + b)
+  else if mode == "list_num" then
+    let tmp = [1; 2] in
+    (match tmp with
+     | [1; x] -> "list_num:" ++ prim("int.to_bytes", x)
+     | [2; x] -> "list_num:" ++ prim("int.to_bytes", x + 10)
+     | _ -> "list_num:0")
+  else if mode == "num_leaf" then
+    let <1, y> = <1, "ok"> in
+    "num_leaf:" ++ y
+  else if mode == "arith_leaf" then
+    "arith_leaf:" ++ prim("int.to_bytes", arith_leaf 5)
+  else if mode == "guard_region" then
+    guard_region "g"
   else if mode == "literal" then
     let <"tag", x> = <"tag", "ok"> in
     "literal:" ++ x
