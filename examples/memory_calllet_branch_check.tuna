@@ -1,0 +1,327 @@
+import "core/memory_cert" [
+  mc_emit_named_scalar_cert_helpers, mc_verify_named_scalar_helpers,
+  mc_emit_named_cert_helpers, mc_verify_named_helpers
+]
+
+-- Focused conformance workload for branching continuations over sequential
+-- scalar helper call-binding results.  Every positive case must select the
+-- scalar fast path with no region/GC fallback; malformed/tampered/unsafe cases
+-- must fall back to the certified region or GC paths.
+
+def nval = <"e_fork" | <"e_var" | "root">, <"e_var" | "root">>
+
+def mk_call2 fname a b =
+  <"e_app" | <"e_app" | <"e_var" | fname>, a>, b>
+
+def mk_let_body bname rhs final_body =
+  <"e_let" | bname, false, [], rhs, final_body>
+
+def mk_branch_body cond then_e else_e =
+  let ta = <"arm" | <"p_bool" | true>, <>, then_e> in
+  let fa = <"arm" | <"p_bool" | false>, <>, else_e> in
+  <"e_match" | cond, [ta; fa]>
+
+def mk_bc_helper fname =
+  let hp = <"p_fork" | <"p_var" | "a">, <"p_var" | "b">> in
+  let g = <"e_binop" | "==", <"e_var" | "a">, <"e_var" | "k">> in
+  let a1 = <"arm" | hp, <g>, <"e_num" | 1>> in
+  let a2 = <"arm" | hp, <>, <"e_num" | 2>> in
+  let hbody = <"e_match" | <"e_var" | "p">, [a1; a2]> in
+  <"helper2" | fname, "p", "k", hbody>
+
+def mk_bc_let_helper fname =
+  let hp = <"p_fork" | <"p_var" | "a">, <"p_var" | "b">> in
+  let g = <"e_binop" | "==", <"e_var" | "a">, <"e_var" | "k">> in
+  let bx1 = <"e_let" | "x", false, [], <"e_num" | 3>, <"e_var" | "x">> in
+  let bx2 = <"e_let" | "y", false, [], <"e_num" | 4>, <"e_var" | "y">> in
+  let a1 = <"arm" | hp, <g>, bx1> in
+  let a2 = <"arm" | hp, <>, bx2> in
+  let hbody = <"e_match" | <"e_var" | "p">, [a1; a2]> in
+  <"helper2" | fname, "p", "k", hbody>
+
+def mk_bc_budget_helper fname =
+  let hp = <"p_fork" | <"p_var" | "a">, <"p_var" | "b">> in
+  let base = <"e_binop" | "+", <"e_var" | "a">, <"e_var" | "b">> in
+  let n1 = <"e_let" | "l5", false, [], <"e_num" | 1>, base> in
+  let n2 = <"e_let" | "l4", false, [], <"e_num" | 1>, n1> in
+  let n3 = <"e_let" | "l3", false, [], <"e_num" | 1>, n2> in
+  let n4 = <"e_let" | "l2", false, [], <"e_num" | 1>, n3> in
+  let n5 = <"e_let" | "l1", false, [], <"e_num" | 1>, n4> in
+  let arm = <"arm" | hp, <>, n5> in
+  let hbody = <"e_match" | <"e_var" | "p">, [arm]> in
+  <"helper2" | fname, "p", "k", hbody>
+
+def mk_bc_badshape_helper fname =
+  let lp = <"p_list" | [<"p_var" | "a">; <"p_var" | "b">]> in
+  let bx = <"e_binop" | "+", <"e_var" | "a">, <"e_var" | "b">> in
+  let arm = <"arm" | lp, <>, bx> in
+  let hbody = <"e_match" | <"e_var" | "p">, [arm]> in
+  <"helper2" | fname, "p", "k", hbody>
+
+def mk_bc_impure_helper fname =
+  let hp = <"p_fork" | <"p_var" | "a">, <"p_var" | "b">> in
+  let arm = <"arm" | hp, <>, <"e_var" | "p">> in
+  let hbody = <"e_match" | <"e_var" | "p">, [arm]> in
+  <"helper2" | fname, "p", "k", hbody>
+
+def mk_clb_outer_one_branch fname inner =
+  let hp = <"p_fork" | <"p_var" | "a">, <"p_var" | "b">> in
+  let call = mk_call2 inner <"e_var" | "p"> <"e_var" | "k"> in
+  let cond = <"e_binop" | "==", <"e_var" | "r">, <"e_num" | 1>> in
+  let te = <"e_binop" | "+", <"e_var" | "r">, <"e_num" | 1>> in
+  let ee = <"e_binop" | "+", <"e_var" | "r">, <"e_num" | 2>> in
+  let br = mk_branch_body cond te ee in
+  let body = mk_let_body "r" call br in
+  let hbody = <"e_match" | <"e_var" | "p">,
+    [<"arm" | hp, <>, body>]> in
+  <"helper2" | fname, "p", "k", hbody>
+
+def mk_clb_outer_two_call_branch fname inner1 inner2 inner_cont =
+  let hp = <"p_fork" | <"p_var" | "a">, <"p_var" | "b">> in
+  let c1 = mk_call2 inner1 <"e_var" | "p"> <"e_var" | "k"> in
+  let c2 = mk_call2 inner2 <"e_var" | "p"> <"e_var" | "k"> in
+  let cond = <"e_binop" | "==", <"e_var" | "r1">, <"e_var" | "r2">> in
+  let te = mk_call2 inner_cont <"e_var" | "p"> <"e_var" | "r1"> in
+  let ee = <"e_binop" | "+", <"e_var" | "r1">, <"e_var" | "r2">> in
+  let br = mk_branch_body cond te ee in
+  let body = mk_let_body "r1" c1 (mk_let_body "r2" c2 br) in
+  let hbody = <"e_match" | <"e_var" | "p">,
+    [<"arm" | hp, <>, body>]> in
+  <"helper2" | fname, "p", "k", hbody>
+
+def mk_clb_outer_nested_pure fname inner =
+  let hp = <"p_fork" | <"p_var" | "a">, <"p_var" | "b">> in
+  let c1 = mk_call2 inner <"e_var" | "p"> <"e_var" | "k"> in
+  let c2 = mk_call2 inner <"e_var" | "p"> <"e_var" | "k"> in
+  let sum = <"e_binop" | "+", <"e_var" | "r1">, <"e_var" | "r2">> in
+  let inner_m = <"e_match" | <"e_var" | "r2">,
+    [<"arm" | <"p_num" | 1>, <>, sum>;
+     <"arm" | <"p_wild" |>, <>, <"e_var" | "r2">>]> in
+  let br = <"e_match" | <"e_var" | "r1">,
+    [<"arm" | <"p_num" | 1>, <>, inner_m>;
+     <"arm" | <"p_wild" |>, <>, <"e_var" | "r1">>]> in
+  let body = mk_let_body "r1" c1 (mk_let_body "r2" c2 br) in
+  let hbody = <"e_match" | <"e_var" | "p">,
+    [<"arm" | hp, <>, body>]> in
+  <"helper2" | fname, "p", "k", hbody>
+
+def mk_clb_outer_guarded_branch fname inner =
+  let hp = <"p_fork" | <"p_var" | "a">, <"p_var" | "b">> in
+  let g = <"e_binop" | "==", <"e_var" | "a">, <"e_var" | "k">> in
+  let call = mk_call2 inner <"e_var" | "p"> <"e_var" | "k"> in
+  let cond = <"e_binop" | "==", <"e_var" | "r">, <"e_num" | 1>> in
+  let te = <"e_binop" | "+", <"e_var" | "r">, <"e_num" | 1>> in
+  let br = mk_branch_body cond te <"e_num" | 0> in
+  let body = mk_let_body "r" call br in
+  let hbody = <"e_match" | <"e_var" | "p">,
+    [<"arm" | hp, <g>, body>]> in
+  <"helper2" | fname, "p", "k", hbody>
+
+def mk_clb_outer_cont_call fname inner_boot inner_cont =
+  let hp = <"p_fork" | <"p_var" | "a">, <"p_var" | "b">> in
+  let c1 = mk_call2 inner_boot <"e_var" | "p"> <"e_var" | "k"> in
+  let cond = <"e_binop" | "==", <"e_var" | "r">, <"e_num" | 1>> in
+  let te = mk_call2 inner_cont <"e_var" | "p"> <"e_var" | "k"> in
+  let br = mk_branch_body cond te <"e_num" | 0> in
+  let body = mk_let_body "r" c1 br in
+  let hbody = <"e_match" | <"e_var" | "p">,
+    [<"arm" | hp, <>, body>]> in
+  <"helper2" | fname, "p", "k", hbody>
+
+def mk_clb_outer_cont_escape fname inner_boot inner_cont =
+  let hp = <"p_fork" | <"p_var" | "a">, <"p_var" | "b">> in
+  let c1 = mk_call2 inner_boot <"e_var" | "p"> <"e_var" | "k"> in
+  let cond = <"e_binop" | "==", <"e_var" | "r">, <"e_num" | 1>> in
+  let te = mk_call2 inner_cont <"e_var" | "p"> <"e_var" | "p"> in
+  let br = mk_branch_body cond te <"e_num" | 0> in
+  let body = mk_let_body "r" c1 br in
+  let hbody = <"e_match" | <"e_var" | "p">,
+    [<"arm" | hp, <>, body>]> in
+  <"helper2" | fname, "p", "k", hbody>
+
+def mk_clb_outer_cont_shadow fname inner_boot inner_cont =
+  let hp = <"p_fork" | <"p_var" | "a">, <"p_var" | "b">> in
+  let c1 = mk_call2 inner_boot <"e_var" | "p"> <"e_var" | "k"> in
+  let scrut = <"e_let" | "k", false, [], <"e_num" | 1>,
+    <"e_binop" | "==", <"e_var" | "r">, <"e_num" | 1>>> in
+  let te = mk_call2 inner_cont <"e_var" | "p"> <"e_var" | "k"> in
+  let br = mk_branch_body scrut te <"e_num" | 0> in
+  let body = mk_let_body "r" c1 br in
+  let hbody = <"e_match" | <"e_var" | "p">,
+    [<"arm" | hp, <>, body>]> in
+  <"helper2" | fname, "p", "k", hbody>
+
+
+def mk_call3 fname a b c =
+  <"e_app" |
+    <"e_app" | <"e_app" | <"e_var" | fname>, a>,
+    b>,
+    c>
+
+def loop_val = <"e_fork" | <"e_var" | "root">, <"e_var" | "root">>
+def callseq_tail =
+  mk_call3 "spin"
+    <"e_binop" | "-", <"e_var" | "n">, <"e_num" | 1>>
+    <"e_binop" | "+", <"e_var" | "acc">, <"e_var" | "r">>
+    <"e_var" | "root">
+
+def cert_obs c =
+  match c with
+  | <"memcert" | _, _, _, obs> -> obs
+  | _ -> []
+
+def cert_with_obs c obs =
+  match c with
+  | <"memcert" | kind, strat, claims, _> -> <"memcert" | kind, strat, claims, obs>
+  | _ -> c
+
+def rec replace_obl_witness id nw obs =
+  match obs with
+  | [] -> []
+  | <"obligation" | oid, w> :: rest ->
+      if oid == id then <"obligation" | oid, nw> :: rest
+      else <"obligation" | oid, w> :: replace_obl_witness id nw rest
+  | h :: rest -> h :: replace_obl_witness id nw rest
+
+def rec drop_obl_entry id obs =
+  match obs with
+  | [] -> []
+  | <"obligation" | oid, w> :: rest ->
+      if oid == id then rest
+      else <"obligation" | oid, w> :: drop_obl_entry id rest
+  | h :: rest -> h :: drop_obl_entry id rest
+
+export def main mode =
+  if mode == "call_helper_calllet_branch_one_scalar" then
+    let helpers = [mk_bc_helper "clb_i1";
+                   mk_clb_outer_one_branch "clb_outer1" "clb_i1"] in
+    let call = mk_call2 "clb_outer1" <"e_var" | "tmp"> <"e_var" | "k"> in
+    let sc = mc_emit_named_scalar_cert_helpers helpers "tmp" nval call in
+    let rc = mc_emit_named_cert_helpers helpers "tmp" nval call in
+    if mc_verify_named_scalar_helpers helpers "tmp" nval call sc == #scalar
+       && mc_verify_named_helpers helpers "tmp" nval call rc == #region
+       then "scalar" else "bad"
+  else if mode == "call_helper_calllet_branch_two_call_scalar" then
+    let helpers = [mk_bc_helper "clb_t1";
+                   mk_bc_let_helper "clb_t2";
+                   mk_bc_helper "clb_tc";
+                   mk_clb_outer_two_call_branch "clb_outer2" "clb_t1" "clb_t2" "clb_tc"] in
+    let call = mk_call2 "clb_outer2" <"e_var" | "tmp"> <"e_var" | "k"> in
+    let sc = mc_emit_named_scalar_cert_helpers helpers "tmp" nval call in
+    let rc = mc_emit_named_cert_helpers helpers "tmp" nval call in
+    if mc_verify_named_scalar_helpers helpers "tmp" nval call sc == #scalar
+       && mc_verify_named_helpers helpers "tmp" nval call rc == #region
+       then "scalar" else "bad"
+  else if mode == "call_helper_calllet_branch_nested_pure_scalar" then
+    let helpers = [mk_bc_helper "clb_n1";
+                   mk_clb_outer_nested_pure "clb_outer_n" "clb_n1"] in
+    let call = mk_call2 "clb_outer_n" <"e_var" | "tmp"> <"e_var" | "k"> in
+    let sc = mc_emit_named_scalar_cert_helpers helpers "tmp" nval call in
+    let rc = mc_emit_named_cert_helpers helpers "tmp" nval call in
+    if mc_verify_named_scalar_helpers helpers "tmp" nval call sc == #scalar
+       && mc_verify_named_helpers helpers "tmp" nval call rc == #region
+       then "scalar" else "bad"
+  else if mode == "call_helper_calllet_branch_guard_scalar" then
+    let helpers = [mk_bc_helper "clb_g1";
+                   mk_clb_outer_guarded_branch "clb_outer_g" "clb_g1"] in
+    let call = mk_call2 "clb_outer_g" <"e_var" | "tmp"> <"e_var" | "k"> in
+    let sc = mc_emit_named_scalar_cert_helpers helpers "tmp" nval call in
+    let rc = mc_emit_named_cert_helpers helpers "tmp" nval call in
+    if mc_verify_named_scalar_helpers helpers "tmp" nval call sc == #scalar
+       && mc_verify_named_helpers helpers "tmp" nval call rc == #region
+       then "scalar" else "bad"
+  else if mode == "call_helper_calllet_branch_callseq_scalar" then
+    let helpers = [mk_bc_helper "clb_c1";
+                   mk_clb_outer_one_branch "clb_outer_c" "clb_c1"] in
+    let call = mk_call2 "clb_outer_c" <"e_var" | "tmp"> <"e_var" | "k"> in
+    let body = mk_let_body "q" call <"e_binop" | "+", <"e_var" | "q">, <"e_num" | 1>> in
+    let sc = mc_emit_named_scalar_cert_helpers helpers "tmp" nval body in
+    if mc_verify_named_scalar_helpers helpers "tmp" nval body sc == #scalar
+       then "scalar" else "bad"
+  else if mode == "loop_helper_calllet_branch_scalar_inline" then
+    let helpers = [mk_bc_helper "clb_l1";
+                   mk_clb_outer_one_branch "clb_outer_l" "clb_l1"] in
+    let call = mk_call2 "clb_outer_l" <"e_var" | "tmp"> <"e_var" | "root"> in
+    let plan_body = <"e_let" | "q", false, [], call, callseq_tail> in
+    let sc = mc_emit_named_scalar_cert_helpers helpers "tmp" loop_val plan_body in
+    let rc = mc_emit_named_cert_helpers helpers "tmp" loop_val plan_body in
+    if mc_verify_named_scalar_helpers helpers "tmp" loop_val plan_body sc == #scalar
+       && mc_verify_named_helpers helpers "tmp" loop_val plan_body rc == #region
+       then "scalar" else "bad"
+  else if mode == "call_helper_calllet_branch_shape_region" then
+    let helpers = [mk_bc_helper "clb_sh1";
+                   mk_bc_badshape_helper "clb_sh_bad";
+                   mk_clb_outer_cont_call "clb_outer_sh" "clb_sh1" "clb_sh_bad"] in
+    let call = mk_call2 "clb_outer_sh" <"e_var" | "tmp"> <"e_var" | "k"> in
+    let sc = mc_emit_named_scalar_cert_helpers helpers "tmp" nval call in
+    let rc = mc_emit_named_cert_helpers helpers "tmp" nval call in
+    if mc_verify_named_scalar_helpers helpers "tmp" nval call sc == #gc
+       && mc_verify_named_helpers helpers "tmp" nval call rc == #region
+       then "region" else "bad"
+  else if mode == "call_helper_calllet_branch_budget_region" then
+    let helpers = [mk_bc_helper "clb_bg1";
+                   mk_bc_budget_helper "clb_bg_bad";
+                   mk_clb_outer_cont_call "clb_outer_bg" "clb_bg1" "clb_bg_bad"] in
+    let call = mk_call2 "clb_outer_bg" <"e_var" | "tmp"> <"e_var" | "k"> in
+    let sc = mc_emit_named_scalar_cert_helpers helpers "tmp" nval call in
+    let rc = mc_emit_named_cert_helpers helpers "tmp" nval call in
+    if mc_verify_named_scalar_helpers helpers "tmp" nval call sc == #gc
+       && mc_verify_named_helpers helpers "tmp" nval call rc == #region
+       then "region" else "bad"
+  else if mode == "call_helper_calllet_branch_unknown_gc" then
+    let helpers = [mk_bc_helper "clb_uk1";
+                   mk_clb_outer_cont_call "clb_outer_uk" "clb_uk1" "clb_unknown"] in
+    let call = mk_call2 "clb_outer_uk" <"e_var" | "tmp"> <"e_var" | "k"> in
+    let sc = mc_emit_named_scalar_cert_helpers helpers "tmp" nval call in
+    let rc = mc_emit_named_cert_helpers helpers "tmp" nval call in
+    if mc_verify_named_scalar_helpers helpers "tmp" nval call sc == #gc
+       && mc_verify_named_helpers helpers "tmp" nval call rc == #gc
+       then "gc" else "bad"
+  else if mode == "call_helper_calllet_branch_impure_gc" then
+    let helpers = [mk_bc_helper "clb_im1";
+                   mk_bc_impure_helper "clb_im_bad";
+                   mk_clb_outer_cont_call "clb_outer_im" "clb_im1" "clb_im_bad"] in
+    let call = mk_call2 "clb_outer_im" <"e_var" | "tmp"> <"e_var" | "k"> in
+    let sc = mc_emit_named_scalar_cert_helpers helpers "tmp" nval call in
+    let rc = mc_emit_named_cert_helpers helpers "tmp" nval call in
+    if mc_verify_named_scalar_helpers helpers "tmp" nval call sc == #gc
+       && mc_verify_named_helpers helpers "tmp" nval call rc == #gc
+       then "gc" else "bad"
+  else if mode == "call_helper_calllet_branch_shadow_gc" then
+    let helpers = [mk_bc_helper "clb_sd1";
+                   mk_clb_outer_cont_shadow "clb_outer_sd" "clb_sd1" "clb_sd1"] in
+    let call = mk_call2 "clb_outer_sd" <"e_var" | "tmp"> <"e_var" | "k"> in
+    let sc = mc_emit_named_scalar_cert_helpers helpers "tmp" nval call in
+    let rc = mc_emit_named_cert_helpers helpers "tmp" nval call in
+    if mc_verify_named_scalar_helpers helpers "tmp" nval call sc == #gc
+       && mc_verify_named_helpers helpers "tmp" nval call rc == #gc
+       then "gc" else "bad"
+  else if mode == "call_helper_calllet_branch_escape_gc" then
+    let helpers = [mk_bc_helper "clb_ex1";
+                   mk_clb_outer_cont_escape "clb_outer_ex" "clb_ex1" "clb_ex1"] in
+    let call = mk_call2 "clb_outer_ex" <"e_var" | "tmp"> <"e_var" | "k"> in
+    let sc = mc_emit_named_scalar_cert_helpers helpers "tmp" nval call in
+    let rc = mc_emit_named_cert_helpers helpers "tmp" nval call in
+    if mc_verify_named_scalar_helpers helpers "tmp" nval call sc == #gc
+       && mc_verify_named_helpers helpers "tmp" nval call rc == #gc
+       then "gc" else "bad"
+  else if mode == "call_helper_calllet_branch_witness_gc" then
+    let helpers = [mk_bc_helper "clb_w1";
+                   mk_bc_let_helper "clb_w2";
+                   mk_bc_helper "clb_wc";
+                   mk_clb_outer_two_call_branch "clb_outer_w" "clb_w1" "clb_w2" "clb_wc"] in
+    let call = mk_call2 "clb_outer_w" <"e_var" | "tmp"> <"e_var" | "k"> in
+    let sc = mc_emit_named_scalar_cert_helpers helpers "tmp" nval call in
+    let miss = cert_with_obs sc
+      (drop_obl_entry "callee-summary" (cert_obs sc)) in
+    let tamp = cert_with_obs sc
+      (replace_obl_witness "callee-summary" <"tampered" |> (cert_obs sc)) in
+    let helpers2 = [mk_bc_helper "clb_w1";
+                    mk_bc_let_helper "clb_w2";
+                    mk_bc_let_helper "clb_wc";
+                    mk_clb_outer_two_call_branch "clb_outer_w" "clb_w1" "clb_w2" "clb_wc"] in
+    if mc_verify_named_scalar_helpers helpers "tmp" nval call miss == #gc
+       && mc_verify_named_scalar_helpers helpers "tmp" nval call tamp == #gc
+       && mc_verify_named_scalar_helpers helpers2 "tmp" nval call sc == #gc
+       then "gc" else "bad"
+  else "bad"

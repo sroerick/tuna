@@ -229,7 +229,7 @@ Closed (previously open):
   actor/mailbox, non-handle-meta, arena-bounds, and lazy-bit model laws, plus
   the deterministic refinement checker `examples/memory_refinement_check.py`
   invoked by `test-memory-proofs`. The checker validates the emitted x86-64
-  instruction-list contracts (1444 ordered/absence checks total, including GC
+  instruction-list contracts (1486 ordered/absence checks total, including GC
   and certificate/AOT contracts for flat and bounded 2-hop scalar-helper
   certificate predicates with bounded local scalar bindings and scalar-pure
   conditional/nested-match branch and guard expressions, inline helper/
@@ -239,7 +239,10 @@ Closed (previously open):
   summary keys), bounded sequential call-binding composition
   (`mc_chain_seq_arm_region_ok`/`mc_chain_seq_matches_val`/`seq_call_scalar_ok`/
   `mc_chain_seq_call_keys` and `emit_scalar_chain_callseq` with call-chain keys
-  for one or two local calls), scalar branch result-type estimation
+  for one or two local calls), branching continuations over sequential
+  call-binding results (`mc_chain_cont_call_keys`, continuation `cont` branch
+  validation, and `emit_scalar_chain_tail` dispatching branch continuations to
+  `emit_scalar_chain_branch`), scalar branch result-type estimation
   (`quick_expr_ty`/`quick_arms_target_ty` peeling scalar lets/conditionals to
   avoid boxing immediate results), callseq slot sizing including outer plus
   inner chain extra slots, branch-call extra/temp slots, and local
@@ -291,7 +294,7 @@ checker in `packages/core_memory_cert/cert.tuna` replays their obligations;
 malformed, tampered, unsafe, or unknown sites and all non-AOT execution keep
 the GC baseline. `test-memory-strategy` verifies parity under normal and
 GC-stress modes, exercises valid and rejected/malformed region/scalar
-certificate conformance (`examples/memory_certificate_check.tuna`), and runs a
+certificate conformance (`examples/memory_certificate_check.tuna`, plus the focused branching-calllet fixture `examples/memory_calllet_branch_check.tuna`), and runs a
 three-way baseline/region/scalar benchmark measuring GC events, deterministic
 allocation-operation counts, and wall-time speedup.
 
@@ -385,8 +388,10 @@ branch/nested-match/guard-let laws in
 helper-call composition laws in
 `examples/memory_scalar_helper_branch_call_obligations.tpf`, and bounded
 sequential callbinding laws in
-`examples/memory_scalar_helper_callseq_compose_obligations.tpf`) currently has
-**295 proved / 0 open** laws: nested leaf-slot order and immediate integer sum value preservation;
+`examples/memory_scalar_helper_callseq_compose_obligations.tpf`, and branching
+continuation calllet laws in
+`examples/memory_scalar_helper_calllet_branch_obligations.tpf`) currently has
+**313 proved / 0 open** laws: nested leaf-slot order and immediate integer sum value preservation;
 fixed-length `p_list` length/order/projections and slot writes; `p_num`
 multi-arm dispatch and mismatch fallback; unboxed local/arithmetic integer-leaf
 sums and heap/region preservation; guarded scalar arm dispatch (true guard,
@@ -631,10 +636,12 @@ production runtime heap, which is bump-allocation plus copying GC.
      `emit_scalar_chain_target`/`emit_scalar_chain_arm`/`emit_scalar_outer_helper_body`
      and `emit_scalar_chain_branch_body`/`emit_scalar_chain_branch` for
      branching inner calls plus `emit_scalar_chain_call_at`/
-     `emit_scalar_chain_callseq`/`emit_scalar_chain_after_first` for one/two
-     sequential call bindings (direct result coercion, or result slot plus
-     continuation for callseq) with no region node, no call-depth window, and
-     no rollback, while local pattern/temp-shadowing or budget-overflow
+     `emit_scalar_chain_callseq`/`emit_scalar_chain_after_first`/
+     `emit_scalar_chain_tail` for one/two sequential call bindings with
+     branching continuations over their results (direct result coercion, or
+     result slot plus continuation for callseq) with no region node, no
+     call-depth window, and no rollback, while local pattern/temp-shadowing or
+     budget-overflow
      bindings, inner shape/budget mismatches, and over-2-hop/shape-incompatible
      chains remain on the region window and
      extra-param/helper shadowing, heap constructors, closures, calls, escapes,
@@ -646,7 +653,7 @@ production runtime heap, which is bump-allocation plus copying GC.
      `#gc` fallback before region emission.
    - Kernel-checked certificate registry
      (`examples/memory_certificate_obligations.tpf`/`.tsv`, **168 proved / 0
-     open**), conformance (`examples/memory_certificate_check.tuna`), and
+     open**), conformance (`examples/memory_certificate_check.tuna` and `examples/memory_calllet_branch_check.tuna`), and
      source-contract refinement checks are wired into `test-memory-proofs` and
      `test-memory-strategy` (`MEMORY_STRATEGY.md`).
    - Honest limit: the checker implementation is bridged to its abstract model
@@ -678,8 +685,10 @@ production runtime heap, which is bump-allocation plus copying GC.
      helper arms, including scalar-pure conditional branches, nested scalar
      matches with non-shadowing binders, scalar-pure guards with local scalar
      bindings, outer helper branch arms directly calling flat inner helpers
-     with branch-chain summary keys, and one/two sequential local call bindings
-     with call-chain summary keys) are scalar-inlined with no region node, no
+     with branch-chain summary keys, one/two sequential local call bindings
+     with call-chain summary keys, and branching continuations over calllet
+     result binders with pure/call arm dispatch) are scalar-inlined with no
+     region node, no
      call-depth window, and no rollback, while local pattern/binder/plan/temp-
      shadowing or budget-overflow bindings, inner shape/budget mismatches, and
      over-2-hop/shape-incompatible chains stay on the certified
@@ -706,13 +715,14 @@ production runtime heap, which is bump-allocation plus copying GC.
      over-2-hop, outer extra-arg escape, and missing/tampered nested witnesses
      disable reset.
    - Kernel-checked scalar registry
-     (`examples/memory_scalar_obligations.tpf`/`.tsv`, **295 proved / 0 open**),
+     (`examples/memory_scalar_obligations.tpf`/`.tsv`, **313 proved / 0 open**),
      conformance, VM/AOT GC-stress parity, and three-way baseline/region/scalar
      benchmark (GC events 2/1/0, deterministic allocation operations
      4.4M/2.2M/0, scalar wall-time speedup) plus zero-region-write helper/chain
      inline benchmarks (`guard_call_benchmark`, `helper_let_call_benchmark`,
      `cond_let_call_benchmark`, `branch_call_call_benchmark`,
-     `calllet_call_benchmark`, `multi_arity_call_benchmark`, `chain_call_benchmark`,
+     `calllet_call_benchmark`, `calllet_branch_call_benchmark`,
+     `multi_arity_call_benchmark`, `chain_call_benchmark`,
      `loop_call_benchmark`, `local_loop_call_benchmark`,
      `nested_loop_call_benchmark`, `local_nested_loop_call_benchmark` all
      reporting `region_writes=0`, `gc_events=0`, `allocs=0`) are wired into
@@ -730,13 +740,15 @@ production runtime heap, which is bump-allocation plus copying GC.
      scalar-compatible, branching outer helper arm bodies with one branch level
      of pure scalar expressions or direct flat-inner calls (non-binding branch
      patterns, pure scalar scrutinee/guards), bounded one/two sequential local
-     call bindings with fresh result binders and scalar-pure continuations, and
-     caller-shape-compatible
+     call bindings with fresh result binders and branching continuations over
+     result binders (one branch level of pure scalar or direct flat-inner call
+     arms), and caller-shape-compatible
      patterns in shared plan positions (direct/branch/switch/callseq);
      bindings over the four-slot bound or shadowing pattern/plan/temp names
      stay region, while inner-helper-body constructors/closures/calls, chains
      deeper than 2 hops, shape-incompatible chain patterns, nested branch-call
-     expressions beyond one branch level, more than two sequential call
+     expressions beyond one branch level, nested call arms in a calllet
+     continuation beyond one branch level, more than two sequential call
      bindings, and arbitrary call-expression inlining stay region/GC; unboxing covers
      leaves already represented by the AOT type (not general aggregate/unboxed
      layouts); benchmark allocation counts are deterministic emitted-path

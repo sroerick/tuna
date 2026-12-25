@@ -1351,11 +1351,11 @@ def rec named_plan_max_slots ems cur plan =
   | <"call" | _, extras> ->
       let a = list_max_slots ems cur extras in
       let b = cur + list_len extras in
-      max2 (max2 a b) (cur + 10)
+      max2 (max2 a b) (cur + 14)
   | <"callseq" | _, extras, _, rest> ->
       let k = list_len extras in
       let a = max2 (list_max_slots ems cur extras) (cur + k) in
-      let a2 = max2 a (cur + 10) in
+      let a2 = max2 a (cur + 14) in
       let b = ems (cur + 1) rest in
       max2 a2 (max2 (cur + 1) b)
   | <"inert" | expr> -> ems cur expr
@@ -3606,6 +3606,16 @@ def emit_scalar_chain_call_at emit_e ctx env lfns leaf_base types slot fb_lbl va
        | _ -> <x_jmp fb_lbl :: acc, lid, target_ty>)
   | [] -> <x_jmp fb_lbl :: acc, lid, target_ty>
 
+def emit_scalar_chain_tail emit_e args =
+  let <ctx, env, lfns, leaf_base, types, slot, fb_lbl, val, outer_param, expr, acc, lid, target_ty> = args in
+  match expr with
+  | <"e_match" | _, _> ->
+      emit_scalar_chain_branch emit_e (<ctx, env, lfns, leaf_base, types, slot, fb_lbl, val, outer_param, expr, acc, lid, target_ty>)
+  | _ ->
+      let <a, l, tb> = emit_e ctx env lfns slot false expr acc lid in
+      let ac = emit_coerce tb target_ty fb_lbl a in
+      <ac, l, target_ty>
+
 def emit_scalar_chain_after_first emit_e ctx env1 lfns leaf_base types base fb_lbl val outer_param rest1 acc lid target_ty =
   match rest1 with
   | <"e_let" | b2, false, [], rhs2, rest2> ->
@@ -3616,23 +3626,11 @@ def emit_scalar_chain_after_first emit_e ctx env1 lfns leaf_base types base fb_l
            in
            let a_store2 = x_store_disp rbp (slot_disp (base + 1)) rax :: a2 in
            let env2 = map_put b2 (<base + 1, t2>) env1 in
-           let <a3, l3, tb> =
-             emit_e ctx env2 lfns (base + 2) false rest2 a_store2 l2
-           in
-           let a3c = emit_coerce tb target_ty fb_lbl a3 in
-           <a3c, l3, target_ty>
+           emit_scalar_chain_tail emit_e (<ctx, env2, lfns, leaf_base, types, base + 2, fb_lbl, val, outer_param, rest2, a_store2, l2, target_ty>)
        | _ ->
-           let <a2, l2, tb> =
-             emit_e ctx env1 lfns (base + 1) false rest1 acc lid
-           in
-           let a2c = emit_coerce tb target_ty fb_lbl a2 in
-           <a2c, l2, target_ty>)
+           emit_scalar_chain_tail emit_e (<ctx, env1, lfns, leaf_base, types, base + 1, fb_lbl, val, outer_param, rest1, acc, lid, target_ty>))
   | _ ->
-      let <a2, l2, tb> =
-        emit_e ctx env1 lfns (base + 1) false rest1 acc lid
-      in
-      let a2c = emit_coerce tb target_ty fb_lbl a2 in
-      <a2c, l2, target_ty>
+      emit_scalar_chain_tail emit_e (<ctx, env1, lfns, leaf_base, types, base + 1, fb_lbl, val, outer_param, rest1, acc, lid, target_ty>)
 
 def emit_scalar_chain_callseq emit_e args =
   let <ctx, env2, lfns, leaf_base, types, next_slot, fb_lbl, val, outer_param, arm_body, acc, lid, target_ty> = args in
