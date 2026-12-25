@@ -4188,95 +4188,136 @@ def emit_region_named emit_e ctx env lfns next_slot fb_lbl name val body is_tail
   emit_region_plan emit_e ctx env lfns next_slot base_slot scrut_slot plan_slot val fb_lbl target_ty is_tail plan a_leaf l_leaf
 
 -- Main expression emitter: returns `<acc2, next_lid, rep_ty>`.
-def rec emit_expr ctx env lfns next_slot is_tail expr acc lid =
-  let <tail_name, cur_id, <tail_base, cur_rty>, fn_ids, sigs, std_map, lit_tbl, consts, fb_lbl, loop_lbl> = ctx in
+def emit_e_var st v =
+  let <ctx, env, _, _, _, acc, lid> = st in
+  match kv_get v env with
+  | <"some" | <k, ty>> ->
+      <x_load_disp rax rbp (slot_disp k) :: acc, lid, ty>
+  | _ ->
+      let <_, _, _, _, _, _, lit_tbl, consts, fb_lbl, _> = ctx in
+      (match kv_get v consts with
+       | <"some" | <"c_int" | n>> -> <x_mov_imm64 rax n :: acc, lid, #int>
+       | <"some" | <"c_bool" | true>> -> <x_mov_imm64 rax 1 :: acc, lid, #bool>
+       | <"some" | <"c_bool" | false>> -> <x_mov_imm64 rax 0 :: acc, lid, #bool>
+       | <"some" | <"c_str" | s>> -> <emit_lit_handle lit_tbl s acc, lid, #tree>
+       | <"some" | <"c_leaf" |>> -> <x_mov_imm64 rax 0 :: acc, lid, #tree>
+       | _ -> <x_jmp fb_lbl :: acc, lid, #tree>)
+
+def emit_e_num st n =
+  let <_, _, _, _, _, acc, lid> = st in
+  <x_mov_imm64 rax n :: acc, lid, #int>
+
+def emit_e_bool st b =
+  let <_, _, _, _, _, acc, lid> = st in
+  <x_mov_imm64 rax (if b then 1 else 0) :: acc, lid, #bool>
+
+def emit_e_leaf st =
+  let <_, _, _, _, _, acc, lid> = st in
+  <x_mov_imm64 rax 0 :: acc, lid, #tree>
+
+def emit_e_lit st s =
+  let <ctx, _, _, _, _, acc, lid> = st in
+  let <_, _, _, _, _, _, lit_tbl, _, _, _> = ctx in
+  <emit_lit_handle lit_tbl s acc, lid, #tree>
+
+def emit_e_app emit_e st expr =
+  let <ctx, env, lfns, next_slot, is_tail, acc, lid> = st in
+  match collect_app expr with
+  | <"call" | fname, args> ->
+      emit_call emit_e ctx env lfns next_slot is_tail fname args acc lid
+  | _ ->
+      let <_, _, _, _, _, _, _, _, fb_lbl, _> = ctx in
+      <x_jmp fb_lbl :: acc, lid, #tree>
+
+def emit_e_binop emit_e st op lhs rhs =
+  let <ctx, env, lfns, next_slot, _, acc, lid> = st in
+  let plan = if op == "==" || op == "!=" then local_slice_test ctx env lfns lhs rhs else <> in
+  match plan with
+  | <"slice_test" | base, off, n, id> ->
+      emit_slice_test emit_e ctx env lfns next_slot op base off n id acc lid
+  | _ -> emit_binop emit_e ctx env lfns next_slot op lhs rhs acc lid
+
+def emit_e_fork emit_e st a b =
+  let <ctx, env, lfns, next_slot, _, acc, lid> = st in
+  let <_, _, _, _, _, _, _, _, fb_lbl, _> = ctx in
+  let <a1, l1, t1> = emit_e ctx env lfns next_slot false a acc lid in
+  let a1t = emit_coerce t1 #tree fb_lbl a1 in
+  let a2 = x_push rax :: a1t in
+  let <a3, l2, t2> = emit_e ctx env lfns next_slot false b a2 l1 in
+  let a3t = emit_coerce t2 #tree fb_lbl a3 in
+  <rev_prepend [x_mov_rr rsi rax; x_pop rdi; x_call "_vm_alloc_fork"] a3t, l2, #tree>
+
+def emit_e_unary emit_e st kind e =
+  let <ctx, env, lfns, next_slot, _, acc, lid> = st in
+  let <_, _, _, _, _, _, _, _, fb_lbl, _> = ctx in
+  let <a1, l1, t1> = emit_e ctx env lfns next_slot false e acc lid in
+  if kind == 0 then
+    let a1i = emit_coerce t1 #int fb_lbl a1 in
+    <x_neg_r rax :: a1i, l1, #int>
+  else if kind == 1 then
+    let a1b = emit_coerce t1 #bool fb_lbl a1 in
+    <x_xor_ri rax 1 :: a1b, l1, #bool>
+  else
+    let a1t = emit_coerce t1 #tree fb_lbl a1 in
+    <rev_prepend [x_mov_rr rdi rax; x_call "_vm_alloc_stem"] a1t, l1, #tree>
+
+def emit_e_list emit_e st xs =
+  let <ctx, env, lfns, next_slot, _, acc, lid> = st in
+  let <a1, l1> = emit_list_build emit_e ctx env lfns next_slot xs acc lid in
+  <a1, l1, #tree>
+
+def emit_e_rose emit_e st tag xs =
+  let <ctx, env, lfns, next_slot, _, acc, lid> = st in
+  let <_, _, _, _, _, _, lit_tbl, _, _, _> = ctx in
+  let a0 = emit_lit_handle lit_tbl tag acc in
+  let a1 = x_push rax :: a0 in
+  let <a2, l1> = emit_list_build emit_e ctx env lfns next_slot xs a1 lid in
+  <rev_prepend [x_mov_rr rsi rax; x_pop rdi; x_call "_vm_alloc_fork"] a2, l1, #tree>
+
+def emit_e_record emit_e st fields =
+  let <ctx, env, lfns, next_slot, _, acc, lid> = st in
+  let <_, _, _, _, _, _, lit_tbl, _, fb_lbl, _> = ctx in
+  let rec build_fs fs a l =
+    match fs with
+    | [] -> <x_mov_imm64 rax 0 :: a, l>
+    | <k, v> :: rest ->
+        let ak = emit_lit_handle lit_tbl k a in
+        let <av, lv, tv> = emit_e ctx env lfns next_slot false v (x_push rax :: ak) l in
+        let avt = emit_coerce tv #tree fb_lbl av in
+        let apair = rev_prepend [x_mov_rr rsi rax; x_pop rdi; x_call "_vm_alloc_fork"; x_push rax] avt in
+        let <ar, lr> = build_fs rest apair lv in
+        <rev_prepend [x_mov_rr rsi rax; x_pop rdi; x_call "_vm_alloc_fork"] ar, lr>
+    | _ :: rest -> build_fs rest a l
+  in
+  let <a1, l1> = build_fs fields acc lid in
+  <a1, l1, #tree>
+
+def emit_e_field emit_e st lhs fname =
+  let <ctx, env, lfns, next_slot, _, acc, lid> = st in
+  let <_, _, _, _, _, _, lit_tbl, _, fb_lbl, _> = ctx in
+  let <a1, l1, t1> = emit_e ctx env lfns next_slot false lhs acc lid in
+  let a1t = emit_coerce t1 #tree fb_lbl a1 in
+  let flen = bytes_len fname in
+  if flen == 0 then
+    <rev_prepend [x_mov_rr rsi rax; x_mov_imm64 rdi 0; x_call "_aot_rt_field_get"] a1t, l1, #tree>
+  else
+    let fid = match kv_get fname lit_tbl with | <"some" | i> -> i | _ -> 0 in
+    let flbl = "_aot_lit_" ++ int_to_bytes fid in
+    <rev_prepend [x_mov_rr rdx rax; x_mov_abs64 rdi flbl; x_mov_imm64 rsi flen; x_call "_aot_rt_field_get_lit"] a1t, l1, #tree>
+
+def emit_e_prim emit_e st pname args =
+  let <ctx, env, lfns, next_slot, _, acc, lid> = st in
+  emit_prim emit_e ctx env lfns next_slot pname args acc lid
+
+def emit_e_fallback st =
+  let <ctx, _, _, _, _, acc, lid> = st in
+  let <_, _, _, _, _, _, _, _, fb_lbl, _> = ctx in
+  <x_jmp fb_lbl :: acc, lid, #tree>
+
+def emit_expr_lm emit_expr st expr =
+  let <ctx, env, lfns, next_slot, is_tail, acc, lid> = st in
+  let <_, cur_id, <_, cur_rty>, fn_ids, sigs, std_map, lit_tbl, consts, fb_lbl, _> = ctx in
   match expr with
-  | <"e_num" | n> ->
-      <x_mov_imm64 rax n :: acc, lid, #int>
-  | <"e_bool" | true> ->
-      <x_mov_imm64 rax 1 :: acc, lid, #bool>
-  | <"e_bool" | false> ->
-      <x_mov_imm64 rax 0 :: acc, lid, #bool>
-  | <"e_leaf" |> ->
-      <x_mov_imm64 rax 0 :: acc, lid, #tree>
-  | <"e_str" | s> ->
-      <emit_lit_handle lit_tbl s acc, lid, #tree>
-  | <"e_kw" | s> ->
-      <emit_lit_handle lit_tbl s acc, lid, #tree>
-  | <"e_var" | v> ->
-      (match kv_get v env with
-       | <"some" | <k, ty>> ->
-           <x_load_disp rax rbp (slot_disp k) :: acc, lid, ty>
-       | _ ->
-           (match kv_get v consts with
-            | <"some" | <"c_int" | n>> -> <x_mov_imm64 rax n :: acc, lid, #int>
-            | <"some" | <"c_bool" | true>> -> <x_mov_imm64 rax 1 :: acc, lid, #bool>
-            | <"some" | <"c_bool" | false>> -> <x_mov_imm64 rax 0 :: acc, lid, #bool>
-            | <"some" | <"c_str" | s>> -> <emit_lit_handle lit_tbl s acc, lid, #tree>
-            | <"some" | <"c_leaf" |>> -> <x_mov_imm64 rax 0 :: acc, lid, #tree>
-            | _ -> <x_jmp fb_lbl :: acc, lid, #tree>))
-  | <"e_neg" | e> ->
-      let <a1, l1, t1> = emit_expr ctx env lfns next_slot false e acc lid in
-      let a1i = emit_coerce t1 #int fb_lbl a1 in
-      <x_neg_r rax :: a1i, l1, #int>
-  | <"e_not" | e> ->
-      let <a1, l1, t1> = emit_expr ctx env lfns next_slot false e acc lid in
-      let a1b = emit_coerce t1 #bool fb_lbl a1 in
-      <x_xor_ri rax 1 :: a1b, l1, #bool>
-  | <"e_stem" | e> ->
-      let <a1, l1, t1> = emit_expr ctx env lfns next_slot false e acc lid in
-      let a1t = emit_coerce t1 #tree fb_lbl a1 in
-      <rev_prepend [x_mov_rr rdi rax; x_call "_vm_alloc_stem"] a1t, l1, #tree>
-  | <"e_fork" | a, b> ->
-      let <a1, l1, t1> = emit_expr ctx env lfns next_slot false a acc lid in
-      let a1t = emit_coerce t1 #tree fb_lbl a1 in
-      let a2 = x_push rax :: a1t in
-      let <a3, l2, t2> = emit_expr ctx env lfns next_slot false b a2 l1 in
-      let a3t = emit_coerce t2 #tree fb_lbl a3 in
-      <rev_prepend [x_mov_rr rsi rax; x_pop rdi; x_call "_vm_alloc_fork"] a3t, l2, #tree>
-  | <"e_cons" | a, b> ->
-      emit_expr ctx env lfns next_slot false (<"e_fork" | a, b>) acc lid
-  | <"e_list" | xs> ->
-      let <a1, l1> = emit_list_build emit_expr ctx env lfns next_slot xs acc lid in
-      <a1, l1, #tree>
-  | <"e_rose" | tag, xs> ->
-      let a0 = emit_lit_handle lit_tbl tag acc in
-      let a1 = x_push rax :: a0 in
-      let <a2, l1> = emit_list_build emit_expr ctx env lfns next_slot xs a1 lid in
-      <rev_prepend [x_mov_rr rsi rax; x_pop rdi; x_call "_vm_alloc_fork"] a2, l1, #tree>
-  | <"e_record" | fields> ->
-      let rec build_fs fs a l =
-        match fs with
-        | [] -> <x_mov_imm64 rax 0 :: a, l>
-        | <k, v> :: rest ->
-            let ak = emit_lit_handle lit_tbl k a in
-            let <av, lv, tv> = emit_expr ctx env lfns next_slot false v (x_push rax :: ak) l in
-            let avt = emit_coerce tv #tree fb_lbl av in
-            let apair = rev_prepend [x_mov_rr rsi rax; x_pop rdi; x_call "_vm_alloc_fork"; x_push rax] avt in
-            let <ar, lr> = build_fs rest apair lv in
-            <rev_prepend [x_mov_rr rsi rax; x_pop rdi; x_call "_vm_alloc_fork"] ar, lr>
-        | _ :: rest -> build_fs rest a l
-      in
-      let <a1, l1> = build_fs fields acc lid in
-      <a1, l1, #tree>
-  | <"e_field" | lhs, fname> ->
-      let <a1, l1, t1> = emit_expr ctx env lfns next_slot false lhs acc lid in
-      let a1t = emit_coerce t1 #tree fb_lbl a1 in
-      let flen = bytes_len fname in
-      if flen == 0 then
-        <rev_prepend [x_mov_rr rsi rax; x_mov_imm64 rdi 0; x_call "_aot_rt_field_get"] a1t, l1, #tree>
-      else
-        let fid = match kv_get fname lit_tbl with | <"some" | i> -> i | _ -> 0 in
-        let flbl = "_aot_lit_" ++ int_to_bytes fid in
-        <rev_prepend [x_mov_rr rdx rax; x_mov_abs64 rdi flbl; x_mov_imm64 rsi flen; x_call "_aot_rt_field_get_lit"] a1t, l1, #tree>
-  | <"e_binop" | op, lhs, rhs> ->
-      let plan = if op == "==" || op == "!=" then local_slice_test ctx env lfns lhs rhs else <> in
-      (match plan with
-       | <"slice_test" | base, off, n, id> ->
-           emit_slice_test emit_expr ctx env lfns next_slot op base off n id acc lid
-       | _ -> emit_binop emit_expr ctx env lfns next_slot op lhs rhs acc lid)
-  | <"e_prim" | pname, args> ->
-      emit_prim emit_expr ctx env lfns next_slot pname args acc lid
   | <"e_let" | name, false, [], val, body> ->
       -- Roadmap Steps 4-5: proof-carrying certificate checked by the trusted
       -- verifier. #scalar binds leaves directly to slots with no node writes;
@@ -4383,12 +4424,39 @@ def rec emit_expr ctx env lfns next_slot is_tail expr acc lid =
         else quick_arms_target_ty consts std_map env sigs arms
       in
       emit_match_arms emit_expr ctx env lfns next_slot ts (next_slot + 1) is_tail arms target_ty end_lbl a2 (l1 + 1)
-  | <"e_app" | _, _> ->
-      (match collect_app expr with
-       | <"call" | fname, args> ->
-           emit_call emit_expr ctx env lfns next_slot is_tail fname args acc lid
-       | _ -> <x_jmp fb_lbl :: acc, lid, #tree>)
   | _ -> <x_jmp fb_lbl :: acc, lid, #tree>
+
+def emit_expr_cb emit_s ctx env lfns next_slot is_tail e acc lid =
+  emit_s (<ctx, env, lfns, next_slot, is_tail, acc, lid>) e
+
+def rec emit_expr_s st expr =
+  let emit_e = emit_expr_cb emit_expr_s in
+  match expr with
+  | <"e_var" | v> -> emit_e_var st v
+  | <"e_app" | _, _> -> emit_e_app emit_e st expr
+  | <"e_num" | n> -> emit_e_num st n
+  | <"e_let" | _, _, _, _, _> -> emit_expr_lm emit_e st expr
+  | <"e_match" | _, _> -> emit_expr_lm emit_e st expr
+  | <"e_binop" | op, lhs, rhs> -> emit_e_binop emit_e st op lhs rhs
+  | <"e_fork" | a, b> -> emit_e_fork emit_e st a b
+  | <"e_cons" | a, b> -> emit_e_fork emit_e st a b
+  | <"e_str" | s> -> emit_e_lit st s
+  | <"e_kw" | s> -> emit_e_lit st s
+  | <"e_bool" | b> -> emit_e_bool st b
+  | <"e_let_pat" | _, _, _> -> emit_expr_lm emit_e st expr
+  | <"e_list" | xs> -> emit_e_list emit_e st xs
+  | <"e_rose" | tag, xs> -> emit_e_rose emit_e st tag xs
+  | <"e_prim" | pname, args> -> emit_e_prim emit_e st pname args
+  | <"e_leaf" |> -> emit_e_leaf st
+  | <"e_stem" | e> -> emit_e_unary emit_e st 2 e
+  | <"e_neg" | e> -> emit_e_unary emit_e st 0 e
+  | <"e_not" | e> -> emit_e_unary emit_e st 1 e
+  | <"e_record" | fields> -> emit_e_record emit_e st fields
+  | <"e_field" | lhs, fname> -> emit_e_field emit_e st lhs fname
+  | _ -> emit_e_fallback st
+
+def emit_expr ctx env lfns next_slot is_tail expr acc lid =
+  emit_expr_s (<ctx, env, lfns, next_slot, is_tail, acc, lid>) expr
 
 def rec ptype_names ps =
   match ps with

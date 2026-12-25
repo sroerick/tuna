@@ -311,7 +311,10 @@ def heap_create_code = asm_pack_items [
   x_label "_vd_nomh";
   x_load_disp rdi rbx vm_off_hcache_ptr; x_mov_imm64 rsi 4096; x_call "_munmap_anon";
   x_load_disp rdi rbx eq_ptr; x_load_disp rsi rbx eq_cap; x_call "_munmap_anon";
-  x_load_disp rax rbx vm_off_slab_mask; x_cmp_ri rax 31; x_jnz "_vd_indiv";
+  x_load_disp rax rbx vm_off_slab_mask; x_test_rr rax rax; x_jz "_vd_indiv";
+  x_cmp_ri rax 15; x_jnz "_vd_slab_only";
+  x_load_disp rdi rbx vm_off_b_buf; x_load_disp rsi rbx vm_off_b_buf_cap; x_call "_munmap_anon";
+  x_label "_vd_slab_only";
   x_load_disp rdi rbx vm_off_slab_ptr; x_load_disp rsi rbx vm_off_slab_len; x_call "_munmap_anon";
   x_jmp "_vd_after_arenas";
   x_label "_vd_indiv";
@@ -359,8 +362,65 @@ def heap_create_code = asm_pack_items [
 -- ── Arena Growth & Node Allocation (all preserve r15 = vm*) ───────────────────
 
 def heap_alloc_code = asm_pack_items [
+  -- _vm_detach_slab(): if arenas live inside a Mode-0 slab, copy them out to
+  -- individual page-aligned mappings and unmap the slab. Preserves callee-saved regs.
+  x_label "_vm_detach_slab";
+  x_load_disp rax r15 vm_off_slab_mask;
+  x_test_rr rax rax;
+  x_jz "_vds_ret";
+  x_push rbx; x_push r12; x_push r13; x_push r14;
+  x_mov_rr r14 rax;                      -- saved slab_mask (31 or 15)
+  -- 1. nodes
+  x_load_disp rdi r15 vm_off_cap; x_shl_ri rdi 3;
+  x_call "_mmap_anon";
+  x_mov_rr rbx rax;
+  x_mov_rr rdi rbx; x_load_disp rsi r15 vm_off_nodes; x_load_disp rdx r15 vm_off_top;
+  x_call "_memcpy_qwords";
+  x_store_disp r15 vm_off_nodes rbx;
+  -- 2. ints (ensure >= 512 qwords = 4096B page-aligned)
+  x_load_disp r12 r15 vm_off_int_cap;
+  x_cmp_ri r12 512; x_jge "_vds_ic_ok"; x_mov_imm64 r12 512; x_label "_vds_ic_ok";
+  x_mov_rr rdi r12; x_shl_ri rdi 3; x_call "_mmap_anon";
+  x_mov_rr rbx rax;
+  x_mov_rr rdi rbx; x_load_disp rsi r15 vm_off_ints; x_load_disp rdx r15 vm_off_int_top;
+  x_call "_memcpy_qwords";
+  x_store_disp r15 vm_off_ints rbx;
+  x_store_disp r15 vm_off_int_cap r12;
+  -- 3. b_off & b_len (ensure >= 512 qwords = 4096B page-aligned)
+  x_load_disp r12 r15 vm_off_b_desc_cap;
+  x_cmp_ri r12 512; x_jge "_vds_dc_ok"; x_mov_imm64 r12 512; x_label "_vds_dc_ok";
+  x_mov_rr rdi r12; x_shl_ri rdi 3; x_call "_mmap_anon";
+  x_mov_rr rbx rax;
+  x_mov_rr rdi r12; x_shl_ri rdi 3; x_call "_mmap_anon";
+  x_mov_rr r13 rax;
+  x_mov_rr rdi rbx; x_load_disp rsi r15 vm_off_b_off; x_load_disp rdx r15 vm_off_b_desc_top;
+  x_call "_memcpy_qwords";
+  x_mov_rr rdi r13; x_load_disp rsi r15 vm_off_b_len; x_load_disp rdx r15 vm_off_b_desc_top;
+  x_call "_memcpy_qwords";
+  x_store_disp r15 vm_off_b_off rbx;
+  x_store_disp r15 vm_off_b_len r13;
+  x_store_disp r15 vm_off_b_desc_cap r12;
+  -- 4. b_buf (only if still inside slab, i.e. slab_mask == 31)
+  x_cmp_ri r14 31; x_jnz "_vds_unmap";
+  x_load_disp r12 r15 vm_off_b_buf_cap;
+  x_cmp_ri r12 4096; x_jge "_vds_bc_ok"; x_mov_imm64 r12 4096; x_label "_vds_bc_ok";
+  x_mov_rr rdi r12; x_call "_mmap_anon";
+  x_mov_rr rbx rax;
+  x_mov_rr rdi rbx; x_load_disp rsi r15 vm_off_b_buf; x_load_disp rdx r15 vm_off_b_buf_top;
+  x_call "_memcpy_bytes";
+  x_store_disp r15 vm_off_b_buf rbx;
+  x_store_disp r15 vm_off_b_buf_cap r12;
+  x_label "_vds_unmap";
+  x_load_disp rdi r15 vm_off_slab_ptr; x_load_disp rsi r15 vm_off_slab_len;
+  x_call "_munmap_anon";
+  x_mov_imm64 rax 0; x_store_disp r15 vm_off_slab_mask rax;
+  x_pop r14; x_pop r13; x_pop r12; x_pop rbx;
+  x_label "_vds_ret";
+  x_ret;
+
   -- _vm_grow_nodes()
   x_label "_vm_grow_nodes";
+  x_call "_vm_detach_slab";
   x_push rbx; x_push r12; x_push r13;
   x_load_disp r12 r15 vm_off_cap;
   x_mov_rr r13 r12; x_shl_ri r13 1;       -- new_cap = cap * 2
@@ -382,6 +442,7 @@ def heap_alloc_code = asm_pack_items [
 
   -- _vm_grow_ints()
   x_label "_vm_grow_ints";
+  x_call "_vm_detach_slab";
   x_push rbx; x_push r12; x_push r13;
   x_load_disp r12 r15 vm_off_int_cap;
   x_mov_rr r13 r12; x_shl_ri r13 1;
@@ -403,6 +464,7 @@ def heap_alloc_code = asm_pack_items [
 
   -- _vm_grow_b_descs()
   x_label "_vm_grow_b_descs";
+  x_call "_vm_detach_slab";
   x_push rbx; x_push r12; x_push r13; x_push r14;
   x_load_disp r12 r15 vm_off_b_desc_cap;
   x_mov_rr r13 r12; x_shl_ri r13 1;
@@ -431,6 +493,12 @@ def heap_alloc_code = asm_pack_items [
 
   -- _vm_ensure_b_buf(rdi = need_bytes)
   x_label "_vm_ensure_b_buf";
+  x_load_disp rax r15 vm_off_b_buf_top;
+  x_add_rr rax rdi;
+  x_load_disp rcx r15 vm_off_b_buf_cap;
+  x_cmp_rr rax rcx;
+  x_jle "_ebb_ok";
+  x_push rdi; x_call "_vm_detach_slab"; x_pop rdi;
   x_load_disp rax r15 vm_off_b_buf_top;
   x_add_rr rax rdi;
   x_load_disp rcx r15 vm_off_b_buf_cap;
@@ -1675,8 +1743,11 @@ def heap_gc_code = asm_pack_items [
   x_mov_rr rdx rbx;                    -- len = noff
   x_call "_memcpy_bytes";
   x_load_disp rdi rbp 80;              -- old new_b_buf
+  x_load_disp rsi rbp 120;             -- expected slab new_b_buf
+  x_cmp_rr rdi rsi; x_jz "_gro_bytes_skip_unmap";
   x_load_disp rsi rbp 96;              -- old new_b_buf_cap
   x_call "_munmap_anon";
+  x_label "_gro_bytes_skip_unmap";
   x_pop r8;                            -- new_buf
   x_pop rcx;                           -- new_cap
   x_pop rax;                           -- need
@@ -1717,42 +1788,57 @@ def heap_gc_code = asm_pack_items [
   -- _vm_compact_bfs() (preserves callee-saved regs including r15=vm*)
   x_label "_vm_compact_bfs";
   x_push rbx; x_push rbp; x_push r12; x_push r13; x_push r14;
-  x_sub_ri rsp 128;
+  x_sub_ri rsp 144;
   x_mov_rr rbp rsp;
   x_label "_gc_run_pass";
   x_load_disp rax r15 vm_off_nodes; x_store_disp rbp 0 rax;
   x_load_disp r12 r15 vm_off_top;  x_store_disp rbp 8 r12;
   x_mov_imm64 rax 0;
   x_store_disp rbp 104 rax; x_store_disp rbp 112 rax; x_store_disp rbp 120 rax;
+  x_store_disp rbp 128 rax; x_store_disp rbp 136 rax;
 
-  -- Mode 0 (release): allocate all 5 page-aligned arenas in one contiguous slab
-  -- (1 mmap + 1 munmap per full GC instead of 5+5).
+  -- Mode 0 (release): allocate all 5 arenas in one contiguous slab
+  -- (1 mmap + 1 munmap per full GC instead of 5+5), tightly packing the 4 side
+  -- arenas (ints, b_off, b_len, b_buf) into minimal 4KB pages ahead of
+  -- page-aligned new_nodes to minimize kernel zero-page faults per GC.
   x_load_disp rcx r15 vm_off_gc_mode; x_test_rr rcx rcx; x_jnz "_gc_non_release";
   x_load_disp rax r15 spare_nodes; x_test_rr rax rax; x_jz "_gc_rel_slab";
   x_mov_rr rdi r15; x_call "_drop_spare";
   x_label "_gc_rel_slab";
+  -- Compute tight capacities: int_cap = max(int_top+64, 64), desc_cap = max(b_desc_top+64, 64),
+  -- buf_cap = align8(max(b_buf_top+256, 512)).
+  x_load_disp r14 r15 vm_off_int_top; x_add_ri r14 64;       -- new_int_cap
+  x_store_disp rbp 128 r14;
+  x_shl_ri r14 3;                                            -- ints_sz
+  x_load_disp rbx r15 vm_off_b_desc_top; x_add_ri rbx 64;    -- new_b_desc_cap
+  x_store_disp rbp 136 rbx;
+  x_shl_ri rbx 3;                                            -- desc_sz
+  x_load_disp rcx r15 vm_off_b_buf_top; x_add_ri rcx 263;
+  x_shr_ri rcx 3; x_shl_ri rcx 3;                            -- buf_sz (8B aligned, >= 256)
+  x_cmp_ri rcx 512; x_jge "_gc_rel_bsz_ok"; x_mov_imm64 rcx 512;
+  x_label "_gc_rel_bsz_ok";
+  x_store_disp rbp 96 rcx;                                   -- new_b_buf_cap
+  -- side_end = align4096(ints_sz + 2*desc_sz + buf_sz)
+  x_mov_rr r12 r14; x_add_rr r12 rbx; x_add_rr r12 rbx; x_add_rr r12 rcx;
+  x_add_ri r12 4095; x_shr_ri r12 12; x_shl_ri r12 12;       -- side_end (page-aligned)
   x_load_disp r13 r15 vm_off_cap; x_shl_ri r13 3;            -- nodes_sz
-  x_load_disp r14 r15 vm_off_int_cap; x_shl_ri r14 3;        -- ints_sz
-  x_load_disp rbx r15 vm_off_b_desc_cap; x_shl_ri rbx 3;     -- desc_sz
-  x_load_disp rdi r15 vm_off_b_buf_cap;                      -- buf_sz
-  x_store_disp rbp 96 rdi;
-  x_add_rr rdi r13; x_add_rr rdi r14; x_add_rr rdi rbx; x_add_rr rdi rbx;
+  x_mov_rr rdi r12; x_add_rr rdi r13;
   x_store_disp rbp 112 rdi;                                  -- total_slab_len
   x_call "_mmap_anon";
   x_store_disp rbp 104 rax;                                  -- new_slab_ptr
   x_mov_imm64 rcx 2; x_store_disp rbp 16 rcx;
-  x_store_disp rbp 24 rax;                                   -- new_nodes
+  x_store_disp rbp 40 rax;                                   -- new_ints (+0)
+  x_mov_imm64 rcx 0; x_store_disp rbp 48 rcx;
+  x_mov_rr rdx rax; x_add_rr rdx r14; x_store_disp rbp 56 rdx; -- new_b_off
+  x_add_rr rdx rbx; x_store_disp rbp 64 rdx;                 -- new_b_len
+  x_mov_imm64 rcx 0; x_store_disp rbp 72 rcx;
+  x_add_rr rdx rbx; x_store_disp rbp 80 rdx;                 -- new_b_buf
+  x_store_disp rbp 120 rdx;                                  -- expected new_b_buf
+  x_mov_imm64 rcx 0; x_store_disp rbp 88 rcx;
+  x_add_rr rax r12; x_store_disp rbp 24 rax;                 -- new_nodes (+side_end)
   x_mov_imm64 rcx 0; x_store_disp rax 0 rcx;
   x_mov_imm64 rcx 1; x_store_disp rax 8 rcx;
   x_mov_imm64 rcx 2; x_store_disp rbp 32 rcx;
-  x_add_rr rax r13; x_store_disp rbp 40 rax;                 -- new_ints
-  x_mov_imm64 rcx 0; x_store_disp rbp 48 rcx;
-  x_add_rr rax r14; x_store_disp rbp 56 rax;                 -- new_b_off
-  x_add_rr rax rbx; x_store_disp rbp 64 rax;                 -- new_b_len
-  x_mov_imm64 rcx 0; x_store_disp rbp 72 rcx;
-  x_add_rr rax rbx; x_store_disp rbp 80 rax;                 -- new_b_buf
-  x_store_disp rbp 120 rax;                                  -- expected new_b_buf
-  x_mov_imm64 rcx 0; x_store_disp rbp 88 rcx;
   x_jmp "_gc_roots";
 
   x_label "_gc_non_release";
@@ -2067,8 +2153,12 @@ def heap_gc_code = asm_pack_items [
   x_store_disp r15 nursery_base r12;
   x_mov_imm64 rax 63; x_store_disp r15 minor_left rax;
 
-  -- If old arenas came from a single slab, unmap the whole slab in 1 syscall.
-  x_load_disp rax r15 vm_off_slab_mask; x_cmp_ri rax 31; x_jnz "_gc_old_indiv";
+  -- If old arenas came from a single slab, unmap the whole slab in 1 syscall
+  -- (and unmap detached b_buf if slab_mask == 15).
+  x_load_disp rax r15 vm_off_slab_mask; x_test_rr rax rax; x_jz "_gc_old_indiv";
+  x_cmp_ri rax 15; x_jnz "_gc_old_slab_only";
+  x_load_disp rdi r15 vm_off_b_buf; x_load_disp rsi r15 vm_off_b_buf_cap; x_call "_munmap_anon";
+  x_label "_gc_old_slab_only";
   x_load_disp rdi r15 vm_off_slab_ptr; x_load_disp rsi r15 vm_off_slab_len; x_call "_munmap_anon";
   x_jmp "_gc_install_arenas";
 
@@ -2104,14 +2194,19 @@ def heap_gc_code = asm_pack_items [
   x_load_disp rax rbp 80; x_store_disp r15 vm_off_b_buf rax;
   x_load_disp rax rbp 88; x_store_disp r15 vm_off_b_buf_top rax;
   x_load_disp rax rbp 96; x_store_disp r15 vm_off_b_buf_cap rax;
+  x_load_disp rax rbp 128; x_test_rr rax rax; x_jz "_gc_keep_side_caps";
+  x_store_disp r15 vm_off_int_cap rax;
+  x_load_disp rax rbp 136; x_store_disp r15 vm_off_b_desc_cap rax;
+  x_label "_gc_keep_side_caps";
 
-  -- Record slab ownership if new arenas came from a single slab and b_buf did not grow.
+  -- Record slab ownership: 31 = all 5 in slab, 15 = nodes/ints/b_desc in slab + b_buf separate.
   x_mov_imm64 rcx 0;
   x_load_disp rax rbp 104; x_test_rr rax rax; x_jz "_gc_slab_set";
-  x_load_disp rdx rbp 80; x_load_disp rsi rbp 120;
-  x_cmp_rr rdx rsi; x_jnz "_gc_slab_set";
   x_store_disp r15 vm_off_slab_ptr rax;
   x_load_disp rax rbp 112; x_store_disp r15 vm_off_slab_len rax;
+  x_mov_imm64 rcx 15;
+  x_load_disp rdx rbp 80; x_load_disp rsi rbp 120;
+  x_cmp_rr rdx rsi; x_jnz "_gc_slab_set";
   x_mov_imm64 rcx 31;
   x_label "_gc_slab_set";
   x_store_disp r15 vm_off_slab_mask rcx;
@@ -2156,7 +2251,7 @@ def heap_gc_code = asm_pack_items [
   x_label "_gc_th_store";
   x_store_disp r15 vm_off_gc_thresh rdx;
 
-  x_add_ri rsp 128;
+  x_add_ri rsp 144;
   x_pop r14; x_pop r13; x_pop r12; x_pop rbp; x_pop rbx;
   x_ret;
 
@@ -2217,6 +2312,7 @@ def heap_gc_code = asm_pack_items [
   -- Keep the live prefix at its original address. The tail and the spare
   -- mappings are disjoint from it. Leave room for the next full collection.
   x_label "_gc_trim";
+  x_call "_vm_detach_slab";
   x_load_disp rax r15 spare_cap; x_store_disp rsp 8 rax;
   x_load_disp r14 r15 vm_off_cap;
   x_mov_rr rdi r15; x_call "_drop_spare";

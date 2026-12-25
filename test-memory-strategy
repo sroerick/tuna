@@ -526,6 +526,10 @@ export def main mode =
   else local_nested_work 1100000 0 ["a"; "b"]
 TUNA
 
+: > "$work/q"
+: > "$work/q.lock"
+exec 3< "$work/q"
+
 vm_build_pids=()
 bin/tuna build "$src" "$work/vm" >/dev/null & vm_build_pids+=($!)
 bin/tuna build "$loop_call_src" "$work/loop_call_vm" >/dev/null & vm_build_pids+=($!)
@@ -534,13 +538,62 @@ bin/tuna build "$call_src" "$work/call_vm" >/dev/null & vm_build_pids+=($!)
 bin/tuna build "$cert_src" "$work/cert_vm" >/dev/null & vm_build_pids+=($!)
 bin/tuna build "$clb_src" "$work/clb_vm" >/dev/null & vm_build_pids+=($!)
 
-bin/tuna build --aot "$src" "$work/aot" >/dev/null & pid_aot=$!
-bin/tuna build --aot "$work/bench.tuna" "$work/bench" >/dev/null & pid_bench=$!
-bin/tuna build --aot "$cert_src" "$work/cert_aot" >/dev/null & pid_cert_aot=$!
-bin/tuna build --aot "$clb_src" "$work/clb_aot" >/dev/null & pid_clb_aot=$!
-bin/tuna build --aot "$loop_call_src" "$work/loop_call_aot" >/dev/null & pid_lc_aot=$!
-bin/tuna build --aot "$nested_call_src" "$work/nested_call_aot" >/dev/null & pid_nc_aot=$!
-bin/tuna build --aot "$call_src" "$work/call_aot" >/dev/null & pid_call_aot=$!
+# Launch all 7 --aot builds immediately at t=0. Each build runs in a subshell
+# that pushes newly unlocked tasks under flock as soon as its binary is ready,
+# then waits for the fast VM builds (already done) and transitions seamlessly
+# into a dynamic queue worker — keeping concurrency pinned to exactly $jobs
+# with zero oversubscription and zero idle-core barriers.
+aot_build_pids=()
+run_aot_build() {
+  local key=$1 src_f=$2 out_f=$3
+  (
+    set -euo pipefail
+    trap 'rc=$?; if (( rc != 0 )); then { flock -x 9; : > "$work/feeders_done"; : > "$work/aborted"; } 9>"$work/q.lock"; fi' EXIT
+    bin/tuna build --aot "$src_f" "$out_f" >/dev/null
+    {
+      flock -x 9
+      : > "$work/ready_$key"
+      case $key in
+        aot|call_aot|lc_aot|nc_aot)
+          if [[ -s $work/pending_$key ]]; then
+            cat "$work/pending_$key" >> "$work/q"
+            rm -f "$work/pending_$key"
+          fi
+          ;;
+        cert_aot)
+          if [[ -f $work/tasks_ready ]]; then
+            grep '^cert:' "$work/cert_tasks" | sed 's/^/CAOT /' >> "$work/q"
+          fi
+          ;;
+        clb_aot)
+          if [[ -f $work/tasks_ready ]]; then
+            grep '^clb:' "$work/cert_tasks" | sed 's/^/CAOT /' >> "$work/q"
+          fi
+          ;;
+        bench)
+          if [[ -f $work/tasks_ready ]]; then
+            cat "$work/bench_tasks" >> "$work/q"
+          fi
+          ;;
+      esac
+      : > "$work/fed_$key"
+      if [[ -f $work/fed_aot && -f $work/fed_bench && -f $work/fed_cert_aot \
+         && -f $work/fed_clb_aot && -f $work/fed_lc_aot && -f $work/fed_nc_aot \
+         && -f $work/fed_call_aot ]]; then
+        : > "$work/feeders_done"
+      fi
+    } 9>"$work/q.lock"
+  ) &
+  aot_build_pids+=($!)
+}
+
+run_aot_build aot "$src" "$work/aot"
+run_aot_build bench "$work/bench.tuna" "$work/bench"
+run_aot_build cert_aot "$cert_src" "$work/cert_aot"
+run_aot_build clb_aot "$clb_src" "$work/clb_aot"
+run_aot_build lc_aot "$loop_call_src" "$work/loop_call_aot"
+run_aot_build nc_aot "$nested_call_src" "$work/nested_call_aot"
+run_aot_build call_aot "$call_src" "$work/call_aot"
 
 # Only wait for the fast (~0.3s) VM builds before starting VM parity + VM cert checks
 # on idle cores while the heavier --aot builds run concurrently.
@@ -1118,77 +1171,18 @@ run_zero_gc_bench() {
   printf '%s\n' "$best" > "$work/$bmode.ms"
 }
 
-run_sharded() {
-  local nworkers=$1 prefix=$2 taskfile=$3
-  awk -v n="$nworkers" -v pfx="$work/${prefix}_" '{ print > (pfx ((NR - 1) % n)) }' "$taskfile"
-  local w sf
-  for (( w = 0; w < nworkers; w++ )); do
-    sf="$work/${prefix}_$w"
-    [[ -f $sf ]] || continue
-    (
-      set -euo pipefail
-      while read -r tag arg1 arg2 arg3 arg4 arg5; do
-        case $tag in
-          VM)
-            if [[ -n ${arg5:-} ]]; then
-              run_vm_mode "$arg1" "$arg2" "$arg3" "$arg4" "$arg5"
-            else
-              run_vm_mode "$arg1" "$arg2" "$arg3"
-            fi
-            ;;
-          AOT)
-            if [[ -n ${arg5:-} ]]; then
-              check_aot_mode "$arg1" "$arg2" "$arg3" "$arg4" "$arg5"
-            else
-              check_aot_mode "$arg1" "$arg2" "$arg3"
-            fi
-            ;;
-          CVM) check_cert_side vm "$arg1" ;;
-          CAOT) check_cert_side aot "$arg1" ;;
-          B) run_zero_gc_bench "$arg1" "$arg2" ;;
-        esac
-      done < "$sf"
-    ) &
-    SHARD_PIDS+=($!)
-  done
+aot_key_for_task() {
+  local kind=$1 mode=$2
+  case $kind in
+    main)
+      if [[ $mode == call_* ]]; then printf 'call_aot'; else printf 'aot'; fi
+      ;;
+    lc) printf 'lc_aot' ;;
+    nc) printf 'nc_aot' ;;
+  esac
 }
 
-# Stage 1 (starts at t~0.3s while all 7 --aot builds are running):
-# Run ALL VM parity modes + ALL VM cert checks on the idle cores!
-{
-  grep 'gc-mode-0-stress' "$work/parity_tasks" | sed 's/^/VM /'
-  grep 'gc-mode-1-stress' "$work/parity_tasks" | sed 's/^/VM /'
-  sed 's/^/CVM /' "$work/cert_tasks"
-  grep -vE 'gc-mode-[01]-stress' "$work/parity_tasks" | sed 's/^/VM /'
-} > "$work/vm_tasks"
-
-early_workers=$(( jobs > 8 ? jobs - 7 : 1 ))
-SHARD_PIDS=()
-run_sharded "$early_workers" vm_s "$work/vm_tasks"
-vm_stage_pids=("${SHARD_PIDS[@]}")
-
-# Stage 2: as soon as the faster --aot builds (clb, call, lc, nc, cert) finish
-# (~3-7s), wait for VM stage and immediately run their AOT checks while
-# memory_strategy and bench finish building.
-wait "$pid_clb_aot" "$pid_call_aot" "$pid_lc_aot" "$pid_nc_aot" "$pid_cert_aot"
-for wp in "${vm_stage_pids[@]}"; do
-  wait "$wp"
-done
-
-{
-  sed 's/^/CAOT /' "$work/cert_tasks"
-  grep -E '^(main call_|lc |nc )' "$work/parity_tasks" | sed 's/^/AOT /'
-} > "$work/mid_aot_tasks"
-
-mid_workers=$(( jobs > 3 ? jobs - 2 : jobs ))
-SHARD_PIDS=()
-run_sharded "$mid_workers" mid_s "$work/mid_aot_tasks"
-mid_stage_pids=("${SHARD_PIDS[@]}")
-
-# Stage 3: wait for memory_strategy --aot and bench --aot, then run the
-# remaining AOT parity modes + 22 zero-GC benchmarks across all cores.
-wait "$pid_aot" "$pid_bench"
-
+# Build zero-GC benchmark task list (heaviest first to avoid straggler tails).
 {
   for spec in \
     multisite_loop:2200000 local_multisite_loop:2200000 \
@@ -1202,14 +1196,140 @@ wait "$pid_aot" "$pid_bench"
     IFS=: read -r bmode bexp <<< "$spec"
     echo "B $bmode $bexp"
   done
-  grep -vE '^(main call_|lc |nc )' "$work/parity_tasks" | sed 's/^/AOT /'
-} > "$work/late_tasks"
+} > "$work/bench_tasks"
 
-SHARD_PIDS=()
-run_sharded "$jobs" late_s "$work/late_tasks"
-for wp in "${mid_stage_pids[@]}" "${SHARD_PIDS[@]}"; do
-  wait "$wp"
+# Seed the dynamic work queue with all VM parity (heaviest first: loop/multisite
+# m0-stress -> rest of m0-stress -> m1-stress -> CVM -> m2-stress/normal) plus
+# any AOT task groups whose builds already completed.
+{
+  flock -x 9
+  {
+    grep -E '(nested_loop|multisite|loop_region|local_region).*gc-mode-0-stress' "$work/parity_tasks" | sed 's/^/VM /'
+    grep 'gc-mode-0-stress' "$work/parity_tasks" | grep -vE '(nested_loop|multisite|loop_region|local_region)' | sed 's/^/VM /'
+    grep 'gc-mode-1-stress' "$work/parity_tasks" | sed 's/^/VM /'
+    sed 's/^/CVM /' "$work/cert_tasks"
+    grep -vE 'gc-mode-[01]-stress' "$work/parity_tasks" | sed 's/^/VM /'
+  } >> "$work/q"
+  : > "$work/tasks_ready"
+  if [[ -f $work/ready_cert_aot ]]; then
+    grep '^cert:' "$work/cert_tasks" | sed 's/^/CAOT /' >> "$work/q"
+  fi
+  if [[ -f $work/ready_clb_aot ]]; then
+    grep '^clb:' "$work/cert_tasks" | sed 's/^/CAOT /' >> "$work/q"
+  fi
+  if [[ -f $work/ready_bench ]]; then
+    cat "$work/bench_tasks" >> "$work/q"
+  fi
+} 9>"$work/q.lock"
+
+# Dynamic work-pool: start (jobs - 7) early workers while all 7 --aot builds
+# run, then ramp up to full $jobs workers as each --aot build finishes so
+# concurrency stays pinned near $jobs without oversubscribing physical cores.
+worker_loop() {
+  set -euo pipefail
+  while true; do
+    local got=0 line=""
+    {
+      flock -x 9
+      if [[ -f $work/aborted ]]; then
+        got=2
+      elif IFS= read -r line <&3; then
+        got=1
+      elif [[ -f $work/feeders_done ]]; then
+        got=2
+      fi
+    } 9>"$work/q.lock"
+    if (( got == 2 )); then
+      break
+    elif (( got == 0 )); then
+      sleep 0.01
+      continue
+    fi
+    local tag arg1 arg2 arg3 arg4 arg5 akey run_inline
+    read -r tag arg1 arg2 arg3 arg4 arg5 <<< "$line"
+    case $tag in
+      VM)
+        if [[ -n ${arg5:-} ]]; then
+          run_vm_mode "$arg1" "$arg2" "$arg3" "$arg4" "$arg5"
+        else
+          run_vm_mode "$arg1" "$arg2" "$arg3"
+        fi
+        akey=$(aot_key_for_task "$arg1" "$arg2")
+        run_inline=0
+        {
+          flock -x 9
+          if [[ -f $work/ready_$akey ]]; then
+            run_inline=1
+          else
+            if [[ -n ${arg5:-} ]]; then
+              printf 'AOT %s %s %s %s %s\n' "$arg1" "$arg2" "$arg3" "$arg4" "$arg5" >> "$work/pending_$akey"
+            else
+              printf 'AOT %s %s %s\n' "$arg1" "$arg2" "$arg3" >> "$work/pending_$akey"
+            fi
+          fi
+        } 9>"$work/q.lock"
+        if (( run_inline )); then
+          if [[ -n ${arg5:-} ]]; then
+            check_aot_mode "$arg1" "$arg2" "$arg3" "$arg4" "$arg5"
+          else
+            check_aot_mode "$arg1" "$arg2" "$arg3"
+          fi
+        fi
+        ;;
+      AOT)
+        if [[ -n ${arg5:-} ]]; then
+          check_aot_mode "$arg1" "$arg2" "$arg3" "$arg4" "$arg5"
+        else
+          check_aot_mode "$arg1" "$arg2" "$arg3"
+        fi
+        ;;
+      CVM) check_cert_side vm "$arg1" ;;
+      CAOT) check_cert_side aot "$arg1" ;;
+      B) run_zero_gc_bench "$arg1" "$arg2" ;;
+    esac
+  done
+}
+
+# Pin concurrency to $jobs: start (jobs - 7) workers while the 7 --aot builds
+# run, then spawn 1 replacement worker as each --aot build finishes.
+max_workers=$jobs
+early_workers=$(( max_workers > 7 ? max_workers - 7 : 1 ))
+worker_pids=()
+for (( w = 0; w < early_workers; w++ )); do
+  ( worker_loop ) &
+  worker_pids+=($!)
 done
+
+# As each --aot build finishes, immediately spawn a replacement worker up to max_workers.
+build_rc=0
+spawned=$early_workers
+rem_builds=("${aot_build_pids[@]}")
+while (( ${#rem_builds[@]} > 0 )); do
+  next_rem=()
+  for bp in "${rem_builds[@]}"; do
+    if ! kill -0 "$bp" 2>/dev/null; then
+      if ! wait "$bp"; then build_rc=1; fi
+      if (( spawned < max_workers )); then
+        ( worker_loop ) &
+        worker_pids+=($!)
+        spawned=$(( spawned + 1 ))
+      fi
+    else
+      next_rem+=("$bp")
+    fi
+  done
+  rem_builds=("${next_rem[@]}")
+  if (( ${#rem_builds[@]} > 0 )); then
+    sleep 0.05
+  fi
+done
+exec 3<&-
+
+worker_rc=0
+for wp in "${worker_pids[@]}"; do
+  if ! wait "$wp"; then worker_rc=1; fi
+done
+(( build_rc == 0 && worker_rc == 0 ))
 
 # Roadmap Step 5 before/after benchmark on a 2,200,000-iteration workload:
 declare -A gc_events alloc_ops region_writes

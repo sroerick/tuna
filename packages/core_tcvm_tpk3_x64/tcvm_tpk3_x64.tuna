@@ -93,6 +93,17 @@ def tpk3_rodata = asm_pack_items [
   x_bytes "\x73\x43\xd3\x4d\x1c\xf8\xa3\x96\x1e\x5b\x25\x3e\x55\x75\xd4\xdb\x2f\x5d\x49\x92\x8c\xb1\x00\x9d\x2b\x46\x51\x5e\xd6\xbc\xc6\x8c"; x_bytes (u64_le 41); -- core/aot_x64.propagate_call_hints
   x_bytes "\x62\xaf\xd5\x67\x03\xbc\xf2\x68\x34\xe7\x3c\xfa\xc4\x27\xbe\x67\x26\x79\x76\x2c\x90\x9b\xaa\xe8\xe0\x71\xc7\x80\x8f\x23\x73\xe3"; x_bytes (u64_le 42); -- core/aot_x64.collect_hints_expr
   x_bytes "\x9c\x5b\x8d\xa0\x76\x62\xda\xcb\x1f\x87\x59\xae\xe9\x3a\x63\xc7\x61\x33\xca\xeb\xc6\x4a\x3c\x4d\x69\x89\x50\x00\xfd\xa5\x4c\xe8"; x_bytes (u64_le 43); -- core/aot_x64.check_expr_packed
+  x_bytes "\x87\xda\xca\x56\x6d\x8b\x08\x63\xba\x54\x74\x17\x3b\x6d\x5e\xbb\x6c\x7d\xe8\x2d\xfd\xd1\xe3\x2e\x91\xdb\x2c\xd1\x79\x72\xf7\x7a"; x_bytes (u64_le 44); -- core/asm.x_push
+  x_bytes "\x76\x31\xd8\x45\x2b\x0b\xa2\xbc\xa8\xd1\x79\xf6\xba\xdf\x6a\xe5\xa5\x13\xf5\x43\xe9\x82\x31\x01\x5b\x18\x45\x60\x47\x2a\x0b\xe6"; x_bytes (u64_le 45); -- core/asm.x_pop
+  x_bytes "\x19\x0b\x14\x0b\x48\x21\x13\x91\xa1\x55\xbb\x9a\xaa\xfd\x72\x0c\x48\x92\x83\x44\x18\x21\x87\x82\x6c\x40\x0c\xe7\x2b\x4f\xc4\xf4"; x_bytes (u64_le 46); -- core/asm.x_mov_rr
+  x_bytes "\xe9\x18\xb0\x58\xfc\x0f\xc1\xeb\x42\xdb\xf5\xbd\x66\xc9\x28\x1c\x65\x08\x3d\x8e\x8a\x71\x03\x00\x27\x94\x51\x71\xf6\xdb\x89\x48"; x_bytes (u64_le 47); -- core/asm.x_cmp_rr
+  x_bytes "\xa0\x38\xe8\x88\x7b\xa1\x78\x1f\xf5\xba\x38\x08\x1c\xc8\x6c\x6b\x13\xe5\x87\xa0\xe4\x75\x3b\x9e\xdc\x83\x35\x9d\xa6\xdb\xc0\x84"; x_bytes (u64_le 48); -- core/asm.x_test_rr
+  x_bytes "\x3b\x79\x00\xc6\xbf\x87\x52\x67\x5f\xf4\x83\xe7\xb5\x7c\x57\x27\x6f\x74\xe7\xe3\x52\x99\xb9\x3d\x70\x39\x51\xbe\x0a\x9e\xae\xd2"; x_bytes (u64_le 49); -- core/asm.x_mov_imm64
+  x_bytes "\x3d\x71\x5c\xcf\xeb\xc2\xeb\xf4\x4e\xd5\x67\xf7\xa7\xff\xb7\x55\xa2\xc4\xb8\x09\xac\x25\xa8\x3d\x7c\xac\xb6\x91\x6e\x3e\x48\x10"; x_bytes (u64_le 50); -- core/asm.x_add_ri
+  x_bytes "\x77\xd9\x57\xca\xa7\xa0\x6d\xaf\x76\x8a\xf2\xb8\x00\xe8\xb1\x31\xb3\x84\x67\x96\x8c\xd7\x2e\xda\x41\xce\x04\xb9\xf2\x10\x7f\x2c"; x_bytes (u64_le 51); -- core/asm.x_sub_ri
+  x_bytes "\x64\x7f\xd2\x1e\xe0\x03\x76\x84\xa1\xf9\x5f\x13\x7a\xcc\xbb\x97\x1c\x88\xcd\x5f\x65\xfe\xcd\xe4\x1b\x46\x1e\xa2\xa7\xf0\xdc\x06"; x_bytes (u64_le 52); -- core/asm.x_cmp_ri
+  x_bytes "\xe4\x4e\x5a\x37\x88\x92\xd6\x80\x10\x79\xe8\x42\xfa\x8d\x07\x1c\x95\x55\x29\xe3\xe9\x2e\x98\x80\xfd\x43\x42\x79\xc0\xeb\x31\xb6"; x_bytes (u64_le 53); -- core/asm.x_load_disp
+  x_bytes "\x7e\xaf\xb4\xec\xa3\x95\xd6\x40\xc5\x96\x84\x24\x71\x0d\x1b\x00\x1f\x8e\x87\x7a\x23\x24\x57\xd5\xe3\x2e\x10\x6a\xbd\x6c\x06\xa0"; x_bytes (u64_le 54); -- core/asm.x_store_disp
   x_bytes (u64_le 0); x_bytes (u64_le 0); x_bytes (u64_le 0); x_bytes (u64_le 0); x_bytes (u64_le 0)
 ]
 
@@ -135,6 +146,9 @@ def tpk3_merkle_code = asm_pack_items [
   -- Fixed 33-byte message (0x01 || ha32): single pre-padded 64-byte block.
   -- Frame on stack (384 bytes): [0..255]=W, [256..287]=H, [288..319]=V, [320..383]=blk0
   x_label "_hash_stem_raw";
+  x_mov_abs64 rax "_sha_ni_state";
+  x_load_disp rax rax 0;
+  x_cmp_ri rax 2; x_jz "_rt_sha256_hash_stem_ni";
   x_push rbx;
   x_sub_ri rsp 384;
   x_mov_rr rbx rsi;                    -- out32
@@ -182,6 +196,9 @@ def tpk3_merkle_code = asm_pack_items [
   -- Fixed 65-byte message (0x02 || ha32 || hb32): two pre-padded 64-byte blocks.
   -- Frame on stack (448 bytes): [0..255]=W, [256..287]=H, [288..319]=V, [320..447]=blk0..blk1
   x_label "_hash_fork_raw";
+  x_mov_abs64 rax "_sha_ni_state";
+  x_load_disp rax rax 0;
+  x_cmp_ri rax 2; x_jz "_rt_sha256_hash_fork_ni";
   x_push rbx;
   x_sub_ri rsp 448;
   x_mov_rr rbx rdx;                    -- out32
@@ -699,34 +716,29 @@ def tpk3_merkle_code = asm_pack_items [
 def tpk3_decode_code = asm_pack_items [
   -- _read_varint_canon(rdi = buf, rsi = pos, rdx = limit) -> rax = val | -1, rdx = new_pos
   x_label "_read_varint_canon";
-  x_mov_rr r8 rdi;                     -- buf
-  x_mov_rr r9 rsi;                     -- start pos
-  x_mov_imm64 r10 0;                   -- shift
-  x_mov_imm64 r11 0;                   -- acc
+  x_cmp_rr rsi rdx; x_jge "_rvc_err";
+  x_load_u8_sib1 rax rdi rsi;
+  x_test_ri rax 128; x_jnz "_rvc_multi";
+  x_mov_rr rdx rsi; x_add_ri rdx 1;
+  x_ret;
+  x_label "_rvc_multi";
+  x_mov_rr r11 rax; x_and_ri r11 127;
+  x_add_ri rsi 1;
+  x_mov_imm64 rcx 7;
   x_label "_rvc_loop";
   x_cmp_rr rsi rdx; x_jge "_rvc_err";
-  x_cmp_ri r10 28; x_jg "_rvc_err";
-  x_load_u8_sib1 rax r8 rsi;
-  x_mov_rr rcx rax; x_and_ri rcx 127;
-  x_push rcx;
-  x_mov_rr rcx r10;
-  -- shift rcx into place: need shl_cl on popped value
-  x_pop rcx;
-  x_push rax;
-  x_mov_rr rax rcx;
-  x_mov_rr rcx r10;
+  x_cmp_ri rcx 28; x_jg "_rvc_err";
+  x_load_u8_sib1 r9 rdi rsi;
+  x_mov_rr rax r9; x_and_ri rax 127;
   x_shl_cl rax;
   x_or_rr r11 rax;
-  x_pop rax;
-  x_test_ri rax 128;
+  x_test_ri r9 128;
   x_jz "_rvc_end";
   x_add_ri rsi 1;
-  x_add_ri r10 7;
+  x_add_ri rcx 7;
   x_jmp "_rvc_loop";
   x_label "_rvc_end";
-  x_cmp_rr rsi r9; x_jle "_rvc_ok";
-  x_test_rr rax rax; x_jz "_rvc_err";  -- non-minimal trailing 0
-  x_label "_rvc_ok";
+  x_test_rr r9 r9; x_jz "_rvc_err";   -- non-minimal trailing 0
   x_mov_rr rax r11;
   x_mov_rr rdx rsi; x_add_ri rdx 1;
   x_ret;
@@ -956,8 +968,13 @@ def tpk3_decode_code = asm_pack_items [
   x_call "_hash_stem_raw";
   x_load_disp r8 rsp 80;
   x_load_sib8 rdi r8 rbp;
-  x_call "_vm_alloc_stem";
-  x_load_disp r8 rsp 80;
+  -- Fast inline bump-alloc stem (_td_presize guarantees top + N + 16 <= cap)
+  x_load_disp rax r15 vm_off_top;
+  x_load_disp r9 r15 vm_off_nodes;
+  x_shl_ri rdi 2; x_or_ri rdi tag_stem;
+  x_store_sib8 r9 rax rdi;
+  x_mov_rr rcx rax; x_add_ri rcx 1;
+  x_store_disp r15 vm_off_top rcx;
   x_store_sib8 r8 r12 rax;
   x_load_disp r8 rsp 64; x_mov_imm64 rax 2; x_store_u8_sib1 r8 r12 rax;
   x_jmp "_td_dfs";
@@ -1008,7 +1025,13 @@ def tpk3_decode_code = asm_pack_items [
   x_load_disp r8 rsp 80;
   x_load_sib8 rdi r8 rbp;
   x_load_sib8 rsi r8 r11;
-  x_call "_vm_alloc_fork";
+  -- Fast inline bump-alloc fork (_td_presize guarantees top + N + 16 <= cap)
+  x_load_disp rax r15 vm_off_top;
+  x_load_disp r9 r15 vm_off_nodes;
+  x_shl_ri rdi 2; x_shl_ri rsi 32; x_or_rr rdi rsi; x_or_ri rdi tag_fork;
+  x_store_sib8 r9 rax rdi;
+  x_mov_rr rcx rax; x_add_ri rcx 1;
+  x_store_disp r15 vm_off_top rcx;
   x_mov_rr rsi rax;
   x_load_disp rdi rsp 72;
   x_mov_rr rcx r12; x_shl_ri rcx 5; x_add_rr rdi rcx;
@@ -1034,17 +1057,24 @@ def tpk3_decode_code = asm_pack_items [
 
   -- Verify all nodes 1..N reachable and strictly sorted by Merkle hash
   x_mov_imm64 r12 1;
+  x_load_disp r8 rsp 64;
+  x_load_disp r9 rsp 72;
   x_label "_td_chk";
   x_cmp_rr r12 rbx; x_jg "_td_ok";
-  x_load_disp r8 rsp 64;
   x_load_u8_sib1 rax r8 r12;
   x_cmp_ri rax 2; x_jnz "_td_err_free";
   x_cmp_ri r12 1; x_jle "_td_chk_next";
-  x_load_disp r9 rsp 72;
-  x_mov_rr rdi r12; x_sub_ri rdi 1; x_shl_ri rdi 5; x_add_rr rdi r9;
   x_mov_rr rsi r12; x_shl_ri rsi 5; x_add_rr rsi r9;
+  x_mov_rr rdi rsi; x_sub_ri rdi 32;
+  x_load_disp rax rdi 0; x_bswap64_r rax;
+  x_load_disp rdx rsi 0; x_bswap64_r rdx;
+  x_cmp_rr rax rdx;
+  x_jb "_td_chk_next";
+  x_ja "_td_err_free";
   x_call "_cmp32_unsigned";
   x_cmp_ri rax 0; x_jge "_td_err_free";
+  x_load_disp r8 rsp 64;
+  x_load_disp r9 rsp 72;
   x_label "_td_chk_next";
   x_add_ri r12 1;
   x_jmp "_td_chk";

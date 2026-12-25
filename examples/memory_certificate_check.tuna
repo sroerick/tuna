@@ -556,14 +556,12 @@ def add_obs_entry obs entry =
   | h :: t -> h :: entry :: t
 
 export def main mode =
-  let dc = mc_emit_direct_cert dval dpat in
-  let nc = mc_emit_named_cert "tmp" nval nbody in
-  let dstrat = mc_verify_direct dval dpat dc in
-  let nstrat = mc_verify_named "tmp" nval nbody nc in
   if mode == "valid_direct" then
-    if dstrat == #region then "region" else "gc"
+    let dc = mc_emit_direct_cert dval dpat in
+    if mc_verify_direct dval dpat dc == #region then "region" else "gc"
   else if mode == "valid_named" then
-    if nstrat == #region then "region" else "gc"
+    let nc = mc_emit_named_cert "tmp" nval nbody in
+    if mc_verify_named "tmp" nval nbody nc == #region then "region" else "gc"
   else if mode == "scalar_direct" then
     let sc = mc_emit_direct_scalar_cert dval dpat in
     if mc_verify_direct_scalar dval dpat sc == #scalar then "scalar" else "gc"
@@ -2862,9 +2860,11 @@ export def main mode =
     let bad = mc_emit_direct_cert dval dpat_wrong in
     if mc_verify_direct dval dpat bad == #gc then "gc" else "region"
   else if mode == "reject_missing" then
+    let dc = mc_emit_direct_cert dval dpat in
     let bad = cert_with_obs dc [] in
     if mc_verify_direct dval dpat bad == #gc then "gc" else "region"
   else if mode == "reject_duplicate" then
+    let dc = mc_emit_direct_cert dval dpat in
     let obs = cert_obs dc in
     let dup = match obs with
       | h :: _ -> h :: obs
@@ -2873,18 +2873,23 @@ export def main mode =
     let bad = cert_with_obs dc dup in
     if mc_verify_direct dval dpat bad == #gc then "gc" else "region"
   else if mode == "reject_unknown" then
+    let dc = mc_emit_direct_cert dval dpat in
     let bad = cert_with_obs dc (add_obs_entry (cert_obs dc) <"obligation" | "bogus", <>>) in
     if mc_verify_direct dval dpat bad == #gc then "gc" else "region"
   else if mode == "reject_malformed_obl" then
+    let dc = mc_emit_direct_cert dval dpat in
     let bad = cert_with_obs dc (add_obs_entry (cert_obs dc) <>) in
     if mc_verify_direct dval dpat bad == #gc then "gc" else "region"
   else if mode == "reject_claims" then
+    let dc = mc_emit_direct_cert dval dpat in
     let bad = cert_with_claims dc <"claims" | false, true> in
     if mc_verify_direct dval dpat bad == #gc then "gc" else "region"
   else if mode == "reject_malformed_claims" then
+    let dc = mc_emit_direct_cert dval dpat in
     let bad = cert_with_raw_claims dc <"claims" | "not-a-bool", <>> in
     if mc_verify_direct dval dpat bad == #gc then "gc" else "region"
   else if mode == "reject_strategy" then
+    let dc = mc_emit_direct_cert dval dpat in
     let bad = cert_with_strategy dc #stack in
     if mc_verify_direct dval dpat bad == #gc then "gc" else "region"
   else if mode == "reject_malformed_cert" then

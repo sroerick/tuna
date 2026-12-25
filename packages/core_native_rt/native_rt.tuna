@@ -15,7 +15,7 @@ import "core/asm" [
   x_mov32_imm, x_mov32_rr, x_add32_rr, x_xor32_rr, x_and32_rr, x_or32_rr,
   x_not32_r, x_ror32_ri, x_shr32_ri, x_bswap32_r, x_bswap64_r,
   x_load32_disp, x_store32_disp, x_load32_sib4, x_store32_sib4,
-  x_load_u8_sib1, x_store_u8_sib1,
+  x_load_u8_sib1, x_store_u8_sib1, x_store_u8_disp,
   x_jmp, x_jz, x_jnz, x_jl, x_jge, x_jb, x_jae, x_jbe, x_ja, x_call, x_ret, x_syscall
 ]
 import "core/elf" [elf_build]
@@ -60,7 +60,13 @@ export def rt_sha256_rodata = [
   x_bytes "0123456789abcdef";
   x_align 16;
   x_label "_sha_bswap_mask";
-  x_bytes "\x03\x02\x01\x00\x07\x06\x05\x04\x0b\x0a\x09\x08\x0f\x0e\x0d\x0c"
+  x_bytes "\x03\x02\x01\x00\x07\x06\x05\x04\x0b\x0a\x09\x08\x0f\x0e\x0d\x0c";
+  x_align 16;
+  x_label "_sha_iv_s0";
+  x_bytes (u32_list [2600822924; 1359893119; 3144134277; 1779033703]);
+  x_align 16;
+  x_label "_sha_iv_s1";
+  x_bytes (u32_list [1541459225; 528734635; 2773480762; 1013904242])
 ]
 
 export def rt_sha256_bss = [
@@ -402,7 +408,7 @@ export def rt_sha256_code = asm_pack_items (list_concat [
   x_ret
 ]])
 
-export def rt_sha256_reentrant_code = [
+export def rt_sha256_reentrant_code = asm_pack_items (list_concat [[
   -- Reentrant, non-destructive SHA-256 into 32-byte raw big-endian output buffer.
   -- _rt_sha256_buf(rdi = src_ptr, rsi = src_len, rdx = out32_ptr)
   -- Frame on stack (448 bytes): [0..255]=W, [256..287]=H, [288..319]=V, [320..447]=tail
@@ -529,7 +535,174 @@ export def rt_sha256_reentrant_code = [
   x_jmp "_sth_loop";
   x_label "_sth_done";
   x_ret
-]
+  ];
+  [
+  -- Fast 1-block SHA-NI Merkle stem hash: _rt_sha256_hash_stem_ni(rdi = ha32, rsi = out32)
+  -- Precondition: _sha_ni_state == 2. Preserves r15 and all callee-saved regs.
+  x_label "_rt_sha256_hash_stem_ni";
+  x_push r15;
+  x_sub_ri rsp 64;
+  x_mov_rr r8 rsp;
+  x_mov_imm64 rax 0;
+  x_store_disp r8 32 rax; x_store_disp r8 40 rax;
+  x_store_disp r8 48 rax; x_store_disp r8 56 rax;
+  x_mov_imm64 rax 1; x_store_u8_disp r8 0 rax;
+  x_load_disp rax rdi 0;  x_store_disp r8 1 rax;
+  x_load_disp rax rdi 8;  x_store_disp r8 9 rax;
+  x_load_disp rax rdi 16; x_store_disp r8 17 rax;
+  x_load_disp rax rdi 24; x_store_disp r8 25 rax;
+  x_mov_imm64 rax 128; x_store_u8_disp r8 33 rax;
+  x_mov_imm64 rax 264; x_bswap64_r rax; x_store_disp r8 56 rax;
+
+  x_mov_abs64 r9 "_sha_bswap_mask";
+  x_movdqu_load 7 r9 0;
+  x_movdqu_load 3 r8 0;  x_pshufb 3 7;
+  x_movdqu_load 4 r8 16; x_pshufb 4 7;
+  x_movdqu_load 5 r8 32; x_pshufb 5 7;
+  x_movdqu_load 6 r8 48; x_pshufb 6 7;
+  x_mov_abs64 r10 "_sha_iv_s0";
+  x_movdqu_load 1 r10 0;
+  x_mov_abs64 r11 "_sha_iv_s1";
+  x_movdqu_load 2 r11 0;
+  x_mov_abs64 r15 "_sha_k";
+  x_mov_imm64 rcx 3;
+  x_label "_shsn_lp"
+  ];
+  shani_step4 3 4 5 6 0  true;
+  shani_step4 4 5 6 3 16 true;
+  shani_step4 5 6 3 4 32 true;
+  shani_step4 6 3 4 5 48 true;
+  [
+  x_add_ri r15 64;
+  x_sub_ri rcx 1;
+  x_jnz "_shsn_lp"
+  ];
+  shani_step4 3 4 5 6 0  false;
+  shani_step4 4 5 6 3 16 false;
+  shani_step4 5 6 3 4 32 false;
+  shani_step4 6 3 4 5 48 false;
+  [
+  x_movdqu_load 0 r10 0;
+  x_paddd_rr 1 0;
+  x_movdqu_load 0 r11 0;
+  x_paddd_rr 2 0;
+  x_pshufd 1 1 27;
+  x_pshufd 2 2 177;
+  x_movdqa 7 1;
+  x_shufps 7 2 228;
+  x_palignr 2 1 8;
+  x_movdqu_load 0 r9 0;
+  x_pshufb 7 0;
+  x_pshufb 2 0;
+  x_movdqu_store rsi 0 7;
+  x_movdqu_store rsi 16 2;
+  x_add_ri rsp 64;
+  x_pop r15;
+  x_ret;
+
+  -- Fast fused 2-block SHA-NI Merkle fork hash: _rt_sha256_hash_fork_ni(rdi = ha32, rsi = hb32, rdx = out32)
+  -- Keeps STATE0/STATE1 in xmm1/xmm2 across both blocks; writes BE digest via pshufb.
+  x_label "_rt_sha256_hash_fork_ni";
+  x_push r15;
+  x_sub_ri rsp 128;
+  x_mov_rr r8 rsp;
+  x_mov_imm64 rax 0;
+  x_store_disp r8 64 rax;  x_store_disp r8 72 rax;
+  x_store_disp r8 80 rax;  x_store_disp r8 88 rax;
+  x_store_disp r8 96 rax;  x_store_disp r8 104 rax;
+  x_store_disp r8 112 rax; x_store_disp r8 120 rax;
+  x_mov_imm64 rax 2; x_store_u8_disp r8 0 rax;
+  x_load_disp rax rdi 0;  x_store_disp r8 1 rax;
+  x_load_disp rax rdi 8;  x_store_disp r8 9 rax;
+  x_load_disp rax rdi 16; x_store_disp r8 17 rax;
+  x_load_disp rax rdi 24; x_store_disp r8 25 rax;
+  x_load_disp rax rsi 0;  x_store_disp r8 33 rax;
+  x_load_disp rax rsi 8;  x_store_disp r8 41 rax;
+  x_load_disp rax rsi 16; x_store_disp r8 49 rax;
+  x_load_disp rax rsi 24; x_store_disp r8 57 rax;
+  x_mov_imm64 rax 128; x_store_u8_disp r8 65 rax;
+  x_mov_imm64 rax 520; x_bswap64_r rax; x_store_disp r8 120 rax;
+
+  -- Block 0
+  x_mov_abs64 r9 "_sha_bswap_mask";
+  x_movdqu_load 7 r9 0;
+  x_movdqu_load 3 r8 0;  x_pshufb 3 7;
+  x_movdqu_load 4 r8 16; x_pshufb 4 7;
+  x_movdqu_load 5 r8 32; x_pshufb 5 7;
+  x_movdqu_load 6 r8 48; x_pshufb 6 7;
+  x_mov_abs64 r10 "_sha_iv_s0";
+  x_movdqu_load 1 r10 0;
+  x_mov_abs64 r11 "_sha_iv_s1";
+  x_movdqu_load 2 r11 0;
+  x_mov_abs64 r15 "_sha_k";
+  x_mov_imm64 rcx 3;
+  x_label "_shfn_b0"
+  ];
+  shani_step4 3 4 5 6 0  true;
+  shani_step4 4 5 6 3 16 true;
+  shani_step4 5 6 3 4 32 true;
+  shani_step4 6 3 4 5 48 true;
+  [
+  x_add_ri r15 64;
+  x_sub_ri rcx 1;
+  x_jnz "_shfn_b0"
+  ];
+  shani_step4 3 4 5 6 0  false;
+  shani_step4 4 5 6 3 16 false;
+  shani_step4 5 6 3 4 32 false;
+  shani_step4 6 3 4 5 48 false;
+  [
+  x_movdqu_load 0 r10 0;
+  x_paddd_rr 1 0;
+  x_movdqu_load 0 r11 0;
+  x_paddd_rr 2 0;
+  -- Save intermediate STATE0/STATE1 at [r8+0] and [r8+16] (blk0 no longer needed)
+  x_movdqu_store r8 0 1;
+  x_movdqu_store r8 16 2;
+
+  -- Block 1
+  x_movdqu_load 7 r9 0;
+  x_movdqu_load 3 r8 64;  x_pshufb 3 7;
+  x_movdqu_load 4 r8 80;  x_pshufb 4 7;
+  x_movdqu_load 5 r8 96;  x_pshufb 5 7;
+  x_movdqu_load 6 r8 112; x_pshufb 6 7;
+  x_sub_ri r15 192;
+  x_mov_imm64 rcx 3;
+  x_label "_shfn_b1"
+  ];
+  shani_step4 3 4 5 6 0  true;
+  shani_step4 4 5 6 3 16 true;
+  shani_step4 5 6 3 4 32 true;
+  shani_step4 6 3 4 5 48 true;
+  [
+  x_add_ri r15 64;
+  x_sub_ri rcx 1;
+  x_jnz "_shfn_b1"
+  ];
+  shani_step4 3 4 5 6 0  false;
+  shani_step4 4 5 6 3 16 false;
+  shani_step4 5 6 3 4 32 false;
+  shani_step4 6 3 4 5 48 false;
+  [
+  x_movdqu_load 0 r8 0;
+  x_paddd_rr 1 0;
+  x_movdqu_load 0 r8 16;
+  x_paddd_rr 2 0;
+  x_pshufd 1 1 27;
+  x_pshufd 2 2 177;
+  x_movdqa 7 1;
+  x_shufps 7 2 228;
+  x_palignr 2 1 8;
+  x_movdqu_load 0 r9 0;
+  x_pshufb 7 0;
+  x_pshufb 2 0;
+  x_movdqu_store rdx 0 7;
+  x_movdqu_store rdx 16 2;
+  x_add_ri rsp 128;
+  x_pop r15;
+  x_ret
+  ]
+])
 
 -- ── Standalone Native x86-64 SHA-256 CLI ELF64 Binary ───────────────────────
 -- Reads all of stdin into _inbuf, computes FIPS 180-4 SHA-256, writes 64-char

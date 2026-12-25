@@ -1662,6 +1662,8 @@ def vm_hot_loop_code = asm_pack_items [
   x_cmp_ri rdx 41; x_jz "_vr_jet_fb_a3";
   x_cmp_ri rdx 42; x_jz "_vr_jet_fb_a3";
   x_cmp_ri rdx 43; x_jz "_vr_jet_fb_a3";
+  x_cmp_ri rdx 53; x_jz "_vr_jet_fb_a3";
+  x_cmp_ri rdx 54; x_jz "_vr_jet_fb_a3";
   x_jmp "_vr_jet_fb_part";
   x_label "_vr_jet_fb_a3";
   -- Arity-3 partial-2 fallback: r8 = Fork(Fork(canon_f, arg1), arg2), rsi = arg3
@@ -2006,8 +2008,10 @@ def vm_jets_code = asm_pack_items [
   x_cmp_ri rdi 38; x_jz "_jet_byte_of";
   x_cmp_ri rdi 39; x_jz "_jet_u32_le";
   x_cmp_ri rdi 40; x_jz "_jet_u64_le";
+  x_cmp_ri rdi 44; x_jz "_jet_x_push";
+  x_cmp_ri rdi 45; x_jz "_jet_x_pop";
 
-  -- Direct arity-3 built-in jets: 15,17,18,19,20,36,41,42,43
+  -- Direct arity-3 built-in jets: 15,17,18,19,20,36,41,42,43,53,54
   x_cmp_ri rdi 15; x_jz "_vej_chk_arity3";
   x_cmp_ri rdi 17; x_jz "_vej_chk_arity3";
   x_cmp_ri rdi 18; x_jz "_vej_chk_arity3";
@@ -2017,6 +2021,8 @@ def vm_jets_code = asm_pack_items [
   x_cmp_ri rdi 41; x_jz "_vej_chk_arity3";
   x_cmp_ri rdi 42; x_jz "_vej_chk_arity3";
   x_cmp_ri rdi 43; x_jz "_vej_chk_arity3";
+  x_cmp_ri rdi 53; x_jz "_vej_chk_arity3";
+  x_cmp_ri rdi 54; x_jz "_vej_chk_arity3";
 
   -- AOT user jets: jet_id >= 1000, arity = (jet_id >> 16) & 7, slot = (jet_id & 0xFFFF) - 1000
   x_cmp_ri rdi 1000; x_jl "_vej_chk_arity2";
@@ -2265,6 +2271,8 @@ def vm_jets_code = asm_pack_items [
   x_cmp_ri rdi 41; x_jz "_vp2_arity3";
   x_cmp_ri rdi 42; x_jz "_vp2_arity3";
   x_cmp_ri rdi 43; x_jz "_vp2_arity3";
+  x_cmp_ri rdi 53; x_jz "_vp2_arity3";
+  x_cmp_ri rdi 54; x_jz "_vp2_arity3";
   x_load_disp r8 r15 vm_off_nodes;
   x_load_sib8 r9 r8 rdx;               -- Fork word
   x_shr_ri r9 32;                      -- arg1
@@ -2292,6 +2300,8 @@ def vm_jets_code = asm_pack_items [
   x_cmp_ri rdi 41; x_jz "_jet_propagate_call_hints";
   x_cmp_ri rdi 42; x_jz "_jet_collect_hints_expr";
   x_cmp_ri rdi 43; x_jz "_jet_check_expr_packed";
+  x_cmp_ri rdi 53; x_jz "_jet_x_load_disp";
+  x_cmp_ri rdi 54; x_jz "_jet_x_store_disp";
   x_jmp "_vej_fb";
 
   x_label "_vej_arity2";
@@ -2314,6 +2324,13 @@ def vm_jets_code = asm_pack_items [
   x_cmp_ri rdi 33; x_jz "_jet_mc_scalar_shape_ok";
   x_cmp_ri rdi 34; x_jz "_jet_mc_callee_expr_pure";
   x_cmp_ri rdi 37; x_jz "_jet_mc_loop_no_shadow";
+  x_cmp_ri rdi 46; x_jz "_jet_x_mov_rr";
+  x_cmp_ri rdi 47; x_jz "_jet_x_cmp_rr";
+  x_cmp_ri rdi 48; x_jz "_jet_x_test_rr";
+  x_cmp_ri rdi 49; x_jz "_jet_x_mov_imm64";
+  x_cmp_ri rdi 50; x_jz "_jet_x_add_ri";
+  x_cmp_ri rdi 51; x_jz "_jet_x_sub_ri";
+  x_cmp_ri rdi 52; x_jz "_jet_x_cmp_ri";
   x_cmp_ri rdi 1000; x_jl "_vej_fb";
   x_and_ri rdi 65535; x_sub_ri rdi 1000;
   x_shl_ri rdi 3;
