@@ -527,8 +527,10 @@ export def main mode =
 TUNA
 
 : > "$work/q"
+: > "$work/q_hi"
 : > "$work/q.lock"
 exec 3< "$work/q"
+exec 4< "$work/q_hi"
 
 vm_build_pids=()
 bin/tuna build "$src" "$work/vm" >/dev/null & vm_build_pids+=($!)
@@ -562,17 +564,17 @@ run_aot_build() {
           ;;
         cert_aot)
           if [[ -f $work/tasks_ready ]]; then
-            grep '^cert:' "$work/cert_tasks" | sed 's/^/CAOT /' >> "$work/q"
+            sed 's/^/CAOT /' "$work/cert_batches" >> "$work/q"
           fi
           ;;
         clb_aot)
           if [[ -f $work/tasks_ready ]]; then
-            grep '^clb:' "$work/cert_tasks" | sed 's/^/CAOT /' >> "$work/q"
+            sed 's/^/CAOT /' "$work/clb_batches" >> "$work/q"
           fi
           ;;
         bench)
           if [[ -f $work/tasks_ready ]]; then
-            cat "$work/bench_tasks" >> "$work/q"
+            cat "$work/bench_tasks" >> "$work/q_hi"
           fi
           ;;
       esac
@@ -1136,16 +1138,42 @@ clb:call_helper_branch_nested_shadow_gc:gc
 clb:call_helper_branch_nested_witness_gc:gc
 CERTS
 
-check_cert_side() {
-  local side=$1 line=$2
-  local prefix cmode expect got
-  IFS=: read -r prefix cmode expect <<< "$line"
-  got=$("$work/${prefix}_${side}" "$cmode")
-  [[ $got == "$expect" ]] || {
-    echo "memory certificate check failure ($prefix/$side, $cmode): got=$got expected=$expect" >&2
+check_cert_batch() {
+  local side=$1 prefix=$2 bfile=$3
+  local arg="batch:" exp="" cmode expect sep=""
+  while IFS=: read -r cmode expect; do
+    arg="${arg}${sep}${cmode}"
+    sep=","
+    exp="${exp}${cmode}=${expect}"$'\n'
+  done < "$bfile"
+  local got
+  got=$("$work/${prefix}_${side}" "$arg")
+  exp=${exp%$'\n'}
+  [[ $got == "$exp" ]] || {
+    echo "memory certificate batch check failure ($prefix/$side, $bfile):" >&2
+    diff -u <(printf '%s\n' "$exp") <(printf '%s\n' "$got") >&2 || true
     exit 1
   }
 }
+
+# Partition cert_tasks into batches (24 modes per cert batch, 12 per clb batch)
+# so each process decodes the embedded .tpack once per batch instead of 594 times,
+# while still checking every single mode on both VM and AOT.
+: > "$work/cert_batches"
+: > "$work/clb_batches"
+awk -v dir="$work" '
+  BEGIN { FS=":"; c_idx=0; c_n=0; b_idx=0; b_n=0 }
+  /^cert:/ {
+    if (c_n == 0) { c_idx++; print "cert " dir "/cb_cert_" c_idx > (dir "/cert_batches") }
+    print $2 ":" $3 > (dir "/cb_cert_" c_idx)
+    c_n++; if (c_n >= 24) c_n = 0
+  }
+  /^clb:/ {
+    if (b_n == 0) { b_idx++; print "clb " dir "/cb_clb_" b_idx > (dir "/clb_batches") }
+    print $2 ":" $3 > (dir "/cb_clb_" b_idx)
+    b_n++; if (b_n >= 12) b_n = 0
+  }
+' "$work/cert_tasks"
 
 run_zero_gc_bench() {
   local bmode=$1 expect=$2
@@ -1207,18 +1235,19 @@ aot_key_for_task() {
     grep -E '(nested_loop|multisite|loop_region|local_region).*gc-mode-0-stress' "$work/parity_tasks" | sed 's/^/VM /'
     grep 'gc-mode-0-stress' "$work/parity_tasks" | grep -vE '(nested_loop|multisite|loop_region|local_region)' | sed 's/^/VM /'
     grep 'gc-mode-1-stress' "$work/parity_tasks" | sed 's/^/VM /'
-    sed 's/^/CVM /' "$work/cert_tasks"
+    sed 's/^/CVM /' "$work/cert_batches"
+    sed 's/^/CVM /' "$work/clb_batches"
     grep -vE 'gc-mode-[01]-stress' "$work/parity_tasks" | sed 's/^/VM /'
   } >> "$work/q"
   : > "$work/tasks_ready"
   if [[ -f $work/ready_cert_aot ]]; then
-    grep '^cert:' "$work/cert_tasks" | sed 's/^/CAOT /' >> "$work/q"
+    sed 's/^/CAOT /' "$work/cert_batches" >> "$work/q"
   fi
   if [[ -f $work/ready_clb_aot ]]; then
-    grep '^clb:' "$work/cert_tasks" | sed 's/^/CAOT /' >> "$work/q"
+    sed 's/^/CAOT /' "$work/clb_batches" >> "$work/q"
   fi
   if [[ -f $work/ready_bench ]]; then
-    cat "$work/bench_tasks" >> "$work/q"
+    cat "$work/bench_tasks" >> "$work/q_hi"
   fi
 } 9>"$work/q.lock"
 
@@ -1233,6 +1262,8 @@ worker_loop() {
       flock -x 9
       if [[ -f $work/aborted ]]; then
         got=2
+      elif IFS= read -r line <&4; then
+        got=1
       elif IFS= read -r line <&3; then
         got=1
       elif [[ -f $work/feeders_done ]]; then
@@ -1283,8 +1314,8 @@ worker_loop() {
           check_aot_mode "$arg1" "$arg2" "$arg3"
         fi
         ;;
-      CVM) check_cert_side vm "$arg1" ;;
-      CAOT) check_cert_side aot "$arg1" ;;
+      CVM) check_cert_batch vm "$arg1" "$arg2" ;;
+      CAOT) check_cert_batch aot "$arg1" "$arg2" ;;
       B) run_zero_gc_bench "$arg1" "$arg2" ;;
     esac
   done
@@ -1324,6 +1355,7 @@ while (( ${#rem_builds[@]} > 0 )); do
   fi
 done
 exec 3<&-
+exec 4<&-
 
 worker_rc=0
 for wp in "${worker_pids[@]}"; do

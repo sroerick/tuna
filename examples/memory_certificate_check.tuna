@@ -555,7 +555,7 @@ def add_obs_entry obs entry =
   | [] -> [entry]
   | h :: t -> h :: entry :: t
 
-export def main mode =
+def run_one mode =
   if mode == "valid_direct" then
     let dc = mc_emit_direct_cert dval dpat in
     if mc_verify_direct dval dpat dc == #region then "region" else "gc"
@@ -2902,3 +2902,21 @@ export def main mode =
     if mc_verify_named "tmp" nval nbody bad == #gc then "gc" else "region"
   else
     "unknown-mode"
+
+def rec run_batch_loop s pos len acc =
+  if pos >= len then acc
+  else
+    let rest = prim("bytes.slice", s, pos, len - pos) in
+    let comma = prim("bytes.find", rest, ",") in
+    if comma < 0 then
+      acc ++ rest ++ "=" ++ run_one rest ++ "\n"
+    else
+      let m = prim("bytes.slice", rest, 0, comma) in
+      run_batch_loop s (pos + comma + 1) len (acc ++ m ++ "=" ++ run_one m ++ "\n")
+
+export def main mode =
+  let n = prim("bytes.len", mode) in
+  if n >= 6 && prim("bytes.slice", mode, 0, 6) == "batch:" then
+    run_batch_loop mode 6 n ""
+  else
+    run_one mode

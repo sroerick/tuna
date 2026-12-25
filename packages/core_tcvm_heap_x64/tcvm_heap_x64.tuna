@@ -18,7 +18,7 @@ import "core/asm" [
   x_jmp, x_jz, x_jnz, x_jl, x_jge, x_jg, x_jle, x_jb, x_jae, x_ja, x_jbe,
   x_call, x_ret, x_syscall
 ]
-import "core/linux_sys" [nr_mmap, nr_munmap, nr_exit, nr_read, nr_write]
+import "core/linux_sys" [nr_mmap, nr_munmap, nr_madvise, madv_dontneed, nr_exit, nr_read, nr_write]
 
 -- ── VM State Offsets (512B mmap struct pointed to by r15) ───────────────────
 
@@ -89,6 +89,8 @@ def spare_b_buf_cap          = 472
 def vm_off_slab_ptr          = 480
 def vm_off_slab_len          = 488
 def vm_off_slab_mask         = 496
+def vm_off_rel_ptr           = 504
+def vm_off_rel_len           = 512
 
 -- GC test controls, set by the rim entry point from the environment.
 export def tcvm_heap_bss = [
@@ -151,6 +153,17 @@ def heap_mem_clean = asm_pack_items [
   x_mov_imm64 rax nr_munmap;
   x_syscall;
   x_label "_munmap_done";
+  x_ret;
+
+  x_label "_madvise_dontneed";
+  x_test_rr rdi rdi;
+  x_jz "_madv_done";
+  x_test_rr rsi rsi;
+  x_jz "_madv_done";
+  x_mov_imm64 rdx madv_dontneed;
+  x_mov_imm64 rax nr_madvise;
+  x_syscall;
+  x_label "_madv_done";
   x_ret;
 
   -- _memcpy_bytes(rdi = dst, rsi = src, rdx = len) (clobbers rax, rcx, rdx, rsi, rdi)
@@ -346,6 +359,8 @@ def heap_create_code = asm_pack_items [
   x_shl_ri rsi 3; x_call "_munmap_anon";
   x_load_disp rdi rbx spare_b_buf; x_load_disp rsi rbx spare_b_buf_cap;
   x_call "_munmap_anon";
+  x_load_disp rdi rbx vm_off_rel_ptr; x_load_disp rsi rbx vm_off_rel_len;
+  x_call "_munmap_anon";
   x_mov_imm64 rax 0;
   x_store_disp rbx spare_nodes rax;
   x_store_disp rbx spare_cap rax;
@@ -356,6 +371,8 @@ def heap_create_code = asm_pack_items [
   x_store_disp rbx spare_b_desc_cap rax;
   x_store_disp rbx spare_b_buf rax;
   x_store_disp rbx spare_b_buf_cap rax;
+  x_store_disp rbx vm_off_rel_ptr rax;
+  x_store_disp rbx vm_off_rel_len rax;
   x_pop rbx; x_ret
 ]
 
@@ -1824,7 +1841,29 @@ def heap_gc_code = asm_pack_items [
   x_load_disp r13 r15 vm_off_cap; x_shl_ri r13 3;            -- nodes_sz
   x_mov_rr rdi r12; x_add_rr rdi r13;
   x_store_disp rbp 112 rdi;                                  -- total_slab_len
+  -- Reuse madvise(MADV_DONTNEED)-released empty virtual reservation if size matches
+  -- (within [need, need+64KB]), avoiding mmap/munmap VMA write-lock churn while
+  -- guaranteeing zeroed fresh physical pages and 0 old-space RSS.
+  x_load_disp rax r15 vm_off_rel_ptr; x_test_rr rax rax; x_jz "_gc_rel_do_mmap";
+  x_load_disp rsi r15 vm_off_rel_len;
+  x_cmp_rr rsi rdi; x_jl "_gc_rel_drop_mmap";
+  x_mov_rr rcx rdi; x_add_ri rcx 65536;
+  x_cmp_rr rsi rcx; x_jg "_gc_rel_drop_mmap";
+  x_store_disp rbp 112 rsi;                                  -- keep true VMA len
+  x_mov_imm64 rcx 0;
+  x_store_disp r15 vm_off_rel_ptr rcx;
+  x_store_disp r15 vm_off_rel_len rcx;
+  x_jmp "_gc_rel_got_slab";
+  x_label "_gc_rel_drop_mmap";
+  x_push rdi;
+  x_mov_rr rdi rax; x_call "_munmap_anon";
+  x_mov_imm64 rcx 0;
+  x_store_disp r15 vm_off_rel_ptr rcx;
+  x_store_disp r15 vm_off_rel_len rcx;
+  x_pop rdi;
+  x_label "_gc_rel_do_mmap";
   x_call "_mmap_anon";
+  x_label "_gc_rel_got_slab";
   x_store_disp rbp 104 rax;                                  -- new_slab_ptr
   x_mov_imm64 rcx 2; x_store_disp rbp 16 rcx;
   x_store_disp rbp 40 rax;                                   -- new_ints (+0)
@@ -1842,6 +1881,11 @@ def heap_gc_code = asm_pack_items [
   x_jmp "_gc_roots";
 
   x_label "_gc_non_release";
+  -- Drop any Mode-0 empty virtual reservation when running in Mode 1/2.
+  x_load_disp rax r15 vm_off_rel_ptr; x_test_rr rax rax; x_jz "_gc_nr_norel";
+  x_mov_rr rdi rax; x_load_disp rsi r15 vm_off_rel_len; x_call "_munmap_anon";
+  x_mov_imm64 rax 0; x_store_disp r15 vm_off_rel_ptr rax; x_store_disp r15 vm_off_rel_len rax;
+  x_label "_gc_nr_norel";
   -- Reuse a disjoint destination only when capacities match.
   x_load_disp rax r15 spare_nodes; x_test_rr rax rax; x_jz "_gc_alloc_nodes";
   x_load_disp rcx r15 vm_off_cap; x_load_disp rdi r15 spare_cap;
@@ -2153,12 +2197,21 @@ def heap_gc_code = asm_pack_items [
   x_store_disp r15 nursery_base r12;
   x_mov_imm64 rax 63; x_store_disp r15 minor_left rax;
 
-  -- If old arenas came from a single slab, unmap the whole slab in 1 syscall
-  -- (and unmap detached b_buf if slab_mask == 15).
+  -- If old arenas came from a single slab, release old physical pages to the OS
+  -- immediately: in Mode 0 (unwatched) use madvise(MADV_DONTNEED) + retain empty
+  -- VMA slot to cut mmap/munmap VMA churn while keeping old-space RSS at 0;
+  -- otherwise unmap the whole slab via munmap.
   x_load_disp rax r15 vm_off_slab_mask; x_test_rr rax rax; x_jz "_gc_old_indiv";
   x_cmp_ri rax 15; x_jnz "_gc_old_slab_only";
   x_load_disp rdi r15 vm_off_b_buf; x_load_disp rsi r15 vm_off_b_buf_cap; x_call "_munmap_anon";
   x_label "_gc_old_slab_only";
+  x_load_disp rax r15 vm_off_gc_mode; x_test_rr rax rax; x_jnz "_gc_old_slab_unmap";
+  x_load_disp rax r15 vm_off_rel_ptr; x_test_rr rax rax; x_jnz "_gc_old_slab_unmap";
+  x_load_disp rdi r15 vm_off_slab_ptr; x_load_disp rsi r15 vm_off_slab_len;
+  x_store_disp r15 vm_off_rel_ptr rdi; x_store_disp r15 vm_off_rel_len rsi;
+  x_call "_madvise_dontneed";
+  x_jmp "_gc_install_arenas";
+  x_label "_gc_old_slab_unmap";
   x_load_disp rdi r15 vm_off_slab_ptr; x_load_disp rsi r15 vm_off_slab_len; x_call "_munmap_anon";
   x_jmp "_gc_install_arenas";
 
@@ -2259,6 +2312,10 @@ def heap_gc_code = asm_pack_items [
   -- on stderr, then consume one command from stdin. No addresses or
   -- user data cross this boundary. The GC frame still holds the old top.
   x_label "_gc_checkpoint";
+  x_load_disp rax r15 vm_off_rel_ptr; x_test_rr rax rax; x_jz "_gc_cp_norel";
+  x_mov_rr rdi rax; x_load_disp rsi r15 vm_off_rel_len; x_call "_munmap_anon";
+  x_mov_imm64 rax 0; x_store_disp r15 vm_off_rel_ptr rax; x_store_disp r15 vm_off_rel_len rax;
+  x_label "_gc_cp_norel";
   x_sub_ri rsp 88;
   x_mov_imm64 rax 826492756; x_store_disp rsp 0 rax; -- TGC1
   x_load_disp rax r15 vm_off_gc_mode; x_store_disp rsp 8 rax;

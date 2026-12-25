@@ -395,7 +395,7 @@ def rec drop_obl_entry id obs =
       else <"obligation" | oid, w> :: drop_obl_entry id rest
   | h :: rest -> h :: drop_obl_entry id rest
 
-export def main mode =
+def run_one mode =
   if mode == "call_helper_calllet_branch_one_scalar" then
     let helpers = [mk_bc_helper "clb_i1";
                    mk_clb_outer_one_branch "clb_outer1" "clb_i1"] in
@@ -883,3 +883,21 @@ export def main mode =
        && mc_verify_named_scalar_helpers helpers2 "tmp" nval call sc == #gc
        then "gc" else "bad"
   else "bad"
+
+def rec run_batch_loop s pos len acc =
+  if pos >= len then acc
+  else
+    let rest = prim("bytes.slice", s, pos, len - pos) in
+    let comma = prim("bytes.find", rest, ",") in
+    if comma < 0 then
+      acc ++ rest ++ "=" ++ run_one rest ++ "\n"
+    else
+      let m = prim("bytes.slice", rest, 0, comma) in
+      run_batch_loop s (pos + comma + 1) len (acc ++ m ++ "=" ++ run_one m ++ "\n")
+
+export def main mode =
+  let n = prim("bytes.len", mode) in
+  if n >= 6 && prim("bytes.slice", mode, 0, 6) == "batch:" then
+    run_batch_loop mode 6 n ""
+  else
+    run_one mode
