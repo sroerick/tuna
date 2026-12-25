@@ -797,222 +797,442 @@ def rec loop_multisite_shadow n acc root =
          (match tmp2 with
           | <a, d> -> loop_multisite_shadow (n - 1) (acc + 1) root))
 
-export def main mode =
-  if mode == "stack" then
-    "stack:" ++ prim("int.to_bytes", stack_pairs 40 0 ["a"; "b"])
-  else if mode == "gc" then
-    "gc:" ++ prim("int.to_bytes", gc_pairs 40 0 ["a"; "b"])
-  else if mode == "named" then
-    "named:" ++ prim("int.to_bytes", named_tree 40 0 ["a"; "b"])
-  else if mode == "named_ints" then
-    "named_ints:" ++ prim("int.to_bytes", named_ints 40 0)
-  else if mode == "scalar_ints" then
-    "scalar_ints:" ++ prim("int.to_bytes", scalar_ints 40 0)
-  else if mode == "stem" then
-    "stem:" ++ prim("int.to_bytes", stack_stem 40 0 "root")
-  else if mode == "nested" then
-    let <a, <b, c>> = <"x", <"y", "z">> in
-    "nested:" ++ a ++ b ++ c
-  else if mode == "chained" then
+
+def main_default _ =
+    -- Escaping local constructor: the certificate is unsafe/unknown and the
+    -- strategy must keep the GC baseline path (value is returned).
+    let p = <"escaped", "value"> in
+    p
+
+def main_n0 mode =
+  if mode == "chained" then
     let <<a, b>, <c, d>> = <<"x", "y">, <"z", "w">> in
     "chained:" ++ a ++ b ++ c ++ d
-  else if mode == "ints" then
-    let <a, b> = <1, 2> in
-    "ints:" ++ prim("int.to_bytes", a + b)
-  else if mode == "list_ints" then
-    let [a; b] = [1; 2] in
-    "list_ints:" ++ prim("int.to_bytes", a + b)
-  else if mode == "list_num" then
-    let tmp = [1; 2] in
-    (match tmp with
-     | [1; x] -> "list_num:" ++ prim("int.to_bytes", x)
-     | [2; x] -> "list_num:" ++ prim("int.to_bytes", x + 10)
-     | _ -> "list_num:0")
-  else if mode == "num_leaf" then
-    let <1, y> = <1, "ok"> in
-    "num_leaf:" ++ y
   else if mode == "arith_leaf" then
     "arith_leaf:" ++ prim("int.to_bytes", arith_leaf 5)
-  else if mode == "guard_region" then
-    guard_region "g"
-  else if mode == "guard_scalar" then
-    let tmp = <1, 2> in
-    (match tmp with
-     | <1, y> when y == 2 -> "guard_scalar:ok"
-     | _ -> "guard_scalar:no")
-  else if mode == "guard_next" then
-    let tmp = <1, 2> in
-    (match tmp with
-     | <1, y> when y == 3 -> "guard_next:first"
-     | <1, y> -> "guard_next:" ++ prim("int.to_bytes", y)
-     | _ -> "guard_next:no")
-  else if mode == "multi_scalar" then
-    "multi_scalar:" ++ prim("int.to_bytes", multi_scalar 40 0)
-  else if mode == "multi_scalar_shadow" then
-    "multi_scalar_shadow:" ++ prim("int.to_bytes", multi_scalar_shadow 7)
-  else if mode == "multi_region" then
-    "multi_region:" ++ multi_region "uv"
-  else if mode == "multi_escape" then
-    "multi_escape:" ++ multi_escape
-  else if mode == "multi_shadow" then
-    "multi_shadow:" ++ multi_shadow
-  else if mode == "branch_scalar_t" then
-    "branch_scalar:" ++ prim("int.to_bytes", branch_scalar true 3)
-  else if mode == "branch_scalar_f" then
+  else if mode == "branch_shadow_f" then
+    "branch_shadow:" ++ branch_shadow false
+  else main_default <>
+
+def main_n1 mode =
+  if mode == "branch_scalar_f" then
     "branch_scalar:" ++ prim("int.to_bytes", branch_scalar false 3)
-  else if mode == "branch_scalar_inert_t" then
-    "branch_inert:" ++ prim("int.to_bytes", branch_scalar_inert true 3)
-  else if mode == "branch_scalar_inert_f" then
-    "branch_inert:" ++ prim("int.to_bytes", branch_scalar_inert false 3)
-  else if mode == "branch_scalar_shadow_t" then
-    "branch_scope:" ++ prim("int.to_bytes", branch_scalar_shadow true 4)
-  else if mode == "branch_scalar_shadow_f" then
-    "branch_scope:" ++ prim("int.to_bytes", branch_scalar_shadow false 4)
-  else if mode == "branch_region_t" then
-    "branch_region:" ++ branch_region true "uv"
-  else if mode == "branch_region_f" then
-    "branch_region:" ++ branch_region false "uv"
-  else if mode == "branch_region_inert_t" then
-    "branch_region_inert:" ++ branch_region_inert true "uv"
-  else if mode == "branch_region_inert_f" then
-    "branch_region_inert:" ++ branch_region_inert false "uv"
   else if mode == "branch_scalar_alloc_t" then
     "branch_scalar_alloc:" ++ branch_scalar_alloc true 3
   else if mode == "branch_scalar_alloc_f" then
     "branch_scalar_alloc:" ++ branch_scalar_alloc false 3
-  else if mode == "branch_region_alloc_t" then
-    "branch_region_alloc:" ++ branch_region_alloc true "uv"
-  else if mode == "branch_region_alloc_f" then
-    "branch_region_alloc:" ++ branch_region_alloc false "uv"
+  else main_default <>
+
+def main_n2 mode =
+  if prim("bytes.at", mode, 10) < 108 then main_n0 mode
+  else main_n1 mode
+
+def main_n3 mode =
+  if mode == "branch_scalar_inert_t" then
+    "branch_inert:" ++ prim("int.to_bytes", branch_scalar_inert true 3)
+  else if mode == "branch_scalar_inert_f" then
+    "branch_inert:" ++ prim("int.to_bytes", branch_scalar_inert false 3)
+  else main_default <>
+
+def main_n4 mode =
+  if mode == "branch_scalar_t" then
+    "branch_scalar:" ++ prim("int.to_bytes", branch_scalar true 3)
+  else if mode == "branch_scalar_shadow_t" then
+    "branch_scope:" ++ prim("int.to_bytes", branch_scalar_shadow true 4)
+  else if mode == "branch_scalar_shadow_f" then
+    "branch_scope:" ++ prim("int.to_bytes", branch_scalar_shadow false 4)
   else if mode == "branch_escape_t" then
     "branch_escape:" ++ branch_escape true
-  else if mode == "branch_capture_t" then
-    "branch_capture:" ++ branch_capture true
-  else if mode == "branch_shadow_f" then
-    "branch_shadow:" ++ branch_shadow false
-  else if mode == "branch_cond_escape" then
-    "branch_cond_escape:" ++ branch_cond_escape
-  else if mode == "branch_nested_tt" then
-    "branch_nested:" ++ prim("int.to_bytes", branch_nested true true 3)
-  else if mode == "branch_nested_tf" then
-    "branch_nested:" ++ prim("int.to_bytes", branch_nested true false 3)
-  else if mode == "branch_nested_f" then
-    "branch_nested:" ++ prim("int.to_bytes", branch_nested false true 3)
-  else if mode == "switch_scalar_1" then
+  else main_default <>
+
+def main_n5 mode =
+  if prim("bytes.at", mode, 14) < 115 then main_n3 mode
+  else main_n4 mode
+
+def main_n6 mode =
+  if prim("bytes.at", mode, 14) < 105 then main_n2 mode
+  else main_n5 mode
+
+def main_n7 mode =
+  if mode == "stack" then
+    "stack:" ++ prim("int.to_bytes", stack_pairs 40 0 ["a"; "b"])
+  else if mode == "gc" then
+    "gc:" ++ prim("int.to_bytes", gc_pairs 40 0 ["a"; "b"])
+  else if mode == "local_shadow" then
+    "local_shadow:" ++ prim("int.to_bytes", local_loop_shadow 20 0 (<"r", "s">))
+  else main_default <>
+
+def main_n8 mode =
+  if mode == "stem" then
+    "stem:" ++ prim("int.to_bytes", stack_stem 40 0 "root")
+  else if mode == "switch_guard_escape" then
+    switch_guard_escape
+  else if mode == "switch_guard_capture" then
+    switch_guard_capture
+  else main_default <>
+
+def main_n9 mode =
+  if prim("bytes.at", mode, 2) < 101 then main_n7 mode
+  else main_n8 mode
+
+def main_n10 mode =
+  if mode == "switch_scalar_1" then
     "switch_scalar:" ++ prim("int.to_bytes", switch_scalar 1 4)
-  else if mode == "switch_scalar_2g" then
+  else if mode == "switch_scalar_nested" then
+    "switch_scalar_nested:" ++ prim("int.to_bytes", switch_scalar_nested 1 4)
+  else if mode == "local_escape" then
+    "local_escape:" ++ prim("int.to_bytes", local_loop_escape 20 0 (<"r", "s">))
+  else main_default <>
+
+def main_n11 mode =
+  if mode == "switch_scalar_2g" then
     "switch_scalar:" ++ prim("int.to_bytes", switch_scalar 2 4)
   else if mode == "switch_scalar_2f" then
     "switch_scalar:" ++ prim("int.to_bytes", switch_scalar 2 3)
   else if mode == "switch_scalar_inert" then
     "switch_scalar:" ++ prim("int.to_bytes", switch_scalar 9 4)
-  else if mode == "switch_scalar_nested" then
-    "switch_scalar_nested:" ++ prim("int.to_bytes", switch_scalar_nested 1 4)
-  else if mode == "switch_region_1" then
-    "switch_region:" ++ switch_region 1 "uv"
-  else if mode == "switch_region_2" then
-    "switch_region:" ++ switch_region 2 "uv"
-  else if mode == "switch_region_inert" then
-    "switch_region:" ++ switch_region 9 "uv"
-  else if mode == "switch_region_alloc_1" then
-    "switch_region_alloc:" ++ switch_region_alloc 1 "uv"
-  else if mode == "switch_region_alloc_2" then
-    "switch_region_alloc:" ++ switch_region_alloc 2 "uv"
-  else if mode == "switch_scrut_escape" then
-    switch_scrut_escape
-  else if mode == "switch_guard_escape" then
-    switch_guard_escape
-  else if mode == "switch_arm_escape_2" then
-    let v = switch_arm_escape 2 in
-    "switch_arm_escape:ok"
-  else if mode == "switch_guard_capture" then
-    switch_guard_capture
-  else if mode == "switch_pattern_shadow" then
-    "switch_pattern_shadow:" ++ switch_pattern_shadow
-  else if mode == "switch_arm_shadow" then
-    "switch_arm_shadow:" ++ switch_arm_shadow
-  else if mode == "loop_region" then
-    "loop_region:" ++ prim("int.to_bytes", loop_region 20 0 (<"r", "s">))
-  else if mode == "loop_branch" then
-    "loop_branch:" ++ prim("int.to_bytes", loop_branch 20 0 (<"r", "s">))
-  else if mode == "loop_switch" then
-    "loop_switch:" ++ prim("int.to_bytes", loop_switch 20 0 (<"r", "s">))
-  else if mode == "loop_helper" then
-    "loop_helper:" ++ prim("int.to_bytes", loop_helper 20 0 (<"r", "s">) true)
-  else if mode == "loop_helper_base" then
-    "loop_helper_base:" ++ prim("int.to_bytes", loop_helper 1 0 (<"r", "s">) false)
-  else if mode == "loop_escape" then
-    "loop_escape:" ++ prim("int.to_bytes", loop_escape 20 0 (<"r", "s">))
-  else if mode == "loop_store" then
-    "loop_store:" ++ prim("int.to_bytes", loop_store 20 0 (<"r", "s">))
-  else if mode == "loop_capture" then
-    "loop_capture:" ++ prim("int.to_bytes", loop_capture 10 0 (<"r", "s">))
-  else if mode == "loop_shadow" then
-    "loop_shadow:" ++ prim("int.to_bytes", loop_shadow 20 0 (<"r", "s">))
-  else if mode == "loop_nontail" then
-    "loop_nontail:" ++ prim("int.to_bytes", loop_nontail 20 0 (<"r", "s">))
-  else if mode == "local_region" then
-    "local_region:" ++ prim("int.to_bytes", local_loop_region 20 0 (<"r", "s">))
-  else if mode == "local_branch" then
-    "local_branch:" ++ prim("int.to_bytes", local_loop_branch 20 0 (<"r", "s">))
-  else if mode == "local_switch" then
-    "local_switch:" ++ prim("int.to_bytes", local_loop_switch 20 0 (<"r", "s">))
-  else if mode == "local_helper" then
-    "local_helper:" ++ prim("int.to_bytes", local_loop_helper 20 0 (<"r", "s">) true)
-  else if mode == "local_helper_base" then
-    "local_helper_base:" ++ prim("int.to_bytes", local_loop_helper 1 0 (<"r", "s">) false)
-  else if mode == "local_escape" then
-    "local_escape:" ++ prim("int.to_bytes", local_loop_escape 20 0 (<"r", "s">))
-  else if mode == "local_store" then
-    "local_store:" ++ prim("int.to_bytes", local_loop_store 20 0 (<"r", "s">))
-  else if mode == "local_capture" then
-    "local_capture:" ++ prim("int.to_bytes", local_loop_capture 10 0 (<"r", "s">))
-  else if mode == "local_capture_helper" then
-    "local_capture_helper:" ++ prim("int.to_bytes", local_loop_capture_helper 10 0 (<"r", "s">))
-  else if mode == "local_shadow" then
-    "local_shadow:" ++ prim("int.to_bytes", local_loop_shadow 20 0 (<"r", "s">))
-  else if mode == "local_nontail" then
-    "local_nontail:" ++ prim("int.to_bytes", local_loop_nontail 20 0 (<"r", "s">))
-  else if mode == "local_alloc" then
-    "local_alloc:" ++ prim("int.to_bytes", local_loop_alloc 10 0 (<"r", "s">))
-  else if mode == "local_mutual" then
-    "local_mutual:" ++ prim("int.to_bytes", local_loop_mutual 20 0 (<"r", "s">))
-  else if mode == "multisite" then
-    "multisite:" ++ prim("int.to_bytes", loop_multisite 20 0 (<"r", "s">))
-  else if mode == "local_multisite" then
-    "local_multisite:" ++ prim("int.to_bytes", local_loop_multisite 20 0 (<"r", "s">))
-  else if mode == "multisite_escape" then
-    "multisite_escape:" ++ prim("int.to_bytes", loop_multisite_escape 20 0 (<"r", "s">))
-  else if mode == "multisite_store" then
-    "multisite_store:" ++ prim("int.to_bytes", loop_multisite_store 20 0 (<"r", "s">))
-  else if mode == "multisite_capture" then
-    "multisite_capture:" ++ prim("int.to_bytes", loop_multisite_capture 10 0 (<"r", "s">))
-  else if mode == "multisite_shadow" then
-    "multisite_shadow:" ++ prim("int.to_bytes", loop_multisite_shadow 20 0 (<"r", "s">))
-  else if mode == "nested_loop_region" then
-    "nested_loop_region:" ++ prim("int.to_bytes", nested_loop_region 20 0 (<"r", "s">))
-  else if mode == "local_nested_loop_region" then
-    "local_nested_loop_region:" ++ prim("int.to_bytes", local_nested_loop_region 20 0 (<"r", "s">))
-  else if mode == "nested_escape" then
-    "nested_escape:" ++ prim("int.to_bytes", nested_loop_escape 20 0 (<"r", "s">))
-  else if mode == "nested_store" then
-    "nested_store:" ++ prim("int.to_bytes", nested_loop_store 20 0 (<"r", "s">))
-  else if mode == "nested_capture" then
-    "nested_capture:" ++ prim("int.to_bytes", nested_loop_capture 10 0 (<"r", "s">))
-  else if mode == "nested_shadow" then
-    "nested_shadow:" ++ prim("int.to_bytes", nested_loop_shadow 20 0 (<"r", "s">))
+  else main_default <>
+
+def main_n12 mode =
+  if prim("bytes.at", mode, 15) < 102 then main_n10 mode
+  else main_n11 mode
+
+def main_n13 mode =
+  if prim("bytes.at", mode, 7) < 115 then main_n9 mode
+  else main_n12 mode
+
+def main_n14 mode =
+  if prim("bytes.at", mode, 0) < 103 then main_n6 mode
+  else main_n13 mode
+
+def main_n15 mode =
+  if mode == "named" then
+    "named:" ++ prim("int.to_bytes", named_tree 40 0 ["a"; "b"])
   else if mode == "literal" then
     let <"tag", x> = <"tag", "ok"> in
     "literal:" ++ x
   else if mode == "fallback" then
     let ["a"; x] = ["a"; "b"] in
     "fallback:" ++ x
+  else main_default <>
+
+def main_n16 mode =
+  if mode == "ints" then
+    let <a, b> = <1, 2> in
+    "ints:" ++ prim("int.to_bytes", a + b)
+  else if mode == "loop_branch" then
+    "loop_branch:" ++ prim("int.to_bytes", loop_branch 20 0 (<"r", "s">))
   else if mode == "store" then
     -- Named binding stored in an escaping constructor: must stay on GC path.
     let p = <"stored", "value"> in
     <p, "tail">
-  else
-    -- Escaping local constructor: the certificate is unsafe/unknown and the
-    -- strategy must keep the GC baseline path (value is returned).
-    let p = <"escaped", "value"> in
-    p
+  else main_default <>
+
+def main_n17 mode =
+  if prim("bytes.at", mode, 1) < 110 then main_n15 mode
+  else main_n16 mode
+
+def main_n18 mode =
+  if mode == "num_leaf" then
+    let <1, y> = <1, "ok"> in
+    "num_leaf:" ++ y
+  else if mode == "loop_helper" then
+    "loop_helper:" ++ prim("int.to_bytes", loop_helper 20 0 (<"r", "s">) true)
+  else if mode == "loop_helper_base" then
+    "loop_helper_base:" ++ prim("int.to_bytes", loop_helper 1 0 (<"r", "s">) false)
+  else main_default <>
+
+def main_n19 mode =
+  if mode == "loop_switch" then
+    "loop_switch:" ++ prim("int.to_bytes", loop_switch 20 0 (<"r", "s">))
+  else if mode == "loop_store" then
+    "loop_store:" ++ prim("int.to_bytes", loop_store 20 0 (<"r", "s">))
+  else if mode == "loop_nontail" then
+    "loop_nontail:" ++ prim("int.to_bytes", loop_nontail 20 0 (<"r", "s">))
+  else main_default <>
+
+def main_n20 mode =
+  if prim("bytes.at", mode, 5) < 110 then main_n18 mode
+  else main_n19 mode
+
+def main_n21 mode =
+  if prim("bytes.at", mode, 5) < 101 then main_n17 mode
+  else main_n20 mode
+
+def main_n22 mode =
+  if mode == "list_ints" then
+    let [a; b] = [1; 2] in
+    "list_ints:" ++ prim("int.to_bytes", a + b)
+  else if mode == "multi_escape" then
+    "multi_escape:" ++ multi_escape
+  else if mode == "multi_shadow" then
+    "multi_shadow:" ++ multi_shadow
+  else main_default <>
+
+def main_n23 mode =
+  if mode == "nested" then
+    let <a, <b, c>> = <"x", <"y", "z">> in
+    "nested:" ++ a ++ b ++ c
+  else if mode == "nested_escape" then
+    "nested_escape:" ++ prim("int.to_bytes", nested_loop_escape 20 0 (<"r", "s">))
+  else if mode == "nested_shadow" then
+    "nested_shadow:" ++ prim("int.to_bytes", nested_loop_shadow 20 0 (<"r", "s">))
+  else main_default <>
+
+def main_n24 mode =
+  if prim("bytes.at", mode, 0) < 110 then main_n22 mode
+  else main_n23 mode
+
+def main_n25 mode =
+  if mode == "list_num" then
+    let tmp = [1; 2] in
+    (match tmp with
+     | [1; x] -> "list_num:" ++ prim("int.to_bytes", x)
+     | [2; x] -> "list_num:" ++ prim("int.to_bytes", x + 10)
+     | _ -> "list_num:0")
+  else if mode == "multisite" then
+    "multisite:" ++ prim("int.to_bytes", loop_multisite 20 0 (<"r", "s">))
+  else if mode == "multisite_capture" then
+    "multisite_capture:" ++ prim("int.to_bytes", loop_multisite_capture 10 0 (<"r", "s">))
+  else main_default <>
+
+def main_n26 mode =
+  if mode == "multisite_escape" then
+    "multisite_escape:" ++ prim("int.to_bytes", loop_multisite_escape 20 0 (<"r", "s">))
+  else if mode == "multisite_store" then
+    "multisite_store:" ++ prim("int.to_bytes", loop_multisite_store 20 0 (<"r", "s">))
+  else if mode == "multisite_shadow" then
+    "multisite_shadow:" ++ prim("int.to_bytes", loop_multisite_shadow 20 0 (<"r", "s">))
+  else main_default <>
+
+def main_n27 mode =
+  if prim("bytes.at", mode, 10) < 101 then main_n25 mode
+  else main_n26 mode
+
+def main_n28 mode =
+  if prim("bytes.at", mode, 5) < 110 then main_n24 mode
+  else main_n27 mode
+
+def main_n29 mode =
+  if prim("bytes.at", mode, 3) < 116 then main_n21 mode
+  else main_n28 mode
+
+def main_n30 mode =
+  if prim("bytes.at", mode, 2) < 108 then main_n14 mode
+  else main_n29 mode
+
+def main_n31 mode =
+  if mode == "loop_capture" then
+    "loop_capture:" ++ prim("int.to_bytes", loop_capture 10 0 (<"r", "s">))
+  else if mode == "local_branch" then
+    "local_branch:" ++ prim("int.to_bytes", local_loop_branch 20 0 (<"r", "s">))
+  else if mode == "local_alloc" then
+    "local_alloc:" ++ prim("int.to_bytes", local_loop_alloc 10 0 (<"r", "s">))
+  else main_default <>
+
+def main_n32 mode =
+  if mode == "named_ints" then
+    "named_ints:" ++ prim("int.to_bytes", named_ints 40 0)
+  else if mode == "nested_loop_region" then
+    "nested_loop_region:" ++ prim("int.to_bytes", nested_loop_region 20 0 (<"r", "s">))
+  else if mode == "nested_store" then
+    "nested_store:" ++ prim("int.to_bytes", nested_loop_store 20 0 (<"r", "s">))
+  else main_default <>
+
+def main_n33 mode =
+  if prim("bytes.at", mode, 0) < 110 then main_n31 mode
+  else main_n32 mode
+
+def main_n34 mode =
+  if mode == "guard_next" then
+    let tmp = <1, 2> in
+    (match tmp with
+     | <1, y> when y == 3 -> "guard_next:first"
+     | <1, y> -> "guard_next:" ++ prim("int.to_bytes", y)
+     | _ -> "guard_next:no")
+  else if mode == "local_nontail" then
+    "local_nontail:" ++ prim("int.to_bytes", local_loop_nontail 20 0 (<"r", "s">))
+  else if mode == "local_nested_loop_region" then
+    "local_nested_loop_region:" ++ prim("int.to_bytes", local_nested_loop_region 20 0 (<"r", "s">))
+  else main_default <>
+
+def main_n35 mode =
+  if mode == "local_switch" then
+    "local_switch:" ++ prim("int.to_bytes", local_loop_switch 20 0 (<"r", "s">))
+  else if mode == "local_store" then
+    "local_store:" ++ prim("int.to_bytes", local_loop_store 20 0 (<"r", "s">))
+  else if mode == "local_mutual" then
+    "local_mutual:" ++ prim("int.to_bytes", local_loop_mutual 20 0 (<"r", "s">))
+  else main_default <>
+
+def main_n36 mode =
+  if prim("bytes.at", mode, 7) < 116 then main_n34 mode
+  else main_n35 mode
+
+def main_n37 mode =
+  if prim("bytes.at", mode, 6) < 109 then main_n33 mode
+  else main_n36 mode
+
+def main_n38 mode =
+  if mode == "local_region" then
+    "local_region:" ++ prim("int.to_bytes", local_loop_region 20 0 (<"r", "s">))
+  else if mode == "local_helper" then
+    "local_helper:" ++ prim("int.to_bytes", local_loop_helper 20 0 (<"r", "s">) true)
+  else if mode == "local_helper_base" then
+    "local_helper_base:" ++ prim("int.to_bytes", local_loop_helper 1 0 (<"r", "s">) false)
+  else main_default <>
+
+def main_n39 mode =
+  if mode == "local_capture" then
+    "local_capture:" ++ prim("int.to_bytes", local_loop_capture 10 0 (<"r", "s">))
+  else if mode == "local_capture_helper" then
+    "local_capture_helper:" ++ prim("int.to_bytes", local_loop_capture_helper 10 0 (<"r", "s">))
+  else if mode == "local_multisite" then
+    "local_multisite:" ++ prim("int.to_bytes", local_loop_multisite 20 0 (<"r", "s">))
+  else main_default <>
+
+def main_n40 mode =
+  if prim("bytes.at", mode, 9) < 116 then main_n38 mode
+  else main_n39 mode
+
+def main_n41 mode =
+  if mode == "guard_region" then
+    guard_region "g"
+  else if mode == "guard_scalar" then
+    let tmp = <1, 2> in
+    (match tmp with
+     | <1, y> when y == 2 -> "guard_scalar:ok"
+     | _ -> "guard_scalar:no")
+  else if mode == "nested_capture" then
+    "nested_capture:" ++ prim("int.to_bytes", nested_loop_capture 10 0 (<"r", "s">))
+  else main_default <>
+
+def main_n42 mode =
+  if mode == "multi_scalar" then
+    "multi_scalar:" ++ prim("int.to_bytes", multi_scalar 40 0)
+  else if mode == "multi_scalar_shadow" then
+    "multi_scalar_shadow:" ++ prim("int.to_bytes", multi_scalar_shadow 7)
+  else if mode == "multi_region" then
+    "multi_region:" ++ multi_region "uv"
+  else main_default <>
+
+def main_n43 mode =
+  if prim("bytes.at", mode, 4) < 105 then main_n41 mode
+  else main_n42 mode
+
+def main_n44 mode =
+  if prim("bytes.at", mode, 3) < 114 then main_n40 mode
+  else main_n43 mode
+
+def main_n45 mode =
+  if prim("bytes.at", mode, 11) < 110 then main_n37 mode
+  else main_n44 mode
+
+def main_n46 mode =
+  if mode == "scalar_ints" then
+    "scalar_ints:" ++ prim("int.to_bytes", scalar_ints 40 0)
+  else if mode == "branch_capture_t" then
+    "branch_capture:" ++ branch_capture true
+  else if mode == "branch_cond_escape" then
+    "branch_cond_escape:" ++ branch_cond_escape
+  else main_default <>
+
+def main_n47 mode =
+  if mode == "branch_nested_tt" then
+    "branch_nested:" ++ prim("int.to_bytes", branch_nested true true 3)
+  else if mode == "branch_nested_tf" then
+    "branch_nested:" ++ prim("int.to_bytes", branch_nested true false 3)
+  else if mode == "branch_nested_f" then
+    "branch_nested:" ++ prim("int.to_bytes", branch_nested false true 3)
+  else main_default <>
+
+def main_n48 mode =
+  if prim("bytes.at", mode, 7) < 110 then main_n46 mode
+  else main_n47 mode
+
+def main_n49 mode =
+  if mode == "branch_region_f" then
+    "branch_region:" ++ branch_region false "uv"
+  else if mode == "branch_region_alloc_t" then
+    "branch_region_alloc:" ++ branch_region_alloc true "uv"
+  else if mode == "branch_region_alloc_f" then
+    "branch_region_alloc:" ++ branch_region_alloc false "uv"
+  else main_default <>
+
+def main_n50 mode =
+  if mode == "branch_region_t" then
+    "branch_region:" ++ branch_region true "uv"
+  else if mode == "branch_region_inert_t" then
+    "branch_region_inert:" ++ branch_region_inert true "uv"
+  else if mode == "branch_region_inert_f" then
+    "branch_region_inert:" ++ branch_region_inert false "uv"
+  else main_default <>
+
+def main_n51 mode =
+  if prim("bytes.at", mode, 14) < 105 then main_n49 mode
+  else main_n50 mode
+
+def main_n52 mode =
+  if prim("bytes.at", mode, 7) < 114 then main_n48 mode
+  else main_n51 mode
+
+def main_n53 mode =
+  if mode == "loop_region" then
+    "loop_region:" ++ prim("int.to_bytes", loop_region 20 0 (<"r", "s">))
+  else if mode == "loop_escape" then
+    "loop_escape:" ++ prim("int.to_bytes", loop_escape 20 0 (<"r", "s">))
+  else if mode == "loop_shadow" then
+    "loop_shadow:" ++ prim("int.to_bytes", loop_shadow 20 0 (<"r", "s">))
+  else main_default <>
+
+def main_n54 mode =
+  if mode == "switch_arm_escape_2" then
+    let v = switch_arm_escape 2 in
+    "switch_arm_escape:ok"
+  else if mode == "switch_pattern_shadow" then
+    "switch_pattern_shadow:" ++ switch_pattern_shadow
+  else if mode == "switch_arm_shadow" then
+    "switch_arm_shadow:" ++ switch_arm_shadow
+  else main_default <>
+
+def main_n55 mode =
+  if prim("bytes.at", mode, 0) < 115 then main_n53 mode
+  else main_n54 mode
+
+def main_n56 mode =
+  if mode == "switch_region_1" then
+    "switch_region:" ++ switch_region 1 "uv"
+  else if mode == "switch_region_2" then
+    "switch_region:" ++ switch_region 2 "uv"
+  else if mode == "switch_scrut_escape" then
+    switch_scrut_escape
+  else main_default <>
+
+def main_n57 mode =
+  if mode == "switch_region_inert" then
+    "switch_region:" ++ switch_region 9 "uv"
+  else if mode == "switch_region_alloc_1" then
+    "switch_region_alloc:" ++ switch_region_alloc 1 "uv"
+  else if mode == "switch_region_alloc_2" then
+    "switch_region_alloc:" ++ switch_region_alloc 2 "uv"
+  else main_default <>
+
+def main_n58 mode =
+  if prim("bytes.at", mode, 15) < 108 then main_n56 mode
+  else main_n57 mode
+
+def main_n59 mode =
+  if prim("bytes.at", mode, 7) < 114 then main_n55 mode
+  else main_n58 mode
+
+def main_n60 mode =
+  if prim("bytes.at", mode, 2) < 105 then main_n52 mode
+  else main_n59 mode
+
+def main_n61 mode =
+  if prim("bytes.at", mode, 5) < 101 then main_n45 mode
+  else main_n60 mode
+
+export def main mode =
+  if prim("bytes.at", mode, 9) < 103 then main_n30 mode
+  else main_n61 mode

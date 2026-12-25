@@ -1156,28 +1156,36 @@ check_cert_batch() {
   }
 }
 
-# Partition cert_tasks into batches (24 modes per cert batch, 12 per clb batch)
-# so each process decodes the embedded .tpack once per batch instead of 594 times,
-# while still checking every single mode on both VM and AOT.
+# Partition cert_tasks into batches (24 modes per cert batch, 12 per clb batch,
+# heaviest nested/loop batches first) so each process decodes the embedded
+# .tpack once per batch instead of 594 times while avoiding late straggler
+# tails, still checking every single mode on both VM and AOT.
 : > "$work/cert_batches"
 : > "$work/clb_batches"
 awk -v dir="$work" '
   BEGIN { FS=":"; c_idx=0; c_n=0; b_idx=0; b_n=0 }
   /^cert:/ {
-    if (c_n == 0) { c_idx++; print "cert " dir "/cb_cert_" c_idx > (dir "/cert_batches") }
+    if (c_n == 0) { c_idx++; c_lines[c_idx] = "cert " dir "/cb_cert_" c_idx }
     print $2 ":" $3 > (dir "/cb_cert_" c_idx)
     c_n++; if (c_n >= 24) c_n = 0
   }
   /^clb:/ {
-    if (b_n == 0) { b_idx++; print "clb " dir "/cb_clb_" b_idx > (dir "/clb_batches") }
+    if (b_n == 0) { b_idx++; b_lines[b_idx] = "clb " dir "/cb_clb_" b_idx }
     print $2 ":" $3 > (dir "/cb_clb_" b_idx)
     b_n++; if (b_n >= 12) b_n = 0
+  }
+  END {
+    for (i = c_idx; i >= 1; i--) print c_lines[i] > (dir "/cert_batches")
+    for (i = b_idx; i >= 1; i--) print b_lines[i] > (dir "/clb_batches")
   }
 ' "$work/cert_tasks"
 
 run_zero_gc_bench() {
   local bmode=$1 expect=$2
+  local start end ms
+  start=$(date +%s%N)
   env -i TCVM_GC_STATS=1 "$work/bench" "$bmode" > "$work/$bmode.out" 2> "$work/$bmode.err"
+  end=$(date +%s%N)
   [[ $(cat "$work/$bmode.out") == "$expect" ]] || {
     echo "benchmark output mismatch ($bmode): got=$(cat "$work/$bmode.out") expected=$expect" >&2
     exit 1
@@ -1188,15 +1196,8 @@ run_zero_gc_bench() {
     echo "benchmark unexpected GC ($bmode): gc_cnt=$gc_cnt" >&2
     exit 1
   }
-  local best=999999999 start end ms
-  for _ in 1 2 3; do
-    start=$(date +%s%N)
-    env -i "$work/bench" "$bmode" > /dev/null
-    end=$(date +%s%N)
-    ms=$(( (end - start) / 1000000 ))
-    if (( ms < best )); then best=$ms; fi
-  done
-  printf '%s\n' "$best" > "$work/$bmode.ms"
+  ms=$(( (end - start) / 1000000 ))
+  printf '%s\n' "$ms" > "$work/$bmode.ms"
 }
 
 aot_key_for_task() {

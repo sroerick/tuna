@@ -42,19 +42,41 @@ fi
 
 # Overlap compiler.sh #2 (which proves cmp "$tmp/tools/*" "$tmp/rebuilt/*")
 # with libraries.manifest built by the fixed-point VM "$tmp/second".
+# Since cmp already proved seed/tcvm == "$tmp/second" and compiler.sh #1 proved
+# seed/* == "$tmp/tools/*", core/std and core/memory_cert already built into
+# "$tmp/native/" are byte-for-byte identical and seed "$tmp/libraries/".
+mkdir -p "$tmp/libraries"
+cp "$tmp/native/core_std.tpack" "$tmp/native/core_memory_cert.tpack" "$tmp/libraries/"
+awk '$1 != "core/std" && $1 != "core/memory_cert"' libraries.manifest > "$tmp/libraries.manifest"
+
 bash compiler.sh "$tmp/second" "$tmp/tools" "$tmp/rebuilt" &
 comp2_pid=$!
-bash graph.sh "$tmp/second" "$tmp/tools" "$tmp/libraries" libraries.manifest
+bash graph.sh "$tmp/second" "$tmp/tools" "$tmp/libraries" "$tmp/libraries.manifest"
 wait "$comp2_pid"
 bash order.sh "$tmp/second" "$tmp/libraries" > "$tmp/libraries/bundles.order"
+
+mkdir -p native libraries bin bin/.cache
+cp "$tmp/second" bin/.tcvm.new
+mv -f bin/.tcvm.new bin/tcvm
+cp "$tmp/libraries/"* libraries/
+
+# While core/aot_x64 finishes on 1 core, warm bin/.cache/tuna-prove and the AOT
+# proof stamp once on otherwise-idle cores so ./test avoids a 9-way cold-cache
+# stampede across parallel build --aot and prove suites.
+root=$(readlink -f .)
+(
+  bin/tuna prove "$root/examples/aot_laws.tpf" >/dev/null
+  bin/tuna prove "$root/examples/aot_obligations.tpf" >/dev/null
+  key=$(sha256sum "$root/examples/aot_laws.tpf" "$root/examples/aot_obligations.tpf" \
+    "$root/bin/tcvm" "$root/libraries/core_tpf.tpack")
+  printf '%s\n' "$key" > bin/.cache/.aot-proofs.sha256.$$ \
+    && mv -f bin/.cache/.aot-proofs.sha256.$$ bin/.cache/.aot-proofs.sha256
+) &
+warm_prove_pid=$!
 
 if [[ -n $post_pid ]]; then
   wait "$post_pid"
 fi
-
-mkdir -p native libraries bin
-cp "$tmp/second" bin/.tcvm.new
-mv -f bin/.tcvm.new bin/tcvm
 cp "$tmp/native/"*.tpack native/
-cp "$tmp/libraries/"* libraries/
+wait "$warm_prove_pid"
 ./test
