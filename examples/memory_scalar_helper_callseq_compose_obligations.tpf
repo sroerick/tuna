@@ -1,13 +1,13 @@
 ;; Kernel-checked scalar-model sequential helper-call composition obligations.
 ;; Selection order is #scalar -> #region -> #gc.  Outer scalar helper arms whose
-;; body is a bounded sequence of one or two local call bindings
+;; body is a bounded sequence of up to three local call bindings
 ;; `let r = inner(p, extras) in ...` followed by a scalar-pure continuation
 ;; (with optional result-binder threading into later extras and the final
 ;; expression, and optional scalar-pure guards) write no region node and open
 ;; no call window; shape-incompatible inner patterns or inner scalar-binding
 ;; budget overflow fall back to the certified caller-scoped region window,
 ;; while unknown/recursive/impure/escaping inner helpers, invalid extra
-;; arguments, binder/extra-param shadowing, more than two sequential calls, and
+;; arguments, binder/extra-param shadowing, more than three sequential calls, and
 ;; missing/tampered call-chain witnesses fall back to GC.
 
 (defn mc-and (a b)

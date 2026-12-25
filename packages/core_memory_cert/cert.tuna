@@ -976,7 +976,7 @@ def mc_chain_seq_arm_region_ok helpers fname params pat guard body =
               in
               (match call_t with
                | <"ok" | _, _, _> ->
-                   if calls >= 2 then false
+                   if calls >= 3 then false
                    else if bname == fname || mc_name_in bname params || mc_name_in bname allow then false
                    else go rest (bname :: allow) (calls + 1)
                | _ ->
@@ -1755,7 +1755,7 @@ def rec mc_plan_scalar_ok helpers name val shadows plan =
             | <"e_let" | bname, false, [], rhs, rest> ->
                 (match mc_chain_call_target_allowed helpers fname params pat allow rhs with
                  | <"ok" | _, iparams, ibody> ->
-                     if calls >= 2 || budget <= 0 then false
+                     if calls >= 3 || budget <= 0 then false
                      else if mc_name_in bname allow || mc_name_in bname forbidden then false
                      else if not (inner_body_scalar_ok iparams ibody) then false
                      else
@@ -2678,30 +2678,23 @@ def rec mc_chain_cont_call_keys helpers fname params pat allowed expr =
       go arms
   | _ -> []
 
-def mc_chain_seq_call_keys helpers fname params pat allowed body =
+def rec mc_chain_seq_call_keys_walk helpers fname params pat allowed body =
   match body with
-  | <"e_let" | b1, false, [], rhs1, rest1> ->
-      let k1 = mc_chain_call_key helpers fname params pat allowed rhs1 in
-      let allowed1 = b1 :: allowed in
-      (match rest1 with
-       | <"e_let" | b2, false, [], rhs2, rest2> ->
-           (match mc_chain_call_target_allowed helpers fname params pat allowed1 rhs2 with
-            | <"ok" | inner, iparams, ibody> ->
-                let allowed2 = b2 :: allowed1 in
-                list_concat [
-                  [k1;
-                   <"chain-call" | inner, iparams,
-                     mc_callee_summary_params inner iparams ibody,
-                     mc_expr_key rhs2>];
-                  mc_chain_cont_call_keys helpers fname params pat allowed2 rest2
-                ]
-            | _ -> [k1])
-       | _ ->
+  | <"e_let" | bname, false, [], rhs, rest> ->
+      (match mc_chain_call_target_allowed helpers fname params pat allowed rhs with
+       | <"ok" | inner, iparams, ibody> ->
+           let allowed1 = bname :: allowed in
            list_concat [
-             [k1];
-             mc_chain_cont_call_keys helpers fname params pat allowed1 rest1
-           ])
-  | _ -> []
+             [<"chain-call" | inner, iparams,
+               mc_callee_summary_params inner iparams ibody,
+               mc_expr_key rhs>];
+             mc_chain_seq_call_keys_walk helpers fname params pat allowed1 rest
+           ]
+       | _ -> mc_chain_cont_call_keys helpers fname params pat allowed body)
+  | _ -> mc_chain_cont_call_keys helpers fname params pat allowed body
+
+def mc_chain_seq_call_keys helpers fname params pat allowed body =
+  mc_chain_seq_call_keys_walk helpers fname params pat allowed body
 
 def mc_chain_arm_key helpers fname params pat guard body =
   match mc_chain_arm_target helpers fname params pat guard body with

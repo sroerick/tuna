@@ -1,0 +1,355 @@
+;; Kernel-checked scalar-model three-call sequential helper composition obligations.
+;; Selection order is #scalar -> #region -> #gc.  Outer scalar helper arms whose
+;; body is a bounded sequence of up to three local call bindings
+;; `let r = inner(p, extras) in ...` followed by a scalar-pure branching
+;; continuation over result binders write no region node and open no call
+;; window; shape-incompatible inner patterns or inner scalar-binding budget
+;; overflow fall back to the certified caller-scoped region window, while
+;; unknown/recursive/impure/escaping inner helpers, invalid extra arguments,
+;; binder/extra-param shadowing, more than three sequential calls, and
+;; missing/tampered call-chain/branch-tail witnesses fall back to GC.
+
+(defn mc-and (a b)
+  (match a
+    (leaf leaf)
+    (stem u b)
+    (fork x y leaf)))
+
+(defn rec iteq (a b)
+  (match a
+    (leaf
+      (match b
+        (leaf (stem leaf))
+        (stem x leaf)
+        (fork x y leaf)))
+    (stem a1
+      (match b
+        (leaf leaf)
+        (stem b1 (iteq a1 b1))
+        (fork x y leaf)))
+    (fork a1 a2
+      (match b
+        (leaf leaf)
+        (stem x leaf)
+        (fork b1 b2 (mc-and (iteq a1 b1) (iteq a2 b2)))))))
+
+(defn rec sadd (a b)
+  (match a
+    (leaf b)
+    (stem a1 (stem (sadd a1 b)))
+    (fork x y leaf)))
+
+(defn rec sappend (xs ys)
+  (match xs
+    (leaf ys)
+    (stem x (stem (sappend x ys)))
+    (fork h t (fork h (sappend t ys)))))
+
+(defn rec sleaves (t)
+  (match t
+    (leaf (fork leaf leaf))
+    (stem x (fork (stem x) leaf))
+    (fork a b (sappend (sleaves a) (sleaves b)))))
+
+;; State = (heap, region, slots, call_window_depth)
+(defn sl9-state (heap region slots calls)
+  (fork heap (fork region (fork slots calls))))
+
+(defn sl9-heap (s)
+  (match s
+    (leaf leaf)
+    (stem x leaf)
+    (fork heap rest heap)))
+
+(defn sl9-region (s)
+  (match s
+    (leaf leaf)
+    (stem x leaf)
+    (fork heap rest
+      (match rest
+        (leaf leaf)
+        (stem x leaf)
+        (fork region rest2 region)))))
+
+(defn sl9-slots (s)
+  (match s
+    (leaf leaf)
+    (stem x leaf)
+    (fork heap rest
+      (match rest
+        (leaf leaf)
+        (stem x leaf)
+        (fork region rest2
+          (match rest2
+            (leaf leaf)
+            (stem x leaf)
+            (fork slots calls slots)))))))
+
+(defn sl9-calls (s)
+  (match s
+    (leaf leaf)
+    (stem x leaf)
+    (fork heap rest
+      (match rest
+        (leaf leaf)
+        (stem x leaf)
+        (fork region rest2
+          (match rest2
+            (leaf leaf)
+            (stem x leaf)
+            (fork slots calls calls)))))))
+
+(defn sl9-gc-alloc (s tree)
+  (match s
+    (leaf leaf)
+    (stem x leaf)
+    (fork heap rest
+      (match rest
+        (leaf leaf)
+        (stem x leaf)
+        (fork region rest2
+          (match rest2
+            (leaf leaf)
+            (stem x leaf)
+            (fork slots calls
+              (fork (fork tree heap) (fork region (fork slots calls))))))))))
+
+(defn sl9-region-call (s tree)
+  (match s
+    (leaf leaf)
+    (stem x leaf)
+    (fork heap rest
+      (match rest
+        (leaf leaf)
+        (stem x leaf)
+        (fork region rest2
+          (match rest2
+            (leaf leaf)
+            (stem x leaf)
+            (fork slots calls
+              (fork heap
+                (fork (fork tree region)
+                  (fork slots (stem calls)))))))))))
+
+(defn sl3-scalar-run (s tree)
+  (match s
+    (leaf leaf)
+    (stem x leaf)
+    (fork heap rest
+      (match rest
+        (leaf leaf)
+        (stem x leaf)
+        (fork region rest2
+          (match rest2
+            (leaf leaf)
+            (stem x leaf)
+            (fork slots calls
+              (fork heap (fork region (fork (sleaves tree) calls))))))))))
+
+
+
+
+;; Valid branching-continuation shapes: stem depth 0..5 encodes one-call +
+;; branched continuation, two-call + nested branch arms, guarded calllet branch,
+;; result-threaded second call + branch, callseq calllet branch, and loop
+;; calllet branch.
+(defn sl9-shape-ok (shape)
+  (match shape
+    (leaf (stem leaf))
+    (stem a
+      (match a
+        (leaf (stem leaf))
+        (stem b
+          (match b
+            (leaf (stem leaf))
+            (stem c
+              (match c
+                (leaf (stem leaf))
+                (stem d
+                  (match d
+                    (leaf (stem leaf))
+                    (stem e
+                      (match e
+                        (leaf (stem leaf))
+                        (stem f leaf)
+                        (fork x y leaf)))
+                    (fork x y leaf)))
+                (fork x y leaf)))
+            (fork x y leaf)))
+        (fork x y leaf)))
+    (fork x y leaf)))
+
+;; Shape-incompatible inner pattern and inner scalar-binding budget overflow
+;; fall back to the certified caller-scoped region call window.
+(defn sl9-region-ok (shape)
+  (match shape
+    (leaf leaf)
+    (stem x leaf)
+    (fork a b
+      (match a
+        (leaf
+          (match b
+            (leaf (stem leaf))
+            (stem x (stem leaf))
+            (fork x y leaf)))
+        (stem x leaf)
+        (fork x y leaf)))))
+
+(defn sl9-witness (shape)
+  (fork (stem leaf) shape))
+
+(defn sl9-verify-scalar (shape w)
+  (mc-and (sl9-shape-ok shape)
+          (iteq w (sl9-witness shape))))
+
+(defn sl9-verify-region (shape w)
+  (mc-and (sl9-region-ok shape)
+          (iteq w (sl9-witness shape))))
+
+(defn sl9-verdict (shape w)
+  (match (sl9-verify-scalar shape w)
+    (leaf
+      (match (sl9-verify-region shape w)
+        (leaf leaf)
+        (stem u (stem leaf))
+        (fork x y leaf)))
+    (stem u (stem (stem leaf)))
+    (fork x y leaf)))
+
+(defn sl9-scalar-run (s tree)
+  (match s
+    (leaf leaf)
+    (stem x leaf)
+    (fork heap rest
+      (match rest
+        (leaf leaf)
+        (stem x leaf)
+        (fork region rest2
+          (match rest2
+            (leaf leaf)
+            (stem x leaf)
+            (fork slots calls
+              (fork heap (fork region (fork (fork (sleaves tree) (fork leaf leaf)) calls))))))))))
+
+(defn sl9-run (verdict s tree)
+  (match verdict
+    (leaf (sl9-gc-alloc s tree))
+    (stem u
+      (match u
+        (leaf (sl9-region-call s tree))
+        (stem v
+          (match v
+            (leaf (sl9-scalar-run s tree))
+            (stem x (sl9-gc-alloc s tree))
+            (fork x y (sl9-gc-alloc s tree))))
+        (fork x y (sl9-gc-alloc s tree))))
+    (fork x y (sl9-gc-alloc s tree))))
+
+;; --- Positive branching helper-call scalar selection laws ---
+
+(theorem scalar-calllet-three-one-selects-scalar
+  (= (sl9-verdict leaf (sl9-witness leaf)) (stem (stem leaf)))
+  (reduce))
+
+(theorem scalar-calllet-three-two-selects-scalar
+  (= (sl9-verdict (stem leaf) (sl9-witness (stem leaf)))
+     (stem (stem leaf)))
+  (reduce))
+
+(theorem scalar-calllet-three-guarded-selects-scalar
+  (= (sl9-verdict (stem (stem leaf)) (sl9-witness (stem (stem leaf))))
+     (stem (stem leaf)))
+  (reduce))
+
+(theorem scalar-calllet-three-result-thread-selects-scalar
+  (= (sl9-verdict (stem (stem (stem leaf)))
+       (sl9-witness (stem (stem (stem leaf)))))
+     (stem (stem leaf)))
+  (reduce))
+
+(theorem scalar-calllet-three-callseq-selects-scalar
+  (= (sl9-verdict (stem (stem (stem (stem leaf))))
+       (sl9-witness (stem (stem (stem (stem leaf))))))
+     (stem (stem leaf)))
+  (reduce))
+
+(theorem scalar-calllet-three-loop-selects-scalar
+  (= (sl9-verdict (stem (stem (stem (stem (stem leaf)))))
+       (sl9-witness (stem (stem (stem (stem (stem leaf)))))))
+     (stem (stem leaf)))
+  (reduce))
+
+;; --- Fallbacks: shape/budget region, unsafe/tampered GC ---
+
+(theorem scalar-calllet-three-shape-incompatible-falls-back-region
+  (= (sl9-verdict (fork leaf leaf) (sl9-witness (fork leaf leaf)))
+     (stem leaf))
+  (reduce))
+
+(theorem scalar-calllet-three-inner-budget-falls-back-region
+  (= (sl9-verdict (fork leaf (stem leaf))
+       (sl9-witness (fork leaf (stem leaf))))
+     (stem leaf))
+  (reduce))
+
+(theorem scalar-calllet-three-unknown-recursive-falls-back-gc
+  (= (sl9-verdict (fork (stem leaf) leaf)
+       (sl9-witness (fork (stem leaf) leaf)))
+     leaf)
+  (reduce))
+
+(theorem scalar-calllet-three-impure-escape-falls-back-gc
+  (= (sl9-verdict (fork (stem (stem leaf)) leaf)
+       (sl9-witness (fork (stem (stem leaf)) leaf)))
+     leaf)
+  (reduce))
+
+(theorem scalar-calllet-three-binder-shadow-falls-back-gc
+  (= (sl9-verdict (fork (stem (stem (stem leaf))) leaf)
+       (sl9-witness (fork (stem (stem (stem leaf))) leaf)))
+     leaf)
+  (reduce))
+
+(theorem scalar-calllet-three-missing-witness-falls-back-gc
+  (= (sl9-verdict leaf leaf) leaf)
+  (reduce))
+
+(theorem scalar-calllet-three-tampered-witness-falls-back-gc
+  (= (sl9-verdict leaf (sl9-witness (fork leaf leaf))) leaf)
+  (reduce))
+
+;; --- Scalar-inline run semantics: no heap/region/call-window writes ---
+
+(theorem scalar-calllet-three-preserves-heap
+  (forall (heap region slots calls tree)
+    (= (sl9-heap (sl9-run (stem (stem leaf))
+                  (sl9-state heap region slots calls) tree))
+       heap))
+  (reduce))
+
+(theorem scalar-calllet-three-preserves-region
+  (forall (heap region slots calls tree)
+    (= (sl9-region (sl9-run (stem (stem leaf))
+                    (sl9-state heap region slots calls) tree))
+       region))
+  (reduce))
+
+(theorem scalar-calllet-three-preserves-call-window
+  (forall (heap region slots calls tree)
+    (= (sl9-calls (sl9-run (stem (stem leaf))
+                   (sl9-state heap region slots calls) tree))
+       calls))
+  (reduce))
+
+(theorem scalar-calllet-three-writes-leaves-and-temp-slots
+  (forall (heap region slots calls tree)
+    (= (sl9-slots (sl9-run (stem (stem leaf))
+                   (sl9-state heap region slots calls) tree))
+       (fork (sleaves tree) (fork leaf leaf))))
+  (reduce))
+
+(theorem scalar-calllet-three-rejected-run-uses-gc
+  (forall (heap region slots calls tree)
+    (= (sl9-run leaf (sl9-state heap region slots calls) tree)
+       (sl9-state (fork tree heap) region slots calls)))
+  (reduce))

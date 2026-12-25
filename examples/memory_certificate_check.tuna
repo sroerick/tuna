@@ -290,6 +290,23 @@ def mk_cl_outer_three fname inner =
     [<"arm" | hp, <>, body>]> in
   <"helper2" | fname, "p", "k", hbody>
 
+def mk_cl_outer_four fname inner =
+  let hp = <"p_fork" | <"p_var" | "a">, <"p_var" | "b">> in
+  let c1 = mk_call2 inner <"e_var" | "p"> <"e_var" | "k"> in
+  let c2 = mk_call2 inner <"e_var" | "p"> <"e_var" | "k"> in
+  let c3 = mk_call2 inner <"e_var" | "p"> <"e_var" | "k"> in
+  let c4 = mk_call2 inner <"e_var" | "p"> <"e_var" | "k"> in
+  let s12 = <"e_binop" | "+", <"e_var" | "r1">, <"e_var" | "r2">> in
+  let s123 = <"e_binop" | "+", s12, <"e_var" | "r3">> in
+  let s1234 = <"e_binop" | "+", s123, <"e_var" | "r4">> in
+  let body = <"e_let" | "r1", false, [], c1,
+    <"e_let" | "r2", false, [], c2,
+      <"e_let" | "r3", false, [], c3,
+        <"e_let" | "r4", false, [], c4, s1234>>>> in
+  let hbody = <"e_match" | <"e_var" | "p">,
+    [<"arm" | hp, <>, body>]> in
+  <"helper2" | fname, "p", "k", hbody>
+
 def loop_params = ["n"; "acc"; "root"]
 def loop_pat = <"p_fork" | <"p_var" | "a">, <"p_var" | "b">>
 def loop_pat2 = <"p_fork" | <"p_var" | "c">, <"p_var" | "d">>
@@ -2421,10 +2438,19 @@ export def main mode =
     if mc_verify_named_scalar_helpers helpers "tmp" nval call sc == #gc
        && mc_verify_named_helpers helpers "tmp" nval call rc == #gc
        then "gc" else "bad"
-  else if mode == "call_helper_calllet_three_gc" then
+  else if mode == "call_helper_calllet_three_scalar" then
     let helpers = [mk_bc_helper "cl_th1";
                    mk_cl_outer_three "cl_outer_th" "cl_th1"] in
     let call = mk_call2 "cl_outer_th" <"e_var" | "tmp"> <"e_var" | "k"> in
+    let sc = mc_emit_named_scalar_cert_helpers helpers "tmp" nval call in
+    let rc = mc_emit_named_cert_helpers helpers "tmp" nval call in
+    if mc_verify_named_scalar_helpers helpers "tmp" nval call sc == #scalar
+       && mc_verify_named_helpers helpers "tmp" nval call rc == #region
+       then "scalar" else "bad"
+  else if mode == "call_helper_calllet_four_gc" then
+    let helpers = [mk_bc_helper "cl_fr1";
+                   mk_cl_outer_four "cl_outer_fr" "cl_fr1"] in
+    let call = mk_call2 "cl_outer_fr" <"e_var" | "tmp"> <"e_var" | "k"> in
     let sc = mc_emit_named_scalar_cert_helpers helpers "tmp" nval call in
     let rc = mc_emit_named_cert_helpers helpers "tmp" nval call in
     if mc_verify_named_scalar_helpers helpers "tmp" nval call sc == #gc

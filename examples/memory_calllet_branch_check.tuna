@@ -152,6 +152,20 @@ def mk_clb_outer_cont_shadow fname inner_boot inner_cont =
   <"helper2" | fname, "p", "k", hbody>
 
 
+def mk_clb_outer_three_branch fname inner =
+  let hp = <"p_fork" | <"p_var" | "a">, <"p_var" | "b">> in
+  let c1 = mk_call2 inner <"e_var" | "p"> <"e_var" | "k"> in
+  let c2 = mk_call2 inner <"e_var" | "p"> <"e_var" | "k"> in
+  let c3 = mk_call2 inner <"e_var" | "p"> <"e_var" | "k"> in
+  let cond = <"e_binop" | "==", <"e_var" | "r3">, <"e_num" | 1>> in
+  let te = mk_call2 inner <"e_var" | "p"> <"e_var" | "r1"> in
+  let s12 = <"e_binop" | "+", <"e_var" | "r1">, <"e_var" | "r2">> in
+  let ee = <"e_binop" | "+", s12, <"e_var" | "r3">> in
+  let br = mk_branch_body cond te ee in
+  let body = mk_let_body "r1" c1 (mk_let_body "r2" c2 (mk_let_body "r3" c3 br)) in
+  let hbody = <"e_match" | <"e_var" | "p">, [<"arm" | hp, <>, body>]> in
+  <"helper2" | fname, "p", "k", hbody>
+
 def mk_clb_outer_nested_call fname boot ia ib =
   let hp = <"p_fork" | <"p_var" | "a">, <"p_var" | "b">> in
   let c = mk_call2 boot <"e_var" | "p"> <"e_var" | "k"> in
@@ -670,4 +684,13 @@ export def main mode =
        && mc_verify_named_scalar_helpers helpers "tmp" nval call tamp == #gc
        && mc_verify_named_scalar_helpers helpers2 "tmp" nval call sc == #gc
        then "gc" else "bad"
+  else if mode == "call_helper_calllet_three_branch_scalar" then
+    let helpers = [mk_bc_helper "clb_t3";
+                   mk_clb_outer_three_branch "clb_outer_t3" "clb_t3"] in
+    let call = mk_call2 "clb_outer_t3" <"e_var" | "tmp"> <"e_var" | "k"> in
+    let sc = mc_emit_named_scalar_cert_helpers helpers "tmp" nval call in
+    let rc = mc_emit_named_cert_helpers helpers "tmp" nval call in
+    if mc_verify_named_scalar_helpers helpers "tmp" nval call sc == #scalar
+       && mc_verify_named_helpers helpers "tmp" nval call rc == #region
+       then "scalar" else "bad"
   else "bad"
