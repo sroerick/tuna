@@ -34,4 +34,5 @@ echo 'Native builds, typing and proof checks passed'
 ./test-dual-syntax
 ./test-fs
 ./test-sha256
+./test-bytes-to-int
 ./test-serve-leak

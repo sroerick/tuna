@@ -1,0 +1,124 @@
+#!/bin/bash
+set -euo pipefail
+cd "$(dirname "$0")"
+vm=${1:-"$PWD/bin/tcvm"}
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+
+cat > "$work/bti_overflow.tuna" <<'TUNA'
+import "core/std" [bytes_to_int, int_to_bytes]
+
+export def parse_fmt s =
+  match bytes_to_int s with
+  | <"some" | n> -> "some:" ++ int_to_bytes n
+  | <"none" |> -> "none"
+  | _ -> "bad"
+
+spec parse_fmt "Signed 64-bit decimal parsing with overflow rejection."
+  status implemented
+  caps []
+  accept "zero and signs" =
+    parse_fmt "0" == "some:0"
+    && parse_fmt "-0" == "some:0"
+    && parse_fmt "+0" == "some:0"
+    && parse_fmt "  \t\n -42 \r\n" == "some:-42"
+    && parse_fmt "+123" == "some:123"
+  accept "leading zeros" =
+    parse_fmt "000000000000000000000000000042" == "some:42"
+    && parse_fmt "-0000000000000000000009223372036854775808" == "some:-9223372036854775808"
+  accept "exact int64 min and max" =
+    parse_fmt "9223372036854775807" == "some:9223372036854775807"
+    && parse_fmt "+9223372036854775807" == "some:9223372036854775807"
+    && parse_fmt "-9223372036854775807" == "some:-9223372036854775807"
+    && parse_fmt "-9223372036854775808" == "some:-9223372036854775808"
+  accept "rejects int64 overflow boundaries" =
+    parse_fmt "9223372036854775808" == "none"
+    && parse_fmt "+9223372036854775808" == "none"
+    && parse_fmt "-9223372036854775809" == "none"
+    && parse_fmt "92233720368547758070" == "none"
+    && parse_fmt "-92233720368547758080" == "none"
+    && parse_fmt "9223372036854775810" == "none"
+    && parse_fmt "-9223372036854775810" == "none"
+  accept "rejects huge decimals and 2^64" =
+    parse_fmt "18446744073709551616" == "none"
+    && parse_fmt "-18446744073709551616" == "none"
+    && parse_fmt "999999999999999999999999999999" == "none"
+    && parse_fmt "-999999999999999999999999999999" == "none"
+  accept "rejects malformed inputs" =
+    parse_fmt "" == "none"
+    && parse_fmt "   " == "none"
+    && parse_fmt "-" == "none"
+    && parse_fmt "+" == "none"
+    && parse_fmt "12a3" == "none"
+    && parse_fmt "12 3" == "none"
+TUNA
+
+env -i "$vm" pack --no-stdlib --toolchain "$PWD/seed" \
+  --dep "$PWD/libraries/core_std.tpack" \
+  test/bti_overflow 0.1.0 "$work/bti_overflow.tuna" "$work/bti_overflow.tpack" >/dev/null
+
+env -i "$vm" verify "$work/bti_overflow.tpack" >/dev/null
+
+python3 - "$vm" "$work/bti_overflow.tpack" <<'PY'
+import subprocess, sys
+
+vm, tpack = sys.argv[1], sys.argv[2]
+INT64_MIN = -(1 << 63)
+INT64_MAX = (1 << 63) - 1
+
+cases = [
+    ("0", "some:0"),
+    ("-0", "some:0"),
+    ("+0", "some:0"),
+    ("42", "some:42"),
+    ("-42", "some:-42"),
+    ("  \t\n 9223372036854775807 \r\n", f"some:{INT64_MAX}"),
+    ("-9223372036854775808", f"some:{INT64_MIN}"),
+    ("9223372036854775806", f"some:{INT64_MAX - 1}"),
+    ("-9223372036854775807", f"some:{INT64_MIN + 1}"),
+    ("0000000000000000000009223372036854775807", f"some:{INT64_MAX}"),
+    ("-0000000000000000000009223372036854775808", f"some:{INT64_MIN}"),
+    ("9223372036854775808", "none"),
+    ("+9223372036854775808", "none"),
+    ("-9223372036854775809", "none"),
+    ("92233720368547758070", "none"),
+    ("-92233720368547758080", "none"),
+    ("92233720368547758080", "none"),
+    ("9223372036854775810", "none"),
+    ("-9223372036854775810", "none"),
+    ("18446744073709551615", "none"),
+    ("18446744073709551616", "none"),
+    ("-18446744073709551616", "none"),
+    ("999999999999999999999999999999", "none"),
+    ("-999999999999999999999999999999", "none"),
+    ("1" + "0" * 50, "none"),
+    ("-" + "9" * 19, "none"),
+    ("", "none"),
+    ("-", "none"),
+    ("+", "none"),
+    ("9223372036854775807x", "none"),
+]
+
+for inp, exp in cases:
+    res = subprocess.run([vm, "eval", tpack, "parse_fmt", inp], capture_output=True, text=True)
+    if res.returncode != 0:
+        raise SystemExit(f"eval crashed for {inp!r}: rc={res.returncode} stderr={res.stderr!r}")
+    got = res.stdout.strip()
+    if got != exp:
+        raise SystemExit(f"mismatch for {inp!r}: got={got!r} expected={exp!r}")
+
+print(f"Native bytes.to_int overflow checks passed ({len(cases)} cases)")
+PY
+
+# Compiler literal lexing must also reject out-of-range integer literals cleanly.
+cat > "$work/lit_overflow.tuna" <<'TUNA'
+export def big _ = 9223372036854775808
+TUNA
+if env -i "$vm" pack --no-stdlib --toolchain "$PWD/seed" \
+  test/lit_overflow 0.1.0 "$work/lit_overflow.tuna" "$work/lit_overflow.tpack" \
+  > "$work/lit.out" 2> "$work/lit.err"; then
+  echo "Expected compiler to reject out-of-range integer literal" >&2
+  exit 1
+fi
+grep -Fq 'integer literal out of range' "$work/lit.err"
+echo "Compiler integer_out_of_range check passed"

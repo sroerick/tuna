@@ -277,14 +277,23 @@ def vm_pure_prims_int = asm_pack_items [
   x_add_ri rcx 1;
   x_label "_pbti_digits";
   x_cmp_rr rcx r13; x_jge "_pbti_none";
-  x_mov_imm64 r9 0;                    -- acc
+  x_mov_imm64 r9 0;                    -- acc (unsigned magnitude)
+  x_mov_imm64 r10 10;                  -- decimal base
+  x_mov_imm64 r11 922337203685477580;  -- INT64_MAX / 10
+  x_mov_rr r8 rbx; x_add_ri r8 7;      -- max final digit: 7 (+) or 8 (-)
   x_label "_pbti_dloop";
   x_cmp_rr rcx r13; x_jge "_pbti_ok";
   x_load_u8_sib1 rax r12 rcx;
   x_cmp_ri rax 48; x_jl "_pbti_none";
   x_cmp_ri rax 57; x_jg "_pbti_none";
   x_sub_ri rax 48;
-  x_mov_imm64 r10 10; x_imul_rr r9 r10;
+  -- Reject signed 64-bit overflow prior to acc * 10 + d (unsigned compare
+  -- handles r9 == 0x8000000000000000 when extra digits follow INT64_MIN).
+  x_cmp_rr r9 r11; x_ja "_pbti_none";
+  x_jb "_pbti_add";
+  x_cmp_rr rax r8; x_ja "_pbti_none";
+  x_label "_pbti_add";
+  x_imul_rr r9 r10;
   x_add_rr r9 rax;
   x_add_ri rcx 1;
   x_jmp "_pbti_dloop";
