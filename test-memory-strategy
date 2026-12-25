@@ -1338,7 +1338,7 @@ check_cert_batch() {
   }
 }
 
-# Partition cert_tasks into batches (24 modes per cert batch, 12 per clb batch,
+# Partition cert_tasks into batches (64 modes per cert batch, 48 per clb batch,
 # heaviest nested/loop batches first) so each process decodes the embedded
 # .tpack once per batch instead of 594 times while avoiding late straggler
 # tails, still checking every single mode on both VM and AOT.
@@ -1349,12 +1349,12 @@ awk -v dir="$work" '
   /^cert:/ {
     if (c_n == 0) { c_idx++; c_lines[c_idx] = "cert " dir "/cb_cert_" c_idx }
     print $2 ":" $3 > (dir "/cb_cert_" c_idx)
-    c_n++; if (c_n >= 24) c_n = 0
+    c_n++; if (c_n >= 64) c_n = 0
   }
   /^clb:/ {
     if (b_n == 0) { b_idx++; b_lines[b_idx] = "clb " dir "/cb_clb_" b_idx }
     print $2 ":" $3 > (dir "/cb_clb_" b_idx)
-    b_n++; if (b_n >= 12) b_n = 0
+    b_n++; if (b_n >= 48) b_n = 0
   }
   END {
     for (i = c_idx; i >= 1; i--) print c_lines[i] > (dir "/cert_batches")
@@ -1618,11 +1618,33 @@ done
 (( build_rc == 0 && worker_rc == 0 ))
 
 # Roadmap Step 5 before/after benchmark on a 2,200,000-iteration workload:
-declare -A gc_events alloc_ops region_writes
+# Run the 3 modes (gc, region, scalar) concurrently on separate idle cores
+# (stats check + best-of-3 wall-time samples) to avoid serialized tail latency.
+declare -A gc_events alloc_ops region_writes best_ms
+tail_pids=()
 for mode in gc region scalar; do
-  env -i TCVM_GC_STATS=1 "$work/bench" "$mode" > "$work/$mode.out" 2> "$work/$mode.err"
-  [[ $(cat "$work/$mode.out") == 4400000 ]]
+  (
+    set -euo pipefail
+    env -i TCVM_GC_STATS=1 "$work/bench" "$mode" > "$work/$mode.out" 2> "$work/$mode.err"
+    [[ $(cat "$work/$mode.out") == 4400000 ]]
+    b=999999999
+    for _ in 1 2 3; do
+      start=$(date +%s%N)
+      env -i "$work/bench" "$mode" > /dev/null
+      end=$(date +%s%N)
+      ms=$(( (end - start) / 1000000 ))
+      if (( ms < b )); then b=$ms; fi
+    done
+    printf '%s\n' "$b" > "$work/$mode.best_ms"
+  ) &
+  tail_pids+=($!)
+done
+for tp in "${tail_pids[@]}"; do
+  wait "$tp"
+done
+for mode in gc region scalar; do
   gc_events[$mode]=$(grep -c '^gc ' "$work/$mode.err" || true)
+  best_ms[$mode]=$(cat "$work/$mode.best_ms")
 done
 [[ ${gc_events[scalar]} == 0 ]]
 [[ ${gc_events[region]} -ge 1 ]]
@@ -1637,18 +1659,6 @@ region_writes[region]=$N
 alloc_ops[scalar]=0
 region_writes[scalar]=0
 
-# Best of 3 wall-time samples, using nanosecond clock deltas.
-declare -A best_ms
-for mode in gc region scalar; do
-  best_ms[$mode]=999999999
-  for _ in 1 2 3; do
-    start=$(date +%s%N)
-    env -i "$work/bench" "$mode" > /dev/null
-    end=$(date +%s%N)
-    ms=$(( (end - start) / 1000000 ))
-    if (( ms < best_ms[$mode] )); then best_ms[$mode]=$ms; fi
-  done
-done
 (( best_ms[scalar] < best_ms[gc] ))
 (( best_ms[scalar] < best_ms[region] ))
 speedup=$(awk -v g="${best_ms[gc]}" -v s="${best_ms[scalar]}" 'BEGIN { if (s <= 0) s = 1; printf "%.2f", g / s }')
