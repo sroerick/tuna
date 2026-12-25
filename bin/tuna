@@ -344,9 +344,7 @@ pack_manifest_graph() {
       local d
       for d in "${raw_deps[@]}"; do
         [[ -z $d || $d == "-" ]] && continue
-        if [[ $d == core/* ]]; then
-          core_direct+=("${d//\//_}.tpack")
-        elif [[ -n ${pkg_tpack[$d]:-} ]]; then
+        if [[ -n ${pkg_tpack[$d]:-} ]]; then
           local td
           for td in ${pkg_local_deps[$d]:-}; do
             if [[ -z ${seen_dep[$td]:-} ]]; then
@@ -360,6 +358,8 @@ pack_manifest_graph() {
             local_closure+=("$d")
             dep_files+=("${pkg_tpack[$d]}")
           fi
+        elif [[ $d == core/* ]]; then
+          core_direct+=("${d//\//_}.tpack")
         elif [[ -f $d ]]; then
           dep_files+=("$d")
         elif [[ -f $base_dir/$d ]]; then
