@@ -381,9 +381,10 @@ with `emit_e`; sequential one/two call-binding arms are emitted by
 `emit_scalar_chain_call_at`/`emit_scalar_chain_callseq`/
 `emit_scalar_chain_after_first` and `emit_scalar_chain_tail`, storing each call
 result in its reserved result slot, extending the environment for later callee
-extras, and emitting the scalar-pure or branching continuation (branch
-continuations dispatch through `emit_scalar_chain_branch` so inner calls in
-result arms inline without region allocation); bindings over the four-slot
+extras, and emitting the scalar-pure or branching continuation
+(`emit_scalar_chain_tail` dispatches branch continuations to
+`emit_scalar_chain_branch2`/`emit_scalar_chain_branch` so nested branch levels
+with inner calls in result arms inline without region allocation); bindings over the four-slot
 bound or shadowing
 pattern/binder/plan/temp names, and shape/budget-incompatible inner helpers,
 fall back to the region call window. Over-2-hop chains,
@@ -425,11 +426,15 @@ each selected flat inner helper in order, stores its result in a reserved
 frame slot, threads result binders into later callee extras and the scalar
 continuation, and records ordered `<"call-chain">`/`<"chain-call">` summary
 keys with no region node or call window. A branching continuation over result
-binders is emitted by `emit_scalar_chain_tail` into `emit_scalar_chain_branch`
-(each arm pure scalar or direct flat-inner call, one branch level); unsupported
-nested branch-call expressions beyond one level, more than two sequential
-calls, inner-helper calls inside inner helper bodies, and branch/calllet
-shape/budget mismatches remain region/GC.
+binders is emitted by `emit_scalar_chain_tail` into
+`emit_scalar_chain_branch2` (outer branch level) and
+`emit_scalar_chain_branch` (nested inner branch level), accepting up to two
+scalar-pure branch levels of pure scalar or direct flat-inner call arms with
+recursive `<"branch-tail">` summary keys; unsupported nested branch-call
+expressions beyond two levels in a calllet continuation, beyond one level in
+an outer helper arm, more than two sequential calls, inner-helper calls inside
+inner helper bodies, and branch/calllet shape/budget mismatches remain
+region/GC.
 
 A helper call-sequence plan node `<"callseq" | fname, extras, result-name, rest>`
 is decoded from `let r = f(x, e1, ..., ek) in rest` when `f` consumes the bound
@@ -757,8 +762,10 @@ Three registries are wired into `test-memory-proofs`:
    call-binding composition laws in
    `examples/memory_scalar_helper_callseq_compose_obligations.tpf`, and
    branching continuation calllet laws in
-   `examples/memory_scalar_helper_calllet_branch_obligations.tpf`) —
-   **313 proved / 0 open** scalar-replacement / unboxed-leaf / guarded-arm /
+   `examples/memory_scalar_helper_calllet_branch_obligations.tpf`, and nested
+   branching continuation calllet laws in
+   `examples/memory_scalar_helper_calllet_nested_branch_obligations.tpf`) —
+   **331 proved / 0 open** scalar-replacement / unboxed-leaf / guarded-arm /
    multi-statement-block / branch-flow / switch-flow / scalar-helper-inline /
    helper-chain-fallback / loop-reset obligations:
    - nested constructor trees destructure into exact ordered leaf slots and
@@ -842,7 +849,7 @@ Three registries are wired into `test-memory-proofs`:
    - accepted scalar runs preserve heap/region, rejected/malformed runs use GC
      allocation.
 
-`examples/memory_refinement_check.py` additionally performs **1486**
+`examples/memory_refinement_check.py` additionally performs **1499**
 ordered/absence source-contract checks covering the region/scalar checkers
 (obligation replay and all fallback branches), the scalar emitter's absence of
 heap/region allocation operations, the flat/bounded 2-hop scalar-helper
@@ -1013,7 +1020,8 @@ fallback), sequential one/two-call helper arms (one/two/guard/second-extra/
 callseq/loop, shape/budget region fallback, unknown/impure/shadow/escape/
 three-call/witness GC fallback), and a focused calllet-branch fixture
 (`examples/memory_calllet_branch_check.tuna`) for branching continuations
-over call-binding results (one/two-call, nested pure arms, guard, callseq/loop,
+over call-binding results (one/two-call, nested pure arms, nested call arms up
+to two branch levels, depth-three region fallback, guard, callseq/loop,
 shape/budget region fallback, unknown/impure/shadow/escape/witness GC
 fallback), pattern/temp/binder/plan-shadow and
 binding-budget/branch-budget region fallback, extra-param shadow/constructor/
@@ -1131,6 +1139,11 @@ benchmark (`calllet_branch_call_benchmark`) runs 2,200,000 iterations whose
 guard-driven outer arm binds two sequential inner calls and branches on the
 result to another scalar-inlined inner call; it reports `region_writes = 0`,
 `region_depth = 0`, `gc_events = 0`, `allocs = 0`, and identical result
+`2200000`. A zero-alloc nested branching-continuation calllet benchmark
+(`calllet_nested_branch_call_benchmark`) runs 2,200,000 iterations whose
+guarded calllet arm branches through two nested scalar-pure conditionals to a
+leaf scalar-inlined inner call; it reports `region_writes = 0`,
+`region_depth = 0`, `gc_events = 0`, `allocs = 0`, and identical result
 `2200000`. A bounded multi-arity guarded-helper inline
 benchmark (`multi_arity_call_benchmark`) runs 2,200,000 iterations of an
 arity-3 guarded flat helper call with two extra caller arguments, reporting
@@ -1233,8 +1246,9 @@ first scalar/unboxing performance slice, not the full adaptive memory system:
   branching outer-arm calls to flat inner helpers, and callseq result bindings)
   are scalar-inlined with no region node/call window when the helper body is a
   flat pure local-match expression over pattern binders and extra parameters
-  (with scalar-compatible inner calls bounded to one branch level), with
-  scalar-compatible
+  (with scalar-compatible inner calls bounded to one branch level in outer
+  helper arms and up to two nested branch levels in calllet continuations),
+  with scalar-compatible
   patterns and no plan/environment shadowing; bounded 2-hop chains whose outer
   and inner helpers are both scalar-compatible are also scalar-inlined, while
   helper bodies containing `e_let`/calls/constructors/closures, chains deeper
@@ -1269,7 +1283,8 @@ first scalar/unboxing performance slice, not the full adaptive memory system:
   `examples/memory_scalar_helper_branch_obligations.tpf`, and
   `examples/memory_scalar_helper_branch_call_obligations.tpf`, and
   `examples/memory_scalar_helper_callseq_compose_obligations.tpf`, and
-  `examples/memory_scalar_helper_calllet_branch_obligations.tpf`; a formal refinement proof that the
+  `examples/memory_scalar_helper_calllet_branch_obligations.tpf`, and
+  `examples/memory_scalar_helper_calllet_nested_branch_obligations.tpf`; a formal refinement proof that the
   checker and emitters equal their abstract models remains future work
   (currently bridged by package spec cases, conformance workloads, and
   deterministic source contract checks); the helper summary is passed as a

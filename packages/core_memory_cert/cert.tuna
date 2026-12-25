@@ -924,7 +924,7 @@ def mc_chain_seq_arm_region_ok helpers fname params pat guard body =
       in
       if not base_ok then false
       else
-        let cont allow expr =
+        let rec cont allow expr =
           if mc_callee_expr_pure allow expr then true
           else
             match expr with
@@ -957,7 +957,7 @@ def mc_chain_seq_arm_region_ok helpers fname params pat guard body =
                           mc_callee_expr_pure allow abody2
                           || (match mc_chain_call_target_allowed helpers fname params pat allow abody2 with
                               | <"ok" | _, _, _> -> true
-                              | _ -> false)
+                              | _ -> cont allow abody2)
                         in
                         pat2_ok && gok && bok && go_arms rest
                     | _ :: _ -> false
@@ -1109,7 +1109,7 @@ def mc_chain_seq_matches_val helpers fname val params pat body =
                         (match iparams with
                          | ip0 :: _ -> mc_callee_matches_val val ip0 ibody
                          | [] -> false)
-                    | _ -> true
+                    | _ -> cont allow abody
                   in
                   arm_ok && go_arms rest
               | _ :: rest -> false
@@ -1675,10 +1675,10 @@ def rec mc_plan_scalar_ok helpers name val shadows plan =
         in
         if not base_ok then false
         else
-          let cont pvs allow budget expr =
+          let rec cont pvs allow budget depth expr =
             if mc_callee_expr_scalar_inline_ok
                  pvs pextras forbidden budget expr then true
-            else if budget <= 0 then false
+            else if budget <= 0 || depth <= 0 then false
             else
               match expr with
               | <"e_match" | scrut, arms> ->
@@ -1715,7 +1715,9 @@ def rec mc_plan_scalar_ok helpers name val shadows plan =
                                 || (match mc_chain_call_target_allowed helpers fname params pat allow abody2 with
                                     | <"ok" | _, iparams, ibody> ->
                                         inner_body_scalar_ok iparams ibody
-                                    | _ -> false))
+                                    | _ ->
+                                        depth > 1
+                                        && cont pvs allow rem (depth - 1) abody2))
                           in
                           pat2_ok && gok && bok && go_arms rest
                       | _ :: _ -> false
@@ -1734,10 +1736,10 @@ def rec mc_plan_scalar_ok helpers name val shadows plan =
                      else
                        go rest (bname :: pvs) (bname :: allow) (budget - 1) (calls + 1)
                  | _ ->
-                     if calls > 0 then cont pvs allow budget expr
+                     if calls > 0 then cont pvs allow budget 2 expr
                      else false)
             | _ ->
-                if calls > 0 then cont pvs allow budget expr
+                if calls > 0 then cont pvs allow budget 2 expr
                 else false
           in
           go abody pvars allowed 4 0
@@ -2620,7 +2622,7 @@ def mc_chain_call_key helpers fname params pat allowed rhs =
         mc_expr_key rhs>
   | _ -> <"pure-tail" | mc_expr_key rhs>
 
-def mc_chain_cont_call_keys helpers fname params pat allowed expr =
+def rec mc_chain_cont_call_keys helpers fname params pat allowed expr =
   match expr with
   | <"e_match" | _, arms> ->
       let rec go xs =
@@ -2633,7 +2635,12 @@ def mc_chain_cont_call_keys helpers fname params pat allowed expr =
                   <"chain-call" | inner, iparams,
                     mc_callee_summary_params inner iparams ibody,
                     mc_expr_key abody>
-              | _ -> <"pure-arm" | mc_expr_key abody>
+              | _ ->
+                  (match abody with
+                   | <"e_match" | _, _> ->
+                       <"branch-tail" | mc_expr_key abody,
+                         mc_chain_cont_call_keys helpers fname params pat allowed abody>
+                   | _ -> <"pure-arm" | mc_expr_key abody>)
             in
             k :: go rest
         | _ :: rest -> <"bad-arm" |> :: go rest

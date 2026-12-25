@@ -1,0 +1,358 @@
+;; Kernel-checked scalar-model nested branching-continuation obligations.
+;; Selection order is #scalar -> #region -> #gc.  Outer scalar helper arms whose
+;; body is a bounded sequence of one or two local call bindings
+;; `let r = inner(p, extras) in ...` followed by a nested scalar-pure
+;; conditional/match continuation (up to two branch levels) over result binders
+;; whose leaves are pure scalar expressions or bounded direct calls to flat
+;; inner scalar-compatible helpers write no region node and open no call window;
+;; shape-incompatible inner patterns or inner scalar-binding budget overflow
+;; fall back to the certified caller-scoped region window, while
+;; unknown/recursive/impure/escaping inner helpers, invalid extra arguments,
+;; binder/extra-param shadowing, more than two sequential calls, invalid
+;; nested continuation branch shapes, and missing/tampered branch-tail
+;; witnesses fall back to GC.
+
+(defn mc-and (a b)
+  (match a
+    (leaf leaf)
+    (stem u b)
+    (fork x y leaf)))
+
+(defn rec iteq (a b)
+  (match a
+    (leaf
+      (match b
+        (leaf (stem leaf))
+        (stem x leaf)
+        (fork x y leaf)))
+    (stem a1
+      (match b
+        (leaf leaf)
+        (stem b1 (iteq a1 b1))
+        (fork x y leaf)))
+    (fork a1 a2
+      (match b
+        (leaf leaf)
+        (stem x leaf)
+        (fork b1 b2 (mc-and (iteq a1 b1) (iteq a2 b2)))))))
+
+(defn rec sadd (a b)
+  (match a
+    (leaf b)
+    (stem a1 (stem (sadd a1 b)))
+    (fork x y leaf)))
+
+(defn rec sappend (xs ys)
+  (match xs
+    (leaf ys)
+    (stem x (stem (sappend x ys)))
+    (fork h t (fork h (sappend t ys)))))
+
+(defn rec sleaves (t)
+  (match t
+    (leaf (fork leaf leaf))
+    (stem x (fork (stem x) leaf))
+    (fork a b (sappend (sleaves a) (sleaves b)))))
+
+;; State = (heap, region, slots, call_window_depth)
+(defn sl7-state (heap region slots calls)
+  (fork heap (fork region (fork slots calls))))
+
+(defn sl7-heap (s)
+  (match s
+    (leaf leaf)
+    (stem x leaf)
+    (fork heap rest heap)))
+
+(defn sl7-region (s)
+  (match s
+    (leaf leaf)
+    (stem x leaf)
+    (fork heap rest
+      (match rest
+        (leaf leaf)
+        (stem x leaf)
+        (fork region rest2 region)))))
+
+(defn sl7-slots (s)
+  (match s
+    (leaf leaf)
+    (stem x leaf)
+    (fork heap rest
+      (match rest
+        (leaf leaf)
+        (stem x leaf)
+        (fork region rest2
+          (match rest2
+            (leaf leaf)
+            (stem x leaf)
+            (fork slots calls slots)))))))
+
+(defn sl7-calls (s)
+  (match s
+    (leaf leaf)
+    (stem x leaf)
+    (fork heap rest
+      (match rest
+        (leaf leaf)
+        (stem x leaf)
+        (fork region rest2
+          (match rest2
+            (leaf leaf)
+            (stem x leaf)
+            (fork slots calls calls)))))))
+
+(defn sl7-gc-alloc (s tree)
+  (match s
+    (leaf leaf)
+    (stem x leaf)
+    (fork heap rest
+      (match rest
+        (leaf leaf)
+        (stem x leaf)
+        (fork region rest2
+          (match rest2
+            (leaf leaf)
+            (stem x leaf)
+            (fork slots calls
+              (fork (fork tree heap) (fork region (fork slots calls))))))))))
+
+(defn sl7-region-call (s tree)
+  (match s
+    (leaf leaf)
+    (stem x leaf)
+    (fork heap rest
+      (match rest
+        (leaf leaf)
+        (stem x leaf)
+        (fork region rest2
+          (match rest2
+            (leaf leaf)
+            (stem x leaf)
+            (fork slots calls
+              (fork heap
+                (fork (fork tree region)
+                  (fork slots (stem calls)))))))))))
+
+(defn sl3-scalar-run (s tree)
+  (match s
+    (leaf leaf)
+    (stem x leaf)
+    (fork heap rest
+      (match rest
+        (leaf leaf)
+        (stem x leaf)
+        (fork region rest2
+          (match rest2
+            (leaf leaf)
+            (stem x leaf)
+            (fork slots calls
+              (fork heap (fork region (fork (sleaves tree) calls))))))))))
+
+
+
+
+;; Valid nested-branching continuation shapes: stem depth 0..5 encodes one-call
+;; nested match, two-call nested branch call arms, guarded nested branch,
+;; result-threaded nested branch call, callseq nested branch, and loop nested
+;; branch continuation.
+(defn sl7-shape-ok (shape)
+  (match shape
+    (leaf (stem leaf))
+    (stem a
+      (match a
+        (leaf (stem leaf))
+        (stem b
+          (match b
+            (leaf (stem leaf))
+            (stem c
+              (match c
+                (leaf (stem leaf))
+                (stem d
+                  (match d
+                    (leaf (stem leaf))
+                    (stem e
+                      (match e
+                        (leaf (stem leaf))
+                        (stem f leaf)
+                        (fork x y leaf)))
+                    (fork x y leaf)))
+                (fork x y leaf)))
+            (fork x y leaf)))
+        (fork x y leaf)))
+    (fork x y leaf)))
+
+;; Shape-incompatible inner pattern and inner scalar-binding budget overflow
+;; fall back to the certified caller-scoped region call window.
+(defn sl7-region-ok (shape)
+  (match shape
+    (leaf leaf)
+    (stem x leaf)
+    (fork a b
+      (match a
+        (leaf
+          (match b
+            (leaf (stem leaf))
+            (stem x (stem leaf))
+            (fork x y leaf)))
+        (stem x leaf)
+        (fork x y leaf)))))
+
+(defn sl7-witness (shape)
+  (fork (stem leaf) shape))
+
+(defn sl7-verify-scalar (shape w)
+  (mc-and (sl7-shape-ok shape)
+          (iteq w (sl7-witness shape))))
+
+(defn sl7-verify-region (shape w)
+  (mc-and (sl7-region-ok shape)
+          (iteq w (sl7-witness shape))))
+
+(defn sl7-verdict (shape w)
+  (match (sl7-verify-scalar shape w)
+    (leaf
+      (match (sl7-verify-region shape w)
+        (leaf leaf)
+        (stem u (stem leaf))
+        (fork x y leaf)))
+    (stem u (stem (stem leaf)))
+    (fork x y leaf)))
+
+(defn sl7-scalar-run (s tree)
+  (match s
+    (leaf leaf)
+    (stem x leaf)
+    (fork heap rest
+      (match rest
+        (leaf leaf)
+        (stem x leaf)
+        (fork region rest2
+          (match rest2
+            (leaf leaf)
+            (stem x leaf)
+            (fork slots calls
+              (fork heap (fork region (fork (fork (sleaves tree) (fork leaf leaf)) calls))))))))))
+
+(defn sl7-run (verdict s tree)
+  (match verdict
+    (leaf (sl7-gc-alloc s tree))
+    (stem u
+      (match u
+        (leaf (sl7-region-call s tree))
+        (stem v
+          (match v
+            (leaf (sl7-scalar-run s tree))
+            (stem x (sl7-gc-alloc s tree))
+            (fork x y (sl7-gc-alloc s tree))))
+        (fork x y (sl7-gc-alloc s tree))))
+    (fork x y (sl7-gc-alloc s tree))))
+
+;; --- Positive branching helper-call scalar selection laws ---
+
+(theorem scalar-calllet-nested-one-selects-scalar
+  (= (sl7-verdict leaf (sl7-witness leaf)) (stem (stem leaf)))
+  (reduce))
+
+(theorem scalar-calllet-nested-two-selects-scalar
+  (= (sl7-verdict (stem leaf) (sl7-witness (stem leaf)))
+     (stem (stem leaf)))
+  (reduce))
+
+(theorem scalar-calllet-nested-guarded-selects-scalar
+  (= (sl7-verdict (stem (stem leaf)) (sl7-witness (stem (stem leaf))))
+     (stem (stem leaf)))
+  (reduce))
+
+(theorem scalar-calllet-nested-result-thread-selects-scalar
+  (= (sl7-verdict (stem (stem (stem leaf)))
+       (sl7-witness (stem (stem (stem leaf)))))
+     (stem (stem leaf)))
+  (reduce))
+
+(theorem scalar-calllet-nested-callseq-selects-scalar
+  (= (sl7-verdict (stem (stem (stem (stem leaf))))
+       (sl7-witness (stem (stem (stem (stem leaf))))))
+     (stem (stem leaf)))
+  (reduce))
+
+(theorem scalar-calllet-nested-loop-selects-scalar
+  (= (sl7-verdict (stem (stem (stem (stem (stem leaf)))))
+       (sl7-witness (stem (stem (stem (stem (stem leaf)))))))
+     (stem (stem leaf)))
+  (reduce))
+
+;; --- Fallbacks: shape/budget region, unsafe/tampered GC ---
+
+(theorem scalar-calllet-nested-shape-incompatible-falls-back-region
+  (= (sl7-verdict (fork leaf leaf) (sl7-witness (fork leaf leaf)))
+     (stem leaf))
+  (reduce))
+
+(theorem scalar-calllet-nested-inner-budget-falls-back-region
+  (= (sl7-verdict (fork leaf (stem leaf))
+       (sl7-witness (fork leaf (stem leaf))))
+     (stem leaf))
+  (reduce))
+
+(theorem scalar-calllet-nested-unknown-recursive-falls-back-gc
+  (= (sl7-verdict (fork (stem leaf) leaf)
+       (sl7-witness (fork (stem leaf) leaf)))
+     leaf)
+  (reduce))
+
+(theorem scalar-calllet-nested-impure-escape-falls-back-gc
+  (= (sl7-verdict (fork (stem (stem leaf)) leaf)
+       (sl7-witness (fork (stem (stem leaf)) leaf)))
+     leaf)
+  (reduce))
+
+(theorem scalar-calllet-nested-binder-shadow-falls-back-gc
+  (= (sl7-verdict (fork (stem (stem (stem leaf))) leaf)
+       (sl7-witness (fork (stem (stem (stem leaf))) leaf)))
+     leaf)
+  (reduce))
+
+(theorem scalar-calllet-nested-missing-witness-falls-back-gc
+  (= (sl7-verdict leaf leaf) leaf)
+  (reduce))
+
+(theorem scalar-calllet-nested-tampered-witness-falls-back-gc
+  (= (sl7-verdict leaf (sl7-witness (fork leaf leaf))) leaf)
+  (reduce))
+
+;; --- Scalar-inline run semantics: no heap/region/call-window writes ---
+
+(theorem scalar-calllet-nested-preserves-heap
+  (forall (heap region slots calls tree)
+    (= (sl7-heap (sl7-run (stem (stem leaf))
+                  (sl7-state heap region slots calls) tree))
+       heap))
+  (reduce))
+
+(theorem scalar-calllet-nested-preserves-region
+  (forall (heap region slots calls tree)
+    (= (sl7-region (sl7-run (stem (stem leaf))
+                    (sl7-state heap region slots calls) tree))
+       region))
+  (reduce))
+
+(theorem scalar-calllet-nested-preserves-call-window
+  (forall (heap region slots calls tree)
+    (= (sl7-calls (sl7-run (stem (stem leaf))
+                   (sl7-state heap region slots calls) tree))
+       calls))
+  (reduce))
+
+(theorem scalar-calllet-nested-writes-leaves-and-temp-slots
+  (forall (heap region slots calls tree)
+    (= (sl7-slots (sl7-run (stem (stem leaf))
+                   (sl7-state heap region slots calls) tree))
+       (fork (sleaves tree) (fork leaf leaf))))
+  (reduce))
+
+(theorem scalar-calllet-nested-rejected-run-uses-gc
+  (forall (heap region slots calls tree)
+    (= (sl7-run leaf (sl7-state heap region slots calls) tree)
+       (sl7-state (fork tree heap) region slots calls)))
+  (reduce))
