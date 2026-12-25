@@ -57,7 +57,7 @@ import "core/memory_cert" [
   mc_emit_direct_scalar_cert, mc_emit_named_scalar_cert,
   mc_verify_direct, mc_verify_named,
   mc_verify_direct_scalar, mc_verify_named_scalar,
-  mc_pat_scalar_safe, mc_scalar_leaves, mc_scalar_leaf_count,
+  mc_pat_scalar_safe, mc_scalar_val_expr, mc_scalar_leaves, mc_scalar_leaf_count,
   mc_scalar_direct_ok, mc_named_scalar_ok, mc_scalar_shape_ok,
   mc_region_node_expr, mc_region_leaves, mc_region_leaf_count,
   mc_pat_region_pure, mc_pat_consumes_tree, mc_site_is_region,
@@ -958,6 +958,11 @@ def rec extend_env_ptypes ptypes env =
   | <pn, pt> :: rest -> extend_env_ptypes rest (map_put pn pt env)
 
 def check_expr consts std_map env0 lfns0 sigs0 expr0 =
+  let mod_defs =
+    match kv_get "$aot_mod_defs" consts with
+    | <"some" | m> -> m
+    | _ -> []
+  in
   let rec ce env lfns sigs expr =
     match expr with
     | <"e_num" | _> -> <"ok" | #int>
@@ -974,7 +979,10 @@ def check_expr consts std_map env0 lfns0 sigs0 expr0 =
               | <"some" | <"c_bool" | _>> -> <"ok" | #bool>
               | <"some" | <"c_str" | _>> -> <"ok" | #tree>
               | <"some" | <"c_leaf" |>> -> <"ok" | #tree>
-              | _ -> <"no" |>))
+              | _ ->
+                  (match kv_get v mod_defs with
+                   | <"some" | _> -> <"ok" | #tree>
+                   | _ -> <"no" |>)))
     | <"e_neg" | e> ->
         (match ce env lfns sigs e with
          | <"ok" | te> -> if can_coerce te #int then <"ok" | #int> else <"no" |>
@@ -1154,7 +1162,12 @@ def check_expr consts std_map env0 lfns0 sigs0 expr0 =
                                  if check_call_types ce env lfns sigs ptys args then <"ok" | rty>
                                  else <"no" |>
                              | _ -> <"no" |>)
-                        | _ -> <"no" |>)))
+                        | _ ->
+                            (match kv_get fname mod_defs with
+                             | <"some" | _> ->
+                                 if check_expr_list ce env lfns sigs args then <"ok" | #tree>
+                                 else <"no" |>
+                             | _ -> <"no" |>))))
          | _ -> <"no" |>)
     | _ -> <"no" |>
   in
@@ -1380,7 +1393,8 @@ def rec expr_max_slots cur expr =
       in
       go fields cur
   | <"e_let" | name, false, [], val, body> ->
-      if named_let_region_ok name val body || named_scalar_ok name val body || named_let_region_candidate name val body then
+      if mc_scalar_val_expr val
+         && (named_let_region_candidate name val body || named_scalar_ok name val body || named_let_region_ok name val body) then
         let leaf_slots = max2 (region_leaf_count val) (scalar_leaf_count val) in
         let lets_start = cur + leaf_slots + 2 in
         let plan = named_block_plan name body in
@@ -3262,17 +3276,19 @@ def rec plan_calls_shadowed env lfns plan =
   | _ -> false
 
 def mem_scalar_strategy_named ctx env lfns name val body =
-  let <_, _, _, _, _, _, _, consts, _, _> = ctx in
-  let helpers = named_helpers consts in
-  let plan = named_block_plan name body in
-  if plan_calls_shadowed env lfns plan then #gc
+  if not (mc_scalar_val_expr val) then #gc
   else
-    match mc_emit_named_scalar_cert_helpers helpers name val body with
-    | <"memcert-not-applicable" | _> ->
-        mc_verify_named_helpers helpers name val body
-          (mc_emit_named_cert_helpers helpers name val body)
-    | scert ->
-        if mc_verify_named_scalar_helpers helpers name val body scert == #scalar then #scalar else #gc
+    let <_, _, _, _, _, _, _, consts, _, _> = ctx in
+    let helpers = named_helpers consts in
+    let plan = named_block_plan name body in
+    if plan_calls_shadowed env lfns plan then #gc
+    else
+      match mc_emit_named_scalar_cert_helpers helpers name val body with
+      | <"memcert-not-applicable" | _> ->
+          mc_verify_named_helpers helpers name val body
+            (mc_emit_named_cert_helpers helpers name val body)
+      | scert ->
+          if mc_verify_named_scalar_helpers helpers name val body scert == #scalar then #scalar else #gc
 
 def rec scalar_drop_types n xs =
   if n <= 0 then xs
@@ -4356,8 +4372,10 @@ def rec ptype_names ps =
   | _ :: rest -> ptype_names rest
 
 def mem_loop_reset_ok helpers name params body =
-  let lcert = mc_emit_loop_cert_helpers helpers name params body in
-  mc_verify_loop_helpers helpers name params body lcert == #region
+  if list_len params == 0 || not (mc_expr_refs_name name body) then false
+  else
+    let lcert = mc_emit_loop_cert_helpers helpers name params body in
+    mc_verify_loop_helpers helpers name params body lcert == #region
 
 def emit_fn_asm fn_id name ptypes rty body fn_ids sigs std_map lit_tbl consts =
   let arity = list_len ptypes in
@@ -4535,9 +4553,19 @@ def collect_aot_helpers elig_defs =
   in
   go elig_defs []
 
+def extract_mod_defs items =
+  let rec go xs acc =
+    match xs with
+    | [] -> acc
+    | <"def" | name, _, _, _, _> :: rest -> go rest (<name, true> :: acc)
+    | _ :: rest -> go rest acc
+  in
+  go items []
+
 def compile_aot_from_items items export_hashes =
   let std_map = extract_std_map items in
-  let consts = extract_const_defs items in
+  let consts0 = extract_const_defs items in
+  let consts = map_put "$aot_mod_defs" (extract_mod_defs items) consts0 in
   let cands = extract_candidate_defs std_map items in
   let sigs = solve_eligible_sigs consts std_map cands in
   let rec collect_elig xs id acc_defs acc_ids =
@@ -4553,6 +4581,39 @@ def compile_aot_from_items items export_hashes =
     | _ :: rest -> collect_elig rest id acc_defs acc_ids
   in
   let <elig_defs, fn_ids> = collect_elig cands 0 [] [] in
+  let rec emit_exports xs slot tramps wraps tbl names =
+    match xs with
+    | [] -> <list_concat (list_rev tramps), list_concat (list_rev wraps), list_concat (list_rev tbl), list_rev names>
+    | <"elig" | id, name, _, ptypes, rty, _> :: rest ->
+        let arity = list_len ptypes in
+        if arity >= 1 && arity <= 4 then
+          (match kv_get name export_hashes with
+           | <"some" | h32> ->
+               if bytes_len h32 == 32 then
+                 let jet_id = arity * 65536 + 1000 + slot in
+                 let tramp = [x_jmp ("_aot_entry_" ++ int_to_bytes slot); x_bytes "\x90\x90\x90"] in
+                 let wrap = emit_entry_wrapper slot id ptypes rty in
+                 let entry = [x_bytes h32; x_bytes (u64_le jet_id)] in
+                 emit_exports rest (slot + 1) (tramp :: tramps) (wrap :: wraps) (entry :: tbl) (name :: names)
+               else emit_exports rest slot tramps wraps tbl names
+           | _ -> emit_exports rest slot tramps wraps tbl names)
+        else emit_exports rest slot tramps wraps tbl names
+    | _ :: rest -> emit_exports rest slot tramps wraps tbl names
+  in
+  let <tramp_asm, wrap_asm, tbl_entries, jet_names> = emit_exports elig_defs 0 [] [] [] [] in
+  if list_len jet_names == 0 then
+    let sentinel = [
+      x_bytes (u64_le 0); x_bytes (u64_le 0); x_bytes (u64_le 0);
+      x_bytes (u64_le 0); x_bytes (u64_le 0)
+    ] in
+    let aot_code = [x_align 8; x_label "_aot_trampolines"] in
+    let aot_table = list_concat [
+      [x_align 8; x_label "_aot_jet_table"];
+      sentinel;
+      [x_align 8; x_label "_aot_call_depth"; x_bytes (u64_le 0)]
+    ] in
+    <"ok" | aot_code, aot_table, []>
+  else
   let helpers = collect_aot_helpers elig_defs in
   let consts2 = map_put "$aot_helpers" helpers consts in
   let rec build_lits xs pool =
@@ -4579,26 +4640,6 @@ def compile_aot_from_items items export_hashes =
     | _ :: rest -> emit_all_fns rest acc
   in
   let fns_asm = emit_all_fns elig_defs [] in
-  let rec emit_exports xs slot tramps wraps tbl names =
-    match xs with
-    | [] -> <list_concat (list_rev tramps), list_concat (list_rev wraps), list_concat (list_rev tbl), list_rev names>
-    | <"elig" | id, name, _, ptypes, rty, _> :: rest ->
-        let arity = list_len ptypes in
-        if arity >= 1 && arity <= 4 then
-          (match kv_get name export_hashes with
-           | <"some" | h32> ->
-               if bytes_len h32 == 32 then
-                 let jet_id = arity * 65536 + 1000 + slot in
-                 let tramp = [x_jmp ("_aot_entry_" ++ int_to_bytes slot); x_bytes "\x90\x90\x90"] in
-                 let wrap = emit_entry_wrapper slot id ptypes rty in
-                 let entry = [x_bytes h32; x_bytes (u64_le jet_id)] in
-                 emit_exports rest (slot + 1) (tramp :: tramps) (wrap :: wraps) (entry :: tbl) (name :: names)
-               else emit_exports rest slot tramps wraps tbl names
-           | _ -> emit_exports rest slot tramps wraps tbl names)
-        else emit_exports rest slot tramps wraps tbl names
-    | _ :: rest -> emit_exports rest slot tramps wraps tbl names
-  in
-  let <tramp_asm, wrap_asm, tbl_entries, jet_names> = emit_exports elig_defs 0 [] [] [] [] in
   let aot_code = list_concat [
     [x_align 8; x_label "_aot_trampolines"];
     tramp_asm;

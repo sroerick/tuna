@@ -4,35 +4,72 @@ cd "$(dirname "$0")"
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 cmp seed/tcvm bin/tcvm
-bin/tuna pack app/hello examples/hello.tuna "$tmp/hello.tpack" >/dev/null
-bin/tuna verify "$tmp/hello.tpack"
-bin/tuna build examples/hello.tuna "$tmp/hello"
-[[ $("$tmp/hello" world) == 'hello, world' ]]
-bin/tuna build examples/check.tuna "$tmp/check"
-[[ $("$tmp/check" "$(cat examples/core_laws.tpf)") == verified ]]
-[[ $("$tmp/check" '(theorem wrong (forall (x y) (= x y)) (reduce))') == rejected ]]
-# tcvm boot: argc >= 6 without --branch must keep the positional tpack index
-bin/tcvm boot "$tmp/boot1" "$tmp/hello.tpack" libraries/core_std.tpack libraries/core_json.tpack libraries/core_sexp.tpack >/dev/null
-bin/tcvm boot "$tmp/boot2" --branch main "$tmp/hello.tpack" libraries/core_std.tpack >/dev/null
-bin/tcvm verify libraries/core_ui.tpack >/dev/null
-bin/tcvm verify libraries/core_tui.tpack >/dev/null
-./test-diagnostics
-echo 'Native builds, typing and proof checks passed'
-./test-verify
-./test-gc
-./test-prove
-./test-aot-proofs
-./test-typing-proofs
-./test-memory-proofs
-./test-memory-strategy
-./test-numeric-proofs
-./test-check
-./test-inspect
-./test-perf
-./test-aot
-./test-aot-slices
-./test-dual-syntax
-./test-fs
-./test-sha256
-./test-bytes-to-int
-./test-serve-leak
+
+# Run smoke checks in parallel with the full test suite.
+smoke_run() {
+  bin/tuna pack app/hello examples/hello.tuna "$tmp/hello.tpack" >/dev/null
+  bin/tuna verify "$tmp/hello.tpack"
+  bin/tuna build examples/hello.tuna "$tmp/hello" &
+  local p_h=$!
+  bin/tuna build examples/check.tuna "$tmp/check" &
+  local p_c=$!
+  bin/tcvm boot "$tmp/boot1" "$tmp/hello.tpack" libraries/core_std.tpack libraries/core_json.tpack libraries/core_sexp.tpack >/dev/null &
+  local p_b1=$!
+  bin/tcvm boot "$tmp/boot2" --branch main "$tmp/hello.tpack" libraries/core_std.tpack >/dev/null &
+  local p_b2=$!
+  bin/tcvm verify libraries/core_ui.tpack >/dev/null &
+  local p_ui=$!
+  bin/tcvm verify libraries/core_tui.tpack >/dev/null &
+  local p_tui=$!
+  wait "$p_h" "$p_c" "$p_b1" "$p_b2" "$p_ui" "$p_tui"
+  [[ $("$tmp/hello" world) == 'hello, world' ]]
+  [[ $("$tmp/check" "$(cat examples/core_laws.tpf)") == verified ]]
+  [[ $("$tmp/check" '(theorem wrong (forall (x y) (= x y)) (reduce))') == rejected ]]
+  ./test-diagnostics
+  echo 'Native builds, typing and proof checks passed'
+}
+
+suites=(
+  test-memory-strategy
+  test-memory-proofs
+  test-gc
+  test-serve-leak
+  test-prove
+  test-perf
+  test-check
+  test-aot-slices
+  test-aot
+  test-dual-syntax
+  test-inspect
+  test-fs
+  test-aot-proofs
+  test-numeric-proofs
+  test-typing-proofs
+  test-bytes-to-int
+  test-verify
+  test-sha256
+)
+
+pids=()
+names=()
+smoke_run > "$tmp/smoke.log" 2>&1 &
+pids+=("$!")
+names+=("smoke")
+
+for s in "${suites[@]}"; do
+  "./$s" > "$tmp/$s.log" 2>&1 &
+  pids+=("$!")
+  names+=("$s")
+done
+
+failed=0
+for i in "${!pids[@]}"; do
+  if ! wait "${pids[$i]}"; then
+    echo "=== FAILED: ${names[$i]} ===" >&2
+    cat "$tmp/${names[$i]}.log" >&2
+    failed=1
+  else
+    cat "$tmp/${names[$i]}.log"
+  fi
+done
+exit "$failed"

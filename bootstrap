@@ -6,33 +6,46 @@ sha256sum -c SEED.sha256
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 
-bash compiler.sh seed/tcvm seed "$tmp/tools"
+# Overlap compiler.sh #1 (which verifies cmp seed/* "$tmp/tools/*") with
+# native builds. Pack core/std first so core/memory_cert and
+# core/source_check_parse can pack in background alongside asm->heap->vm->rim
+# without delaying selfhost.
+bash compiler.sh seed/tcvm seed "$tmp/tools" &
+comp1_pid=$!
 
-# Split core/aot_x64 out of native.manifest so self-hosting starts as soon as
-# core/tcvm_rim_x64 is ready (while source_check_parse and memory_cert already
-# built in parallel with tcvm_*), overlapping heavy core/aot_x64 with selfhost
-# + compiler fixed-point + parallel library rebuild.
-awk '$1 ~ /^core\// && $1 != "core/aot_x64"' native.manifest > "$tmp/native_rim.manifest"
+awk '$1 == "core/std"' native.manifest > "$tmp/native_std.manifest"
+awk '$1 ~ /^core\// && $1 != "core/std" && $1 != "core/source_check_parse" && $1 != "core/memory_cert" && $1 != "core/aot_x64"' native.manifest > "$tmp/native_rim.manifest"
+awk '$1 == "core/source_check_parse" || $1 == "core/memory_cert"' native.manifest > "$tmp/native_aux.manifest"
 awk '$1 == "core/aot_x64"' native.manifest > "$tmp/native_post.manifest"
 
-bash graph.sh seed/tcvm "$tmp/tools" "$tmp/native" "$tmp/native_rim.manifest"
+bash graph.sh seed/tcvm seed "$tmp/native" "$tmp/native_std.manifest"
+bash graph.sh seed/tcvm seed "$tmp/native" "$tmp/native_aux.manifest" &
+aux_pid=$!
+bash graph.sh seed/tcvm seed "$tmp/native" "$tmp/native_rim.manifest"
+wait "$comp1_pid"
 rim=$tmp/native/core_tcvm_rim_x64.tpack
 
-# Overlap post-rim native packages (source_check_parse, memory_cert, aot_x64)
-# with selfhost, compiler fixed-point, and parallel library rebuild.
+# Overlap core/aot_x64 with compiler fixed-point, parallel library rebuild,
+# and order.sh. Wait for aux_pid (started at core/std, already near done)
+# after selfhost so aot_x64 has memory_cert + source_check_parse ready.
+env -i seed/tcvm selfhost "$rim" "$tmp/first"
+env -i "$tmp/first" selfhost "$rim" "$tmp/second"
+cmp seed/tcvm "$tmp/first"
+cmp "$tmp/first" "$tmp/second"
+
+wait "$aux_pid"
 post_pid=""
 if [[ -s $tmp/native_post.manifest ]]; then
   bash graph.sh seed/tcvm "$tmp/tools" "$tmp/native" "$tmp/native_post.manifest" &
   post_pid=$!
 fi
 
-env -i seed/tcvm selfhost "$rim" "$tmp/first"
-env -i "$tmp/first" selfhost "$rim" "$tmp/second"
-cmp seed/tcvm "$tmp/first"
-cmp "$tmp/first" "$tmp/second"
-
-bash compiler.sh "$tmp/second" "$tmp/tools" "$tmp/rebuilt"
-bash graph.sh "$tmp/second" "$tmp/rebuilt" "$tmp/libraries" libraries.manifest
+# Overlap compiler.sh #2 (which proves cmp "$tmp/tools/*" "$tmp/rebuilt/*")
+# with libraries.manifest built by the fixed-point VM "$tmp/second".
+bash compiler.sh "$tmp/second" "$tmp/tools" "$tmp/rebuilt" &
+comp2_pid=$!
+bash graph.sh "$tmp/second" "$tmp/tools" "$tmp/libraries" libraries.manifest
+wait "$comp2_pid"
 bash order.sh "$tmp/second" "$tmp/libraries" > "$tmp/libraries/bundles.order"
 
 if [[ -n $post_pid ]]; then

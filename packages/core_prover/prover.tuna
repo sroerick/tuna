@@ -557,74 +557,286 @@ def rec try_rules rules term =
        | <"some" | rhs, p> -> <"some" | rhs, p>
        | _ -> try_rules rest term)
 
-def rec step_cbv_rw_defs defs rules ctx e =
+def chain_pf ch1 mid p1 ch2 p2 =
+  match ch1 with
+  | false -> p2
+  | true ->
+      (match ch2 with
+       | false -> p1
+       | true  -> <"trans" | mid, p1, p2>)
+
+def rec step_cbv_rw_nopih defs rules ctx has_ctx has_rules has_defs e =
   let rec go t =
-    match find_hyp t ctx with
-    | <"some" | rhs, ph> -> <"some" | rhs, ph>
+    let h1 =
+      match has_ctx with
+      | false -> <"none" |>
+      | true ->
+          (match find_hyp t ctx with
+           | <"some" | rhs, ph> -> <"some" | rhs, ph>
+           | _ -> try_hyp_inst ctx t)
+    in
+    match h1 with
+    | <"some" | _, _> -> h1
     | _ ->
-        (match try_hyp_inst ctx t with
-         | <"some" | rhs, ph> -> <"some" | rhs, ph>
+        let h2 =
+          match has_rules with
+          | false -> <"none" |>
+          | true  -> try_rules rules t
+        in
+        (match h2 with
+         | <"some" | _, _> -> h2
          | _ ->
-        (match (match has_pih_ctx ctx with
-                | true ->
-                    pih_deep 64
-                      (fn z -> step_cbv_rw_defs defs rules ctx z)
-                      ctx t
-                | false -> <"none" |>) with
-         | <"some" | rhs, ph> -> <"some" | rhs, ph>
-         | _ ->
-        (match try_rules rules t with
-         | <"some" | rhs, pr> -> <"some" | rhs, pr>
-         | _ ->
-             (match try_delta defs t with
-              | <"some" | rhs, pd> -> <"some" | rhs, pd>
-              | _ ->
-                  (match t with
-                   | <"stem" | a> ->
-                       (match go a with
-                        | <"some" | a', pa> -> <"some" | <"stem" | a'>, <"cong_stem" | pa>>
-                        | _ -> <"none" |>)
-                   | <"fork" | a, b> ->
-                       (match go a with
-                        | <"some" | a', pa> -> <"some" | <"fork" | a', b>, <"cong_fork" | pa, <"refl" |>>>
-                        | _ ->
-                            (match go b with
-                             | <"some" | b', pb> -> <"some" | <"fork" | a, b'>, <"cong_fork" | <"refl" |>, pb>>
-                             | _ -> <"none" |>))
-                   | <"app" | f, x> ->
+             (match t with
+              | <"const" | _> -> <"none" |>
+              | <"var" | _> -> <"none" |>
+              | <"fnref" | _> ->
+                  (match has_defs with
+                   | false -> <"none" |>
+                   | true  -> try_delta defs t)
+              | <"stem" | a> ->
+                  (match go a with
+                   | <"some" | a', pa> -> <"some" | <"stem" | a'>, <"cong_stem" | pa>>
+                   | _ -> <"none" |>)
+              | <"fork" | a, b> ->
+                  (match go a with
+                   | <"some" | a', pa> -> <"some" | <"fork" | a', b>, <"cong_fork" | pa, <"refl" |>>>
+                   | _ ->
+                       (match go b with
+                        | <"some" | b', pb> -> <"some" | <"fork" | a, b'>, <"cong_fork" | <"refl" |>, pb>>
+                        | _ -> <"none" |>))
+              | <"app" | f, x> ->
+                  let hd =
+                    match has_defs with
+                    | false -> <"none" |>
+                    | true  -> try_delta defs t
+                  in
+                  (match hd with
+                   | <"some" | _, _> -> hd
+                   | _ ->
                        (match go f with
                         | <"some" | f', pf> -> <"some" | <"app" | f', x>, <"cong_app" | pf, <"refl" |>>>
                         | _ ->
                             (match go x with
                              | <"some" | x', px> -> <"some" | <"app" | f, x'>, <"cong_app" | <"refl" |>, px>>
-                             | _ -> step_app_beta f x))
-                   | <"match" | scrut, vars, bL, bS, bF> ->
-                       (match try_match t with
-                        | <"some" | rhs, pm> -> <"some" | rhs, pm>
-                        | _ ->
-                            (match go scrut with
-                             | <"some" | s2, ps> ->
-                                 let m2 = <"match" | s2, vars, bL, bS, bF> in
-                                 <"some" | m2, <"cong_match" | ps>>
-                             | _ -> step_match_branches go t scrut vars bL bS bF))
-                   | _ -> <"none" |>)))))
+                             | _ -> step_app_beta f x)))
+              | <"match" | scrut, vars, bL, bS, bF> ->
+                  (match try_match t with
+                   | <"some" | rhs, pm> -> <"some" | rhs, pm>
+                   | _ ->
+                       (match go scrut with
+                        | <"some" | s2, ps> ->
+                            let m2 = <"match" | s2, vars, bL, bS, bF> in
+                            <"some" | m2, <"cong_match" | ps>>
+                        | _ -> step_match_branches go t scrut vars bL bS bF))
+              | _ -> <"none" |>))
   in
   go e
 
-export def normalize_cbv_rw_defs fuel defs rules ctx e0 =
-  let rec loop state =
-    match state with
-    | <"st" | n, cur, pf> ->
-        (match n <= 0 with
-         | true -> <"res" | cur, pf>
-         | false ->
-             (match step_cbv_rw_defs defs rules ctx cur with
-              | <"some" | nxt, p_step> ->
-                  loop <"st" | n - 1, nxt, mk_trans e0 cur nxt pf p_step>
-              | _ -> <"res" | cur, pf>))
-    | _ -> <"res" | e0, <"refl" |>>
+def try_head_rw defs rules ctx has_ctx has_pih has_rules has_defs t =
+  let h1 =
+    match has_ctx with
+    | false -> <"none" |>
+    | true ->
+        (match find_hyp t ctx with
+         | <"some" | rhs, ph> -> <"some" | rhs, ph>
+         | _ ->
+             (match try_hyp_inst ctx t with
+              | <"some" | rhs, ph> -> <"some" | rhs, ph>
+              | _ ->
+                  (match has_pih with
+                   | false -> <"none" |>
+                   | true ->
+                       (match t with
+                        | <"app" | _, _> ->
+                            pih_deep 64
+                              (fn z -> step_cbv_rw_nopih defs rules ctx has_ctx has_rules has_defs z)
+                              ctx t
+                        | _ -> <"none" |>))))
   in
-  loop <"st" | fuel, e0, <"refl" |>>
+  match h1 with
+  | <"some" | _, _> -> h1
+  | _ ->
+      let h2 =
+        match has_rules with
+        | false -> <"none" |>
+        | true  -> try_rules rules t
+      in
+      (match h2 with
+       | <"some" | _, _> -> h2
+       | _ ->
+           (match has_defs with
+            | false -> <"none" |>
+            | true ->
+                (match t with
+                 | <"app" | _, _> -> try_delta defs t
+                 | <"fnref" | _>  -> try_delta defs t
+                 | _              -> <"none" |>)))
+
+-- Big-step CBV normalizer emitting compact congruence proofs (1 cong_* per sub-normalization).
+-- Uses WHNF (weak head normal form) for match scrutinees so match_reduce fires
+-- immediately when a scrutinee becomes Leaf/Stem/Fork without over-unfolding
+-- payloads needed for IH matching.
+-- Returns <"nr" | rem_fuel, normal_expr, changed_bool, proof>.
+export def normalize_cbv_rw_req req e0 =
+  match req with
+  | <"nreq" | fuel, defs, rules, ctx> ->
+      let has_ctx = match ctx with | [] -> false | _ -> true in
+      let has_pih = match has_ctx with | true -> has_pih_ctx ctx | false -> false in
+      let has_rules = match rules with | [] -> false | _ -> true in
+      let has_defs = match defs with | [] -> false | _ -> true in
+      let has_ctx_or_rules = has_ctx || has_rules in
+      let rfl = <"refl" |> in
+      let rec norm whnf f t =
+        match f <= 0 with
+        | true -> <"nr" | 0, t, false, rfl>
+        | false ->
+            (match try_head_rw defs rules ctx has_ctx has_pih has_rules has_defs t with
+             | <"some" | t1, p1> ->
+                 (match norm whnf (f - 1) t1 with
+                  | <"nr" | f2, t2, ch2, p2> ->
+                      <"nr" | f2, t2, true, chain_pf true t1 p1 ch2 p2>)
+             | _ ->
+             (match t with
+              | <"const" | _> -> <"nr" | f, t, false, rfl>
+              | <"var" | _>   -> <"nr" | f, t, false, rfl>
+              | <"fnref" | _> -> <"nr" | f, t, false, rfl>
+              | <"stem" | a> ->
+                  (match whnf with
+                   | true -> <"nr" | f, t, false, rfl>
+                   | false ->
+                       (match norm false f a with
+                        | <"nr" | f1, a', cha, pa> ->
+                            (match cha with
+                             | false -> <"nr" | f1, t, false, rfl>
+                             | true ->
+                                 let t1 = <"stem" | a'> in
+                                 let p1 = <"cong_stem" | pa> in
+                                 (match has_ctx_or_rules && f1 > 0 with
+                                  | false -> <"nr" | f1, t1, true, p1>
+                                  | true ->
+                                      (match try_head_rw defs rules ctx has_ctx false has_rules false t1 with
+                                       | <"some" | t2, p2> ->
+                                           (match norm false (f1 - 1) t2 with
+                                            | <"nr" | f3, t3, ch3, p3> ->
+                                                <"nr" | f3, t3, true, <"trans" | t1, p1, chain_pf true t2 p2 ch3 p3>>)
+                                       | _ -> <"nr" | f1, t1, true, p1>)))))
+              | <"fork" | a, b> ->
+                  (match whnf with
+                   | true -> <"nr" | f, t, false, rfl>
+                   | false ->
+                       (match norm false f a with
+                        | <"nr" | f1, a', cha, pa> ->
+                            (match norm false f1 b with
+                             | <"nr" | f2, b', chb, pb> ->
+                                 (match cha || chb with
+                                  | false -> <"nr" | f2, t, false, rfl>
+                                  | true ->
+                                      let t1 = <"fork" | a', b'> in
+                                      let p1 = <"cong_fork" | pa, pb> in
+                                      (match has_ctx_or_rules && f2 > 0 with
+                                       | false -> <"nr" | f2, t1, true, p1>
+                                       | true ->
+                                           (match try_head_rw defs rules ctx has_ctx false has_rules false t1 with
+                                            | <"some" | t2, p2> ->
+                                                (match norm false (f2 - 1) t2 with
+                                                 | <"nr" | f3, t3, ch3, p3> ->
+                                                     <"nr" | f3, t3, true, <"trans" | t1, p1, chain_pf true t2 p2 ch3 p3>>)
+                                            | _ -> <"nr" | f2, t1, true, p1>))))))
+              | <"app" | fn_e, arg_e> ->
+                  (match norm false f fn_e with
+                   | <"nr" | f1, fn', chf, pf> ->
+                       (match norm false f1 arg_e with
+                        | <"nr" | f2, arg', chx, px> ->
+                            let ch1 = chf || chx in
+                            let t1 = match ch1 with | true -> <"app" | fn', arg'> | false -> t in
+                            let p1 = match ch1 with | true -> <"cong_app" | pf, px> | false -> rfl in
+                            (match f2 <= 0 with
+                             | true -> <"nr" | 0, t1, ch1, p1>
+                             | false ->
+                                 let hpost =
+                                   match ch1 && (has_ctx_or_rules || has_defs) with
+                                   | false -> <"none" |>
+                                   | true  -> try_head_rw defs rules ctx has_ctx has_pih has_rules has_defs t1
+                                 in
+                                 let step2 =
+                                   match hpost with
+                                   | <"some" | _, _> -> hpost
+                                   | _ -> step_app_beta fn' arg'
+                                 in
+                                 (match step2 with
+                                  | <"some" | t2, p2> ->
+                                      (match norm whnf (f2 - 1) t2 with
+                                       | <"nr" | f3, t3, ch3, p3> ->
+                                           let p23 = chain_pf true t2 p2 ch3 p3 in
+                                           <"nr" | f3, t3, true, chain_pf ch1 t1 p1 true p23>)
+                                  | _ -> <"nr" | f2, t1, ch1, p1>))))
+              | <"match" | scrut, vars, bL, bS, bF> ->
+                  (match try_match t with
+                   | <"some" | t1, pm> ->
+                       (match norm whnf (f - 1) t1 with
+                        | <"nr" | f2, t2, ch2, p2> ->
+                            <"nr" | f2, t2, true, chain_pf true t1 pm ch2 p2>)
+                   | _ ->
+                       (match norm true f scrut with
+                        | <"nr" | f1, s', chs, ps> ->
+                            let t1 = match chs with | true -> <"match" | s', vars, bL, bS, bF> | false -> t in
+                            let p1 = match chs with | true -> <"cong_match" | ps> | false -> rfl in
+                            (match f1 <= 0 with
+                             | true -> <"nr" | 0, t1, chs, p1>
+                             | false ->
+                                 (match try_match t1 with
+                                  | <"some" | t2, pm> ->
+                                      (match norm whnf (f1 - 1) t2 with
+                                       | <"nr" | f3, t3, ch3, p3> ->
+                                           let p23 = chain_pf true t2 pm ch3 p3 in
+                                           <"nr" | f3, t3, true, chain_pf chs t1 p1 true p23>)
+                                  | _ ->
+                                      -- scrut is stuck (not concrete leaf/stem/fork): normalize scrut fully if !whnf
+                                      (match whnf with
+                                       | true -> <"nr" | f1, t1, chs, p1>
+                                       | false ->
+                                           (match norm false f1 s' with
+                                            | <"nr" | f1b, s'', chs2, ps2> ->
+                                                let chs_all = chs || chs2 in
+                                                let ps_all = chain_pf chs s' ps chs2 ps2 in
+                                                let t1b = match chs_all with | true -> <"match" | s'', vars, bL, bS, bF> | false -> t in
+                                                let p1b = match chs_all with | true -> <"cong_match" | ps_all> | false -> rfl in
+                                                let hpost =
+                                                  match chs_all && has_ctx_or_rules && f1b > 0 with
+                                                  | false -> <"none" |>
+                                                  | true  -> try_head_rw defs rules ctx has_ctx false has_rules false t1b
+                                                in
+                                                (match hpost with
+                                                 | <"some" | t2, p2> ->
+                                                     (match norm false (f1b - 1) t2 with
+                                                      | <"nr" | f3, t3, ch3, p3> ->
+                                                          let p23 = chain_pf true t2 p2 ch3 p3 in
+                                                          <"nr" | f3, t3, true, chain_pf chs_all t1b p1b true p23>)
+                                                 | _ ->
+                                                     (match match_vars_absent vars bL bS bF with
+                                                      | false -> <"nr" | f1b, t1b, chs_all, p1b>
+                                                      | true ->
+                                                          (match norm false f1b bL with
+                                                           | <"nr" | f2, bL', chL, pL> ->
+                                                               (match norm false f2 bS with
+                                                                | <"nr" | f3, bS', chS, pS> ->
+                                                                    (match norm false f3 bF with
+                                                                     | <"nr" | f4, bF', chF, pF> ->
+                                                                         (match chL || chS || chF with
+                                                                          | false -> <"nr" | f4, t1b, chs_all, p1b>
+                                                                          | true ->
+                                                                              let t2 = <"match" | s'', vars, bL', bS', bF'> in
+                                                                              let p2 = <"cong_match_branches" | pL, pS, pF> in
+                                                                              <"nr" | f4, t2, true, chain_pf chs_all t1b p1b true p2>))))))))))))
+              | _ -> <"nr" | f, t, false, rfl>))
+      in
+      (match norm false fuel e0 with
+       | <"nr" | _, cur, _, pf> -> <"res" | cur, pf>
+       | _ -> <"res" | e0, rfl>)
+  | _ -> <"res" | e0, <"refl" |>>
+
+export def normalize_cbv_rw_defs fuel defs rules ctx e0 =
+  normalize_cbv_rw_req (<"nreq" | fuel, defs, rules, ctx>) e0
 
 export def normalize_cbv_rw fuel rules ctx e0 =
   normalize_cbv_rw_defs fuel [] rules ctx e0

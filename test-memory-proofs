@@ -12,54 +12,111 @@ registries=(
   examples/memory_scalar_obligations.tsv
 )
 
-for registry in "${registries[@]}"; do
-  [[ -f $registry ]]
-  while IFS= read -r proof; do
-    bin/tuna prove "$proof" > "$work/$(basename "$proof").out"
-  done < <(awk -F'\t' '!/^#/ && NF && $3 == "proved" { print $5 }' "$registry" | sort -u)
+# Sort heaviest proof files first so they start immediately on parallel workers.
+mapfile -t proofs < <(
+  for registry in "${registries[@]}"; do
+    [[ -f $registry ]]
+    awk -F'\t' '!/^#/ && NF && $3 == "proved" { print $5 }' "$registry"
+  done | sort -u | awk '{
+    if ($0 ~ /memory_obligations\.tpf$/) p = 1;
+    else if ($0 ~ /memory_interface_obligations\.tpf$/) p = 2;
+    else if ($0 ~ /memory_certificate_obligations\.tpf$/) p = 3;
+    else if ($0 ~ /memory_scalar_obligations\.tpf$/) p = 4;
+    else p = 5;
+    printf "%d %s\n", p, $0;
+  }' | sort -n | cut -d" " -f2-
+)
+
+# Pre-warm tuna-prove cache once only if missing/stale (using the fastest proof),
+# so parallel workers never contend on flock and heaviest proofs start at t=0.
+warm_idx=0
+if (( ${#proofs[@]} > 0 )) && [[ ! -x bin/.cache/tuna-prove || bin/tcvm -nt bin/.cache/tuna-prove || libraries/bundles.order -nt bin/.cache/tuna-prove ]]; then
+  last=$(( ${#proofs[@]} - 1 ))
+  bin/tuna prove "${proofs[$last]}" > "$work/$(basename "${proofs[$last]}").out"
+  unset 'proofs[$last]'
+fi
+
+python3 examples/memory_refinement_check.py &
+ref_pid=$!
+
+max_jobs=${TUNA_JOBS:-$(nproc 2>/dev/null || echo 4)}
+pids=()
+running=0
+for proof in "${proofs[@]}"; do
+  bin/tuna prove "$proof" > "$work/$(basename "$proof").out" &
+  pids+=("$!")
+  running=$((running + 1))
+  if (( running >= max_jobs )); then
+    wait -n
+    running=$((running - 1))
+  fi
+done
+for pid in "${pids[@]}"; do
+  wait "$pid"
 done
 
-check_registry() {
-  local registry="$1" label="$2"
-  local proved=0 open=0
-  while IFS=$'\t' read -r rule src status theorem proof claim; do
-    [[ -z ${rule:-} || $rule == \#* ]] && continue
-    case $status in
-      proved)
-        [[ -n ${theorem:-} && -n ${proof:-} && $theorem != - && $proof != - ]]
-        out="$work/$(basename "$proof").out"
-        [[ -f $out ]]
-        grep -Fxq "  QED  $theorem" "$out" || {
-          echo "Missing kernel-checked obligation $theorem for $rule" >&2
-          exit 1
-        }
-        path=${src%%:*}
-        symbol=${src#*:}
-        [[ -f $path ]]
-        grep -Fq "$symbol" "$path" || {
-          echo "Missing source symbol for $rule: $symbol in $path" >&2
-          exit 1
-        }
-        proved=$((proved + 1))
-        ;;
-      open)
-        [[ $theorem == - && $proof == - ]]
-        open=$((open + 1))
-        ;;
-      *)
-        echo "Unknown obligation status for $rule: $status" >&2
-        exit 1
-        ;;
-    esac
-  done < "$registry"
-  [[ $proved -ge 10 && $open -ge 0 ]]
-  echo "$label (proved=$proved open=$open)"
-}
+python3 - "$work" <<'PY'
+import os, sys
 
-check_registry examples/memory_obligations.tsv "Memory proof obligation checks passed"
-check_registry examples/memory_interface_obligations.tsv "Memory interface obligation checks passed"
-check_registry examples/memory_strategy_obligations.tsv "Memory strategy obligation checks passed"
-check_registry examples/memory_certificate_obligations.tsv "Memory certificate obligation checks passed"
-check_registry examples/memory_scalar_obligations.tsv "Memory scalar obligation checks passed"
+work = sys.argv[1]
+registries = [
+    ("examples/memory_obligations.tsv", "Memory proof obligation checks passed"),
+    ("examples/memory_interface_obligations.tsv", "Memory interface obligation checks passed"),
+    ("examples/memory_strategy_obligations.tsv", "Memory strategy obligation checks passed"),
+    ("examples/memory_certificate_obligations.tsv", "Memory certificate obligation checks passed"),
+    ("examples/memory_scalar_obligations.tsv", "Memory scalar obligation checks passed"),
+]
 
-python3 examples/memory_refinement_check.py
+qed_cache = {}
+src_cache = {}
+
+def get_qeds(proof):
+    if proof not in qed_cache:
+        out = os.path.join(work, os.path.basename(proof) + ".out")
+        if not os.path.isfile(out):
+            sys.exit(f"Missing proof output for {proof}")
+        with open(out, "r", encoding="utf-8", errors="replace") as f:
+            qed_cache[proof] = {line.rstrip("\r\n") for line in f}
+    return qed_cache[proof]
+
+def get_src(path):
+    if path not in src_cache:
+        if not os.path.isfile(path):
+            sys.exit(f"Missing source file: {path}")
+        with open(path, "r", encoding="utf-8", errors="replace") as f:
+            src_cache[path] = f.read()
+    return src_cache[path]
+
+for registry, label in registries:
+    proved = 0
+    open_cnt = 0
+    with open(registry, "r", encoding="utf-8") as f:
+        for line in f:
+            line = line.rstrip("\r\n")
+            if not line or line.startswith("#"):
+                continue
+            parts = line.split("\t")
+            rule, src, status = parts[0], parts[1], parts[2]
+            theorem = parts[3] if len(parts) > 3 else ""
+            proof = parts[4] if len(parts) > 4 else ""
+            if status == "proved":
+                if not theorem or not proof or theorem == "-" or proof == "-":
+                    sys.exit(f"Invalid proved entry for {rule}")
+                if f"  QED  {theorem}" not in get_qeds(proof):
+                    sys.exit(f"Missing kernel-checked obligation {theorem} for {rule}")
+                path, symbol = src.split(":", 1)
+                if symbol not in get_src(path):
+                    sys.exit(f"Missing source symbol for {rule}: {symbol} in {path}")
+                proved += 1
+            elif status == "open":
+                if theorem != "-" or proof != "-":
+                    sys.exit(f"Invalid open entry for {rule}")
+                open_cnt += 1
+            else:
+                sys.exit(f"Unknown obligation status for {rule}: {status}")
+    if proved < 10 or open_cnt < 0:
+        sys.exit(f"Unexpected obligation count in {registry}: proved={proved} open={open_cnt}")
+    print(f"{label} (proved={proved} open={open_cnt})")
+PY
+
+wait "$ref_pid"

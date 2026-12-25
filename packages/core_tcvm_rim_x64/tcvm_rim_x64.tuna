@@ -36,13 +36,20 @@ import "core/linux_sys" [
 import "core/tcvm_heap_x64" [
   tcvm_heap_code, tcvm_heap_rodata, tcvm_heap_bss,
   vm_off_nodes, vm_off_b_off, vm_off_b_len, vm_off_b_buf,
+  vm_off_stack, vm_off_sp, vm_off_sp_base, vm_off_k_cap,
+  vm_off_reg_f, vm_off_reg_x, vm_off_reg_deliver,
+  vm_off_fuel, vm_off_dirty, vm_off_status,
   vm_off_pending_op, vm_off_pending_arg,
   vm_off_err_ptr, vm_off_err_len, vm_off_extra_ptrs, vm_off_extra_cnt, vm_off_res_h, vm_off_gc_mode, vm_off_steps, vm_off_top, tag_leaf, tag_stem, tag_fork, mask30, ext_prim,
   tag_ext, ext_int, ext_bytes, ext_jet,
-  status_normal, status_pending, status_fuel_exhausted,
-  status_stack_overflow, status_trapped
+  status_running, status_normal, status_pending, status_fuel_exhausted,
+  status_stack_overflow, status_trapped, k_go
 ]
 import "core/tcvm_vm_x64" [tcvm_vm_code, tcvm_vm_rodata]
+import "core/tcvm_jets_x64" [tcvm_jets_code, tcvm_jets_rodata]
+import "core/tcvm_parse_x64" [tcvm_parse_code, tcvm_parse_rodata]
+import "core/tcvm_lower_x64" [tcvm_lower_code, tcvm_lower_rodata]
+import "core/tcvm_proof_x64" [tcvm_proof_code, tcvm_proof_rodata]
 import "core/tcvm_tpk3_x64" [tcvm_tpk3_code, tcvm_tpk3_rodata, tcvm_tpk3_bss]
 import "core/tcvm_host_x64" [
   tcvm_host_code, tcvm_host_rodata,
@@ -464,31 +471,78 @@ def rim_boot_pkg_code = asm_pack_items [
   x_mov_rr rdi rdx; x_call "_vm_unpack_pair"; x_test_rr rcx rcx; x_jz "_pvs_bad";
   x_mov_rr r13 rax;                    -- thunk_h
   x_test_rr r14 r14; x_jnz "_pvs_skip";
-  -- Evaluate pure accept thunk in fresh sub-VM so heaps stay isolated
-  x_call "_vm_create";
-  x_push r15; x_push r13;
-  x_mov_rr r14 rax;                    -- sub_vm
-  x_mov_rr rdi r15; x_mov_rr rsi r14; x_mov_rr rdx r13; x_call "_vm_copy_tree";
-  x_mov_rr r15 r14;
-  x_mov_rr rdi r14; x_mov_rr rsi rax; x_mov_imm64 rdx 0; x_load_disp rcx rsp 40;
-  x_call "_vm_start";
-  x_store_disp rsp 32 rax;
+  -- Evaluate pure accept thunk IN-PLACE on r15 (rooting rbx, r12, label_h on vm->stack)
+  -- Eliminates per-accept _vm_create/_vm_copy_tree/_vm_destroy and keeps GC heap warm!
+  x_load_disp r8 r15 vm_off_sp;
+  x_store_disp rsp 56 r8;              -- old_sp
+  x_mov_rr r9 r8; x_add_ri r9 4;
+  x_load_disp r10 r15 vm_off_k_cap;
+  x_cmp_rr r9 r10; x_jle "_pvs_stk_ok";
+  x_call "_vm_grow_stack";
+  x_load_disp r8 r15 vm_off_sp;
+  x_label "_pvs_stk_ok";
+  x_load_disp r10 r15 vm_off_stack;
+  x_mov_rr rax rbx; x_shl_ri rax 2; x_or_ri rax k_go; x_store_sib8 r10 r8 rax;
+  x_add_ri r8 1;
+  x_mov_rr rax r12; x_shl_ri rax 2; x_or_ri rax k_go; x_store_sib8 r10 r8 rax;
+  x_add_ri r8 1;
+  x_load_disp rax rsp 8; x_shl_ri rax 2; x_or_ri rax k_go; x_store_sib8 r10 r8 rax;
+  x_add_ri r8 1;
+  x_store_disp r15 vm_off_sp r8;
+  x_store_disp r15 vm_off_sp_base r8;
+  x_store_disp r15 vm_off_reg_f r13;
   x_mov_imm64 rcx 0;
+  x_store_disp r15 vm_off_reg_x rcx;
+  x_store_disp r15 vm_off_steps rcx;
+  x_store_disp r15 vm_off_dirty rcx;
+  x_store_disp r15 vm_off_status rcx;
+  x_store_disp r15 vm_off_err_ptr rcx;
+  x_store_disp r15 vm_off_err_len rcx;
+  x_mov_imm64 rcx (-1);
+  x_store_disp r15 vm_off_reg_deliver rcx;
+  x_store_disp r15 vm_off_pending_op rcx;
+  x_store_disp r15 vm_off_pending_arg rcx;
+  x_load_disp rcx rsp 24;
+  x_store_disp r15 vm_off_fuel rcx;
+  x_call "_vm_drive";
+  x_store_disp rsp 16 rax;             -- status
+  x_mov_imm64 rcx 0;
+  x_store_disp rsp 32 rcx;
+  x_store_disp rsp 40 rcx;
   x_store_disp rsp 48 rcx;
-  x_store_disp rsp 56 rcx;
-  x_store_disp rsp 64 rcx;
   x_cmp_ri rax status_trapped; x_jnz "_pvs_notrap";
-  x_load_disp rcx r14 vm_off_err_ptr; x_store_disp rsp 48 rcx;
-  x_load_disp rcx r14 vm_off_err_len; x_store_disp rsp 56 rcx;
-  x_load_disp rcx r14 vm_off_pending_op; x_store_disp rsp 64 rcx;
+  x_load_disp rcx r15 vm_off_err_ptr; x_store_disp rsp 32 rcx;
+  x_load_disp rcx r15 vm_off_err_len; x_store_disp rsp 40 rcx;
+  x_load_disp rcx r15 vm_off_pending_op; x_store_disp rsp 48 rcx;
   x_label "_pvs_notrap";
-  x_load_disp rdi r14 vm_off_res_h;
+  x_mov_imm64 rcx 0;
+  x_cmp_ri rax status_normal; x_jnz "_pvs_eq_done";
+  x_load_disp rdi r15 vm_off_res_h;
   x_mov_imm64 rsi 1;
   x_call "_vm_tree_eq";
-  x_push rax;
-  x_mov_rr rdi r14; x_call "_vm_destroy";
-  x_pop rcx;
-  x_pop r13; x_pop r15;
+  x_mov_rr rcx rax;
+  x_label "_pvs_eq_done";
+  -- Restore relocated roots (rbx, r12, label_h) and pop frames
+  x_load_disp r8 rsp 56;               -- old_sp
+  x_load_disp r10 r15 vm_off_stack;
+  x_load_sib8 rbx r10 r8; x_shr_ri rbx 2; x_and_ri rbx mask30;
+  x_mov_rr r9 r8; x_add_ri r9 1;
+  x_load_sib8 r12 r10 r9; x_shr_ri r12 2; x_and_ri r12 mask30;
+  x_add_ri r9 1;
+  x_load_sib8 rax r10 r9; x_shr_ri rax 2; x_and_ri rax mask30;
+  x_store_disp rsp 8 rax;
+  x_store_disp r15 vm_off_sp r8;
+  x_store_disp r15 vm_off_sp_base r8;
+  x_mov_imm64 r9 (-1);
+  x_store_disp r15 vm_off_reg_f r9;
+  x_store_disp r15 vm_off_reg_x r9;
+  x_store_disp r15 vm_off_reg_deliver r9;
+  x_store_disp r15 vm_off_pending_op r9;
+  x_store_disp r15 vm_off_pending_arg r9;
+  x_mov_imm64 r9 0;
+  x_store_disp r15 vm_off_err_ptr r9;
+  x_store_disp r15 vm_off_err_len r9;
+  x_store_disp r15 vm_off_status r9;
   x_load_disp rax rsp 16;
   x_cmp_ri rax status_normal; x_jnz "_pvs_eval_fail";
   x_test_rr rcx rcx; x_jz "_pvs_assert_fail";
@@ -1246,9 +1300,22 @@ def rim_cli_code = asm_pack_items [
   x_mov_rr rdi r12; x_mov_rr rsi rsp; x_add_ri rsi 96;
   x_call "_pkg_unpack";
   x_test_rr rax rax; x_jz "_cli_err_pkg";
+  -- Root name_h and version_h on r15->stack[0..1] across in-place _pkg_verify_specs
+  x_load_disp r10 r15 vm_off_stack;
+  x_load_disp rax rsp 96;  x_shl_ri rax 2; x_or_ri rax k_go; x_store_disp r10 0 rax;
+  x_load_disp rax rsp 104; x_shl_ri rax 2; x_or_ri rax k_go; x_store_disp r10 8 rax;
+  x_mov_imm64 rcx 2;
+  x_store_disp r15 vm_off_sp rcx;
+  x_store_disp r15 vm_off_sp_base rcx;
   x_load_disp rdi rsp 120;             -- spec_h (96+24)
   x_load_disp rsi rsp 136;
   x_call "_pkg_verify_specs";
+  x_load_disp r10 r15 vm_off_stack;
+  x_load_disp rcx r10 0; x_shr_ri rcx 2; x_and_ri rcx mask30; x_store_disp rsp 96 rcx;
+  x_load_disp rcx r10 8; x_shr_ri rcx 2; x_and_ri rcx mask30; x_store_disp rsp 104 rcx;
+  x_mov_imm64 rcx 0;
+  x_store_disp r15 vm_off_sp rcx;
+  x_store_disp r15 vm_off_sp_base rcx;
   x_cmp_ri rax 0; x_jl "_cli_err_spec"; x_jnz "_cli_verify_ok";
   x_mov_imm64 rdi 1; x_jmp "_exit_code";
   x_label "_cli_verify_ok";
@@ -3305,6 +3372,10 @@ def tcvm_elf_items_full aot_code aot_table embed =
     tcvm_host_code;
     tcvm_tpk3_code;
     tcvm_vm_code;
+    tcvm_jets_code;
+    tcvm_parse_code;
+    tcvm_lower_code;
+    tcvm_proof_code;
     tcvm_heap_code;
     rt_sha256_code;
     rt_sha256_reentrant_code;
@@ -3313,6 +3384,10 @@ def tcvm_elf_items_full aot_code aot_table embed =
     tcvm_host_rodata;
     tcvm_tpk3_rodata;
     tcvm_vm_rodata;
+    tcvm_jets_rodata;
+    tcvm_parse_rodata;
+    tcvm_lower_rodata;
+    tcvm_proof_rodata;
     tcvm_heap_rodata;
     rt_sha256_rodata;
     aot_table;

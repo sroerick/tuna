@@ -1,0 +1,1342 @@
+-- core/tcvm_parse_x64: Pure-Tuna x86-64 Merkle-Authenticated Pratt Parser Jets (caps []).
+-- Provides native x86-64 fast paths paired with canonical Merkle hashes in _jet_hash_table:
+--   Jet 15: core/compiler.parse_expression   (arity 3: mode, min_prec, tokens)
+--   Jet 16: core/compiler.definition_tokens  (arity 1: tokens)
+-- Falls back (-2) on syntax errors or rare surface forms (dotted fields, records, let?, cond)
+-- so exact diagnostic messages and edge-case ASTs remain 100% identical to core/compiler.
+
+import "core/std" [list_concat]
+import "core/asm" [
+  asm_assemble_fast, asm_find_fast, asm_pack_items,
+  rax, rbx, rcx, rdx, rsi, rdi, rbp, rsp, r8, r9, r10, r11, r12, r13, r14, r15,
+  x_bytes, x_label,
+  x_mov_imm64, x_mov_abs64, x_mov_rr, x_add_rr, x_sub_rr, x_neg_r,
+  x_cmp_rr, x_cmp_ri, x_test_rr, x_add_ri, x_sub_ri,
+  x_shl_ri, x_shr_ri, x_and_ri, x_or_rr,
+  x_push, x_pop, x_load_disp, x_store_disp, x_load_sib8,
+  x_load32_disp, x_load_u8_sib1, x_load_u8_disp,
+  x_jmp, x_jz, x_jnz, x_jl, x_jge, x_jg, x_jle,
+  x_call, x_ret
+]
+import "core/tcvm_heap_x64" [
+  vm_off_nodes, vm_off_b_off, vm_off_b_len, vm_off_b_buf,
+  tag_fork, mask30
+]
+
+def parse_rodata = asm_pack_items [
+  x_label "_pstr_parsed";   x_bytes "parsed";
+  x_label "_pstr_var";      x_bytes "var";
+  x_label "_pstr_literal";  x_bytes "literal";
+  x_label "_pstr_int_lit";  x_bytes "int_lit";
+  x_label "_pstr_wild";     x_bytes "wild";
+  x_label "_pstr_leaf";     x_bytes "leaf";
+  x_label "_pstr_stem";     x_bytes "stem";
+  x_label "_pstr_fork";     x_bytes "fork";
+  x_label "_pstr_app";      x_bytes "app";
+  x_label "_pstr_prim";     x_bytes "prim";
+  x_label "_pstr_fn";       x_bytes "fn";
+  x_label "_pstr_let";      x_bytes "let";
+  x_label "_pstr_rec";      x_bytes "rec";
+  x_label "_pstr_match";    x_bytes "match";
+  x_label "_pstr_arm";      x_bytes "arm";
+  x_label "_pstr_not";      x_bytes "not";
+  x_label "_pstr_and";      x_bytes "and";
+  x_label "_pstr_or";       x_bytes "or";
+  x_label "_pstr_tree_eq";  x_bytes "tree.eq";
+  x_label "_pstr_int_add";  x_bytes "int.add";
+  x_label "_pstr_int_sub";  x_bytes "int.sub";
+  x_label "_pstr_int_mul";  x_bytes "int.mul";
+  x_label "_pstr_int_div";  x_bytes "int.div";
+  x_label "_pstr_int_mod";  x_bytes "int.mod";
+  x_label "_pstr_int_cmp";  x_bytes "int.cmp";
+  x_label "_pstr_b_concat"; x_bytes "bytes.concat"
+]
+
+-- Shared parser context frame [rbp] (240 bytes):
+--   [0]  h_parsed       [8]  h_var          [16] h_literal     [24] h_int_lit
+--   [32] h_wild         [40] h_leaf         [48] h_stem        [56] h_fork
+--   [64] h_app          [72] h_prim         [80] h_fn          [88] h_let
+--   [96] h_rec          [104] h_match       [112] h_arm        [120] h_not
+--   [128] h_and         [136] h_or          [144] depth
+--   [152] h_ast_wild    [160] h_ast_leaf    [168] h_ast_lit_leaf
+--   [176] h_ast_lit_t   [184] h_ast_pat_t   [192] h_int_cmp    [200] h_tree_eq
+--   [208] h_ast_lit_0   [216] h_ast_lit_1   [224] h_ast_lit_m1
+
+def parse_init_helpers_code = asm_pack_items [
+  -- _jp_init(rbp = frame_ptr): populate all shared AST tag handles
+  x_label "_jp_init";
+  x_mov_abs64 rdi "_pstr_parsed";  x_mov_imm64 rsi 6; x_call "_vm_alloc_bytes_copy"; x_store_disp rbp 0 rax;
+  x_mov_abs64 rdi "_pstr_var";     x_mov_imm64 rsi 3; x_call "_vm_alloc_bytes_copy"; x_store_disp rbp 8 rax;
+  x_mov_abs64 rdi "_pstr_literal"; x_mov_imm64 rsi 7; x_call "_vm_alloc_bytes_copy"; x_store_disp rbp 16 rax;
+  x_mov_abs64 rdi "_pstr_int_lit"; x_mov_imm64 rsi 7; x_call "_vm_alloc_bytes_copy"; x_store_disp rbp 24 rax;
+  x_mov_abs64 rdi "_pstr_wild";    x_mov_imm64 rsi 4; x_call "_vm_alloc_bytes_copy"; x_store_disp rbp 32 rax;
+  x_mov_abs64 rdi "_pstr_leaf";    x_mov_imm64 rsi 4; x_call "_vm_alloc_bytes_copy"; x_store_disp rbp 40 rax;
+  x_mov_abs64 rdi "_pstr_stem";    x_mov_imm64 rsi 4; x_call "_vm_alloc_bytes_copy"; x_store_disp rbp 48 rax;
+  x_mov_abs64 rdi "_pstr_fork";    x_mov_imm64 rsi 4; x_call "_vm_alloc_bytes_copy"; x_store_disp rbp 56 rax;
+  x_mov_abs64 rdi "_pstr_app";     x_mov_imm64 rsi 3; x_call "_vm_alloc_bytes_copy"; x_store_disp rbp 64 rax;
+  x_mov_abs64 rdi "_pstr_prim";    x_mov_imm64 rsi 4; x_call "_vm_alloc_bytes_copy"; x_store_disp rbp 72 rax;
+  x_mov_abs64 rdi "_pstr_fn";      x_mov_imm64 rsi 2; x_call "_vm_alloc_bytes_copy"; x_store_disp rbp 80 rax;
+  x_mov_abs64 rdi "_pstr_let";     x_mov_imm64 rsi 3; x_call "_vm_alloc_bytes_copy"; x_store_disp rbp 88 rax;
+  x_mov_abs64 rdi "_pstr_rec";     x_mov_imm64 rsi 3; x_call "_vm_alloc_bytes_copy"; x_store_disp rbp 96 rax;
+  x_mov_abs64 rdi "_pstr_match";   x_mov_imm64 rsi 5; x_call "_vm_alloc_bytes_copy"; x_store_disp rbp 104 rax;
+  x_mov_abs64 rdi "_pstr_arm";     x_mov_imm64 rsi 3; x_call "_vm_alloc_bytes_copy"; x_store_disp rbp 112 rax;
+  x_mov_abs64 rdi "_pstr_not";     x_mov_imm64 rsi 3; x_call "_vm_alloc_bytes_copy"; x_store_disp rbp 120 rax;
+  x_mov_abs64 rdi "_pstr_and";     x_mov_imm64 rsi 3; x_call "_vm_alloc_bytes_copy"; x_store_disp rbp 128 rax;
+  x_mov_abs64 rdi "_pstr_or";      x_mov_imm64 rsi 2; x_call "_vm_alloc_bytes_copy"; x_store_disp rbp 136 rax;
+  x_mov_imm64 rax 0; x_store_disp rbp 144 rax; -- depth = 0
+  -- Pre-built leaf AST nodes
+  x_load_disp rdi rbp 32; x_mov_imm64 rsi 0; x_call "_vm_alloc_fork"; x_store_disp rbp 152 rax; -- <"wild" |>
+  x_load_disp rdi rbp 40; x_mov_imm64 rsi 0; x_call "_vm_alloc_fork"; x_store_disp rbp 160 rax; -- <"leaf" |>
+  x_mov_imm64 rdi 0; x_mov_imm64 rsi 0; x_call "_vm_alloc_fork";
+  x_load_disp rdi rbp 16; x_mov_rr rsi rax; x_call "_vm_alloc_fork"; x_store_disp rbp 168 rax; -- <"literal" | <>>
+  x_mov_imm64 rdi 1; x_mov_imm64 rsi 0; x_call "_vm_alloc_fork";
+  x_load_disp rdi rbp 16; x_mov_rr rsi rax; x_call "_vm_alloc_fork"; x_store_disp rbp 176 rax; -- <"literal" | true>
+  x_load_disp rdi rbp 160; x_mov_imm64 rsi 0; x_call "_vm_alloc_fork";
+  x_load_disp rdi rbp 48; x_mov_rr rsi rax; x_call "_vm_alloc_fork"; x_store_disp rbp 184 rax; -- <"stem" | <"leaf" |>>
+  x_mov_abs64 rdi "_pstr_int_cmp"; x_mov_imm64 rsi 7; x_call "_vm_alloc_bytes_copy"; x_store_disp rbp 192 rax;
+  x_mov_abs64 rdi "_pstr_tree_eq"; x_mov_imm64 rsi 7; x_call "_vm_alloc_bytes_copy"; x_store_disp rbp 200 rax;
+  x_mov_imm64 rdi 0; x_call "_vm_alloc_int";
+  x_mov_rr rdi rax; x_mov_imm64 rsi 0; x_call "_vm_alloc_fork";
+  x_load_disp rdi rbp 16; x_mov_rr rsi rax; x_call "_vm_alloc_fork"; x_store_disp rbp 208 rax; -- <"literal" | 0>
+  x_mov_imm64 rdi 1; x_call "_vm_alloc_int";
+  x_mov_rr rdi rax; x_mov_imm64 rsi 0; x_call "_vm_alloc_fork";
+  x_load_disp rdi rbp 16; x_mov_rr rsi rax; x_call "_vm_alloc_fork"; x_store_disp rbp 216 rax; -- <"literal" | 1>
+  x_mov_imm64 rdi (-1); x_call "_vm_alloc_int";
+  x_mov_rr rdi rax; x_mov_imm64 rsi 0; x_call "_vm_alloc_fork";
+  x_load_disp rdi rbp 16; x_mov_rr rsi rax; x_call "_vm_alloc_fork"; x_store_disp rbp 224 rax; -- <"literal" | -1>
+  x_ret;
+
+  -- AST rose constructors:
+  -- _jp_rose1(rdi = tag_h, rsi = a) -> Fork(tag, Fork(a, 0))
+  x_label "_jp_rose1";
+  x_push rdi;
+  x_mov_rr rdi rsi; x_mov_imm64 rsi 0; x_call "_vm_alloc_fork";
+  x_pop rdi; x_mov_rr rsi rax; x_jmp "_vm_alloc_fork";
+
+  -- _jp_rose2(rdi = tag_h, rsi = a, rdx = b) -> Fork(tag, Fork(a, Fork(b, 0)))
+  x_label "_jp_rose2";
+  x_push rdi; x_push rsi;
+  x_mov_rr rdi rdx; x_mov_imm64 rsi 0; x_call "_vm_alloc_fork";
+  x_pop rdi; x_mov_rr rsi rax; x_call "_vm_alloc_fork";
+  x_pop rdi; x_mov_rr rsi rax; x_jmp "_vm_alloc_fork";
+
+  -- _jp_rose3(rdi = tag_h, rsi = a, rdx = b, rcx = c) -> Fork(tag, Fork(a, Fork(b, Fork(c, 0))))
+  x_label "_jp_rose3";
+  x_push rdi; x_push rsi; x_push rdx;
+  x_mov_rr rdi rcx; x_mov_imm64 rsi 0; x_call "_vm_alloc_fork";
+  x_pop rdi; x_mov_rr rsi rax; x_call "_vm_alloc_fork";
+  x_pop rdi; x_mov_rr rsi rax; x_call "_vm_alloc_fork";
+  x_pop rdi; x_mov_rr rsi rax; x_jmp "_vm_alloc_fork";
+
+  -- _jp_tree_leaf(rdi = mode) -> <"leaf" |> if mode==2 else <"literal" | <>>
+  x_label "_jp_tree_leaf";
+  x_cmp_ri rdi 2; x_jz "_jptl_p";
+  x_load_disp rax rbp 168; x_ret;
+  x_label "_jptl_p";
+  x_load_disp rax rbp 160; x_ret;
+
+  -- _jp_rev(rdi = list) -> reversed list
+  x_label "_jp_rev";
+  x_push rbx; x_push r12;
+  x_mov_rr r12 rdi; x_mov_imm64 rbx 0;
+  x_label "_jprev_lp";
+  x_test_rr r12 r12; x_jz "_jprev_done";
+  x_load_disp r8 r15 vm_off_nodes;
+  x_load_sib8 rax r8 r12;
+  x_mov_rr rdi rax; x_shr_ri rdi 2; x_and_ri rdi mask30;
+  x_shr_ri rax 32; x_mov_rr r12 rax;
+  x_mov_rr rsi rbx; x_call "_vm_alloc_fork";
+  x_mov_rr rbx rax;
+  x_jmp "_jprev_lp";
+  x_label "_jprev_done";
+  x_mov_rr rax rbx; x_pop r12; x_pop rbx; x_ret;
+
+  -- _jp_ast_list_rev(rdi = rev_items, rsi = tail) -> ast_list(reverse(rev_items), tail)
+  x_label "_jp_ast_list_rev";
+  x_push rbx; x_push r12;
+  x_mov_rr r12 rdi; x_mov_rr rbx rsi;
+  x_label "_jpalr_lp";
+  x_test_rr r12 r12; x_jz "_jpalr_done";
+  x_load_disp r8 r15 vm_off_nodes;
+  x_load_sib8 rax r8 r12;
+  x_mov_rr rsi rax; x_shr_ri rsi 2; x_and_ri rsi mask30; -- head
+  x_shr_ri rax 32; x_mov_rr r12 rax;
+  x_load_disp rdi rbp 56; x_mov_rr rdx rbx; x_call "_jp_rose2"; -- <"fork" | head, acc>
+  x_mov_rr rbx rax;
+  x_jmp "_jpalr_lp";
+  x_label "_jpalr_done";
+  x_mov_rr rax rbx; x_pop r12; x_pop rbx; x_ret;
+
+  -- _jp_peek(rdi = tokens) -> rax=kind(0=eof,1=id,2=num,3=bytes,4=kw,5=lit,-1=bad),
+  --                           rdx=val_h(for 1..4) or b_idx(for 5), rcx=rest, r8=col, r9=nl
+  x_label "_jp_peek";
+  x_push rbx; x_push r12; x_push r13; x_push r14;
+  x_load_disp r8 r15 vm_off_nodes;
+  x_load_sib8 rax r8 rdi;
+  x_mov_rr rcx rax; x_and_ri rcx 3;
+  x_test_rr rcx rcx; x_jz "_jpp_eof";
+  x_cmp_ri rcx tag_fork; x_jnz "_jpp_bad";
+  x_mov_rr rbx rax; x_shr_ri rbx 2; x_and_ri rbx mask30; -- tok
+  x_shr_ri rax 32; x_mov_rr r12 rax;                      -- rest
+  -- tok = Fork("tok", Fork(val, Fork(line, Fork(col, Fork(nl, 0)))))
+  x_load_sib8 rax r8 rbx;
+  x_mov_rr rcx rax; x_and_ri rcx 3; x_cmp_ri rcx tag_fork; x_jnz "_jpp_bad";
+  x_mov_rr rbx rax; x_shr_ri rbx 32;                      -- Fork(val, ...)
+  x_load_sib8 rax r8 rbx;
+  x_mov_rr rcx rax; x_and_ri rcx 3; x_cmp_ri rcx tag_fork; x_jnz "_jpp_bad";
+  x_mov_rr r13 rax; x_shr_ri r13 2; x_and_ri r13 mask30;  -- val
+  x_shr_ri rax 32; x_mov_rr rbx rax;                      -- Fork(line, ...)
+  x_load_sib8 rax r8 rbx;
+  x_mov_rr rcx rax; x_and_ri rcx 3; x_cmp_ri rcx tag_fork; x_jnz "_jpp_bad";
+  x_shr_ri rax 32; x_mov_rr rbx rax;                      -- Fork(col, ...)
+  x_load_sib8 rax r8 rbx;
+  x_mov_rr rcx rax; x_and_ri rcx 3; x_cmp_ri rcx tag_fork; x_jnz "_jpp_bad";
+  x_mov_rr rdi rax; x_shr_ri rdi 2; x_and_ri rdi mask30;  -- col_h
+  x_shr_ri rax 32; x_mov_rr rbx rax;                      -- Fork(nl, 0)
+  x_call "_vm_coerce_int64";
+  x_test_rr rdx rdx; x_jz "_jpp_bad";
+  x_mov_rr r14 rax;                                       -- col
+  x_load_disp r8 r15 vm_off_nodes;
+  x_load_sib8 rax r8 rbx;
+  x_mov_rr rcx rax; x_and_ri rcx 3; x_cmp_ri rcx tag_fork; x_jnz "_jpp_bad";
+  x_mov_rr rdi rax; x_shr_ri rdi 2; x_and_ri rdi mask30;  -- nl_h
+  x_call "_vm_coerce_int64";
+  x_test_rr rdx rdx; x_jz "_jpp_bad";
+  x_mov_rr rbx rax;                                       -- nl
+  -- Classify val (r13): first check if Fork(tag, Fork(inner, 0)) where tag is id/number/bytes/keyword
+  x_load_disp r8 r15 vm_off_nodes;
+  x_load_sib8 rax r8 r13;
+  x_mov_rr rcx rax; x_and_ri rcx 3;
+  x_cmp_ri rcx tag_fork; x_jnz "_jpp_lit";
+  x_mov_rr rdi rax; x_shr_ri rdi 2; x_and_ri rdi mask30;  -- tag_h
+  x_mov_rr r9 rax; x_shr_ri r9 32;                        -- tail_h
+  x_load_sib8 r10 r8 r9;
+  x_mov_rr rcx r10; x_and_ri rcx 3; x_cmp_ri rcx tag_fork; x_jnz "_jpp_lit";
+  x_mov_rr r11 r10; x_shr_ri r11 32;
+  x_load_sib8 r11 r8 r11; x_test_rr r11 r11; x_jnz "_jpp_lit";
+  x_shr_ri r10 2; x_and_ri r10 mask30;                    -- inner_h
+  x_push r10;
+  x_call "_vm_coerce_bytes";
+  x_pop r10;
+  x_test_rr rdx rdx; x_jz "_jpp_lit";
+  x_load_disp r8 r15 vm_off_b_len; x_load_sib8 rcx r8 rax;
+  x_load_disp r8 r15 vm_off_b_off; x_load_sib8 r9 r8 rax;
+  x_load_disp r8 r15 vm_off_b_buf; x_add_rr r9 r8;
+  x_cmp_ri rcx 2; x_jnz "_jpp_c5";
+  x_load_u8_disp rax r9 0; x_load_u8_disp rdx r9 1; x_shl_ri rdx 8; x_or_rr rax rdx;
+  x_cmp_ri rax 25705; x_jnz "_jpp_lit"; -- "id"
+  x_mov_imm64 rax 1; x_mov_rr rdx r10; x_jmp "_jpp_ret";
+  x_label "_jpp_c5";
+  x_cmp_ri rcx 5; x_jnz "_jpp_c6";
+  x_load32_disp rax r9 0; x_cmp_ri rax 1702132066; x_jnz "_jpp_lit";
+  x_load_u8_disp rax r9 4; x_cmp_ri rax 115; x_jnz "_jpp_lit"; -- "bytes"
+  x_mov_imm64 rax 3; x_mov_rr rdx r10; x_jmp "_jpp_ret";
+  x_label "_jpp_c6";
+  x_cmp_ri rcx 6; x_jnz "_jpp_c7";
+  x_load32_disp rax r9 0; x_cmp_ri rax 1651340654; x_jnz "_jpp_lit";
+  x_load_u8_disp rax r9 4; x_load_u8_disp rdx r9 5; x_shl_ri rdx 8; x_or_rr rax rdx;
+  x_cmp_ri rax 29285; x_jnz "_jpp_lit"; -- "number"
+  x_mov_imm64 rax 2; x_mov_rr rdx r10; x_jmp "_jpp_ret";
+  x_label "_jpp_c7";
+  x_cmp_ri rcx 7; x_jnz "_jpp_lit";
+  x_load32_disp rax r9 0; x_cmp_ri rax 2004444523; x_jnz "_jpp_lit";
+  x_load_u8_disp rax r9 4; x_load_u8_disp rdx r9 5; x_shl_ri rdx 8; x_or_rr rax rdx;
+  x_load_u8_disp r11 r9 6; x_shl_ri r11 16; x_or_rr rax r11;
+  x_cmp_ri rax 6582895; x_jnz "_jpp_lit"; -- "keyword"
+  x_mov_imm64 rax 4; x_mov_rr rdx r10; x_jmp "_jpp_ret";
+  x_label "_jpp_lit";
+  x_mov_rr rdi r13; x_call "_vm_coerce_bytes";
+  x_test_rr rdx rdx; x_jz "_jpp_bad";
+  x_mov_rr rdx rax; x_mov_imm64 rax 5;
+  x_label "_jpp_ret";
+  x_mov_rr rcx r12; x_mov_rr r8 r14; x_mov_rr r9 rbx;
+  x_pop r14; x_pop r13; x_pop r12; x_pop rbx; x_ret;
+  x_label "_jpp_eof";
+  x_mov_imm64 rax 0; x_mov_imm64 rdx 0; x_mov_imm64 rcx 0; x_mov_imm64 r8 0; x_mov_imm64 r9 0;
+  x_pop r14; x_pop r13; x_pop r12; x_pop rbx; x_ret;
+  x_label "_jpp_bad";
+  x_mov_imm64 rax (-1);
+  x_pop r14; x_pop r13; x_pop r12; x_pop rbx; x_ret;
+
+  -- _jp_expect_c1(rdi = tokens, rsi = char_byte) -> rax = rest | -1
+  x_label "_jp_expect_c1";
+  x_push rsi;
+  x_call "_jp_peek";
+  x_pop rsi;
+  x_cmp_ri rax 5; x_jnz "_jpec_no";
+  x_load_disp r8 r15 vm_off_b_len; x_load_sib8 r9 r8 rdx;
+  x_cmp_ri r9 1; x_jnz "_jpec_no";
+  x_load_disp r8 r15 vm_off_b_off; x_load_sib8 r9 r8 rdx;
+  x_load_disp r8 r15 vm_off_b_buf; x_add_rr r9 r8;
+  x_load_u8_disp rax r9 0;
+  x_cmp_rr rax rsi; x_jnz "_jpec_no";
+  x_mov_rr rax rcx; x_ret;
+  x_label "_jpec_no";
+  x_mov_imm64 rax (-1); x_ret;
+
+  -- _jp_expect_c2(rdi = tokens, rsi = u16_le) -> rax = rest | -1
+  x_label "_jp_expect_c2";
+  x_push rsi;
+  x_call "_jp_peek";
+  x_pop rsi;
+  x_cmp_ri rax 5; x_jnz "_jpec2_no";
+  x_load_disp r8 r15 vm_off_b_len; x_load_sib8 r9 r8 rdx;
+  x_cmp_ri r9 2; x_jnz "_jpec2_no";
+  x_load_disp r8 r15 vm_off_b_off; x_load_sib8 r9 r8 rdx;
+  x_load_disp r8 r15 vm_off_b_buf; x_add_rr r9 r8;
+  x_load_u8_disp rax r9 0; x_load_u8_disp rdx r9 1; x_shl_ri rdx 8; x_or_rr rax rdx;
+  x_cmp_rr rax rsi; x_jnz "_jpec2_no";
+  x_mov_rr rax rcx; x_ret;
+  x_label "_jpec2_no";
+  x_mov_imm64 rax (-1); x_ret;
+
+  -- _jp_expect_w4(rdi = tokens, rsi = u32_le) -> rax = rest | -1
+  x_label "_jp_expect_w4";
+  x_push rsi;
+  x_call "_jp_peek";
+  x_pop rsi;
+  x_cmp_ri rax 5; x_jnz "_jpew4_no";
+  x_load_disp r8 r15 vm_off_b_len; x_load_sib8 r9 r8 rdx;
+  x_cmp_ri r9 4; x_jnz "_jpew4_no";
+  x_load_disp r8 r15 vm_off_b_off; x_load_sib8 r9 r8 rdx;
+  x_load_disp r8 r15 vm_off_b_buf; x_add_rr r9 r8;
+  x_load32_disp rax r9 0;
+  x_cmp_rr rax rsi; x_jnz "_jpew4_no";
+  x_mov_rr rax rcx; x_ret;
+  x_label "_jpew4_no";
+  x_mov_imm64 rax (-1); x_ret;
+
+  -- _jp_params(rdi = tokens, rsi = close_code: 61='=' or 15917='->') -> rax = params | -1, rdx = rest
+  x_label "_jp_params";
+  x_push rbx; x_push r12; x_push r13;
+  x_mov_rr r12 rdi; x_mov_rr r13 rsi; x_mov_imm64 rbx 0;
+  x_label "_jppm_lp";
+  x_mov_rr rdi r12; x_call "_jp_peek";
+  x_cmp_ri rax 1; x_jz "_jppm_id";
+  x_cmp_ri rax 5; x_jnz "_jppm_bad";
+  x_load_disp r8 r15 vm_off_b_len; x_load_sib8 r9 r8 rdx;
+  x_load_disp r8 r15 vm_off_b_off; x_load_sib8 r10 r8 rdx;
+  x_load_disp r8 r15 vm_off_b_buf; x_add_rr r10 r8;
+  x_cmp_ri r13 61; x_jnz "_jppm_c2";
+  x_cmp_ri r9 1; x_jnz "_jppm_bad";
+  x_load_u8_disp rax r10 0; x_cmp_ri rax 61; x_jnz "_jppm_bad";
+  x_jmp "_jppm_done";
+  x_label "_jppm_c2";
+  x_cmp_ri r9 2; x_jnz "_jppm_bad";
+  x_load_u8_disp rax r10 0; x_load_u8_disp rdx r10 1; x_shl_ri rdx 8; x_or_rr rax rdx;
+  x_cmp_rr rax r13; x_jnz "_jppm_bad";
+  x_label "_jppm_done";
+  x_mov_rr r12 rcx;
+  x_mov_rr rdi rbx; x_call "_jp_rev";
+  x_mov_rr rdx r12;
+  x_pop r13; x_pop r12; x_pop rbx; x_ret;
+  x_label "_jppm_id";
+  x_mov_rr r12 rcx;
+  x_mov_rr rdi rdx; x_mov_rr rsi rbx; x_call "_vm_alloc_fork";
+  x_mov_rr rbx rax;
+  x_jmp "_jppm_lp";
+  x_label "_jppm_bad";
+  x_mov_imm64 rax (-1); x_pop r13; x_pop r12; x_pop rbx; x_ret;
+
+  -- _jp_parse_items(rdi = mode, rsi = sep_byte, rdx = close_byte, rcx = tokens) -> rax = rev_items | -1, rdx = rest
+  x_label "_jp_parse_items";
+  x_push rbx; x_push r12; x_push r13; x_push r14;
+  x_push rdi; x_push rsi; x_push rdx;  -- [rsp+16]=mode, [rsp+8]=sep, [rsp+0]=close
+  x_mov_rr r12 rcx;                    -- tokens
+  x_mov_imm64 rbx 0;                   -- rev_items
+  x_label "_jpi_lp";
+  x_mov_rr rdi r12; x_load_disp rsi rsp 0; x_call "_jp_expect_c1";
+  x_cmp_ri rax 0; x_jge "_jpi_done";
+  x_load_disp rdi rsp 16; x_mov_imm64 rsi 0; x_mov_rr rdx r12;
+  x_call "_jp_expr";
+  x_cmp_ri rax 0; x_jl "_jpi_bad";
+  x_mov_rr r12 rdx;                    -- after item
+  x_mov_rr rdi rax; x_mov_rr rsi rbx; x_call "_vm_alloc_fork";
+  x_mov_rr rbx rax;
+  x_mov_rr rdi r12; x_load_disp rsi rsp 8; x_call "_jp_expect_c1";
+  x_cmp_ri rax 0; x_jl "_jpi_chk_cl";
+  x_mov_rr r12 rax;
+  x_jmp "_jpi_lp";
+  x_label "_jpi_chk_cl";
+  x_mov_rr rdi r12; x_load_disp rsi rsp 0; x_call "_jp_expect_c1";
+  x_cmp_ri rax 0; x_jl "_jpi_bad";
+  x_label "_jpi_done";
+  x_mov_rr rdx rax; x_mov_rr rax rbx;
+  x_add_ri rsp 24;
+  x_pop r14; x_pop r13; x_pop r12; x_pop rbx; x_ret;
+  x_label "_jpi_bad";
+  x_mov_imm64 rax (-1);
+  x_add_ri rsp 24;
+  x_pop r14; x_pop r13; x_pop r12; x_pop rbx; x_ret
+]
+
+-- ── Core Pratt Expression Parser (_jp_expr / _jp_prefix / _jp_tail) ──────────
+
+def parse_expr_code = asm_pack_items [
+  -- _jp_expr(rdi = mode, rsi = min, rdx = tokens) -> rax = expr_h | -1, rdx = rest
+  x_label "_jp_expr";
+  x_load_disp r8 rbp 144;
+  x_cmp_ri r8 512; x_jge "_jpe_over";
+  x_add_ri r8 1; x_store_disp rbp 144 r8;
+  x_push rbx; x_push r12; x_push r13; x_push r14;
+  x_mov_rr r12 rdi;                    -- mode
+  x_mov_rr r13 rsi;                    -- min
+  x_mov_rr rbx rdx;                    -- tokens
+  -- start_col = tok_col(first) or 0
+  x_mov_rr rdi rbx; x_call "_jp_peek";
+  x_cmp_ri rax 0; x_jl "_jpe_bad";
+  x_mov_rr r14 r8;                     -- start_col
+  -- Parse prefix
+  x_mov_rr rdi r12; x_mov_rr rsi rbx;
+  x_call "_jp_prefix";
+  x_cmp_ri rax 0; x_jl "_jpe_bad";
+  -- Parse tail loop: rax = lhs, rdx = tokens
+  x_mov_rr rbx rax;                    -- lhs
+  x_mov_rr rdi rdx;                    -- tokens
+  x_label "_jpe_tail";
+  x_push rdi;                          -- save tokens
+  x_call "_jp_peek";
+  x_pop r10;                           -- tokens
+  x_cmp_ri rax 0; x_jz "_jpe_ok";
+  x_cmp_ri rax 0; x_jl "_jpe_bad";
+  -- Check '.' in non-pattern mode -> fallback!
+  x_cmp_ri r12 2; x_jz "_jpe_t_pat";
+  x_cmp_ri rax 5; x_jnz "_jpe_t_chk_app";
+  x_load_disp r11 r15 vm_off_b_len; x_load_sib8 r11 r11 rdx;
+  x_cmp_ri r11 1; x_jnz "_jpe_t_chk_app";
+  x_load_disp r11 r15 vm_off_b_off; x_load_sib8 r11 r11 rdx;
+  x_load_disp rsi r15 vm_off_b_buf; x_add_rr r11 rsi;
+  x_load_u8_disp r11 r11 0;
+  x_cmp_ri r11 46; x_jz "_jpe_bad";    -- '.' field access -> fallback
+  x_label "_jpe_t_chk_app";
+  -- Check application: mode!=2 && min<=9 && application_start && !(mode==1 && nl==1 && col<=start_col)
+  x_cmp_ri r13 9; x_jg "_jpe_t_infix";
+  x_cmp_ri r12 1; x_jnz "_jpe_t_app_go";
+  x_cmp_ri r9 1; x_jnz "_jpe_t_app_go";
+  x_cmp_rr r8 r14; x_jle "_jpe_t_infix";
+  x_label "_jpe_t_app_go";
+  x_push rax; x_push rdx; x_push rcx; x_push r10;
+  x_mov_rr rdi r10; x_call "_jp_app_start";
+  x_mov_rr r11 rax;
+  x_pop r10; x_pop rcx; x_pop rdx; x_pop rax;
+  x_test_rr r11 r11; x_jz "_jpe_t_infix";
+  -- Application! rhs = _jp_expr(mode, 10, tokens)
+  x_mov_rr rdi r12; x_mov_imm64 rsi 10; x_mov_rr rdx r10;
+  x_call "_jp_expr";
+  x_cmp_ri rax 0; x_jl "_jpe_bad";
+  x_push rdx;                          -- save new tokens
+  x_load_disp rdi rbp 64; x_mov_rr rsi rbx; x_mov_rr rdx rax;
+  x_call "_jp_rose2";                  -- <"app" | lhs, rhs>
+  x_mov_rr rbx rax;
+  x_pop rdi;
+  x_jmp "_jpe_tail";
+
+  x_label "_jpe_t_pat";
+  -- Pattern mode: only '::' infix
+  x_cmp_ri rax 5; x_jnz "_jpe_ok";
+  x_label "_jpe_t_infix";
+  x_cmp_ri rax 5; x_jnz "_jpe_ok";
+  -- Lookup infix_priority(mode=r12, b_idx=rdx) -> rax=op_id(0=none,1..16), rdx=left, r8=right
+  x_push rcx; x_push r10;
+  x_mov_rr rdi r12; x_mov_rr rsi rdx;
+  x_call "_jp_infix_prio";
+  x_pop r10; x_pop rcx;
+  x_test_rr rax rax; x_jz "_jpe_ok";
+  x_cmp_rr rdx r13; x_jl "_jpe_ok";     -- left < min -> stop
+  x_push rax;                          -- save op_id
+  x_mov_rr rdi r12; x_mov_rr rsi r8; x_mov_rr rdx rcx; -- _jp_expr(mode, right, rest)
+  x_call "_jp_expr";
+  x_pop rdi;                           -- op_id
+  x_cmp_ri rax 0; x_jl "_jpe_bad";
+  x_push rdx;                          -- save tail
+  x_mov_rr rsi rbx; x_mov_rr rdx rax;  -- a=lhs, b=rhs
+  x_call "_jp_ast_infix";
+  x_mov_rr rbx rax;
+  x_pop rdi;
+  x_jmp "_jpe_tail";
+
+  x_label "_jpe_ok";
+  x_mov_rr rax rbx; x_mov_rr rdx r10;
+  x_pop r14; x_pop r13; x_pop r12; x_pop rbx;
+  x_load_disp r8 rbp 144; x_sub_ri r8 1; x_store_disp rbp 144 r8;
+  x_ret;
+  x_label "_jpe_bad";
+  x_mov_imm64 rax (-1);
+  x_pop r14; x_pop r13; x_pop r12; x_pop rbx;
+  x_load_disp r8 rbp 144; x_sub_ri r8 1; x_store_disp rbp 144 r8;
+  x_ret;
+  x_label "_jpe_over";
+  x_mov_imm64 rax (-1); x_ret;
+
+  -- _jp_app_start(rdi = tokens) -> rax = 1/0
+  x_label "_jp_app_start";
+  x_push r12;
+  x_call "_jp_peek";
+  x_cmp_ri rax 1; x_jz "_jpas_yes";
+  x_cmp_ri rax 2; x_jz "_jpas_yes";
+  x_cmp_ri rax 3; x_jz "_jpas_yes";
+  x_cmp_ri rax 4; x_jz "_jpas_yes";
+  x_cmp_ri rax 5; x_jnz "_jpas_no";
+  x_mov_rr r12 rcx;                    -- rest
+  x_load_disp r8 r15 vm_off_b_len; x_load_sib8 r9 r8 rdx;
+  x_load_disp r8 r15 vm_off_b_off; x_load_sib8 r10 r8 rdx;
+  x_load_disp r8 r15 vm_off_b_buf; x_add_rr r10 r8;
+  x_cmp_ri r9 1; x_jnz "_jpas_nw";
+  x_load_u8_disp rax r10 0;
+  x_cmp_ri rax 40;  x_jz "_jpas_yes";  -- '('
+  x_cmp_ri rax 91;  x_jz "_jpas_yes";  -- '['
+  x_cmp_ri rax 123; x_jz "_jpas_yes";  -- '{'
+  x_cmp_ri rax 60;  x_jnz "_jpas_no";  -- '<'
+  -- Check lookahead after '<'
+  x_mov_rr rdi r12; x_call "_jp_peek";
+  x_cmp_ri rax 5; x_jz "_jpas_lt_lit";
+  x_cmp_ri rax 3; x_jz "_jpas_lt_b";
+  x_cmp_ri rax 2; x_jz "_jpas_lt_ni";
+  x_cmp_ri rax 1; x_jz "_jpas_lt_ni";
+  x_jmp "_jpas_no";
+  x_label "_jpas_lt_lit";
+  -- '<' followed by '>'
+  x_load_disp r8 r15 vm_off_b_len; x_load_sib8 r9 r8 rdx;
+  x_cmp_ri r9 1; x_jnz "_jpas_no";
+  x_load_disp r8 r15 vm_off_b_off; x_load_sib8 r10 r8 rdx;
+  x_load_disp r8 r15 vm_off_b_buf; x_add_rr r10 r8;
+  x_load_u8_disp rax r10 0; x_cmp_ri rax 62; x_jz "_jpas_yes";
+  x_jmp "_jpas_no";
+  x_label "_jpas_lt_b";
+  -- '<' bytes followed by '|' | '|>' | ',' | '>'
+  x_mov_rr rdi rcx; x_call "_jp_peek";
+  x_cmp_ri rax 5; x_jnz "_jpas_no";
+  x_load_disp r8 r15 vm_off_b_len; x_load_sib8 r9 r8 rdx;
+  x_load_disp r8 r15 vm_off_b_off; x_load_sib8 r10 r8 rdx;
+  x_load_disp r8 r15 vm_off_b_buf; x_add_rr r10 r8;
+  x_cmp_ri r9 1; x_jnz "_jpas_lt_b2";
+  x_load_u8_disp rax r10 0;
+  x_cmp_ri rax 124; x_jz "_jpas_yes"; -- '|'
+  x_cmp_ri rax 44;  x_jz "_jpas_yes"; -- ','
+  x_cmp_ri rax 62;  x_jz "_jpas_yes"; -- '>'
+  x_jmp "_jpas_no";
+  x_label "_jpas_lt_b2";
+  x_cmp_ri r9 2; x_jnz "_jpas_no";
+  x_load_u8_disp rax r10 0; x_load_u8_disp rdx r10 1; x_shl_ri rdx 8; x_or_rr rax rdx;
+  x_cmp_ri rax 15996; x_jz "_jpas_yes"; -- '|>'
+  x_jmp "_jpas_no";
+  x_label "_jpas_lt_ni";
+  -- '<' number/id followed by ','
+  x_mov_rr rdi rcx; x_mov_imm64 rsi 44; x_call "_jp_expect_c1";
+  x_cmp_ri rax 0; x_jge "_jpas_yes";
+  x_jmp "_jpas_no";
+  x_label "_jpas_nw";
+  x_cmp_ri r9 4; x_jnz "_jpas_n5";
+  x_load32_disp rax r10 0;
+  x_cmp_ri rax 1702195828; x_jz "_jpas_yes"; -- true
+  x_cmp_ri rax 1835627120; x_jz "_jpas_yes"; -- prim
+  x_jmp "_jpas_no";
+  x_label "_jpas_n5";
+  x_cmp_ri r9 5; x_jnz "_jpas_no";
+  x_load32_disp rax r10 0; x_cmp_ri rax 1936482662; x_jnz "_jpas_no";
+  x_load_u8_disp rax r10 4; x_cmp_ri rax 101; x_jz "_jpas_yes"; -- false
+  x_label "_jpas_no";
+  x_mov_imm64 rax 0; x_pop r12; x_ret;
+  x_label "_jpas_yes";
+  x_mov_imm64 rax 1; x_pop r12; x_ret;
+
+  -- _jp_infix_prio(rdi = mode, rsi = b_idx) -> rax = op_id(0..16), rdx = left, r8 = right
+  -- op_id: 1=:: 2=== 3=!= 4=< 5=> 6=<= 7=>= 8=+ 9=- 10=++ 11=* 12=/ 13=% 14=&& 15=|| 16=|>
+  x_label "_jp_infix_prio";
+  x_load_disp r9 r15 vm_off_b_len; x_load_sib8 rcx r9 rsi;
+  x_load_disp r9 r15 vm_off_b_off; x_load_sib8 r10 r9 rsi;
+  x_load_disp r9 r15 vm_off_b_buf; x_add_rr r10 r9;
+  x_cmp_ri rcx 2; x_jz "_jpip_2";
+  x_cmp_ri rcx 1; x_jnz "_jpip_no";
+  x_cmp_ri rdi 2; x_jz "_jpip_no";
+  x_load_u8_disp rax r10 0;
+  x_cmp_ri rax 43; x_jz "_jpip_add";   -- '+'
+  x_cmp_ri rax 45; x_jz "_jpip_sub";   -- '-'
+  x_cmp_ri rax 60; x_jz "_jpip_lt";    -- '<'
+  x_cmp_ri rax 62; x_jz "_jpip_gt";    -- '>'
+  x_cmp_ri rax 42; x_jz "_jpip_mul";   -- '*'
+  x_cmp_ri rax 47; x_jz "_jpip_div";   -- '/'
+  x_cmp_ri rax 37; x_jz "_jpip_mod";   -- '%'
+  x_jmp "_jpip_no";
+  x_label "_jpip_add"; x_mov_imm64 rax 8;  x_mov_imm64 rdx 6; x_mov_imm64 r8 7; x_ret;
+  x_label "_jpip_sub"; x_mov_imm64 rax 9;  x_mov_imm64 rdx 6; x_mov_imm64 r8 7; x_ret;
+  x_label "_jpip_lt";  x_mov_imm64 rax 4;  x_mov_imm64 rdx 4; x_mov_imm64 r8 5; x_ret;
+  x_label "_jpip_gt";
+  x_test_rr rdi rdi; x_jnz "_jpip_no"; -- '>' only in #expr (mode==0)!
+  x_mov_imm64 rax 5;  x_mov_imm64 rdx 4; x_mov_imm64 r8 5; x_ret;
+  x_label "_jpip_mul"; x_mov_imm64 rax 11; x_mov_imm64 rdx 7; x_mov_imm64 r8 8; x_ret;
+  x_label "_jpip_div"; x_mov_imm64 rax 12; x_mov_imm64 rdx 7; x_mov_imm64 r8 8; x_ret;
+  x_label "_jpip_mod"; x_mov_imm64 rax 13; x_mov_imm64 rdx 7; x_mov_imm64 r8 8; x_ret;
+  x_label "_jpip_2";
+  x_load_u8_disp rax r10 0; x_load_u8_disp rdx r10 1; x_shl_ri rdx 8; x_or_rr rax rdx;
+  x_cmp_ri rax 14906; x_jz "_jpip_cons"; -- '::'
+  x_cmp_ri rdi 2; x_jz "_jpip_no";
+  x_cmp_ri rax 15677; x_jz "_jpip_eq";   -- '=='
+  x_cmp_ri rax 15649; x_jz "_jpip_neq";  -- '!='
+  x_cmp_ri rax 15676; x_jz "_jpip_le";   -- '<='
+  x_cmp_ri rax 15678; x_jz "_jpip_ge";   -- '>='
+  x_cmp_ri rax 9766;  x_jz "_jpip_and";  -- '&&'
+  x_cmp_ri rax 31868; x_jz "_jpip_or";   -- '||'
+  x_cmp_ri rax 11051; x_jz "_jpip_cat";  -- '++'
+  x_cmp_ri rax 15996; x_jz "_jpip_pipe"; -- '|>'
+  x_label "_jpip_no";  x_mov_imm64 rax 0; x_ret;
+  x_label "_jpip_cons"; x_mov_imm64 rax 1;  x_mov_imm64 rdx 5; x_mov_imm64 r8 5; x_ret;
+  x_label "_jpip_eq";   x_mov_imm64 rax 2;  x_mov_imm64 rdx 4; x_mov_imm64 r8 5; x_ret;
+  x_label "_jpip_neq";  x_mov_imm64 rax 3;  x_mov_imm64 rdx 4; x_mov_imm64 r8 5; x_ret;
+  x_label "_jpip_le";   x_mov_imm64 rax 6;  x_mov_imm64 rdx 4; x_mov_imm64 r8 5; x_ret;
+  x_label "_jpip_ge";   x_mov_imm64 rax 7;  x_mov_imm64 rdx 4; x_mov_imm64 r8 5; x_ret;
+  x_label "_jpip_and";  x_mov_imm64 rax 14; x_mov_imm64 rdx 3; x_mov_imm64 r8 3; x_ret;
+  x_label "_jpip_or";   x_mov_imm64 rax 15; x_mov_imm64 rdx 2; x_mov_imm64 r8 2; x_ret;
+  x_label "_jpip_cat";  x_mov_imm64 rax 10; x_mov_imm64 rdx 6; x_mov_imm64 r8 7; x_ret;
+  x_label "_jpip_pipe"; x_mov_imm64 rax 16; x_mov_imm64 rdx 1; x_mov_imm64 r8 2; x_ret;
+
+  -- _jp_ast_infix(rdi = op_id, rsi = a, rdx = b) -> rax = ast_h
+  x_label "_jp_ast_infix";
+  x_push rbx; x_push r12;
+  x_mov_rr rbx rdi;
+  x_cmp_ri rbx 14; x_jz "_jpai_and";
+  x_cmp_ri rbx 15; x_jz "_jpai_or";
+  x_cmp_ri rbx 16; x_jz "_jpai_pipe";
+  -- Build args = <"fork" | a, b>
+  x_load_disp rdi rbp 56; x_call "_jp_rose2";
+  x_mov_rr r12 rax;                    -- args
+  x_cmp_ri rbx 1; x_jz "_jpai_cons";
+  x_cmp_ri rbx 2; x_jz "_jpai_eq";
+  x_cmp_ri rbx 3; x_jz "_jpai_neq";
+  x_cmp_ri rbx 4; x_jz "_jpai_lt";
+  x_cmp_ri rbx 5; x_jz "_jpai_gt";
+  x_cmp_ri rbx 6; x_jz "_jpai_le";
+  x_cmp_ri rbx 7; x_jz "_jpai_ge";
+  x_cmp_ri rbx 8; x_jz "_jpai_add";
+  x_cmp_ri rbx 9; x_jz "_jpai_sub";
+  x_cmp_ri rbx 10; x_jz "_jpai_cat";
+  x_cmp_ri rbx 11; x_jz "_jpai_mul";
+  x_cmp_ri rbx 12; x_jz "_jpai_div";
+  -- 13: int.mod
+  x_mov_abs64 rdi "_pstr_int_mod"; x_mov_imm64 rsi 7; x_jmp "_jpai_prim";
+  x_label "_jpai_cons"; x_mov_rr rax r12; x_pop r12; x_pop rbx; x_ret;
+  x_label "_jpai_and";
+  x_load_disp rdi rbp 128; x_call "_jp_rose2"; x_pop r12; x_pop rbx; x_ret;
+  x_label "_jpai_or";
+  x_load_disp rdi rbp 136; x_call "_jp_rose2"; x_pop r12; x_pop rbx; x_ret;
+  x_label "_jpai_pipe";
+  x_mov_rr rcx rsi; x_mov_rr rsi rdx; x_mov_rr rdx rcx; -- app(b, a)
+  x_load_disp rdi rbp 64; x_call "_jp_rose2"; x_pop r12; x_pop rbx; x_ret;
+  x_label "_jpai_eq";
+  x_load_disp rsi rbp 200; x_jmp "_jpai_prim_h";
+  x_label "_jpai_neq";
+  x_load_disp rdi rbp 72; x_load_disp rsi rbp 200; x_mov_rr rdx r12; x_call "_jp_rose2";
+  x_load_disp rdi rbp 120; x_mov_rr rsi rax; x_call "_jp_rose1"; x_pop r12; x_pop rbx; x_ret;
+  x_label "_jpai_lt";  x_load_disp rbx rbp 224; x_jmp "_jpai_cmp";
+  x_label "_jpai_gt";  x_load_disp rbx rbp 216; x_jmp "_jpai_cmp";
+  x_label "_jpai_le";  x_load_disp rbx rbp 216; x_jmp "_jpai_ncmp";
+  x_label "_jpai_ge";  x_load_disp rbx rbp 224; x_jmp "_jpai_ncmp";
+  x_label "_jpai_cmp";
+  x_load_disp rdi rbp 72; x_load_disp rsi rbp 192; x_mov_rr rdx r12; x_call "_jp_rose2";
+  x_load_disp rdi rbp 56; x_mov_rr rsi rax; x_mov_rr rdx rbx; x_call "_jp_rose2";
+  x_load_disp rdi rbp 72; x_load_disp rsi rbp 200; x_mov_rr rdx rax; x_call "_jp_rose2";
+  x_pop r12; x_pop rbx; x_ret;
+  x_label "_jpai_ncmp";
+  x_load_disp rdi rbp 72; x_load_disp rsi rbp 192; x_mov_rr rdx r12; x_call "_jp_rose2";
+  x_load_disp rdi rbp 56; x_mov_rr rsi rax; x_mov_rr rdx rbx; x_call "_jp_rose2";
+  x_load_disp rdi rbp 72; x_load_disp rsi rbp 200; x_mov_rr rdx rax; x_call "_jp_rose2";
+  x_load_disp rdi rbp 120; x_mov_rr rsi rax; x_call "_jp_rose1";
+  x_pop r12; x_pop rbx; x_ret;
+  x_label "_jpai_add"; x_mov_abs64 rdi "_pstr_int_add"; x_mov_imm64 rsi 7; x_jmp "_jpai_prim";
+  x_label "_jpai_sub"; x_mov_abs64 rdi "_pstr_int_sub"; x_mov_imm64 rsi 7; x_jmp "_jpai_prim";
+  x_label "_jpai_mul"; x_mov_abs64 rdi "_pstr_int_mul"; x_mov_imm64 rsi 7; x_jmp "_jpai_prim";
+  x_label "_jpai_div"; x_mov_abs64 rdi "_pstr_int_div"; x_mov_imm64 rsi 7; x_jmp "_jpai_prim";
+  x_label "_jpai_cat"; x_mov_abs64 rdi "_pstr_b_concat"; x_mov_imm64 rsi 12;
+  x_label "_jpai_prim";
+  x_call "_vm_alloc_bytes_copy"; x_mov_rr rsi rax;
+  x_label "_jpai_prim_h";
+  x_load_disp rdi rbp 72; x_mov_rr rdx r12; x_call "_jp_rose2";
+  x_pop r12; x_pop rbx; x_ret
+]
+
+-- ── Prefix Parser (_jp_prefix) ───────────────────────────────────────────────
+
+def parse_prefix_code = asm_pack_items [
+  -- _jp_prefix(rdi = mode, rsi = tokens) -> rax = expr_h | -1, rdx = rest
+  x_label "_jp_prefix";
+  x_push rbx; x_push r12; x_push r13; x_push r14;
+  x_mov_rr r12 rdi;                    -- mode
+  x_mov_rr rdi rsi; x_call "_jp_peek";
+  x_cmp_ri rax 1; x_jz "_jpx_id";
+  x_cmp_ri rax 2; x_jz "_jpx_num";
+  x_cmp_ri rax 3; x_jz "_jpx_lit";
+  x_cmp_ri rax 4; x_jz "_jpx_lit";
+  x_cmp_ri rax 5; x_jz "_jpx_kw";
+  x_jmp "_jpx_bad";
+
+  -- id
+  x_label "_jpx_id";
+  x_mov_rr r13 rdx;                    -- name_h
+  x_mov_rr r14 rcx;                    -- rest
+  x_mov_rr rdi r13; x_call "_vm_coerce_bytes";
+  x_test_rr rdx rdx; x_jz "_jpx_bad";
+  x_load_disp r8 r15 vm_off_b_len; x_load_sib8 r9 r8 rax;
+  x_load_disp r8 r15 vm_off_b_off; x_load_sib8 r10 r8 rax;
+  x_load_disp r8 r15 vm_off_b_buf; x_add_rr r10 r8;
+  x_cmp_ri r12 2; x_jnz "_jpx_id_expr";
+  -- #pattern: "_" -> <"wild" |>, else <"var" | name>
+  x_cmp_ri r9 1; x_jnz "_jpx_id_var";
+  x_load_u8_disp rax r10 0; x_cmp_ri rax 95; x_jnz "_jpx_id_var";
+  x_load_disp rax rbp 152; x_mov_rr rdx r14; x_jmp "_jpx_ret";
+  x_label "_jpx_id_expr";
+  -- Check "cond" followed by "|" -> parse_cond_arms!
+  x_cmp_ri r9 4; x_jnz "_jpx_id_dot";
+  x_load32_disp rax r10 0; x_cmp_ri rax 1684959075; x_jnz "_jpx_id_dot";
+  x_push r9; x_push r10;
+  x_mov_rr rdi r14; x_mov_imm64 rsi 124; x_call "_jp_expect_c1";
+  x_pop r10; x_pop r9;
+  x_cmp_ri rax 0; x_jl "_jpx_id_dot";
+  -- parse_cond_arms(mode=r12, tokens=r14): loop while "|"
+  x_mov_imm64 rbx 0;                   -- rev arms acc
+  x_label "_jpx_cd_lp";
+  x_mov_rr rdi r14; x_mov_imm64 rsi 124; x_call "_jp_expect_c1"; -- '|'
+  x_cmp_ri rax 0; x_jl "_jpx_cd_end";
+  x_mov_rr r14 rax;                    -- rest after '|'
+  -- Check if next is id "_"
+  x_mov_rr rdi r14; x_call "_jp_peek";
+  x_cmp_ri rax 1; x_jnz "_jpx_cd_grd";
+  x_push rcx;                          -- after_wild
+  x_mov_rr rdi rdx; x_call "_vm_coerce_bytes";
+  x_pop r13;                           -- after_wild
+  x_test_rr rdx rdx; x_jz "_jpx_cd_grd";
+  x_load_disp r8 r15 vm_off_b_len; x_load_sib8 r9 r8 rax; x_cmp_ri r9 1; x_jnz "_jpx_cd_grd";
+  x_load_disp r8 r15 vm_off_b_off; x_load_sib8 r10 r8 rax;
+  x_load_disp r8 r15 vm_off_b_buf; x_add_rr r10 r8;
+  x_load_u8_disp rax r10 0; x_cmp_ri rax 95; x_jnz "_jpx_cd_grd";
+  -- Wild cond arm: expect "->" then body
+  x_mov_rr rdi r13; x_mov_imm64 rsi 15917; x_call "_jp_expect_c2"; -- "->"
+  x_cmp_ri rax 0; x_jl "_jpx_bad";
+  x_mov_rr rdi r12; x_mov_imm64 rsi 0; x_mov_rr rdx rax; x_call "_jp_expr";
+  x_cmp_ri rax 0; x_jl "_jpx_bad";
+  x_mov_rr r14 rdx;
+  x_load_disp rdi rbp 112; x_load_disp rsi rbp 152; x_mov_imm64 rdx 0; x_mov_rr rcx rax;
+  x_call "_jp_rose3";                  -- <"arm" | <"wild"|>, <>, body>
+  x_mov_rr rdi rax; x_mov_rr rsi rbx; x_call "_vm_alloc_fork"; x_mov_rr rbx rax;
+  x_jmp "_jpx_cd_lp";
+  x_label "_jpx_cd_grd";
+  -- Guarded cond arm: guard = expr, "->", body = expr
+  x_mov_rr rdi r12; x_mov_imm64 rsi 0; x_mov_rr rdx r14; x_call "_jp_expr";
+  x_cmp_ri rax 0; x_jl "_jpx_bad";
+  x_mov_rr r13 rax;                    -- guard
+  x_mov_rr rdi rdx; x_mov_imm64 rsi 15917; x_call "_jp_expect_c2"; -- "->"
+  x_cmp_ri rax 0; x_jl "_jpx_bad";
+  x_mov_rr rdi r12; x_mov_imm64 rsi 0; x_mov_rr rdx rax; x_call "_jp_expr";
+  x_cmp_ri rax 0; x_jl "_jpx_bad";
+  x_mov_rr r14 rdx;
+  x_push rax;                          -- body
+  x_mov_rr rdi r13; x_call "_vm_alloc_stem"; -- <guard>
+  x_pop rcx;                           -- body
+  x_load_disp rdi rbp 112; x_load_disp rsi rbp 152; x_mov_rr rdx rax;
+  x_call "_jp_rose3";                  -- <"arm" | <"wild"|>, <guard>, body>
+  x_mov_rr rdi rax; x_mov_rr rsi rbx; x_call "_vm_alloc_fork"; x_mov_rr rbx rax;
+  x_jmp "_jpx_cd_lp";
+  x_label "_jpx_cd_end";
+  x_test_rr rbx rbx; x_jz "_jpx_bad";
+  x_mov_rr rdi rbx; x_call "_jp_rev";
+  x_load_disp rdi rbp 104; x_load_disp rsi rbp 168; x_mov_rr rdx rax;
+  x_call "_jp_rose2";                  -- <"match" | <"literal"|<> >, arms>
+  x_mov_rr rdx r14; x_jmp "_jpx_ret";
+  x_label "_jpx_id_dot";
+  -- Check for '.' (46) in name -> fallback
+  x_mov_imm64 rcx 0;
+  x_label "_jpx_dot_lp";
+  x_cmp_rr rcx r9; x_jge "_jpx_id_var";
+  x_load_u8_sib1 rax r10 rcx;
+  x_cmp_ri rax 46; x_jz "_jpx_bad";
+  x_add_ri rcx 1;
+  x_jmp "_jpx_dot_lp";
+  x_label "_jpx_id_var";
+  x_load_disp rdi rbp 8; x_mov_rr rsi r13; x_call "_jp_rose1";
+  x_mov_rr rdx r14; x_jmp "_jpx_ret";
+
+  x_label "_jpx_num";
+  x_mov_rr r14 rcx;
+  x_load_disp rdi rbp 24; x_mov_rr rsi rdx; x_call "_jp_rose1";
+  x_mov_rr rdx r14; x_jmp "_jpx_ret";
+
+  x_label "_jpx_lit";
+  x_mov_rr r14 rcx;
+  x_load_disp rdi rbp 16; x_mov_rr rsi rdx; x_call "_jp_rose1";
+  x_mov_rr rdx r14; x_jmp "_jpx_ret";
+
+  -- Keyword / punctuation prefix (rdx = b_idx, rcx = rest)
+  x_label "_jpx_kw";
+  x_mov_rr r14 rcx;
+  x_load_disp r8 r15 vm_off_b_len; x_load_sib8 r9 r8 rdx;
+  x_load_disp r8 r15 vm_off_b_off; x_load_sib8 r10 r8 rdx;
+  x_load_disp r8 r15 vm_off_b_buf; x_add_rr r10 r8;
+  x_cmp_ri r9 1; x_jz "_jpx_p1";
+  x_cmp_ri r9 2; x_jz "_jpx_w2";
+  x_cmp_ri r9 3; x_jz "_jpx_w3";
+  x_cmp_ri r9 4; x_jz "_jpx_w4";
+  x_cmp_ri r9 5; x_jz "_jpx_w5";
+  x_jmp "_jpx_bad";
+
+  -- 1-byte punctuation: '(', '<', '[', '-'
+  x_label "_jpx_p1";
+  x_load_u8_disp rax r10 0;
+  x_cmp_ri rax 40; x_jz "_jpx_lparen";
+  x_cmp_ri rax 60; x_jz "_jpx_langle";
+  x_cmp_ri rax 91; x_jz "_jpx_lbrack";
+  x_cmp_ri rax 45; x_jz "_jpx_minus";
+  x_jmp "_jpx_bad";
+
+  x_label "_jpx_lparen";
+  x_mov_rr rdi r12; x_mov_imm64 rsi 0; x_mov_rr rdx r14;
+  x_call "_jp_expr";
+  x_cmp_ri rax 0; x_jl "_jpx_bad";
+  x_mov_rr rbx rax;
+  x_mov_rr rdi rdx; x_mov_imm64 rsi 41; x_call "_jp_expect_c1";
+  x_cmp_ri rax 0; x_jl "_jpx_bad";
+  x_mov_rr rdx rax; x_mov_rr rax rbx; x_jmp "_jpx_ret";
+
+  x_label "_jpx_lbrack";
+  x_mov_rr rdi r12; x_mov_imm64 rsi 59; x_mov_imm64 rdx 93; x_mov_rr rcx r14;
+  x_call "_jp_parse_items";
+  x_cmp_ri rax 0; x_jl "_jpx_bad";
+  x_mov_rr rbx rax; x_mov_rr r14 rdx;
+  x_mov_rr rdi r12; x_call "_jp_tree_leaf";
+  x_mov_rr rdi rbx; x_mov_rr rsi rax; x_call "_jp_ast_list_rev";
+  x_mov_rr rdx r14; x_jmp "_jpx_ret";
+
+  x_label "_jpx_minus";
+  x_mov_rr rdi r14; x_call "_jp_peek";
+  x_cmp_ri rax 2; x_jnz "_jpx_neg_e";
+  x_mov_rr r14 rcx;
+  x_mov_rr rdi rdx; x_call "_vm_coerce_int64";
+  x_test_rr rdx rdx; x_jz "_jpx_bad";
+  x_neg_r rax;
+  x_mov_rr rdi rax; x_call "_vm_alloc_int";
+  x_load_disp rdi rbp 24; x_mov_rr rsi rax; x_call "_jp_rose1";
+  x_mov_rr rdx r14; x_jmp "_jpx_ret";
+  x_label "_jpx_neg_e";
+  x_cmp_ri r12 2; x_jz "_jpx_bad";
+  x_mov_rr rdi r12; x_mov_imm64 rsi 9; x_mov_rr rdx r14;
+  x_call "_jp_expr";
+  x_cmp_ri rax 0; x_jl "_jpx_bad";
+  x_mov_rr r14 rdx;
+  x_load_disp rdi rbp 56; x_load_disp rsi rbp 208; x_mov_rr rdx rax; x_call "_jp_rose2";
+  x_mov_rr rbx rax;
+  x_mov_abs64 rdi "_pstr_int_sub"; x_mov_imm64 rsi 7; x_call "_vm_alloc_bytes_copy";
+  x_load_disp rdi rbp 72; x_mov_rr rsi rax; x_mov_rr rdx rbx; x_call "_jp_rose2";
+  x_mov_rr rdx r14; x_jmp "_jpx_ret";
+
+  -- Tree literal '< ... >'
+  x_label "_jpx_langle";
+  -- Check empty '<>'
+  x_mov_rr rdi r14; x_mov_imm64 rsi 62; x_call "_jp_expect_c1";
+  x_cmp_ri rax 0; x_jl "_jpx_la_chk_rose";
+  x_mov_rr r14 rax;
+  x_mov_rr rdi r12; x_call "_jp_tree_leaf";
+  x_mov_rr rdx r14; x_jmp "_jpx_ret";
+  x_label "_jpx_la_chk_rose";
+  -- Check tagged rose: <"tag" |> or <"tag" | ...>
+  x_mov_rr rdi r14; x_call "_jp_peek";
+  x_cmp_ri rax 3; x_jnz "_jpx_la_gen";
+  x_mov_rr rbx rdx;                    -- tag_h
+  x_mov_rr r13 rcx;                    -- after tag
+  x_mov_rr rdi r13; x_mov_imm64 rsi 15996; x_call "_jp_expect_c2"; -- "|>"
+  x_cmp_ri rax 0; x_jl "_jpx_la_bar";
+  x_mov_rr r14 rax;
+  x_load_disp rdi rbp 16; x_mov_rr rsi rbx; x_call "_jp_rose1"; x_mov_rr rbx rax;
+  x_mov_rr rdi r12; x_call "_jp_tree_leaf";
+  x_load_disp rdi rbp 56; x_mov_rr rsi rbx; x_mov_rr rdx rax; x_call "_jp_rose2";
+  x_mov_rr rdx r14; x_jmp "_jpx_ret";
+  x_label "_jpx_la_bar";
+  x_mov_rr rdi r13; x_mov_imm64 rsi 124; x_call "_jp_expect_c1"; -- "|"
+  x_cmp_ri rax 0; x_jl "_jpx_la_gen";
+  -- body_mode = (mode==2) ? 2 : 1
+  x_mov_imm64 rdi 1;
+  x_cmp_ri r12 2; x_jnz "_jpx_lab_m"; x_mov_imm64 rdi 2;
+  x_label "_jpx_lab_m";
+  x_mov_imm64 rsi 44; x_mov_imm64 rdx 62; x_mov_rr rcx rax;
+  x_call "_jp_parse_items";
+  x_cmp_ri rax 0; x_jl "_jpx_bad";
+  x_mov_rr r13 rax; x_mov_rr r14 rdx;
+  x_mov_rr rdi r12; x_call "_jp_tree_leaf";
+  x_mov_rr rdi r13; x_mov_rr rsi rax; x_call "_jp_ast_list_rev"; x_mov_rr r13 rax;
+  x_load_disp rdi rbp 16; x_mov_rr rsi rbx; x_call "_jp_rose1";
+  x_load_disp rdi rbp 56; x_mov_rr rsi rax; x_mov_rr rdx r13; x_call "_jp_rose2";
+  x_mov_rr rdx r14; x_jmp "_jpx_ret";
+  x_label "_jpx_la_gen";
+  -- General <first> or <first, second, ...> in body_mode
+  x_mov_imm64 r13 1;
+  x_cmp_ri r12 2; x_jnz "_jpx_lag_m"; x_mov_imm64 r13 2;
+  x_label "_jpx_lag_m";
+  x_mov_rr rdi r13; x_mov_imm64 rsi 0; x_mov_rr rdx r14;
+  x_call "_jp_expr";
+  x_cmp_ri rax 0; x_jl "_jpx_bad";
+  x_mov_rr rbx rax; x_mov_rr r14 rdx;
+  x_mov_rr rdi r14; x_mov_imm64 rsi 62; x_call "_jp_expect_c1"; -- '>'
+  x_cmp_ri rax 0; x_jl "_jpx_la_fork";
+  x_mov_rr r14 rax;
+  x_load_disp rdi rbp 48; x_mov_rr rsi rbx; x_call "_jp_rose1"; -- <"stem" | first>
+  x_mov_rr rdx r14; x_jmp "_jpx_ret";
+  x_label "_jpx_la_fork";
+  x_mov_rr rdi r14; x_mov_imm64 rsi 44; x_call "_jp_expect_c1"; -- ','
+  x_cmp_ri rax 0; x_jl "_jpx_bad";
+  x_mov_rr r14 rax;
+  -- acc = Fork(first, 0)
+  x_mov_rr rdi rbx; x_mov_imm64 rsi 0; x_call "_vm_alloc_fork"; x_mov_rr rbx rax;
+  x_label "_jpx_laf_lp";
+  x_mov_rr rdi r13; x_mov_imm64 rsi 0; x_mov_rr rdx r14;
+  x_call "_jp_expr";
+  x_cmp_ri rax 0; x_jl "_jpx_bad";
+  x_mov_rr r14 rdx;
+  x_mov_rr rdi rax; x_mov_rr rsi rbx; x_call "_vm_alloc_fork"; x_mov_rr rbx rax;
+  x_mov_rr rdi r14; x_mov_imm64 rsi 44; x_call "_jp_expect_c1"; -- ','
+  x_cmp_ri rax 0; x_jl "_jpx_laf_end";
+  x_mov_rr r14 rax;
+  x_jmp "_jpx_laf_lp";
+  x_label "_jpx_laf_end";
+  x_mov_rr rdi r14; x_mov_imm64 rsi 62; x_call "_jp_expect_c1"; -- '>'
+  x_cmp_ri rax 0; x_jl "_jpx_bad";
+  x_mov_rr r14 rax;
+  -- Right-associated fork from rev list rbx: start with car(rbx) as rightmost!
+  x_load_disp r8 r15 vm_off_nodes;
+  x_load_sib8 rax r8 rbx;
+  x_mov_rr r13 rax; x_shr_ri r13 2; x_and_ri r13 mask30; -- rightmost
+  x_shr_ri rax 32; x_mov_rr rbx rax;
+  x_label "_jpx_laf_fold";
+  x_test_rr rbx rbx; x_jz "_jpx_laf_done";
+  x_load_disp r8 r15 vm_off_nodes;
+  x_load_sib8 rax r8 rbx;
+  x_mov_rr rsi rax; x_shr_ri rsi 2; x_and_ri rsi mask30;
+  x_shr_ri rax 32; x_mov_rr rbx rax;
+  x_load_disp rdi rbp 56; x_mov_rr rdx r13; x_call "_jp_rose2";
+  x_mov_rr r13 rax;
+  x_jmp "_jpx_laf_fold";
+  x_label "_jpx_laf_done";
+  x_mov_rr rax r13; x_mov_rr rdx r14; x_jmp "_jpx_ret";
+
+  -- 2-byte keywords: "fn", "if"
+  x_label "_jpx_w2";
+  x_cmp_ri r12 2; x_jz "_jpx_bad";
+  x_load_u8_disp rax r10 0; x_load_u8_disp rdx r10 1; x_shl_ri rdx 8; x_or_rr rax rdx;
+  x_cmp_ri rax 28262; x_jz "_jpx_fn";
+  x_cmp_ri rax 26217; x_jz "_jpx_if";
+  x_jmp "_jpx_bad";
+
+  x_label "_jpx_fn";
+  x_mov_rr rdi r14; x_mov_imm64 rsi 15917; x_call "_jp_params"; -- "->"
+  x_cmp_ri rax 0; x_jl "_jpx_bad";
+  x_test_rr rax rax; x_jz "_jpx_bad";  -- fn requires >=1 param
+  x_mov_rr rbx rax;
+  x_mov_rr rdi r12; x_mov_imm64 rsi 0;
+  x_call "_jp_expr";
+  x_cmp_ri rax 0; x_jl "_jpx_bad";
+  x_mov_rr r14 rdx;
+  x_load_disp rdi rbp 80; x_mov_rr rsi rbx; x_mov_rr rdx rax; x_call "_jp_rose2";
+  x_mov_rr rdx r14; x_jmp "_jpx_ret";
+
+  x_label "_jpx_if";
+  x_mov_rr rdi r12; x_mov_imm64 rsi 0; x_mov_rr rdx r14; x_call "_jp_expr";
+  x_cmp_ri rax 0; x_jl "_jpx_bad";
+  x_mov_rr rbx rax;                    -- cond_e
+  x_mov_rr rdi rdx; x_mov_imm64 rsi 1852139636; x_call "_jp_expect_w4"; -- "then"
+  x_cmp_ri rax 0; x_jl "_jpx_bad";
+  x_mov_rr rdi r12; x_mov_imm64 rsi 0; x_mov_rr rdx rax; x_call "_jp_expr";
+  x_cmp_ri rax 0; x_jl "_jpx_bad";
+  x_mov_rr r13 rax;                    -- then_e
+  x_mov_rr rdi rdx; x_mov_imm64 rsi 1702063205; x_call "_jp_expect_w4"; -- "else"
+  x_cmp_ri rax 0; x_jl "_jpx_bad";
+  x_mov_rr rdi r12; x_mov_imm64 rsi 0; x_mov_rr rdx rax; x_call "_jp_expr";
+  x_cmp_ri rax 0; x_jl "_jpx_bad";
+  x_mov_rr r14 rdx;                    -- rest
+  -- f_arm = <"arm" | <"leaf" |>, <>, else_e>
+  x_load_disp rdi rbp 112; x_load_disp rsi rbp 160; x_mov_imm64 rdx 0; x_mov_rr rcx rax;
+  x_call "_jp_rose3";
+  x_mov_rr rdi rax; x_mov_imm64 rsi 0; x_call "_vm_alloc_fork"; x_push rax;
+  -- t_arm = <"arm" | <"stem" | <"leaf" |>>, <>, then_e>
+  x_load_disp rdi rbp 112; x_load_disp rsi rbp 184; x_mov_imm64 rdx 0; x_mov_rr rcx r13;
+  x_call "_jp_rose3";
+  x_mov_rr rdi rax; x_pop rsi; x_call "_vm_alloc_fork";
+  x_load_disp rdi rbp 104; x_mov_rr rsi rbx; x_mov_rr rdx rax; x_call "_jp_rose2";
+  x_mov_rr rdx r14; x_jmp "_jpx_ret";
+
+  -- 3-byte keywords: "let", "not"
+  x_label "_jpx_w3";
+  x_cmp_ri r12 2; x_jz "_jpx_bad";
+  x_load_u8_disp rax r10 0; x_load_u8_disp rdx r10 1; x_shl_ri rdx 8; x_or_rr rax rdx;
+  x_load_u8_disp rdx r10 2; x_shl_ri rdx 16; x_or_rr rax rdx;
+  x_cmp_ri rax 7628140; x_jz "_jpx_let";
+  x_cmp_ri rax 7630702; x_jz "_jpx_not";
+  x_jmp "_jpx_bad";
+
+  x_label "_jpx_not";
+  x_mov_rr rdi r12; x_mov_imm64 rsi 9; x_mov_rr rdx r14; x_call "_jp_expr";
+  x_cmp_ri rax 0; x_jl "_jpx_bad";
+  x_mov_rr r14 rdx;
+  x_load_disp rdi rbp 120; x_mov_rr rsi rax; x_call "_jp_rose1";
+  x_mov_rr rdx r14; x_jmp "_jpx_ret";
+
+  x_label "_jpx_let";
+  -- Check 'let?' -> fallback; 'let rec'; 'let id ... ='; else let_pat
+  x_mov_rr rdi r14; x_call "_jp_peek";
+  x_cmp_ri rax 5; x_jnz "_jpx_let_nr";
+  x_load_disp r8 r15 vm_off_b_len; x_load_sib8 r9 r8 rdx;
+  x_load_disp r8 r15 vm_off_b_off; x_load_sib8 r10 r8 rdx;
+  x_load_disp r8 r15 vm_off_b_buf; x_add_rr r10 r8;
+  x_cmp_ri r9 1; x_jnz "_jpx_let_c3";
+  x_load_u8_disp rax r10 0; x_cmp_ri rax 63; x_jz "_jpx_bad"; -- 'let?' -> fallback
+  x_jmp "_jpx_let_pat";
+  x_label "_jpx_let_c3";
+  x_cmp_ri r9 3; x_jnz "_jpx_let_pat";
+  x_load_u8_disp rax r10 0; x_load_u8_disp rdx r10 1; x_shl_ri rdx 8; x_or_rr rax rdx;
+  x_load_u8_disp rdx r10 2; x_shl_ri rdx 16; x_or_rr rax rdx;
+  x_cmp_ri rax 6514034; x_jnz "_jpx_let_pat"; -- "rec"
+  -- let rec name params = val in body
+  x_mov_rr rdi rcx; x_call "_jp_peek";
+  x_cmp_ri rax 1; x_jnz "_jpx_bad";
+  x_mov_rr rbx rdx;                    -- name
+  x_mov_rr rdi rcx; x_mov_imm64 rsi 61; x_call "_jp_params";
+  x_cmp_ri rax 0; x_jl "_jpx_bad";
+  x_mov_rr r13 rax;                    -- params
+  x_mov_rr rdi r12; x_mov_imm64 rsi 0; x_call "_jp_expr";
+  x_cmp_ri rax 0; x_jl "_jpx_bad";
+  x_mov_rr r14 rdx;                    -- after val
+  -- rhs = <"rec" | name, ast_fn(params, val)>
+  x_test_rr r13 r13; x_jz "_jpx_lr_nf";
+  x_load_disp rdi rbp 80; x_mov_rr rsi r13; x_mov_rr rdx rax; x_call "_jp_rose2";
+  x_label "_jpx_lr_nf";
+  x_load_disp rdi rbp 96; x_mov_rr rsi rbx; x_mov_rr rdx rax; x_call "_jp_rose2";
+  x_mov_rr r13 rax;                    -- rhs
+  x_jmp "_jpx_let_in";
+
+  x_label "_jpx_let_nr";
+  x_cmp_ri rax 1; x_jnz "_jpx_let_pat";
+  x_mov_rr rbx rdx;                    -- name
+  x_mov_rr r13 rcx;                    -- rest after name
+  -- If rest starts with '::', it's let_pat!
+  x_mov_rr rdi r13; x_mov_imm64 rsi 14906; x_call "_jp_expect_c2";
+  x_cmp_ri rax 0; x_jge "_jpx_let_pat";
+  x_mov_rr rdi r13; x_mov_imm64 rsi 61; x_call "_jp_params";
+  x_cmp_ri rax 0; x_jl "_jpx_bad";
+  x_mov_rr r13 rax;                    -- params
+  x_mov_rr rdi r12; x_mov_imm64 rsi 0; x_call "_jp_expr";
+  x_cmp_ri rax 0; x_jl "_jpx_bad";
+  x_mov_rr r14 rdx;
+  x_test_rr r13 r13; x_jz "_jpx_lnr_nf";
+  x_load_disp rdi rbp 80; x_mov_rr rsi r13; x_mov_rr rdx rax; x_call "_jp_rose2";
+  x_label "_jpx_lnr_nf";
+  x_mov_rr r13 rax;                    -- rhs
+
+  x_label "_jpx_let_in";
+  x_mov_rr rdi r14; x_mov_imm64 rsi 28265; x_call "_jp_expect_c2"; -- "in"
+  x_cmp_ri rax 0; x_jl "_jpx_bad";
+  x_mov_rr rdi r12; x_mov_imm64 rsi 0; x_mov_rr rdx rax; x_call "_jp_expr";
+  x_cmp_ri rax 0; x_jl "_jpx_bad";
+  x_mov_rr r14 rdx;
+  x_load_disp rdi rbp 88; x_mov_rr rsi rbx; x_mov_rr rdx r13; x_mov_rr rcx rax;
+  x_call "_jp_rose3";                  -- <"let" | name, rhs, body>
+  x_mov_rr rdx r14; x_jmp "_jpx_ret";
+
+  x_label "_jpx_let_pat";
+  x_mov_imm64 rdi 2; x_mov_imm64 rsi 0; x_mov_rr rdx r14; x_call "_jp_expr";
+  x_cmp_ri rax 0; x_jl "_jpx_bad";
+  x_mov_rr rbx rax;                    -- pat
+  x_mov_rr rdi rdx; x_mov_imm64 rsi 61; x_call "_jp_expect_c1"; -- '='
+  x_cmp_ri rax 0; x_jl "_jpx_bad";
+  x_mov_rr rdi r12; x_mov_imm64 rsi 0; x_mov_rr rdx rax; x_call "_jp_expr";
+  x_cmp_ri rax 0; x_jl "_jpx_bad";
+  x_mov_rr r13 rax;                    -- val
+  x_mov_rr rdi rdx; x_mov_imm64 rsi 28265; x_call "_jp_expect_c2"; -- "in"
+  x_cmp_ri rax 0; x_jl "_jpx_bad";
+  x_mov_rr rdi r12; x_mov_imm64 rsi 0; x_mov_rr rdx rax; x_call "_jp_expr";
+  x_cmp_ri rax 0; x_jl "_jpx_bad";
+  x_mov_rr r14 rdx;
+  x_load_disp rdi rbp 112; x_mov_rr rsi rbx; x_mov_imm64 rdx 0; x_mov_rr rcx rax;
+  x_call "_jp_rose3";
+  x_mov_rr rdi rax; x_mov_imm64 rsi 0; x_call "_vm_alloc_fork";
+  x_load_disp rdi rbp 104; x_mov_rr rsi r13; x_mov_rr rdx rax; x_call "_jp_rose2";
+  x_mov_rr rdx r14; x_jmp "_jpx_ret";
+
+  -- 4-byte keywords: "true", "prim"
+  x_label "_jpx_w4";
+  x_load32_disp rax r10 0;
+  x_cmp_ri rax 1702195828; x_jz "_jpx_true";
+  x_cmp_ri r12 2; x_jz "_jpx_bad";
+  x_cmp_ri rax 1835627120; x_jz "_jpx_prim";
+  x_jmp "_jpx_bad";
+
+  x_label "_jpx_true";
+  x_cmp_ri r12 2; x_jz "_jpx_true_p";
+  x_load_disp rax rbp 176; x_mov_rr rdx r14; x_jmp "_jpx_ret";
+  x_label "_jpx_true_p";
+  x_load_disp rax rbp 184; x_mov_rr rdx r14; x_jmp "_jpx_ret";
+
+  x_label "_jpx_prim";
+  x_mov_rr rdi r14; x_mov_imm64 rsi 40; x_call "_jp_expect_c1"; -- '('
+  x_cmp_ri rax 0; x_jl "_jpx_bad";
+  x_mov_rr rdi rax; x_call "_jp_peek";
+  x_cmp_ri rax 3; x_jnz "_jpx_bad";
+  x_mov_rr rbx rdx;                    -- prim name_h
+  x_mov_rr r14 rcx;
+  x_mov_rr rdi r14; x_mov_imm64 rsi 41; x_call "_jp_expect_c1"; -- ')'
+  x_cmp_ri rax 0; x_jl "_jpx_prim_args";
+  x_mov_rr r14 rax;
+  x_load_disp rdi rbp 72; x_mov_rr rsi rbx; x_load_disp rdx rbp 168; x_call "_jp_rose2";
+  x_mov_rr rdx r14; x_jmp "_jpx_ret";
+  x_label "_jpx_prim_args";
+  x_mov_rr rdi r14; x_mov_imm64 rsi 44; x_call "_jp_expect_c1"; -- ','
+  x_cmp_ri rax 0; x_jl "_jpx_bad";
+  x_mov_rr rdi r12; x_mov_imm64 rsi 44; x_mov_imm64 rdx 41; x_mov_rr rcx rax;
+  x_call "_jp_parse_items";
+  x_cmp_ri rax 0; x_jl "_jpx_bad";
+  x_mov_rr r13 rax; x_mov_rr r14 rdx;  -- rev_items, rest
+  -- prim_arg(reverse(rev_items)): [] -> lit_leaf; [x] -> x; h::t -> fork(h, prim_arg t)
+  x_test_rr r13 r13; x_jnz "_jpx_pa_ne";
+  x_load_disp rdx rbp 168; x_jmp "_jpx_pa_mk";
+  x_label "_jpx_pa_ne";
+  x_load_disp r8 r15 vm_off_nodes;
+  x_load_sib8 rax r8 r13;
+  x_mov_rr rdx rax; x_shr_ri rdx 2; x_and_ri rdx mask30; -- last item
+  x_shr_ri rax 32; x_mov_rr r13 rax;
+  x_label "_jpx_pa_lp";
+  x_test_rr r13 r13; x_jz "_jpx_pa_mk";
+  x_load_disp r8 r15 vm_off_nodes;
+  x_load_sib8 rax r8 r13;
+  x_mov_rr rsi rax; x_shr_ri rsi 2; x_and_ri rsi mask30;
+  x_shr_ri rax 32; x_mov_rr r13 rax;
+  x_load_disp rdi rbp 56; x_call "_jp_rose2";
+  x_mov_rr rdx rax;
+  x_jmp "_jpx_pa_lp";
+  x_label "_jpx_pa_mk";
+  x_load_disp rdi rbp 72; x_mov_rr rsi rbx; x_call "_jp_rose2";
+  x_mov_rr rdx r14; x_jmp "_jpx_ret";
+
+  -- 5-byte keywords: "false", "match"
+  x_label "_jpx_w5";
+  x_load32_disp rax r10 0; x_load_u8_disp rdx r10 4;
+  x_cmp_ri rax 1936482662; x_jnz "_jpx_chk_match";
+  x_cmp_ri rdx 101; x_jnz "_jpx_bad";
+  x_mov_rr rdi r12; x_call "_jp_tree_leaf";
+  x_mov_rr rdx r14; x_jmp "_jpx_ret";
+  x_label "_jpx_chk_match";
+  x_cmp_ri r12 2; x_jz "_jpx_bad";
+  x_cmp_ri rax 1668571501; x_jnz "_jpx_bad";
+  x_cmp_ri rdx 104; x_jnz "_jpx_bad";
+  -- match scrut with | pat (| pat)* (when guard)? -> body ...
+  x_mov_rr rdi r12; x_mov_imm64 rsi 0; x_mov_rr rdx r14; x_call "_jp_expr";
+  x_cmp_ri rax 0; x_jl "_jpx_bad";
+  x_push rax;                          -- [rsp+0] = scrut
+  x_mov_rr rdi rdx; x_mov_imm64 rsi 1752459639; x_call "_jp_expect_w4"; -- "with"
+  x_cmp_ri rax 0; x_jl "_jpx_m_bad1";
+  x_mov_rr r14 rax;                    -- tokens
+  x_mov_imm64 rbx 0;                   -- rev arms acc
+  x_label "_jpx_m_arm";
+  x_mov_rr rdi r14; x_mov_imm64 rsi 124; x_call "_jp_expect_c1"; -- '|'
+  x_cmp_ri rax 0; x_jl "_jpx_m_end";
+  -- Parse first pattern and any '| pat' or-patterns into rev_pats
+  x_mov_imm64 rdi 2; x_mov_imm64 rsi 0; x_mov_rr rdx rax; x_call "_jp_expr";
+  x_cmp_ri rax 0; x_jl "_jpx_m_bad1";
+  x_mov_rr r14 rdx;
+  x_mov_rr rdi rax; x_mov_imm64 rsi 0; x_call "_vm_alloc_fork"; x_mov_rr r13 rax; -- rev_pats
+  x_label "_jpx_m_or";
+  x_mov_rr rdi r14; x_mov_imm64 rsi 124; x_call "_jp_expect_c1";
+  x_cmp_ri rax 0; x_jl "_jpx_m_or_done";
+  x_mov_imm64 rdi 2; x_mov_imm64 rsi 0; x_mov_rr rdx rax; x_call "_jp_expr";
+  x_cmp_ri rax 0; x_jl "_jpx_m_bad1";
+  x_mov_rr r14 rdx;
+  x_mov_rr rdi rax; x_mov_rr rsi r13; x_call "_vm_alloc_fork"; x_mov_rr r13 rax;
+  x_jmp "_jpx_m_or";
+  x_label "_jpx_m_or_done";
+  -- Reverse rev_pats so prepend_or_arms adds them in exact order
+  x_mov_rr rdi r13; x_call "_jp_rev"; x_mov_rr r13 rax;
+  -- Optional 'when guard'
+  x_mov_rr rdi r14; x_mov_imm64 rsi 1852139639; x_call "_jp_expect_w4"; -- "when"
+  x_cmp_ri rax 0; x_jl "_jpx_m_ng";
+  x_mov_rr rdi r12; x_mov_imm64 rsi 0; x_mov_rr rdx rax; x_call "_jp_expr";
+  x_cmp_ri rax 0; x_jl "_jpx_m_bad1";
+  x_mov_rr r14 rdx;
+  x_mov_rr rdi rax; x_call "_vm_alloc_stem"; -- <guard>
+  x_jmp "_jpx_m_gok";
+  x_label "_jpx_m_ng";
+  x_mov_imm64 rax 0;                   -- <>
+  x_label "_jpx_m_gok";
+  x_push rax;                          -- [rsp+0] = guard_opt, [rsp+8] = scrut
+  x_mov_rr rdi r14; x_mov_imm64 rsi 15917; x_call "_jp_expect_c2"; -- "->"
+  x_cmp_ri rax 0; x_jl "_jpx_m_bad2";
+  x_mov_rr rdi r12; x_mov_imm64 rsi 0; x_mov_rr rdx rax; x_call "_jp_expr";
+  x_cmp_ri rax 0; x_jl "_jpx_m_bad2";
+  x_mov_rr r14 rdx;
+  x_push rax;                          -- [rsp+0]=body, [rsp+8]=guard, [rsp+16]=scrut
+  -- Prepend one arm per pattern in r13
+  x_label "_jpx_m_pre";
+  x_test_rr r13 r13; x_jz "_jpx_m_pre_d";
+  x_load_disp r8 r15 vm_off_nodes;
+  x_load_sib8 rax r8 r13;
+  x_mov_rr rsi rax; x_shr_ri rsi 2; x_and_ri rsi mask30; -- pat
+  x_shr_ri rax 32; x_mov_rr r13 rax;
+  x_load_disp rdi rbp 112;
+  x_load_disp rdx rsp 8;               -- guard
+  x_load_disp rcx rsp 0;               -- body
+  x_call "_jp_rose3";                  -- <"arm" | pat, guard, body>
+  x_mov_rr rdi rax; x_mov_rr rsi rbx; x_call "_vm_alloc_fork";
+  x_mov_rr rbx rax;
+  x_jmp "_jpx_m_pre";
+  x_label "_jpx_m_pre_d";
+  x_add_ri rsp 16;                     -- pop body, guard
+  x_jmp "_jpx_m_arm";
+
+  x_label "_jpx_m_end";
+  x_test_rr rbx rbx; x_jz "_jpx_m_bad1";
+  x_mov_rr rdi rbx; x_call "_jp_rev";
+  x_pop rsi;                           -- scrut
+  x_load_disp rdi rbp 104; x_mov_rr rdx rax; x_call "_jp_rose2";
+  x_mov_rr rdx r14; x_jmp "_jpx_ret";
+
+  x_label "_jpx_m_bad2";
+  x_add_ri rsp 8;
+  x_label "_jpx_m_bad1";
+  x_add_ri rsp 8;
+  x_label "_jpx_bad";
+  x_mov_imm64 rax (-1);
+  x_label "_jpx_ret";
+  x_pop r14; x_pop r13; x_pop r12; x_pop rbx; x_ret
+]
+
+-- ── Jet Entry Points: _jet_parse_expression (15) & _jet_definition_tokens (16)
+
+def parse_entry_code = asm_pack_items [
+  -- Jet 15: _jet_parse_expression(rsi = mode_h, rdx = min_h, rcx = tokens_h) -> rax = <"parsed"|e,rest> | -2
+  x_label "_jet_parse_expression";
+  x_push rbx; x_push rbp; x_push r12; x_push r13; x_push r14;
+  x_sub_ri rsp 240;
+  x_mov_rr rbp rsp;
+  x_mov_rr r13 rdx;                    -- min_h
+  x_mov_rr r14 rcx;                    -- tokens_h
+  -- Decode mode_h: "expr"->0, "angle"->1, "pattern"->2
+  x_mov_rr rdi rsi; x_call "_vm_coerce_bytes";
+  x_test_rr rdx rdx; x_jz "_jpe_ent_fb";
+  x_load_disp r8 r15 vm_off_b_len; x_load_sib8 r9 r8 rax;
+  x_load_disp r8 r15 vm_off_b_off; x_load_sib8 r10 r8 rax;
+  x_load_disp r8 r15 vm_off_b_buf; x_add_rr r10 r8;
+  x_cmp_ri r9 4; x_jnz "_jpe_m5";
+  x_load32_disp rax r10 0; x_cmp_ri rax 1919973477; x_jnz "_jpe_ent_fb";
+  x_mov_imm64 r12 0; x_jmp "_jpe_mok";
+  x_label "_jpe_m5";
+  x_cmp_ri r9 5; x_jnz "_jpe_m7";
+  x_load32_disp rax r10 0; x_cmp_ri rax 1818717793; x_jnz "_jpe_ent_fb";
+  x_load_u8_disp rax r10 4; x_cmp_ri rax 101; x_jnz "_jpe_ent_fb";
+  x_mov_imm64 r12 1; x_jmp "_jpe_mok";
+  x_label "_jpe_m7";
+  x_cmp_ri r9 7; x_jnz "_jpe_ent_fb";
+  x_load32_disp rax r10 0; x_cmp_ri rax 1953784176; x_jnz "_jpe_ent_fb";
+  x_load_u8_disp rax r10 4; x_load_u8_disp rdx r10 5; x_shl_ri rdx 8; x_or_rr rax rdx;
+  x_load_u8_disp rcx r10 6; x_shl_ri rcx 16; x_or_rr rax rcx;
+  x_cmp_ri rax 7238245; x_jnz "_jpe_ent_fb";
+  x_mov_imm64 r12 2;
+  x_label "_jpe_mok";
+  x_mov_rr rdi r13; x_call "_vm_coerce_int64";
+  x_test_rr rdx rdx; x_jz "_jpe_ent_fb";
+  x_mov_rr r13 rax;                    -- min_prec
+  x_call "_jp_init";
+  x_mov_rr rdi r12; x_mov_rr rsi r13; x_mov_rr rdx r14;
+  x_call "_jp_expr";
+  x_cmp_ri rax 0; x_jl "_jpe_ent_fb";
+  x_mov_rr rsi rax;                    -- expr
+  x_load_disp rdi rbp 0;               -- "parsed"
+  x_call "_jp_rose2";
+  x_add_ri rsp 240;
+  x_pop r14; x_pop r13; x_pop r12; x_pop rbp; x_pop rbx; x_ret;
+  x_label "_jpe_ent_fb";
+  x_mov_imm64 rax (-2);
+  x_add_ri rsp 240;
+  x_pop r14; x_pop r13; x_pop r12; x_pop rbp; x_pop rbx; x_ret;
+
+  -- Jet 16: _jet_definition_tokens(rsi = tokens_h) -> rax = <"parsed" | <name, rhs>, rest> | -2
+  x_label "_jet_definition_tokens";
+  x_push rbx; x_push rbp; x_push r12; x_push r13; x_push r14;
+  x_sub_ri rsp 240;
+  x_mov_rr rbp rsp;
+  x_mov_rr r14 rsi;                    -- tokens
+  x_mov_rr rdi r14; x_call "_jp_peek";
+  x_cmp_ri rax 5; x_jnz "_jdt_fb";
+  x_load_disp r8 r15 vm_off_b_len; x_load_sib8 r9 r8 rdx;
+  x_load_disp r8 r15 vm_off_b_off; x_load_sib8 r10 r8 rdx;
+  x_load_disp r8 r15 vm_off_b_buf; x_add_rr r10 r8;
+  x_cmp_ri r9 6; x_jnz "_jdt_chk_def";
+  x_load32_disp rax r10 0; x_cmp_ri rax 1869641829; x_jnz "_jdt_fb";
+  x_load_u8_disp rax r10 4; x_load_u8_disp rdx r10 5; x_shl_ri rdx 8; x_or_rr rax rdx;
+  x_cmp_ri rax 29810; x_jnz "_jdt_fb"; -- "export"
+  x_mov_rr r14 rcx;
+  x_mov_rr rdi r14; x_call "_jp_peek";
+  x_cmp_ri rax 5; x_jnz "_jdt_fb";
+  x_load_disp r8 r15 vm_off_b_len; x_load_sib8 r9 r8 rdx;
+  x_load_disp r8 r15 vm_off_b_off; x_load_sib8 r10 r8 rdx;
+  x_load_disp r8 r15 vm_off_b_buf; x_add_rr r10 r8;
+  x_label "_jdt_chk_def";
+  x_cmp_ri r9 3; x_jnz "_jdt_fb";
+  x_load_u8_disp rax r10 0; x_load_u8_disp rdx r10 1; x_shl_ri rdx 8; x_or_rr rax rdx;
+  x_load_u8_disp r11 r10 2; x_shl_ri r11 16; x_or_rr rax r11;
+  x_cmp_ri rax 6710628; x_jnz "_jdt_fb"; -- "def"
+  x_mov_rr r14 rcx;
+  -- Optional "rec"
+  x_mov_imm64 r12 0;                   -- flag = false
+  x_mov_rr rdi r14; x_call "_jp_peek";
+  x_cmp_ri rax 5; x_jnz "_jdt_name";
+  x_load_disp r8 r15 vm_off_b_len; x_load_sib8 r9 r8 rdx;
+  x_cmp_ri r9 3; x_jnz "_jdt_fb";
+  x_load_disp r8 r15 vm_off_b_off; x_load_sib8 r10 r8 rdx;
+  x_load_disp r8 r15 vm_off_b_buf; x_add_rr r10 r8;
+  x_load_u8_disp rax r10 0; x_load_u8_disp rdx r10 1; x_shl_ri rdx 8; x_or_rr rax rdx;
+  x_load_u8_disp r11 r10 2; x_shl_ri r11 16; x_or_rr rax r11;
+  x_cmp_ri rax 6514034; x_jnz "_jdt_fb"; -- "rec"
+  x_mov_imm64 r12 1;
+  x_mov_rr r14 rcx;
+  x_mov_rr rdi r14; x_call "_jp_peek";
+  x_label "_jdt_name";
+  x_cmp_ri rax 1; x_jnz "_jdt_fb";
+  x_mov_rr rbx rdx;                    -- def name
+  x_mov_rr rdi rcx; x_mov_imm64 rsi 61; x_call "_jp_params";
+  x_cmp_ri rax 0; x_jl "_jdt_fb";
+  x_mov_rr r13 rax; x_mov_rr r14 rdx;  -- params, tail
+  x_call "_jp_init";
+  x_mov_imm64 rdi 0; x_mov_imm64 rsi 0; x_mov_rr rdx r14;
+  x_call "_jp_expr";
+  x_cmp_ri rax 0; x_jl "_jdt_fb";
+  x_mov_rr r14 rdx;                    -- remaining
+  -- rhs = binding_value(flag, name, params, body)
+  x_test_rr r13 r13; x_jz "_jdt_nf";
+  x_load_disp rdi rbp 80; x_mov_rr rsi r13; x_mov_rr rdx rax; x_call "_jp_rose2";
+  x_label "_jdt_nf";
+  x_test_rr r12 r12; x_jz "_jdt_nr";
+  x_load_disp rdi rbp 96; x_mov_rr rsi rbx; x_mov_rr rdx rax; x_call "_jp_rose2";
+  x_label "_jdt_nr";
+  x_mov_rr rdi rbx; x_mov_rr rsi rax; x_call "_vm_alloc_fork"; -- <name, rhs>
+  x_load_disp rdi rbp 0; x_mov_rr rsi rax; x_mov_rr rdx r14; x_call "_jp_rose2";
+  x_add_ri rsp 240;
+  x_pop r14; x_pop r13; x_pop r12; x_pop rbp; x_pop rbx; x_ret;
+  x_label "_jdt_fb";
+  x_mov_imm64 rax (-2);
+  x_add_ri rsp 240;
+  x_pop r14; x_pop r13; x_pop r12; x_pop rbp; x_pop rbx; x_ret
+]
+
+export def tcvm_parse_code =
+  list_concat [
+    parse_init_helpers_code;
+    parse_expr_code;
+    parse_prefix_code;
+    parse_entry_code
+  ]
+
+export def tcvm_parse_rodata = parse_rodata
+
+spec tcvm_parse_code
+  "Pure-Tuna x86-64 Merkle-authenticated Pratt parser jets (parse_expression, definition_tokens)."
+  status implemented
+  caps []
+  accept "Assembles parse_init_helpers_code + parse_rodata cleanly" =
+    match asm_assemble_fast 4096 (list_concat [parse_init_helpers_code; parse_rodata]) with
+    | <"ok" | bs, _, tbl> ->
+        prim("bytes.len", bs) > 100
+        && asm_find_fast tbl "_jp_init" >= 4096
+        && asm_find_fast tbl "_jp_peek" >= 4096
+    | _ -> false

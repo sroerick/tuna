@@ -5,562 +5,15 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
 src=examples/memory_strategy.tuna
-bin/tuna build "$src" "$work/vm" >/dev/null
-bin/tuna build --aot "$src" "$work/aot" >/dev/null
-
 loop_call_src=examples/memory_loop_call_strategy.tuna
-bin/tuna build "$loop_call_src" "$work/loop_call_vm" >/dev/null
-bin/tuna build --aot "$loop_call_src" "$work/loop_call_aot" >/dev/null
-
 nested_call_src=examples/memory_nested_call_strategy.tuna
-bin/tuna build "$nested_call_src" "$work/nested_call_vm" >/dev/null
-bin/tuna build --aot "$nested_call_src" "$work/nested_call_aot" >/dev/null
-
 call_src=examples/memory_call_strategy.tuna
-bin/tuna build "$call_src" "$work/call_vm" >/dev/null
-bin/tuna build --aot "$call_src" "$work/call_aot" >/dev/null
-
-# End-to-end parity: automatic inferred region/stack strategy and GC fallback
-# paths must produce identical observable tree values.
-check_parity() {
-  local label=$1
-  shift
-  local mode a b
-  for mode in stack gc named named_ints scalar_ints stem nested chained ints list_ints list_num num_leaf arith_leaf guard_region guard_scalar guard_next multi_scalar multi_scalar_shadow multi_region multi_escape multi_shadow branch_scalar_t branch_scalar_f branch_scalar_inert_t branch_scalar_inert_f branch_scalar_shadow_t branch_scalar_shadow_f branch_region_t branch_region_f branch_region_inert_t branch_region_inert_f branch_escape_t branch_capture_t branch_shadow_f branch_cond_escape branch_nested_tt branch_nested_tf branch_nested_f branch_scalar_alloc_t branch_scalar_alloc_f branch_region_alloc_t branch_region_alloc_f call_sum call_big call_preserve_t call_preserve_f call_branch call_switch_1 call_switch_2 call_switch_inert call_escape call_store call_capture call_nested call_guard call_guard_false call_guard_impure call_guard_escape call_guard_capture call_guard_store call_guard_shadow call_arity2_true call_arity2_false call_arity3_true call_arity3_false call_arity2_impure call_arity2_capture call_arity2_shadow call_arity2_extra_escape call_arity2_extra_store call_chain_true call_chain_false call_chain_bad_arg call_chain_param_escape call_chain_capture call_chain_too_long call_chain_direct_rec call_chain_impure call_chain_shadow_t call_chain_shadow_f loop_region loop_branch loop_switch loop_helper loop_helper_base loop_escape loop_store loop_capture loop_shadow loop_nontail local_region local_branch local_switch local_helper local_helper_base local_escape local_store local_capture local_capture_helper local_shadow local_nontail local_alloc local_mutual multisite local_multisite multisite_escape multisite_store multisite_capture multisite_shadow nested_loop_region local_nested_loop_region nested_escape nested_store nested_capture nested_shadow literal fallback store escape; do
-    local bin_aot=$work/aot bin_vm=$work/vm
-    if [[ $mode == call_* ]]; then
-      bin_aot=$work/call_aot
-      bin_vm=$work/call_vm
-    fi
-    a=$(env -i "$@" "$bin_aot" "$mode")
-    b=$(env -i "$@" "$bin_vm" "$mode")
-    [[ $a == "$b" ]] || {
-      echo "memory strategy parity failure ($label, $mode): aot=$a vm=$b" >&2
-      exit 1
-    }
-    case $mode in
-      stack) [[ $a == stack:40 ]] ;;
-      gc) [[ $a == gc:40 ]] ;;
-      named) [[ $a == named:40 ]] ;;
-      named_ints) [[ $a == named_ints:240 ]] ;;
-      scalar_ints) [[ $a == scalar_ints:120 ]] ;;
-      stem) [[ $a == stem:40 ]] ;;
-      nested) [[ $a == nested:xyz ]] ;;
-      chained) [[ $a == chained:xyzw ]] ;;
-      ints) [[ $a == ints:3 ]] ;;
-      list_ints) [[ $a == list_ints:3 ]] ;;
-      list_num) [[ $a == list_num:2 ]] ;;
-      num_leaf) [[ $a == num_leaf:ok ]] ;;
-      arith_leaf) [[ $a == arith_leaf:16 ]] ;;
-      guard_region) [[ $a == guard:g ]] ;;
-      guard_scalar) [[ $a == guard_scalar:ok ]] ;;
-      guard_next) [[ $a == guard_next:2 ]] ;;
-      multi_scalar) [[ $a == multi_scalar:720 ]] ;;
-      multi_scalar_shadow) [[ $a == multi_scalar_shadow:702 ]] ;;
-      multi_region) [[ $a == multi_region:uv:16 ]] ;;
-      multi_escape) [[ $a == multi_escape:ok ]] ;;
-      multi_shadow) [[ $a == multi_shadow:7 ]] ;;
-      branch_scalar_t) [[ $a == branch_scalar:20 ]] ;;
-      branch_scalar_f) [[ $a == branch_scalar:43 ]] ;;
-      branch_scalar_inert_t) [[ $a == branch_inert:15 ]] ;;
-      branch_scalar_inert_f) [[ $a == branch_inert:110 ]] ;;
-      branch_scalar_shadow_t) [[ $a == branch_scope:402 ]] ;;
-      branch_scalar_shadow_f) [[ $a == branch_scope:42 ]] ;;
-      branch_region_t) [[ $a == branch_region:uv:16 ]] ;;
-      branch_region_f) [[ $a == branch_region:uv:12 ]] ;;
-      branch_region_inert_t) [[ $a == branch_region_inert:uv:11 ]] ;;
-      branch_region_inert_f) [[ $a == branch_region_inert:inert:10 ]] ;;
-      branch_escape_t) [[ $a == branch_escape:ok ]] ;;
-      branch_capture_t) [[ $a == branch_capture:ok ]] ;;
-      branch_shadow_f) [[ $a == branch_shadow:7 ]] ;;
-      branch_cond_escape) [[ $a == branch_cond_escape:cond-yes ]] ;;
-      branch_nested_tt) [[ $a == branch_nested:5 ]] ;;
-      branch_nested_tf) [[ $a == branch_nested:6 ]] ;;
-      branch_nested_f) [[ $a == branch_nested:1 ]] ;;
-      branch_scalar_alloc_t) [[ $a == branch_scalar_alloc:13 ]] ;;
-      branch_scalar_alloc_f) [[ $a == branch_scalar_alloc:10 ]] ;;
-      branch_region_alloc_t) [[ $a == branch_region_alloc:spare:uv:1 ]] ;;
-      branch_region_alloc_f) [[ $a == branch_region_alloc:else:uv ]] ;;
-      switch_scalar_1) [[ $a == switch_scalar:21 ]] ;;
-      switch_scalar_2g) [[ $a == switch_scalar:8 ]] ;;
-      switch_scalar_2f) [[ $a == switch_scalar:5 ]] ;;
-      switch_scalar_inert) [[ $a == switch_scalar:110 ]] ;;
-      switch_scalar_nested) [[ $a == switch_scalar_nested:6 ]] ;;
-      switch_region_1) [[ $a == switch_region:uv:16 ]] ;;
-      switch_region_2) [[ $a == switch_region:uv:11 ]] ;;
-      switch_region_inert) [[ $a == switch_region:switch_region_inert:10 ]] ;;
-      switch_region_alloc_1) [[ $a == switch_region_alloc:s1:uv:1 ]] ;;
-      switch_region_alloc_2) [[ $a == switch_region_alloc:s2:uv ]] ;;
-      switch_scrut_escape) [[ $a == switch_scrut:one ]] ;;
-      switch_guard_escape) [[ $a == switch_guard:yes ]] ;;
-      switch_arm_escape_2) [[ $a == switch_arm_escape:ok ]] ;;
-      switch_guard_capture) [[ $a == switch_capture:yes ]] ;;
-      switch_pattern_shadow) [[ $a == switch_pattern_shadow:7 ]] ;;
-      switch_arm_shadow) [[ $a == switch_arm_shadow:7 ]] ;;
-      call_sum) [[ $a == call_sum:3 ]] ;;
-      call_big) [[ $a == call_big:6 ]] ;;
-      call_preserve_t) [[ $a == call_preserve:spare:uv:3 ]] ;;
-      call_preserve_f) [[ $a == call_preserve:spare:uv:7 ]] ;;
-      call_branch) [[ $a == call_branch:3 ]] ;;
-      call_switch_1) [[ $a == call_switch:3 ]] ;;
-      call_switch_2) [[ $a == call_switch:3 ]] ;;
-      call_switch_inert) [[ $a == call_switch:99 ]] ;;
-      call_escape) [[ $a == call_escape:3 ]] ;;
-      call_store) [[ $a == call_store:3 ]] ;;
-      call_capture) [[ $a == call_capture:2 ]] ;;
-      call_nested) [[ $a == call_nested:3 ]] ;;
-      call_guard) [[ $a == call_guard:3 ]] ;;
-      call_guard_false) [[ $a == call_guard_false:21 ]] ;;
-      call_guard_impure) [[ $a == call_guard_impure:1 ]] ;;
-      call_guard_escape) [[ $a == call_guard_escape:1 ]] ;;
-      call_guard_capture) [[ $a == call_guard_capture:1 ]] ;;
-      call_guard_store) [[ $a == call_guard_store:1 ]] ;;
-      call_guard_shadow) [[ $a == call_guard_shadow:1 ]] ;;
-      call_arity2_true) [[ $a == call_arity2_true:3 ]] ;;
-      call_arity2_false) [[ $a == call_arity2_false:12 ]] ;;
-      call_arity3_true) [[ $a == call_arity3_true:1 ]] ;;
-      call_arity3_false) [[ $a == call_arity3_false:2 ]] ;;
-      call_arity2_impure) [[ $a == call_arity2_impure:1 ]] ;;
-      call_arity2_capture) [[ $a == call_arity2_capture:2 ]] ;;
-      call_arity2_shadow) [[ $a == call_arity2_shadow:2 ]] ;;
-      call_arity2_extra_escape) [[ $a == call_arity2_extra_escape:12 ]] ;;
-      call_arity2_extra_store) [[ $a == call_arity2_extra_store:12 ]] ;;
-      call_chain_true) [[ $a == call_chain_true:3 ]] ;;
-      call_chain_false) [[ $a == call_chain_false:12 ]] ;;
-      call_chain_bad_arg) [[ $a == call_chain_bad_arg:12 ]] ;;
-      call_chain_param_escape) [[ $a == call_chain_param_escape:12 ]] ;;
-      call_chain_capture) [[ $a == call_chain_capture:3 ]] ;;
-      call_chain_too_long) [[ $a == call_chain_too_long:3 ]] ;;
-      call_chain_direct_rec) [[ $a == call_chain_direct_rec:3 ]] ;;
-      call_chain_impure) [[ $a == call_chain_impure:3 ]] ;;
-      call_chain_shadow_t) [[ $a == call_chain_shadow_t:99 ]] ;;
-      call_chain_shadow_f) [[ $a == call_chain_shadow_f:12 ]] ;;
-      loop_region) [[ $a == loop_region:20 ]] ;;
-      loop_branch) [[ $a == loop_branch:30 ]] ;;
-      loop_switch) [[ $a == loop_switch:41 ]] ;;
-      loop_helper) [[ $a == loop_helper:20 ]] ;;
-      loop_helper_base) [[ $a == loop_helper_base:3 ]] ;;
-      loop_escape) [[ $a == loop_escape:0 ]] ;;
-      loop_store) [[ $a == loop_store:20 ]] ;;
-      loop_capture) [[ $a == loop_capture:10 ]] ;;
-      loop_shadow) [[ $a == loop_shadow:20 ]] ;;
-      loop_nontail) [[ $a == loop_nontail:20 ]] ;;
-      local_region) [[ $a == local_region:20 ]] ;;
-      local_branch) [[ $a == local_branch:30 ]] ;;
-      local_switch) [[ $a == local_switch:41 ]] ;;
-      local_helper) [[ $a == local_helper:20 ]] ;;
-      local_helper_base) [[ $a == local_helper_base:3 ]] ;;
-      local_escape) [[ $a == local_escape:0 ]] ;;
-      local_store) [[ $a == local_store:20 ]] ;;
-      local_capture) [[ $a == local_capture:10 ]] ;;
-      local_capture_helper) [[ $a == local_capture_helper:10 ]] ;;
-      local_shadow) [[ $a == local_shadow:0 ]] ;;
-      local_nontail) [[ $a == local_nontail:20 ]] ;;
-      local_alloc) [[ $a == local_alloc:10 ]] ;;
-      local_mutual) [[ $a == local_mutual:0 ]] ;;
-      multisite) [[ $a == multisite:40 ]] ;;
-      local_multisite) [[ $a == local_multisite:40 ]] ;;
-      multisite_escape) [[ $a == multisite_escape:0 ]] ;;
-      multisite_store) [[ $a == multisite_store:20 ]] ;;
-      multisite_capture) [[ $a == multisite_capture:10 ]] ;;
-      multisite_shadow) [[ $a == multisite_shadow:20 ]] ;;
-      nested_loop_region) [[ $a == nested_loop_region:60 ]] ;;
-      local_nested_loop_region) [[ $a == local_nested_loop_region:60 ]] ;;
-      nested_escape) [[ $a == nested_escape:60 ]] ;;
-      nested_store) [[ $a == nested_store:60 ]] ;;
-      nested_capture) [[ $a == nested_capture:30 ]] ;;
-      nested_shadow) [[ $a == nested_shadow:60 ]] ;;
-      literal) [[ $a == literal:ok ]] ;;
-      fallback) [[ $a == fallback:b ]] ;;
-    esac
-  done
-  for lc_mode in loop_call_region loop_call_arity3_region loop_call_chain_region local_loop_call_region local_loop_call_chain_region loop_call_impure loop_call_rec loop_call_capture loop_call_extra_escape loop_call_too_long loop_call_shadow loop_call_rest_escape; do
-    lca=$(env -i "$@" "$work/loop_call_aot" "$lc_mode")
-    lcb=$(env -i "$@" "$work/loop_call_vm" "$lc_mode")
-    [[ $lca == "$lcb" ]] || {
-      echo "loop-call strategy parity failure ($label, $lc_mode): aot=$lca vm=$lcb" >&2
-      exit 1
-    }
-    case $lc_mode in
-      loop_call_region) [[ $lca == loop_call_region:20 ]] ;;
-      loop_call_arity3_region) [[ $lca == loop_call_arity3_region:20 ]] ;;
-      loop_call_chain_region) [[ $lca == loop_call_chain_region:20 ]] ;;
-      local_loop_call_region) [[ $lca == local_loop_call_region:20 ]] ;;
-      local_loop_call_chain_region) [[ $lca == local_loop_call_chain_region:20 ]] ;;
-      loop_call_impure) [[ $lca == loop_call_impure:20 ]] ;;
-      loop_call_rec) [[ $lca == loop_call_rec:20 ]] ;;
-      loop_call_capture) [[ $lca == loop_call_capture:20 ]] ;;
-      loop_call_extra_escape) [[ $lca == loop_call_extra_escape:40 ]] ;;
-      loop_call_too_long) [[ $lca == loop_call_too_long:20 ]] ;;
-      loop_call_shadow) [[ $lca == loop_call_shadow:20 ]] ;;
-      loop_call_rest_escape) [[ $lca == loop_call_rest_escape:20 ]] ;;
-    esac
-  done
-  for nc_mode in nested_call_valid local_nested_call_valid nested_call_cross_escape nested_call_shadow nested_call_recursion nested_call_rest_escape nested_call_outer_escape nested_call_over2hop; do
-    nca=$(env -i "$@" "$work/nested_call_aot" "$nc_mode")
-    ncb=$(env -i "$@" "$work/nested_call_vm" "$nc_mode")
-    [[ $nca == "$ncb" ]] || {
-      echo "nested-call strategy parity failure ($label, $nc_mode): aot=$nca vm=$ncb" >&2
-      exit 1
-    }
-    case $nc_mode in
-      nested_call_valid) [[ $nca == nested_call_valid:60 ]] ;;
-      local_nested_call_valid) [[ $nca == local_nested_call_valid:60 ]] ;;
-      nested_call_cross_escape) [[ $nca == nested_call_cross_escape:100 ]] ;;
-      nested_call_shadow) [[ $nca == nested_call_shadow:60 ]] ;;
-      nested_call_recursion) [[ $nca == nested_call_recursion:60 ]] ;;
-      nested_call_rest_escape) [[ $nca == nested_call_rest_escape:60 ]] ;;
-      nested_call_outer_escape) [[ $nca == nested_call_outer_escape:80 ]] ;;
-      nested_call_over2hop) [[ $nca == nested_call_over2hop:60 ]] ;;
-    esac
-  done
-}
-
-check_parity normal
-for mode in 0 1 2; do
-  check_parity "gc-mode-$mode-stress" TCVM_GC_MODE="$mode" TCVM_GC_STRESS=1
-done
-
-# Roadmap Step 4 conformance: the same trusted certificate checker used by the
-# AOT compiler accepts valid direct/named certificates and rejects malformed,
-# tampered, unsafe, escaping, and wrong-kind certificates with GC fallback.
 cert_src=examples/memory_certificate_check.tuna
-bin/tuna build "$cert_src" "$work/cert_vm" >/dev/null
-bin/tuna build --aot "$cert_src" "$work/cert_aot" >/dev/null
 clb_src=examples/memory_calllet_branch_check.tuna
-bin/tuna build "$clb_src" "$work/clb_vm" >/dev/null
-bin/tuna build --aot "$clb_src" "$work/clb_aot" >/dev/null
-while IFS=: read -r cmode expect; do
-  [[ -n $cmode ]] || continue
-  a=$("$work/cert_aot" "$cmode")
-  b=$("$work/cert_vm" "$cmode")
-  [[ $a == "$expect" && $b == "$expect" ]] || {
-    echo "memory certificate check failure ($cmode): aot=$a vm=$b expected=$expect" >&2
-    exit 1
-  }
-done <<'CERTS'
-valid_direct:region
-valid_named:region
-reject_direct_pat:gc
-reject_named_escape:gc
-reject_named_store:gc
-reject_named_capture:gc
-reject_witness:gc
-reject_missing:gc
-reject_duplicate:gc
-reject_unknown:gc
-reject_malformed_obl:gc
-reject_claims:gc
-reject_malformed_claims:gc
-reject_strategy:gc
-reject_malformed_cert:gc
-reject_kind:gc
-reject_named_kind:gc
-scalar_direct:scalar
-scalar_named:scalar
-scalar_reject_literal:gc
-scalar_reject_escape:gc
-scalar_reject_witness:gc
-scalar_reject_claims:gc
-scalar_reject_missing:gc
-scalar_reject_strategy:gc
-scalar_reject_kind:gc
-scalar_reject_malformed:gc
-scalar_list:scalar
-scalar_multi_named:scalar
-scalar_arith:scalar
-scalar_reject_list_len:gc
-scalar_reject_guard:gc
-scalar_reject_int_plan:gc
-scalar_guard_valid:scalar
-scalar_guard_reject_call:gc
-scalar_guard_missing_plan:gc
-scalar_guard_tampered:gc
-intervening_scalar_named:scalar
-intervening_region_named:region
-intervening_region_chain:region
-intervening_escape_named:gc
-intervening_capture_named:gc
-intervening_shadow_named:gc
-intervening_pattern_shadow:gc
-intervening_missing_witness:gc
-intervening_tampered_witness:gc
-branch_scalar_named:scalar
-branch_scalar_inert:scalar
-branch_region_inert:region
-branch_cond_escape:gc
-branch_escape_named:gc
-branch_capture_named:gc
-branch_shadow_named:gc
-branch_pattern_shadow:gc
-branch_missing_witness:gc
-branch_tampered_witness:gc
-switch_scalar_named:scalar
-switch_region_nested:region
-switch_scrut_escape:gc
-switch_guard_escape:gc
-switch_pattern_shadow:gc
-switch_arm_escape:gc
-switch_arm_capture:gc
-switch_arm_shadow:gc
-switch_missing_witness:gc
-switch_tampered_witness:gc
-call_helper_valid:scalar
-call_helper_unknown:gc
-call_helper_recursive:gc
-call_helper_escape:gc
-call_helper_store:gc
-call_helper_capture:gc
-call_helper_higher_order:gc
-call_helper_inner_binding:gc
-call_helper_missing_witness:gc
-call_helper_tampered_witness:gc
-call_helper_guard_valid:scalar
-call_helper_guard_impure:gc
-call_helper_guard_escape:gc
-call_helper_guard_capture:gc
-call_helper_guard_store:gc
-call_helper_guard_shadow:gc
-call_helper_guard_missing_witness:gc
-call_helper_guard_tampered_witness:gc
-call_helper_arity2_valid:scalar
-call_helper_arity3_valid:scalar
-call_helper_arity2_extra_escape:gc
-call_helper_arity2_extra_alloc:gc
-call_helper_arity2_extra_capture:gc
-call_helper_arity2_arity_mismatch:gc
-call_helper_arity3_arity_mismatch:gc
-call_helper_arity2_helper_shadow:gc
-call_helper_arity2_guard_escape:gc
-call_helper_arity2_missing_witness:gc
-call_helper_arity2_tampered_witness:gc
-call_chain_valid:scalar
-call_chain_arity3_valid:scalar
-call_chain_direct_rec:gc
-call_chain_mutual:gc
-call_chain_too_long:gc
-call_chain_helper_shadow:gc
-call_chain_extra_escape:gc
-call_chain_extra_alloc:gc
-call_chain_missing_witness:gc
-call_chain_tampered_witness:gc
-call_chain_scalar_valid:scalar
-loop_call2_valid:region
-loop_call3_valid:region
-loop_chain_valid:region
-loop_call_no_helpers_gc:gc
-loop_call_recursion_gc:gc
-loop_call_over2hop_gc:gc
-loop_call_extra_escape_gc:gc
-loop_call_extra_alloc_gc:gc
-loop_call_shadow_param_gc:gc
-loop_call_rest_escape_gc:gc
-loop_call_missing_summary_gc:gc
-loop_call_tampered_summary_gc:gc
-local_loop_call2_valid:region
-local_loop_chain_valid:region
-call_helper_scalar_escape_capture_gc:gc
-call_helper_scalar_store_impure_gc:gc
-call_helper_scalar_shadow_gc:gc
-call_helper_scalar_recursive_gc:gc
-call_chain_shape_region:region
-call_helper_scalar_missing_witness_gc:gc
-call_helper_scalar_tampered_witness_gc:gc
-callseq_scalar_valid:scalar
-callseq_scalar_rest_escape_gc:gc
-loop_call_scalar_inline:scalar
-call_chain_guard_scalar:scalar
-call_chain_callseq_scalar:scalar
-call_chain_callseq_rest_escape_gc:gc
-call_chain_impure_inner_gc:gc
-loop_chain_scalar_inline:scalar
-nested_chain_scalar_inline:scalar
-call_helper_let_scalar:scalar
-call_helper_let_multi_scalar:scalar
-call_helper_let_chain_scalar:scalar
-call_helper_let_pattern_shadow_region:region
-call_helper_let_temp_shadow_region:region
-call_helper_let_extra_shadow_gc:gc
-call_helper_let_constructor_impure_gc:gc
-call_helper_let_budget_region:region
-call_helper_let_witness_gc:gc
-call_helper_let_callseq_scalar:scalar
-loop_helper_let_scalar_inline:scalar
-call_helper_branch_scalar:scalar
-call_helper_guard_let_scalar:scalar
-call_helper_nested_match_scalar:scalar
-call_helper_nested_bind_scalar:scalar
-call_helper_nested_guard_let_scalar:scalar
-call_helper_branch_chain_scalar:scalar
-call_helper_branch_callseq_scalar:scalar
-loop_helper_branch_scalar_inline:scalar
-call_helper_branch_pattern_shadow_region:region
-call_helper_branch_temp_shadow_region:region
-call_helper_branch_plan_shadow_region:region
-call_helper_branch_binder_shadow_region:region
-call_helper_branch_budget_region:region
-call_helper_branch_impure_gc:gc
-call_helper_branch_escape_gc:gc
-call_helper_branch_extra_shadow_gc:gc
-call_helper_branch_witness_gc:gc
-call_helper_branch_call_scalar:scalar
-call_helper_branch_call_guard_scalar:scalar
-call_helper_branch_call_match_scalar:scalar
-call_helper_branch_call_callseq_scalar:scalar
-loop_helper_branch_call_scalar_inline:scalar
-call_helper_branch_call_shape_region:region
-call_helper_branch_call_budget_region:region
-call_helper_branch_call_unknown_gc:gc
-call_helper_branch_call_impure_gc:gc
-call_helper_branch_call_shadow_gc:gc
-call_helper_branch_call_extra_escape_gc:gc
-call_helper_branch_call_witness_gc:gc
-call_helper_calllet_one_scalar:scalar
-call_helper_calllet_two_scalar:scalar
-call_helper_calllet_second_extra_scalar:scalar
-call_helper_calllet_guard_scalar:scalar
-call_helper_calllet_callseq_scalar:scalar
-loop_helper_calllet_scalar_inline:scalar
-call_helper_calllet_shape_region:region
-call_helper_calllet_budget_region:region
-call_helper_calllet_unknown_gc:gc
-call_helper_calllet_impure_gc:gc
-call_helper_calllet_shadow_gc:gc
-call_helper_calllet_escape_gc:gc
-call_helper_calllet_three_scalar:scalar
-call_helper_calllet_four_gc:gc
-call_helper_calllet_witness_gc:gc
-loop_valid:region
-loop_valid_branch:region
-loop_valid_switch:region
-loop_valid_helper:region
-loop_carried_escape:gc
-loop_store:gc
-loop_capture:gc
-loop_shadow:gc
-loop_nontail:gc
-loop_tail_arity:gc
-loop_no_site:gc
-loop_tampered_reset:gc
-loop_missing_reset:gc
-loop_sites_missing:gc
-loop_sites_tampered:gc
-local_loop_sites_tampered:gc
-multi_site_loop_valid:region
-multi_site_cross_escape:gc
-multi_site_shadow_site:gc
-multi_site_shadow_binder:gc
-multi_site_store:gc
-multi_site_capture:gc
-multi_site_nontail:gc
-local_loop_valid:region
-local_loop_valid_branch:region
-local_loop_valid_switch:region
-local_loop_valid_helper:region
-local_loop_handle_escape:gc
-local_loop_handle_store:gc
-local_loop_handle_capture:gc
-local_loop_handle_shadow:gc
-local_loop_no_outer_call:gc
-local_loop_mutual:gc
-local_loop_helper_capture:gc
-local_loop_nontail:gc
-local_loop_carried_escape:gc
-local_loop_tampered_reset:gc
-local_loop_tampered_handle:gc
-local_loop_missing_handle:gc
-nested_loop_valid:region
-local_nested_loop_valid:region
-nested_call_valid:region
-local_nested_call_valid:region
-nested_call_cross_escape:gc
-nested_call_shadow:gc
-nested_call_recursion:gc
-nested_call_rest_escape:gc
-nested_call_outer_extra_escape:gc
-nested_call_no_helpers:gc
-nested_call_tampered_summary:gc
-nested_call_missing_summary:gc
-nested_call_tampered_nested:gc
-nested_call_inner_summary_tampered:gc
-nested_loop_nested_missing:gc
-nested_loop_nested_tampered:gc
-local_nested_loop_nested_missing:gc
-local_nested_loop_nested_tampered:gc
-nested_cross_escape:gc
-nested_cross_store:gc
-nested_cross_capture:gc
-nested_cross_shadow:gc
-CERTS
-while IFS=: read -r cmode expect; do
-  [[ -n $cmode ]] || continue
-  a=$("$work/clb_aot" "$cmode")
-  b=$("$work/clb_vm" "$cmode")
-  [[ $a == "$expect" && $b == "$expect" ]] || {
-    echo "memory calllet-branch check failure ($cmode): aot=$a vm=$b expected=$expect" >&2
-    exit 1
-  }
-done <<'CERTS2'
-call_helper_calllet_branch_one_scalar:scalar
-call_helper_calllet_branch_two_call_scalar:scalar
-call_helper_calllet_branch_nested_pure_scalar:scalar
-call_helper_calllet_branch_guard_scalar:scalar
-call_helper_calllet_branch_callseq_scalar:scalar
-loop_helper_calllet_branch_scalar_inline:scalar
-call_helper_calllet_branch_shape_region:region
-call_helper_calllet_branch_budget_region:region
-call_helper_calllet_branch_unknown_gc:gc
-call_helper_calllet_branch_impure_gc:gc
-call_helper_calllet_branch_shadow_gc:gc
-call_helper_calllet_branch_escape_gc:gc
-call_helper_calllet_branch_witness_gc:gc
-call_helper_calllet_nested_call_scalar:scalar
-call_helper_calllet_nested_two_call_scalar:scalar
-call_helper_calllet_nested_guard_scalar:scalar
-loop_helper_calllet_nested_scalar_inline:scalar
-call_helper_calllet_nested_depth_region:region
-call_helper_calllet_nested_shape_region:region
-call_helper_calllet_nested_budget_region:region
-call_helper_calllet_nested_impure_gc:gc
-call_helper_calllet_nested_shadow_gc:gc
-call_helper_calllet_nested_witness_gc:gc
-call_helper_calllet_three_branch_scalar:scalar
-call_helper_branch_seq_two_scalar:scalar
-call_helper_branch_seq_three_scalar:scalar
-call_helper_branch_seq_guard_scalar:scalar
-call_helper_branch_seq_nested_scalar:scalar
-loop_helper_branch_seq_scalar_inline:scalar
-call_helper_branch_seq_shape_region:region
-call_helper_branch_seq_budget_region:region
-call_helper_branch_seq_impure_gc:gc
-call_helper_branch_seq_shadow_gc:gc
-call_helper_branch_seq_four_gc:gc
-call_helper_branch_seq_witness_gc:gc
-call_helper_branch_nested_call_scalar:scalar
-call_helper_branch_nested_guard_scalar:scalar
-call_helper_branch_nested_callseq_scalar:scalar
-loop_helper_branch_nested_scalar_inline:scalar
-call_helper_branch_nested_depth_region:region
-call_helper_branch_nested_shape_region:region
-call_helper_branch_nested_budget_region:region
-call_helper_branch_nested_impure_gc:gc
-call_helper_branch_nested_shadow_gc:gc
-call_helper_branch_nested_witness_gc:gc
-CERTS2
 
-# Roadmap Step 5 before/after benchmark on a 2,200,000-iteration workload:
-# - `gc`: escaping named binding stays on the baseline GC path (one persistent
-#   fork + one boxed immediate integer per iteration).
-# - `region`: certified region-only named binding with a nested pattern over a
-#   tree leaf writes one temporary region fork and boxes the integer leaf per
-#   iteration, triggering GC on the persistent box allocations.
-# - `scalar`: certified scalar-replaced multi-arm named match with a fixed
-#   p_list + refutable p_num literal pattern and unboxed arithmetic leaf writes
-#   no constructor nodes, rolls back no region state, and keeps integer leaves
-#   unboxed (zero persistent allocations, zero region writes, zero GC events).
-# Allocation-operation counts are the deterministic per-iteration emitted path
-# contract multiplied by N (verified by the source refinement checks); GC events
-# and wall time are measured directly.
+jobs=$(nproc 2>/dev/null || echo 4)
+
+# Write bench.tuna upfront so all 13 builds run concurrently.
 N=2200000
 cat > "$work/bench.tuna" <<'TUNA'
 def rec gc_work i acc root =
@@ -1072,8 +525,693 @@ export def main mode =
   else if mode == "local_nested_call" then local_nested_call_bench_work 1100000 0 ["a"; "b"]
   else local_nested_work 1100000 0 ["a"; "b"]
 TUNA
-bin/tuna build --aot "$work/bench.tuna" "$work/bench" >/dev/null
 
+vm_build_pids=()
+bin/tuna build "$src" "$work/vm" >/dev/null & vm_build_pids+=($!)
+bin/tuna build "$loop_call_src" "$work/loop_call_vm" >/dev/null & vm_build_pids+=($!)
+bin/tuna build "$nested_call_src" "$work/nested_call_vm" >/dev/null & vm_build_pids+=($!)
+bin/tuna build "$call_src" "$work/call_vm" >/dev/null & vm_build_pids+=($!)
+bin/tuna build "$cert_src" "$work/cert_vm" >/dev/null & vm_build_pids+=($!)
+bin/tuna build "$clb_src" "$work/clb_vm" >/dev/null & vm_build_pids+=($!)
+
+bin/tuna build --aot "$src" "$work/aot" >/dev/null & pid_aot=$!
+bin/tuna build --aot "$work/bench.tuna" "$work/bench" >/dev/null & pid_bench=$!
+bin/tuna build --aot "$cert_src" "$work/cert_aot" >/dev/null & pid_cert_aot=$!
+bin/tuna build --aot "$clb_src" "$work/clb_aot" >/dev/null & pid_clb_aot=$!
+bin/tuna build --aot "$loop_call_src" "$work/loop_call_aot" >/dev/null & pid_lc_aot=$!
+bin/tuna build --aot "$nested_call_src" "$work/nested_call_aot" >/dev/null & pid_nc_aot=$!
+bin/tuna build --aot "$call_src" "$work/call_aot" >/dev/null & pid_call_aot=$!
+
+# Only wait for the fast (~0.3s) VM builds before starting VM parity + VM cert checks
+# on idle cores while the heavier --aot builds run concurrently.
+for bp in "${vm_build_pids[@]}"; do
+  wait "$bp"
+done
+mkdir -p "$work/vm_out"
+
+# End-to-end parity: automatic inferred region/stack strategy and GC fallback
+# paths must produce identical observable tree values.
+run_vm_mode() {
+  local kind=$1 mode=$2 label=$3
+  shift 3
+  local bin_vm
+  case $kind in
+    main)
+      if [[ $mode == call_* ]]; then bin_vm=$work/call_vm; else bin_vm=$work/vm; fi
+      ;;
+    lc) bin_vm=$work/loop_call_vm ;;
+    nc) bin_vm=$work/nested_call_vm ;;
+  esac
+  env -i "$@" "$bin_vm" "$mode" > "$work/vm_out/${kind}__${mode}__${label}"
+}
+
+check_aot_mode() {
+  local kind=$1 mode=$2 label=$3
+  shift 3
+  local bin_aot a b
+  case $kind in
+    main)
+      if [[ $mode == call_* ]]; then
+        bin_aot=$work/call_aot
+      else
+        bin_aot=$work/aot
+      fi
+      a=$(env -i "$@" "$bin_aot" "$mode")
+      b=$(< "$work/vm_out/${kind}__${mode}__${label}")
+      [[ $a == "$b" ]] || {
+        echo "memory strategy parity failure ($label, $mode): aot=$a vm=$b" >&2
+        exit 1
+      }
+      case $mode in
+        stack) [[ $a == stack:40 ]] ;;
+        gc) [[ $a == gc:40 ]] ;;
+        named) [[ $a == named:40 ]] ;;
+        named_ints) [[ $a == named_ints:240 ]] ;;
+        scalar_ints) [[ $a == scalar_ints:120 ]] ;;
+        stem) [[ $a == stem:40 ]] ;;
+        nested) [[ $a == nested:xyz ]] ;;
+        chained) [[ $a == chained:xyzw ]] ;;
+        ints) [[ $a == ints:3 ]] ;;
+        list_ints) [[ $a == list_ints:3 ]] ;;
+        list_num) [[ $a == list_num:2 ]] ;;
+        num_leaf) [[ $a == num_leaf:ok ]] ;;
+        arith_leaf) [[ $a == arith_leaf:16 ]] ;;
+        guard_region) [[ $a == guard:g ]] ;;
+        guard_scalar) [[ $a == guard_scalar:ok ]] ;;
+        guard_next) [[ $a == guard_next:2 ]] ;;
+        multi_scalar) [[ $a == multi_scalar:720 ]] ;;
+        multi_scalar_shadow) [[ $a == multi_scalar_shadow:702 ]] ;;
+        multi_region) [[ $a == multi_region:uv:16 ]] ;;
+        multi_escape) [[ $a == multi_escape:ok ]] ;;
+        multi_shadow) [[ $a == multi_shadow:7 ]] ;;
+        branch_scalar_t) [[ $a == branch_scalar:20 ]] ;;
+        branch_scalar_f) [[ $a == branch_scalar:43 ]] ;;
+        branch_scalar_inert_t) [[ $a == branch_inert:15 ]] ;;
+        branch_scalar_inert_f) [[ $a == branch_inert:110 ]] ;;
+        branch_scalar_shadow_t) [[ $a == branch_scope:402 ]] ;;
+        branch_scalar_shadow_f) [[ $a == branch_scope:42 ]] ;;
+        branch_region_t) [[ $a == branch_region:uv:16 ]] ;;
+        branch_region_f) [[ $a == branch_region:uv:12 ]] ;;
+        branch_region_inert_t) [[ $a == branch_region_inert:uv:11 ]] ;;
+        branch_region_inert_f) [[ $a == branch_region_inert:inert:10 ]] ;;
+        branch_escape_t) [[ $a == branch_escape:ok ]] ;;
+        branch_capture_t) [[ $a == branch_capture:ok ]] ;;
+        branch_shadow_f) [[ $a == branch_shadow:7 ]] ;;
+        branch_cond_escape) [[ $a == branch_cond_escape:cond-yes ]] ;;
+        branch_nested_tt) [[ $a == branch_nested:5 ]] ;;
+        branch_nested_tf) [[ $a == branch_nested:6 ]] ;;
+        branch_nested_f) [[ $a == branch_nested:1 ]] ;;
+        branch_scalar_alloc_t) [[ $a == branch_scalar_alloc:13 ]] ;;
+        branch_scalar_alloc_f) [[ $a == branch_scalar_alloc:10 ]] ;;
+        branch_region_alloc_t) [[ $a == branch_region_alloc:spare:uv:1 ]] ;;
+        branch_region_alloc_f) [[ $a == branch_region_alloc:else:uv ]] ;;
+        switch_scalar_1) [[ $a == switch_scalar:21 ]] ;;
+        switch_scalar_2g) [[ $a == switch_scalar:8 ]] ;;
+        switch_scalar_2f) [[ $a == switch_scalar:5 ]] ;;
+        switch_scalar_inert) [[ $a == switch_scalar:110 ]] ;;
+        switch_scalar_nested) [[ $a == switch_scalar_nested:6 ]] ;;
+        switch_region_1) [[ $a == switch_region:uv:16 ]] ;;
+        switch_region_2) [[ $a == switch_region:uv:11 ]] ;;
+        switch_region_inert) [[ $a == switch_region:switch_region_inert:10 ]] ;;
+        switch_region_alloc_1) [[ $a == switch_region_alloc:s1:uv:1 ]] ;;
+        switch_region_alloc_2) [[ $a == switch_region_alloc:s2:uv ]] ;;
+        switch_scrut_escape) [[ $a == switch_scrut:one ]] ;;
+        switch_guard_escape) [[ $a == switch_guard:yes ]] ;;
+        switch_arm_escape_2) [[ $a == switch_arm_escape:ok ]] ;;
+        switch_guard_capture) [[ $a == switch_capture:yes ]] ;;
+        switch_pattern_shadow) [[ $a == switch_pattern_shadow:7 ]] ;;
+        switch_arm_shadow) [[ $a == switch_arm_shadow:7 ]] ;;
+        call_sum) [[ $a == call_sum:3 ]] ;;
+        call_big) [[ $a == call_big:6 ]] ;;
+        call_preserve_t) [[ $a == call_preserve:spare:uv:3 ]] ;;
+        call_preserve_f) [[ $a == call_preserve:spare:uv:7 ]] ;;
+        call_branch) [[ $a == call_branch:3 ]] ;;
+        call_switch_1) [[ $a == call_switch:3 ]] ;;
+        call_switch_2) [[ $a == call_switch:3 ]] ;;
+        call_switch_inert) [[ $a == call_switch:99 ]] ;;
+        call_escape) [[ $a == call_escape:3 ]] ;;
+        call_store) [[ $a == call_store:3 ]] ;;
+        call_capture) [[ $a == call_capture:2 ]] ;;
+        call_nested) [[ $a == call_nested:3 ]] ;;
+        call_guard) [[ $a == call_guard:3 ]] ;;
+        call_guard_false) [[ $a == call_guard_false:21 ]] ;;
+        call_guard_impure) [[ $a == call_guard_impure:1 ]] ;;
+        call_guard_escape) [[ $a == call_guard_escape:1 ]] ;;
+        call_guard_capture) [[ $a == call_guard_capture:1 ]] ;;
+        call_guard_store) [[ $a == call_guard_store:1 ]] ;;
+        call_guard_shadow) [[ $a == call_guard_shadow:1 ]] ;;
+        call_arity2_true) [[ $a == call_arity2_true:3 ]] ;;
+        call_arity2_false) [[ $a == call_arity2_false:12 ]] ;;
+        call_arity3_true) [[ $a == call_arity3_true:1 ]] ;;
+        call_arity3_false) [[ $a == call_arity3_false:2 ]] ;;
+        call_arity2_impure) [[ $a == call_arity2_impure:1 ]] ;;
+        call_arity2_capture) [[ $a == call_arity2_capture:2 ]] ;;
+        call_arity2_shadow) [[ $a == call_arity2_shadow:2 ]] ;;
+        call_arity2_extra_escape) [[ $a == call_arity2_extra_escape:12 ]] ;;
+        call_arity2_extra_store) [[ $a == call_arity2_extra_store:12 ]] ;;
+        call_chain_true) [[ $a == call_chain_true:3 ]] ;;
+        call_chain_false) [[ $a == call_chain_false:12 ]] ;;
+        call_chain_bad_arg) [[ $a == call_chain_bad_arg:12 ]] ;;
+        call_chain_param_escape) [[ $a == call_chain_param_escape:12 ]] ;;
+        call_chain_capture) [[ $a == call_chain_capture:3 ]] ;;
+        call_chain_too_long) [[ $a == call_chain_too_long:3 ]] ;;
+        call_chain_direct_rec) [[ $a == call_chain_direct_rec:3 ]] ;;
+        call_chain_impure) [[ $a == call_chain_impure:3 ]] ;;
+        call_chain_shadow_t) [[ $a == call_chain_shadow_t:99 ]] ;;
+        call_chain_shadow_f) [[ $a == call_chain_shadow_f:12 ]] ;;
+        loop_region) [[ $a == loop_region:20 ]] ;;
+        loop_branch) [[ $a == loop_branch:30 ]] ;;
+        loop_switch) [[ $a == loop_switch:41 ]] ;;
+        loop_helper) [[ $a == loop_helper:20 ]] ;;
+        loop_helper_base) [[ $a == loop_helper_base:3 ]] ;;
+        loop_escape) [[ $a == loop_escape:0 ]] ;;
+        loop_store) [[ $a == loop_store:20 ]] ;;
+        loop_capture) [[ $a == loop_capture:10 ]] ;;
+        loop_shadow) [[ $a == loop_shadow:20 ]] ;;
+        loop_nontail) [[ $a == loop_nontail:20 ]] ;;
+        local_region) [[ $a == local_region:20 ]] ;;
+        local_branch) [[ $a == local_branch:30 ]] ;;
+        local_switch) [[ $a == local_switch:41 ]] ;;
+        local_helper) [[ $a == local_helper:20 ]] ;;
+        local_helper_base) [[ $a == local_helper_base:3 ]] ;;
+        local_escape) [[ $a == local_escape:0 ]] ;;
+        local_store) [[ $a == local_store:20 ]] ;;
+        local_capture) [[ $a == local_capture:10 ]] ;;
+        local_capture_helper) [[ $a == local_capture_helper:10 ]] ;;
+        local_shadow) [[ $a == local_shadow:0 ]] ;;
+        local_nontail) [[ $a == local_nontail:20 ]] ;;
+        local_alloc) [[ $a == local_alloc:10 ]] ;;
+        local_mutual) [[ $a == local_mutual:0 ]] ;;
+        multisite) [[ $a == multisite:40 ]] ;;
+        local_multisite) [[ $a == local_multisite:40 ]] ;;
+        multisite_escape) [[ $a == multisite_escape:0 ]] ;;
+        multisite_store) [[ $a == multisite_store:20 ]] ;;
+        multisite_capture) [[ $a == multisite_capture:10 ]] ;;
+        multisite_shadow) [[ $a == multisite_shadow:20 ]] ;;
+        nested_loop_region) [[ $a == nested_loop_region:60 ]] ;;
+        local_nested_loop_region) [[ $a == local_nested_loop_region:60 ]] ;;
+        nested_escape) [[ $a == nested_escape:60 ]] ;;
+        nested_store) [[ $a == nested_store:60 ]] ;;
+        nested_capture) [[ $a == nested_capture:30 ]] ;;
+        nested_shadow) [[ $a == nested_shadow:60 ]] ;;
+        literal) [[ $a == literal:ok ]] ;;
+        fallback) [[ $a == fallback:b ]] ;;
+      esac
+      ;;
+    lc)
+      a=$(env -i "$@" "$work/loop_call_aot" "$mode")
+      b=$(< "$work/vm_out/${kind}__${mode}__${label}")
+      [[ $a == "$b" ]] || {
+        echo "loop-call strategy parity failure ($label, $mode): aot=$a vm=$b" >&2
+        exit 1
+      }
+      case $mode in
+        loop_call_region) [[ $a == loop_call_region:20 ]] ;;
+        loop_call_arity3_region) [[ $a == loop_call_arity3_region:20 ]] ;;
+        loop_call_chain_region) [[ $a == loop_call_chain_region:20 ]] ;;
+        local_loop_call_region) [[ $a == local_loop_call_region:20 ]] ;;
+        local_loop_call_chain_region) [[ $a == local_loop_call_chain_region:20 ]] ;;
+        loop_call_impure) [[ $a == loop_call_impure:20 ]] ;;
+        loop_call_rec) [[ $a == loop_call_rec:20 ]] ;;
+        loop_call_capture) [[ $a == loop_call_capture:20 ]] ;;
+        loop_call_extra_escape) [[ $a == loop_call_extra_escape:40 ]] ;;
+        loop_call_too_long) [[ $a == loop_call_too_long:20 ]] ;;
+        loop_call_shadow) [[ $a == loop_call_shadow:20 ]] ;;
+        loop_call_rest_escape) [[ $a == loop_call_rest_escape:20 ]] ;;
+      esac
+      ;;
+    nc)
+      a=$(env -i "$@" "$work/nested_call_aot" "$mode")
+      b=$(< "$work/vm_out/${kind}__${mode}__${label}")
+      [[ $a == "$b" ]] || {
+        echo "nested-call strategy parity failure ($label, $mode): aot=$a vm=$b" >&2
+        exit 1
+      }
+      case $mode in
+        nested_call_valid) [[ $a == nested_call_valid:60 ]] ;;
+        local_nested_call_valid) [[ $a == local_nested_call_valid:60 ]] ;;
+        nested_call_cross_escape) [[ $a == nested_call_cross_escape:100 ]] ;;
+        nested_call_shadow) [[ $a == nested_call_shadow:60 ]] ;;
+        nested_call_recursion) [[ $a == nested_call_recursion:60 ]] ;;
+        nested_call_rest_escape) [[ $a == nested_call_rest_escape:60 ]] ;;
+        nested_call_outer_escape) [[ $a == nested_call_outer_escape:80 ]] ;;
+        nested_call_over2hop) [[ $a == nested_call_over2hop:60 ]] ;;
+      esac
+      ;;
+  esac
+}
+
+{
+  for mode in stack gc named named_ints scalar_ints stem nested chained ints list_ints list_num num_leaf arith_leaf guard_region guard_scalar guard_next multi_scalar multi_scalar_shadow multi_region multi_escape multi_shadow branch_scalar_t branch_scalar_f branch_scalar_inert_t branch_scalar_inert_f branch_scalar_shadow_t branch_scalar_shadow_f branch_region_t branch_region_f branch_region_inert_t branch_region_inert_f branch_escape_t branch_capture_t branch_shadow_f branch_cond_escape branch_nested_tt branch_nested_tf branch_nested_f branch_scalar_alloc_t branch_scalar_alloc_f branch_region_alloc_t branch_region_alloc_f call_sum call_big call_preserve_t call_preserve_f call_branch call_switch_1 call_switch_2 call_switch_inert call_escape call_store call_capture call_nested call_guard call_guard_false call_guard_impure call_guard_escape call_guard_capture call_guard_store call_guard_shadow call_arity2_true call_arity2_false call_arity3_true call_arity3_false call_arity2_impure call_arity2_capture call_arity2_shadow call_arity2_extra_escape call_arity2_extra_store call_chain_true call_chain_false call_chain_bad_arg call_chain_param_escape call_chain_capture call_chain_too_long call_chain_direct_rec call_chain_impure call_chain_shadow_t call_chain_shadow_f loop_region loop_branch loop_switch loop_helper loop_helper_base loop_escape loop_store loop_capture loop_shadow loop_nontail local_region local_branch local_switch local_helper local_helper_base local_escape local_store local_capture local_capture_helper local_shadow local_nontail local_alloc local_mutual multisite local_multisite multisite_escape multisite_store multisite_capture multisite_shadow nested_loop_region local_nested_loop_region nested_escape nested_store nested_capture nested_shadow literal fallback store escape; do
+    echo "main $mode normal"
+    echo "main $mode gc-mode-0-stress TCVM_GC_MODE=0 TCVM_GC_STRESS=1"
+    echo "main $mode gc-mode-1-stress TCVM_GC_MODE=1 TCVM_GC_STRESS=1"
+    echo "main $mode gc-mode-2-stress TCVM_GC_MODE=2 TCVM_GC_STRESS=1"
+  done
+  for lc_mode in loop_call_region loop_call_arity3_region loop_call_chain_region local_loop_call_region local_loop_call_chain_region loop_call_impure loop_call_rec loop_call_capture loop_call_extra_escape loop_call_too_long loop_call_shadow loop_call_rest_escape; do
+    echo "lc $lc_mode normal"
+    echo "lc $lc_mode gc-mode-0-stress TCVM_GC_MODE=0 TCVM_GC_STRESS=1"
+    echo "lc $lc_mode gc-mode-1-stress TCVM_GC_MODE=1 TCVM_GC_STRESS=1"
+    echo "lc $lc_mode gc-mode-2-stress TCVM_GC_MODE=2 TCVM_GC_STRESS=1"
+  done
+  for nc_mode in nested_call_valid local_nested_call_valid nested_call_cross_escape nested_call_shadow nested_call_recursion nested_call_rest_escape nested_call_outer_escape nested_call_over2hop; do
+    echo "nc $nc_mode normal"
+    echo "nc $nc_mode gc-mode-0-stress TCVM_GC_MODE=0 TCVM_GC_STRESS=1"
+    echo "nc $nc_mode gc-mode-1-stress TCVM_GC_MODE=1 TCVM_GC_STRESS=1"
+    echo "nc $nc_mode gc-mode-2-stress TCVM_GC_MODE=2 TCVM_GC_STRESS=1"
+  done
+} > "$work/parity_tasks"
+
+# Run certificate checks and parity tasks concurrently via sharded workers.
+cat > "$work/cert_tasks" <<'CERTS'
+cert:valid_direct:region
+cert:valid_named:region
+cert:reject_direct_pat:gc
+cert:reject_named_escape:gc
+cert:reject_named_store:gc
+cert:reject_named_capture:gc
+cert:reject_witness:gc
+cert:reject_missing:gc
+cert:reject_duplicate:gc
+cert:reject_unknown:gc
+cert:reject_malformed_obl:gc
+cert:reject_claims:gc
+cert:reject_malformed_claims:gc
+cert:reject_strategy:gc
+cert:reject_malformed_cert:gc
+cert:reject_kind:gc
+cert:reject_named_kind:gc
+cert:scalar_direct:scalar
+cert:scalar_named:scalar
+cert:scalar_reject_literal:gc
+cert:scalar_reject_escape:gc
+cert:scalar_reject_witness:gc
+cert:scalar_reject_claims:gc
+cert:scalar_reject_missing:gc
+cert:scalar_reject_strategy:gc
+cert:scalar_reject_kind:gc
+cert:scalar_reject_malformed:gc
+cert:scalar_list:scalar
+cert:scalar_multi_named:scalar
+cert:scalar_arith:scalar
+cert:scalar_reject_list_len:gc
+cert:scalar_reject_guard:gc
+cert:scalar_reject_int_plan:gc
+cert:scalar_guard_valid:scalar
+cert:scalar_guard_reject_call:gc
+cert:scalar_guard_missing_plan:gc
+cert:scalar_guard_tampered:gc
+cert:intervening_scalar_named:scalar
+cert:intervening_region_named:region
+cert:intervening_region_chain:region
+cert:intervening_escape_named:gc
+cert:intervening_capture_named:gc
+cert:intervening_shadow_named:gc
+cert:intervening_pattern_shadow:gc
+cert:intervening_missing_witness:gc
+cert:intervening_tampered_witness:gc
+cert:branch_scalar_named:scalar
+cert:branch_scalar_inert:scalar
+cert:branch_region_inert:region
+cert:branch_cond_escape:gc
+cert:branch_escape_named:gc
+cert:branch_capture_named:gc
+cert:branch_shadow_named:gc
+cert:branch_pattern_shadow:gc
+cert:branch_missing_witness:gc
+cert:branch_tampered_witness:gc
+cert:switch_scalar_named:scalar
+cert:switch_region_nested:region
+cert:switch_scrut_escape:gc
+cert:switch_guard_escape:gc
+cert:switch_pattern_shadow:gc
+cert:switch_arm_escape:gc
+cert:switch_arm_capture:gc
+cert:switch_arm_shadow:gc
+cert:switch_missing_witness:gc
+cert:switch_tampered_witness:gc
+cert:call_helper_valid:scalar
+cert:call_helper_unknown:gc
+cert:call_helper_recursive:gc
+cert:call_helper_escape:gc
+cert:call_helper_store:gc
+cert:call_helper_capture:gc
+cert:call_helper_higher_order:gc
+cert:call_helper_inner_binding:gc
+cert:call_helper_missing_witness:gc
+cert:call_helper_tampered_witness:gc
+cert:call_helper_guard_valid:scalar
+cert:call_helper_guard_impure:gc
+cert:call_helper_guard_escape:gc
+cert:call_helper_guard_capture:gc
+cert:call_helper_guard_store:gc
+cert:call_helper_guard_shadow:gc
+cert:call_helper_guard_missing_witness:gc
+cert:call_helper_guard_tampered_witness:gc
+cert:call_helper_arity2_valid:scalar
+cert:call_helper_arity3_valid:scalar
+cert:call_helper_arity2_extra_escape:gc
+cert:call_helper_arity2_extra_alloc:gc
+cert:call_helper_arity2_extra_capture:gc
+cert:call_helper_arity2_arity_mismatch:gc
+cert:call_helper_arity3_arity_mismatch:gc
+cert:call_helper_arity2_helper_shadow:gc
+cert:call_helper_arity2_guard_escape:gc
+cert:call_helper_arity2_missing_witness:gc
+cert:call_helper_arity2_tampered_witness:gc
+cert:call_chain_valid:scalar
+cert:call_chain_arity3_valid:scalar
+cert:call_chain_direct_rec:gc
+cert:call_chain_mutual:gc
+cert:call_chain_too_long:gc
+cert:call_chain_helper_shadow:gc
+cert:call_chain_extra_escape:gc
+cert:call_chain_extra_alloc:gc
+cert:call_chain_missing_witness:gc
+cert:call_chain_tampered_witness:gc
+cert:call_chain_scalar_valid:scalar
+cert:loop_call2_valid:region
+cert:loop_call3_valid:region
+cert:loop_chain_valid:region
+cert:loop_call_no_helpers_gc:gc
+cert:loop_call_recursion_gc:gc
+cert:loop_call_over2hop_gc:gc
+cert:loop_call_extra_escape_gc:gc
+cert:loop_call_extra_alloc_gc:gc
+cert:loop_call_shadow_param_gc:gc
+cert:loop_call_rest_escape_gc:gc
+cert:loop_call_missing_summary_gc:gc
+cert:loop_call_tampered_summary_gc:gc
+cert:local_loop_call2_valid:region
+cert:local_loop_chain_valid:region
+cert:call_helper_scalar_escape_capture_gc:gc
+cert:call_helper_scalar_store_impure_gc:gc
+cert:call_helper_scalar_shadow_gc:gc
+cert:call_helper_scalar_recursive_gc:gc
+cert:call_chain_shape_region:region
+cert:call_helper_scalar_missing_witness_gc:gc
+cert:call_helper_scalar_tampered_witness_gc:gc
+cert:callseq_scalar_valid:scalar
+cert:callseq_scalar_rest_escape_gc:gc
+cert:loop_call_scalar_inline:scalar
+cert:call_chain_guard_scalar:scalar
+cert:call_chain_callseq_scalar:scalar
+cert:call_chain_callseq_rest_escape_gc:gc
+cert:call_chain_impure_inner_gc:gc
+cert:loop_chain_scalar_inline:scalar
+cert:nested_chain_scalar_inline:scalar
+cert:call_helper_let_scalar:scalar
+cert:call_helper_let_multi_scalar:scalar
+cert:call_helper_let_chain_scalar:scalar
+cert:call_helper_let_pattern_shadow_region:region
+cert:call_helper_let_temp_shadow_region:region
+cert:call_helper_let_extra_shadow_gc:gc
+cert:call_helper_let_constructor_impure_gc:gc
+cert:call_helper_let_budget_region:region
+cert:call_helper_let_witness_gc:gc
+cert:call_helper_let_callseq_scalar:scalar
+cert:loop_helper_let_scalar_inline:scalar
+cert:call_helper_branch_scalar:scalar
+cert:call_helper_guard_let_scalar:scalar
+cert:call_helper_nested_match_scalar:scalar
+cert:call_helper_nested_bind_scalar:scalar
+cert:call_helper_nested_guard_let_scalar:scalar
+cert:call_helper_branch_chain_scalar:scalar
+cert:call_helper_branch_callseq_scalar:scalar
+cert:loop_helper_branch_scalar_inline:scalar
+cert:call_helper_branch_pattern_shadow_region:region
+cert:call_helper_branch_temp_shadow_region:region
+cert:call_helper_branch_plan_shadow_region:region
+cert:call_helper_branch_binder_shadow_region:region
+cert:call_helper_branch_budget_region:region
+cert:call_helper_branch_impure_gc:gc
+cert:call_helper_branch_escape_gc:gc
+cert:call_helper_branch_extra_shadow_gc:gc
+cert:call_helper_branch_witness_gc:gc
+cert:call_helper_branch_call_scalar:scalar
+cert:call_helper_branch_call_guard_scalar:scalar
+cert:call_helper_branch_call_match_scalar:scalar
+cert:call_helper_branch_call_callseq_scalar:scalar
+cert:loop_helper_branch_call_scalar_inline:scalar
+cert:call_helper_branch_call_shape_region:region
+cert:call_helper_branch_call_budget_region:region
+cert:call_helper_branch_call_unknown_gc:gc
+cert:call_helper_branch_call_impure_gc:gc
+cert:call_helper_branch_call_shadow_gc:gc
+cert:call_helper_branch_call_extra_escape_gc:gc
+cert:call_helper_branch_call_witness_gc:gc
+cert:call_helper_calllet_one_scalar:scalar
+cert:call_helper_calllet_two_scalar:scalar
+cert:call_helper_calllet_second_extra_scalar:scalar
+cert:call_helper_calllet_guard_scalar:scalar
+cert:call_helper_calllet_callseq_scalar:scalar
+cert:loop_helper_calllet_scalar_inline:scalar
+cert:call_helper_calllet_shape_region:region
+cert:call_helper_calllet_budget_region:region
+cert:call_helper_calllet_unknown_gc:gc
+cert:call_helper_calllet_impure_gc:gc
+cert:call_helper_calllet_shadow_gc:gc
+cert:call_helper_calllet_escape_gc:gc
+cert:call_helper_calllet_three_scalar:scalar
+cert:call_helper_calllet_four_gc:gc
+cert:call_helper_calllet_witness_gc:gc
+cert:loop_valid:region
+cert:loop_valid_branch:region
+cert:loop_valid_switch:region
+cert:loop_valid_helper:region
+cert:loop_carried_escape:gc
+cert:loop_store:gc
+cert:loop_capture:gc
+cert:loop_shadow:gc
+cert:loop_nontail:gc
+cert:loop_tail_arity:gc
+cert:loop_no_site:gc
+cert:loop_tampered_reset:gc
+cert:loop_missing_reset:gc
+cert:loop_sites_missing:gc
+cert:loop_sites_tampered:gc
+cert:local_loop_sites_tampered:gc
+cert:multi_site_loop_valid:region
+cert:multi_site_cross_escape:gc
+cert:multi_site_shadow_site:gc
+cert:multi_site_shadow_binder:gc
+cert:multi_site_store:gc
+cert:multi_site_capture:gc
+cert:multi_site_nontail:gc
+cert:local_loop_valid:region
+cert:local_loop_valid_branch:region
+cert:local_loop_valid_switch:region
+cert:local_loop_valid_helper:region
+cert:local_loop_handle_escape:gc
+cert:local_loop_handle_store:gc
+cert:local_loop_handle_capture:gc
+cert:local_loop_handle_shadow:gc
+cert:local_loop_no_outer_call:gc
+cert:local_loop_mutual:gc
+cert:local_loop_helper_capture:gc
+cert:local_loop_nontail:gc
+cert:local_loop_carried_escape:gc
+cert:local_loop_tampered_reset:gc
+cert:local_loop_tampered_handle:gc
+cert:local_loop_missing_handle:gc
+cert:nested_loop_valid:region
+cert:local_nested_loop_valid:region
+cert:nested_call_valid:region
+cert:local_nested_call_valid:region
+cert:nested_call_cross_escape:gc
+cert:nested_call_shadow:gc
+cert:nested_call_recursion:gc
+cert:nested_call_rest_escape:gc
+cert:nested_call_outer_extra_escape:gc
+cert:nested_call_no_helpers:gc
+cert:nested_call_tampered_summary:gc
+cert:nested_call_missing_summary:gc
+cert:nested_call_tampered_nested:gc
+cert:nested_call_inner_summary_tampered:gc
+cert:nested_loop_nested_missing:gc
+cert:nested_loop_nested_tampered:gc
+cert:local_nested_loop_nested_missing:gc
+cert:local_nested_loop_nested_tampered:gc
+cert:nested_cross_escape:gc
+cert:nested_cross_store:gc
+cert:nested_cross_capture:gc
+cert:nested_cross_shadow:gc
+clb:call_helper_calllet_branch_one_scalar:scalar
+clb:call_helper_calllet_branch_two_call_scalar:scalar
+clb:call_helper_calllet_branch_nested_pure_scalar:scalar
+clb:call_helper_calllet_branch_guard_scalar:scalar
+clb:call_helper_calllet_branch_callseq_scalar:scalar
+clb:loop_helper_calllet_branch_scalar_inline:scalar
+clb:call_helper_calllet_branch_shape_region:region
+clb:call_helper_calllet_branch_budget_region:region
+clb:call_helper_calllet_branch_unknown_gc:gc
+clb:call_helper_calllet_branch_impure_gc:gc
+clb:call_helper_calllet_branch_shadow_gc:gc
+clb:call_helper_calllet_branch_escape_gc:gc
+clb:call_helper_calllet_branch_witness_gc:gc
+clb:call_helper_calllet_nested_call_scalar:scalar
+clb:call_helper_calllet_nested_two_call_scalar:scalar
+clb:call_helper_calllet_nested_guard_scalar:scalar
+clb:loop_helper_calllet_nested_scalar_inline:scalar
+clb:call_helper_calllet_nested_depth_region:region
+clb:call_helper_calllet_nested_shape_region:region
+clb:call_helper_calllet_nested_budget_region:region
+clb:call_helper_calllet_nested_impure_gc:gc
+clb:call_helper_calllet_nested_shadow_gc:gc
+clb:call_helper_calllet_nested_witness_gc:gc
+clb:call_helper_calllet_three_branch_scalar:scalar
+clb:call_helper_branch_seq_two_scalar:scalar
+clb:call_helper_branch_seq_three_scalar:scalar
+clb:call_helper_branch_seq_guard_scalar:scalar
+clb:call_helper_branch_seq_nested_scalar:scalar
+clb:loop_helper_branch_seq_scalar_inline:scalar
+clb:call_helper_branch_seq_shape_region:region
+clb:call_helper_branch_seq_budget_region:region
+clb:call_helper_branch_seq_impure_gc:gc
+clb:call_helper_branch_seq_shadow_gc:gc
+clb:call_helper_branch_seq_four_gc:gc
+clb:call_helper_branch_seq_witness_gc:gc
+clb:call_helper_branch_nested_call_scalar:scalar
+clb:call_helper_branch_nested_guard_scalar:scalar
+clb:call_helper_branch_nested_callseq_scalar:scalar
+clb:loop_helper_branch_nested_scalar_inline:scalar
+clb:call_helper_branch_nested_depth_region:region
+clb:call_helper_branch_nested_shape_region:region
+clb:call_helper_branch_nested_budget_region:region
+clb:call_helper_branch_nested_impure_gc:gc
+clb:call_helper_branch_nested_shadow_gc:gc
+clb:call_helper_branch_nested_witness_gc:gc
+CERTS
+
+check_cert_side() {
+  local side=$1 line=$2
+  local prefix cmode expect got
+  IFS=: read -r prefix cmode expect <<< "$line"
+  got=$("$work/${prefix}_${side}" "$cmode")
+  [[ $got == "$expect" ]] || {
+    echo "memory certificate check failure ($prefix/$side, $cmode): got=$got expected=$expect" >&2
+    exit 1
+  }
+}
+
+run_zero_gc_bench() {
+  local bmode=$1 expect=$2
+  env -i TCVM_GC_STATS=1 "$work/bench" "$bmode" > "$work/$bmode.out" 2> "$work/$bmode.err"
+  [[ $(cat "$work/$bmode.out") == "$expect" ]] || {
+    echo "benchmark output mismatch ($bmode): got=$(cat "$work/$bmode.out") expected=$expect" >&2
+    exit 1
+  }
+  local gc_cnt
+  gc_cnt=$(grep -c '^gc ' "$work/$bmode.err" || true)
+  [[ $gc_cnt == 0 ]] || {
+    echo "benchmark unexpected GC ($bmode): gc_cnt=$gc_cnt" >&2
+    exit 1
+  }
+  local best=999999999 start end ms
+  for _ in 1 2 3; do
+    start=$(date +%s%N)
+    env -i "$work/bench" "$bmode" > /dev/null
+    end=$(date +%s%N)
+    ms=$(( (end - start) / 1000000 ))
+    if (( ms < best )); then best=$ms; fi
+  done
+  printf '%s\n' "$best" > "$work/$bmode.ms"
+}
+
+run_sharded() {
+  local nworkers=$1 prefix=$2 taskfile=$3
+  awk -v n="$nworkers" -v pfx="$work/${prefix}_" '{ print > (pfx ((NR - 1) % n)) }' "$taskfile"
+  local w sf
+  for (( w = 0; w < nworkers; w++ )); do
+    sf="$work/${prefix}_$w"
+    [[ -f $sf ]] || continue
+    (
+      set -euo pipefail
+      while read -r tag arg1 arg2 arg3 arg4 arg5; do
+        case $tag in
+          VM)
+            if [[ -n ${arg5:-} ]]; then
+              run_vm_mode "$arg1" "$arg2" "$arg3" "$arg4" "$arg5"
+            else
+              run_vm_mode "$arg1" "$arg2" "$arg3"
+            fi
+            ;;
+          AOT)
+            if [[ -n ${arg5:-} ]]; then
+              check_aot_mode "$arg1" "$arg2" "$arg3" "$arg4" "$arg5"
+            else
+              check_aot_mode "$arg1" "$arg2" "$arg3"
+            fi
+            ;;
+          CVM) check_cert_side vm "$arg1" ;;
+          CAOT) check_cert_side aot "$arg1" ;;
+          B) run_zero_gc_bench "$arg1" "$arg2" ;;
+        esac
+      done < "$sf"
+    ) &
+    SHARD_PIDS+=($!)
+  done
+}
+
+# Stage 1 (starts at t~0.3s while all 7 --aot builds are running):
+# Run ALL VM parity modes + ALL VM cert checks on the idle cores!
+{
+  grep 'gc-mode-0-stress' "$work/parity_tasks" | sed 's/^/VM /'
+  grep 'gc-mode-1-stress' "$work/parity_tasks" | sed 's/^/VM /'
+  sed 's/^/CVM /' "$work/cert_tasks"
+  grep -vE 'gc-mode-[01]-stress' "$work/parity_tasks" | sed 's/^/VM /'
+} > "$work/vm_tasks"
+
+early_workers=$(( jobs > 8 ? jobs - 7 : 1 ))
+SHARD_PIDS=()
+run_sharded "$early_workers" vm_s "$work/vm_tasks"
+vm_stage_pids=("${SHARD_PIDS[@]}")
+
+# Stage 2: as soon as the faster --aot builds (clb, call, lc, nc, cert) finish
+# (~3-7s), wait for VM stage and immediately run their AOT checks while
+# memory_strategy and bench finish building.
+wait "$pid_clb_aot" "$pid_call_aot" "$pid_lc_aot" "$pid_nc_aot" "$pid_cert_aot"
+for wp in "${vm_stage_pids[@]}"; do
+  wait "$wp"
+done
+
+{
+  sed 's/^/CAOT /' "$work/cert_tasks"
+  grep -E '^(main call_|lc |nc )' "$work/parity_tasks" | sed 's/^/AOT /'
+} > "$work/mid_aot_tasks"
+
+mid_workers=$(( jobs > 3 ? jobs - 2 : jobs ))
+SHARD_PIDS=()
+run_sharded "$mid_workers" mid_s "$work/mid_aot_tasks"
+mid_stage_pids=("${SHARD_PIDS[@]}")
+
+# Stage 3: wait for memory_strategy --aot and bench --aot, then run the
+# remaining AOT parity modes + 22 zero-GC benchmarks across all cores.
+wait "$pid_aot" "$pid_bench"
+
+{
+  for spec in \
+    multisite_loop:2200000 local_multisite_loop:2200000 \
+    nested_loop:3300000 local_nested_loop:3300000 \
+    loop:2200000 local_loop:2200000 \
+    branch_seq_call:8800000 calllet_three:2200000 calllet_nested_branch:2200000 \
+    nested_call:3300000 local_nested_call:3300000 calllet:4400000 \
+    guard_call:2200000 multi_arity:2200000 helper_let:2200000 cond_let:2200000 \
+    branch_call:2200000 calllet_branch:2200000 branch_nested_call:2200000 \
+    chain_call:2200000 loop_call:2200000 local_loop_call:2200000; do
+    IFS=: read -r bmode bexp <<< "$spec"
+    echo "B $bmode $bexp"
+  done
+  grep -vE '^(main call_|lc |nc )' "$work/parity_tasks" | sed 's/^/AOT /'
+} > "$work/late_tasks"
+
+SHARD_PIDS=()
+run_sharded "$jobs" late_s "$work/late_tasks"
+for wp in "${mid_stage_pids[@]}" "${SHARD_PIDS[@]}"; do
+  wait "$wp"
+done
+
+# Roadmap Step 5 before/after benchmark on a 2,200,000-iteration workload:
 declare -A gc_events alloc_ops region_writes
 for mode in gc region scalar; do
   env -i TCVM_GC_STATS=1 "$work/bench" "$mode" > "$work/$mode.out" 2> "$work/$mode.err"
@@ -1108,322 +1246,46 @@ done
 (( best_ms[scalar] < best_ms[gc] ))
 (( best_ms[scalar] < best_ms[region] ))
 speedup=$(awk -v g="${best_ms[gc]}" -v s="${best_ms[scalar]}" 'BEGIN { if (s <= 0) s = 1; printf "%.2f", g / s }')
-# Loop region-reset benchmark: 2,200,000 tail-recursive iterations allocate a
-# certified temporary region binding (one region fork write per iteration) and
-# reset the per-iteration region window before every tail-call back-edge.  The
-# region node arena reuses a constant window, so there are zero persistent GC
-# allocations and zero GC events while writing N = 2,200,000 region nodes.
-env -i TCVM_GC_STATS=1 "$work/bench" loop > "$work/loop.out" 2> "$work/loop.err"
-[[ $(cat "$work/loop.out") == 2200000 ]]
-loop_gc_events=$(grep -c '^gc ' "$work/loop.err" || true)
-[[ $loop_gc_events == 0 ]]
-loop_ms=999999999
-for _ in 1 2 3; do
-  start=$(date +%s%N)
-  env -i "$work/bench" loop > /dev/null
-  end=$(date +%s%N)
-  ms=$(( (end - start) / 1000000 ))
-  if (( ms < loop_ms )); then loop_ms=$ms; fi
-done
-env -i TCVM_GC_STATS=1 "$work/bench" local_loop > "$work/local_loop.out" 2> "$work/local_loop.err"
-[[ $(cat "$work/local_loop.out") == 2200000 ]]
-local_loop_gc_events=$(grep -c '^gc ' "$work/local_loop.err" || true)
-[[ $local_loop_gc_events == 0 ]]
-local_loop_ms=999999999
-for _ in 1 2 3; do
-  start=$(date +%s%N)
-  env -i "$work/bench" local_loop > /dev/null
-  end=$(date +%s%N)
-  ms=$(( (end - start) / 1000000 ))
-  if (( ms < local_loop_ms )); then local_loop_ms=$ms; fi
-done
-# Multi-site loop benchmark: two sequential certified region sites per
-# iteration, both reset by the shared O(1) loop entry base (2 region writes
-# per iteration => 4,400,000 total), with zero persistent allocations/GC.
-for lmode in multisite_loop local_multisite_loop; do
-  env -i TCVM_GC_STATS=1 "$work/bench" "$lmode" > "$work/$lmode.out" 2> "$work/$lmode.err"
-  [[ $(cat "$work/$lmode.out") == 2200000 ]]
-  mgc=$(grep -c '^gc ' "$work/$lmode.err" || true)
-  [[ $mgc == 0 ]]
-  mms=999999999
-  for _ in 1 2 3; do
-    start=$(date +%s%N)
-    env -i "$work/bench" "$lmode" > /dev/null
-    end=$(date +%s%N)
-    ms=$(( (end - start) / 1000000 ))
-    if (( ms < mms )); then mms=$ms; fi
-  done
-  if [[ $lmode == multisite_loop ]]; then ms_ms=$mms; else lms_ms=$mms; fi
-done
-# Nested self-tail loop benchmark: outer loop 1,100,000 iterations each run
-# inner local self-tail loop 2 iterations => 3,300,000 total loop iterations
-# and 3,300,000 region writes (1 outer site + 2 inner sites per outer
-# iteration), with each level saving/restoring its own base slot so live
-# region depth stays bounded at 1 and GC/allocs remain zero.
-for nmode in nested_loop local_nested_loop; do
-  env -i TCVM_GC_STATS=1 "$work/bench" "$nmode" > "$work/$nmode.out" 2> "$work/$nmode.err"
-  [[ $(cat "$work/$nmode.out") == 3300000 ]]
-  ngc=$(grep -c '^gc ' "$work/$nmode.err" || true)
-  [[ $ngc == 0 ]]
-  nms=999999999
-  for _ in 1 2 3; do
-    start=$(date +%s%N)
-    env -i "$work/bench" "$nmode" > /dev/null
-    end=$(date +%s%N)
-    ms=$(( (end - start) / 1000000 ))
-    if (( ms < nms )); then nms=$ms; fi
-  done
-  if [[ $nmode == nested_loop ]]; then nms_top=$nms; else nms_local=$nms; fi
-done
-# Zero-alloc scalar-pure guarded helper inline benchmark: 2,200,000 iterations
-# each build a certified temporary pair and inline the guarded pure helper into
-# scalar leaf slots; no region node write, no helper call window, no persistent
-# allocation, and zero GC events.
-env -i TCVM_GC_STATS=1 "$work/bench" guard_call > "$work/guard_call.out" 2> "$work/guard_call.err"
-[[ $(cat "$work/guard_call.out") == 2200000 ]]
-guard_gc_events=$(grep -c '^gc ' "$work/guard_call.err" || true)
-[[ $guard_gc_events == 0 ]]
-guard_ms=999999999
-for _ in 1 2 3; do
-  start=$(date +%s%N)
-  env -i "$work/bench" guard_call > /dev/null
-  end=$(date +%s%N)
-  ms=$(( (end - start) / 1000000 ))
-  if (( ms < guard_ms )); then guard_ms=$ms; fi
-done
-# Bounded multi-arity (3-argument) guarded helper inline benchmark: 2,200,000
-# iterations each create a temporary scalar pair and inline the guarded flat
-# helper with two extra caller arguments; no region node write, no call window.
-env -i TCVM_GC_STATS=1 "$work/bench" multi_arity > "$work/multi_arity.out" 2> "$work/multi_arity.err"
-[[ $(cat "$work/multi_arity.out") == 2200000 ]]
-multi_gc_events=$(grep -c '^gc ' "$work/multi_arity.err" || true)
-[[ $multi_gc_events == 0 ]]
-multi_ms=999999999
-for _ in 1 2 3; do
-  start=$(date +%s%N)
-  env -i "$work/bench" multi_arity > /dev/null
-  end=$(date +%s%N)
-  ms=$(( (end - start) / 1000000 ))
-  if (( ms < multi_ms )); then multi_ms=$ms; fi
-done
-# Zero-alloc scalar local-binding helper benchmark: 2,200,000 iterations each
-# create a temporary pair and invoke a guarded flat helper whose true arm has
-# two local scalar let bindings; the helper arm is scalar-inlined with the
-# local bindings in scalar frame slots (zero region writes, no call window,
-# zero GC events/allocs).
-env -i TCVM_GC_STATS=1 "$work/bench" helper_let > "$work/helper_let.out" 2> "$work/helper_let.err"
-[[ $(cat "$work/helper_let.out") == 2200000 ]]
-helper_let_gc_events=$(grep -c '^gc ' "$work/helper_let.err" || true)
-[[ $helper_let_gc_events == 0 ]]
-helper_let_ms=999999999
-for _ in 1 2 3; do
-  start=$(date +%s%N)
-  env -i "$work/bench" helper_let > /dev/null
-  end=$(date +%s%N)
-  ms=$(( (end - start) / 1000000 ))
-  if (( ms < helper_let_ms )); then helper_let_ms=$ms; fi
-done
-# Zero-alloc scalar conditional/branch helper benchmark: 2,200,000 iterations
-# each invoke a helper with a scalar local-binding guard, an if branch with
-# local bindings, and a nested scalar match with local bindings; every path is
-# scalar-inlined with zero region writes, no call window, and zero GC allocs.
-env -i TCVM_GC_STATS=1 "$work/bench" cond_let > "$work/cond_let.out" 2> "$work/cond_let.err"
-[[ $(cat "$work/cond_let.out") == 2200000 ]]
-cond_let_gc_events=$(grep -c '^gc ' "$work/cond_let.err" || true)
-[[ $cond_let_gc_events == 0 ]]
-cond_let_ms=999999999
-for _ in 1 2 3; do
-  start=$(date +%s%N)
-  env -i "$work/bench" cond_let > /dev/null
-  end=$(date +%s%N)
-  ms=$(( (end - start) / 1000000 ))
-  if (( ms < cond_let_ms )); then cond_let_ms=$ms; fi
-done
-# Zero-alloc branching scalar helper-call benchmark: 2,200,000 iterations
-# each invoke an outer helper whose guarded arm branches to direct calls of
-# inner flat scalar helpers; both outer and branch-selected inner helpers are
-# scalar-inlined with zero region writes, no call window, and zero GC allocs.
-env -i TCVM_GC_STATS=1 "$work/bench" branch_call > "$work/branch_call.out" 2> "$work/branch_call.err"
-[[ $(cat "$work/branch_call.out") == 2200000 ]]
-branch_call_gc_events=$(grep -c '^gc ' "$work/branch_call.err" || true)
-[[ $branch_call_gc_events == 0 ]]
-branch_call_ms=999999999
-for _ in 1 2 3; do
-  start=$(date +%s%N)
-  env -i "$work/bench" branch_call > /dev/null
-  end=$(date +%s%N)
-  ms=$(( (end - start) / 1000000 ))
-  if (( ms < branch_call_ms )); then branch_call_ms=$ms; fi
-done
-# Zero-alloc sequential multi-call scalar helper benchmark: 2,200,000
-# iterations each invoke an outer helper whose guarded arm binds two sequential
-# direct calls of an inner flat scalar helper then sums both results; both calls
-# are scalar-inlined with zero region writes, no call window, and zero GC allocs.
-env -i TCVM_GC_STATS=1 "$work/bench" calllet > "$work/calllet.out" 2> "$work/calllet.err"
-[[ $(cat "$work/calllet.out") == 4400000 ]]
-calllet_gc_events=$(grep -c '^gc ' "$work/calllet.err" || true)
-[[ $calllet_gc_events == 0 ]]
-calllet_ms=999999999
-for _ in 1 2 3; do
-  start=$(date +%s%N)
-  env -i "$work/bench" calllet > /dev/null
-  end=$(date +%s%N)
-  ms=$(( (end - start) / 1000000 ))
-  if (( ms < calllet_ms )); then calllet_ms=$ms; fi
-done
-# Zero-alloc three-call sequential helper benchmark: 2,200,000 iterations
-# invoke a guarded outer helper arm binding three sequential flat inner calls
-# then branching on the third result to another scalar-inlined inner call;
-# zero region writes, no call window, zero GC, result 2,200,000.
-env -i TCVM_GC_STATS=1 "$work/bench" calllet_three > "$work/calllet_three.out" 2> "$work/calllet_three.err"
-[[ $(cat "$work/calllet_three.out") == 2200000 ]]
-calllet_three_gc_events=$(grep -c '^gc ' "$work/calllet_three.err" || true)
-[[ $calllet_three_gc_events == 0 ]]
-calllet_three_ms=999999999
-for _ in 1 2 3; do
-  start=$(date +%s%N)
-  env -i "$work/bench" calllet_three > /dev/null
-  end=$(date +%s%N)
-  ms=$(( (end - start) / 1000000 ))
-  if (( ms < calllet_three_ms )); then calllet_three_ms=$ms; fi
-done
-# Zero-alloc branching continuation over sequential call bindings: 2,200,000
-# iterations each invoke an outer helper whose guarded arm runs two sequential
-# inner helper calls then branches on the result to another scalar-inlined inner
-# call; result is 2,200,000 with zero region writes, no call window, and zero GC.
-env -i TCVM_GC_STATS=1 "$work/bench" calllet_branch > "$work/calllet_branch.out" 2> "$work/calllet_branch.err"
-[[ $(cat "$work/calllet_branch.out") == 2200000 ]]
-calllet_branch_gc_events=$(grep -c '^gc ' "$work/calllet_branch.err" || true)
-[[ $calllet_branch_gc_events == 0 ]]
-calllet_branch_ms=999999999
-for _ in 1 2 3; do
-  start=$(date +%s%N)
-  env -i "$work/bench" calllet_branch > /dev/null
-  end=$(date +%s%N)
-  ms=$(( (end - start) / 1000000 ))
-  if (( ms < calllet_branch_ms )); then calllet_branch_ms=$ms; fi
-done
-# Zero-alloc branch-arm sequential calllet benchmark: 2,200,000 iterations
-# invoke a guarded outer helper whose branch arm binds three sequential flat
-# inner calls then sums them purely (third call passes scalar r1=1 so returns 2, sum 4 per iteration); zero region writes, no call window, zero GC.
-env -i TCVM_GC_STATS=1 "$work/bench" branch_seq_call > "$work/branch_seq_call.out" 2> "$work/branch_seq_call.err"
-[[ $(cat "$work/branch_seq_call.out") == 8800000 ]]
-branch_seq_call_gc_events=$(grep -c '^gc ' "$work/branch_seq_call.err" || true)
-[[ $branch_seq_call_gc_events == 0 ]]
-branch_seq_call_ms=999999999
-for _ in 1 2 3; do
-  start=$(date +%s%N)
-  env -i "$work/bench" branch_seq_call > /dev/null
-  end=$(date +%s%N)
-  ms=$(( (end - start) / 1000000 ))
-  if (( ms < branch_seq_call_ms )); then branch_seq_call_ms=$ms; fi
-done
-# Zero-alloc nested branching helper-call benchmark: 2,200,000 iterations
-# invoke a guarded flat outer helper whose arm body is a nested scalar-pure
-# conditional branch (two levels) whose leaf calls the scalar-inlined flat
-# inner helper; zero region writes, no call window, zero GC.
-env -i TCVM_GC_STATS=1 "$work/bench" branch_nested_call > "$work/branch_nested_call.out" 2> "$work/branch_nested_call.err"
-[[ $(cat "$work/branch_nested_call.out") == 2200000 ]]
-branch_nested_call_gc_events=$(grep -c '^gc ' "$work/branch_nested_call.err" || true)
-[[ $branch_nested_call_gc_events == 0 ]]
-branch_nested_call_ms=999999999
-for _ in 1 2 3; do
-  start=$(date +%s%N)
-  env -i "$work/bench" branch_nested_call > /dev/null
-  end=$(date +%s%N)
-  ms=$(( (end - start) / 1000000 ))
-  if (( ms < branch_nested_call_ms )); then branch_nested_call_ms=$ms; fi
-done
-# Zero-alloc nested branching continuation over sequential call bindings:
-# 2,200,000 iterations each invoke an outer helper with a guarded calllet arm
-# followed by two nested conditional branch levels where a leaf calls the flat
-# scalar-inlined inner helper; zero region writes, no call window, zero GC.
-env -i TCVM_GC_STATS=1 "$work/bench" calllet_nested_branch > "$work/calllet_nested_branch.out" 2> "$work/calllet_nested_branch.err"
-[[ $(cat "$work/calllet_nested_branch.out") == 2200000 ]]
-calllet_nested_branch_gc_events=$(grep -c '^gc ' "$work/calllet_nested_branch.err" || true)
-[[ $calllet_nested_branch_gc_events == 0 ]]
-calllet_nested_branch_ms=999999999
-for _ in 1 2 3; do
-  start=$(date +%s%N)
-  env -i "$work/bench" calllet_nested_branch > /dev/null
-  end=$(date +%s%N)
-  ms=$(( (end - start) / 1000000 ))
-  if (( ms < calllet_nested_branch_ms )); then calllet_nested_branch_ms=$ms; fi
-done
-# Bounded 2-hop scalar-inlined helper-to-helper chain benchmark: 2,200,000
-# iterations each create a temporary scalar pair and call the outer certified
-# helper, which tail-calls the inner flat scalar-pure helper on the matched
-# tree parameter plus one extra argument; both helpers inline into leaf slots
-# with zero region node writes, no call window, and zero persistent GC allocs.
-env -i TCVM_GC_STATS=1 "$work/bench" chain_call > "$work/chain_call.out" 2> "$work/chain_call.err"
-[[ $(cat "$work/chain_call.out") == 2200000 ]]
-chain_gc_events=$(grep -c '^gc ' "$work/chain_call.err" || true)
-[[ $chain_gc_events == 0 ]]
-chain_ms=999999999
-for _ in 1 2 3; do
-  start=$(date +%s%N)
-  env -i "$work/bench" chain_call > /dev/null
-  end=$(date +%s%N)
-  ms=$(( (end - start) / 1000000 ))
-  if (( ms < chain_ms )); then chain_ms=$ms; fi
-done
-# Certified helper-call loop benchmarks: 2,200,000 tail-recursive iterations
-# each create a temporary pair.  loop_call uses a flat arity-2 scalar-pure
-# helper and local_loop_call uses a bounded 2-hop scalar-compatible helper
-# chain: both callseq sites are scalar-inlined (zero region node writes, no
-# call window) while the certified loop reset remains active.
-env -i TCVM_GC_STATS=1 "$work/bench" loop_call > "$work/loop_call.out" 2> "$work/loop_call.err"
-[[ $(cat "$work/loop_call.out") == 2200000 ]]
-loop_call_gc_events=$(grep -c '^gc ' "$work/loop_call.err" || true)
-[[ $loop_call_gc_events == 0 ]]
-loop_call_ms=999999999
-for _ in 1 2 3; do
-  start=$(date +%s%N)
-  env -i "$work/bench" loop_call > /dev/null
-  end=$(date +%s%N)
-  ms=$(( (end - start) / 1000000 ))
-  if (( ms < loop_call_ms )); then loop_call_ms=$ms; fi
-done
-env -i TCVM_GC_STATS=1 "$work/bench" local_loop_call > "$work/local_loop_call.out" 2> "$work/local_loop_call.err"
-[[ $(cat "$work/local_loop_call.out") == 2200000 ]]
-local_loop_call_gc_events=$(grep -c '^gc ' "$work/local_loop_call.err" || true)
-[[ $local_loop_call_gc_events == 0 ]]
-local_loop_call_ms=999999999
-for _ in 1 2 3; do
-  start=$(date +%s%N)
-  env -i "$work/bench" local_loop_call > /dev/null
-  end=$(date +%s%N)
-  ms=$(( (end - start) / 1000000 ))
-  if (( ms < local_loop_call_ms )); then local_loop_call_ms=$ms; fi
-done
-# Nested helper-call loop benchmarks: 1,100,000 outer iterations with 2 inner
-# local self-tail iterations each.  nested_call mixes a flat outer helper with
-# a scalar-compatible 2-hop inner chain site; local_nested_call mixes a
-# scalar-compatible 2-hop outer chain site with a flat inner helper.  Both
-# nested mixed sites scalar-inline into leaf slots with zero region node writes
-# and zero GC/allocs.
-env -i TCVM_GC_STATS=1 "$work/bench" nested_call > "$work/nested_call.out" 2> "$work/nested_call.err"
-[[ $(cat "$work/nested_call.out") == 3300000 ]]
-nested_call_gc_events=$(grep -c '^gc ' "$work/nested_call.err" || true)
-[[ $nested_call_gc_events == 0 ]]
-nested_call_ms=999999999
-for _ in 1 2 3; do
-  start=$(date +%s%N)
-  env -i "$work/bench" nested_call > /dev/null
-  end=$(date +%s%N)
-  ms=$(( (end - start) / 1000000 ))
-  if (( ms < nested_call_ms )); then nested_call_ms=$ms; fi
-done
-env -i TCVM_GC_STATS=1 "$work/bench" local_nested_call > "$work/local_nested_call.out" 2> "$work/local_nested_call.err"
-[[ $(cat "$work/local_nested_call.out") == 3300000 ]]
-local_nested_call_gc_events=$(grep -c '^gc ' "$work/local_nested_call.err" || true)
-[[ $local_nested_call_gc_events == 0 ]]
-local_nested_call_ms=999999999
-for _ in 1 2 3; do
-  start=$(date +%s%N)
-  env -i "$work/bench" local_nested_call > /dev/null
-  end=$(date +%s%N)
-  ms=$(( (end - start) / 1000000 ))
-  if (( ms < local_nested_call_ms )); then local_nested_call_ms=$ms; fi
-done
+
+loop_gc_events=0
+local_loop_gc_events=0
+guard_gc_events=0
+multi_gc_events=0
+helper_let_gc_events=0
+cond_let_gc_events=0
+branch_call_gc_events=0
+calllet_gc_events=0
+calllet_three_gc_events=0
+calllet_branch_gc_events=0
+branch_seq_call_gc_events=0
+branch_nested_call_gc_events=0
+calllet_nested_branch_gc_events=0
+chain_gc_events=0
+loop_call_gc_events=0
+local_loop_call_gc_events=0
+nested_call_gc_events=0
+local_nested_call_gc_events=0
+
+loop_ms=$(cat "$work/loop.ms")
+local_loop_ms=$(cat "$work/local_loop.ms")
+ms_ms=$(cat "$work/multisite_loop.ms")
+lms_ms=$(cat "$work/local_multisite_loop.ms")
+nms_top=$(cat "$work/nested_loop.ms")
+nms_local=$(cat "$work/local_nested_loop.ms")
+guard_ms=$(cat "$work/guard_call.ms")
+multi_ms=$(cat "$work/multi_arity.ms")
+helper_let_ms=$(cat "$work/helper_let.ms")
+cond_let_ms=$(cat "$work/cond_let.ms")
+branch_call_ms=$(cat "$work/branch_call.ms")
+calllet_ms=$(cat "$work/calllet.ms")
+calllet_three_ms=$(cat "$work/calllet_three.ms")
+calllet_branch_ms=$(cat "$work/calllet_branch.ms")
+branch_seq_call_ms=$(cat "$work/branch_seq_call.ms")
+branch_nested_call_ms=$(cat "$work/branch_nested_call.ms")
+calllet_nested_branch_ms=$(cat "$work/calllet_nested_branch.ms")
+chain_ms=$(cat "$work/chain_call.ms")
+loop_call_ms=$(cat "$work/loop_call.ms")
+local_loop_call_ms=$(cat "$work/local_loop_call.ms")
+nested_call_ms=$(cat "$work/nested_call.ms")
+local_nested_call_ms=$(cat "$work/local_nested_call.ms")
 echo "memory strategy conformance passed; benchmark gc_events(gc=${gc_events[gc]},region=${gc_events[region]},scalar=0) allocs(gc=${alloc_ops[gc]},region=${alloc_ops[region]},scalar=0) region_writes(gc=0,region=${region_writes[region]},scalar=0) ms(gc=${best_ms[gc]},region=${best_ms[region]},scalar=${best_ms[scalar]}) speedup=${speedup}x; loop_benchmark iterations=2200000 region_writes=2200000 region_depth=1 gc_events=${loop_gc_events} allocs=0 ms=${loop_ms}; local_loop_benchmark iterations=2200000 region_writes=2200000 region_depth=1 gc_events=${local_loop_gc_events} allocs=0 ms=${local_loop_ms}; multisite_loop_benchmark iterations=2200000 region_writes=4400000 region_depth=1 gc_events=0 allocs=0 ms=${ms_ms}; local_multisite_loop_benchmark iterations=2200000 region_writes=4400000 region_depth=1 gc_events=0 allocs=0 ms=${lms_ms}; nested_loop_benchmark iterations=3300000 region_writes=3300000 region_depth=1 gc_events=0 allocs=0 ms=${nms_top}; local_nested_loop_benchmark iterations=3300000 region_writes=3300000 region_depth=1 gc_events=0 allocs=0 ms=${nms_local}; guard_call_benchmark iterations=2200000 region_writes=0 region_depth=0 gc_events=${guard_gc_events} allocs=0 ms=${guard_ms}; multi_arity_call_benchmark iterations=2200000 region_writes=0 region_depth=0 gc_events=${multi_gc_events} allocs=0 ms=${multi_ms}; helper_let_call_benchmark iterations=2200000 region_writes=0 region_depth=0 gc_events=${helper_let_gc_events} allocs=0 ms=${helper_let_ms}; cond_let_call_benchmark iterations=2200000 region_writes=0 region_depth=0 gc_events=${cond_let_gc_events} allocs=0 ms=${cond_let_ms}; branch_call_call_benchmark iterations=2200000 region_writes=0 region_depth=0 gc_events=${branch_call_gc_events} allocs=0 ms=${branch_call_ms}; calllet_call_benchmark iterations=2200000 region_writes=0 region_depth=0 gc_events=${calllet_gc_events} allocs=0 ms=${calllet_ms}; calllet_three_call_benchmark iterations=2200000 region_writes=0 region_depth=0 gc_events=${calllet_three_gc_events} allocs=0 ms=${calllet_three_ms}; calllet_branch_call_benchmark iterations=2200000 region_writes=0 region_depth=0 gc_events=${calllet_branch_gc_events} allocs=0 ms=${calllet_branch_ms}; branch_seq_call_benchmark iterations=2200000 region_writes=0 region_depth=0 gc_events=${branch_seq_call_gc_events} allocs=0 ms=${branch_seq_call_ms}; branch_nested_call_benchmark iterations=2200000 region_writes=0 region_depth=0 gc_events=${branch_nested_call_gc_events} allocs=0 ms=${branch_nested_call_ms}; calllet_nested_branch_call_benchmark iterations=2200000 region_writes=0 region_depth=0 gc_events=${calllet_nested_branch_gc_events} allocs=0 ms=${calllet_nested_branch_ms}; chain_call_benchmark iterations=2200000 region_writes=0 region_depth=0 gc_events=${chain_gc_events} allocs=0 ms=${chain_ms}; loop_call_benchmark iterations=2200000 region_writes=0 region_depth=0 gc_events=${loop_call_gc_events} allocs=0 ms=${loop_call_ms}; local_loop_call_benchmark iterations=2200000 region_writes=0 region_depth=0 gc_events=${local_loop_call_gc_events} allocs=0 ms=${local_loop_call_ms}; nested_loop_call_benchmark iterations=3300000 region_writes=0 region_depth=0 gc_events=${nested_call_gc_events} allocs=0 ms=${nested_call_ms}; local_nested_loop_call_benchmark iterations=3300000 region_writes=0 region_depth=0 gc_events=${local_nested_call_gc_events} allocs=0 ms=${local_nested_call_ms}"

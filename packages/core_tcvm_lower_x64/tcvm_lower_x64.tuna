@@ -1,0 +1,1694 @@
+-- core/tcvm_lower_x64: Pure-Tuna x86-64 Merkle-Authenticated Compiler Lowering Jets (caps []).
+-- Provides native x86-64 fast paths paired with canonical Merkle hashes in _jet_hash_table:
+--   Jet 17: core/compiler.compile_with_env  (arity 3: prims, values, defs)
+--   Jet 18: core/compiler.compile_accept    (arity 3: prims, values, expr)
+-- Calls _jet_abstract, _jet_lookup, _jet_primitive, and _jet_eval_term directly in x86-64
+-- with full GC root preservation across _jet_eval_term calls via vm->stack.
+
+import "core/std" [list_concat]
+import "core/asm" [
+  asm_assemble_fast, asm_find_fast, asm_pack_items,
+  rax, rbx, rcx, rdx, rsi, rdi, rbp, rsp, r8, r9, r10, r11, r12, r13, r14, r15,
+  x_bytes, x_label,
+  x_mov_imm64, x_mov_abs64, x_mov_rr, x_add_rr, x_sub_rr,
+  x_cmp_rr, x_cmp_ri, x_test_rr, x_add_ri, x_sub_ri,
+  x_shl_ri, x_shr_ri, x_and_ri, x_or_rr,
+  x_push, x_pop, x_load_disp, x_store_disp, x_load_sib8, x_store_sib8,
+  x_load32_disp, x_load_u8_disp,
+  x_jmp, x_jz, x_jnz, x_jl, x_jge, x_jg, x_jle,
+  x_call, x_ret
+]
+import "core/tcvm_heap_x64" [
+  vm_off_nodes, vm_off_b_off, vm_off_b_len, vm_off_b_buf,
+  vm_off_stack, vm_off_k_cap, vm_off_sp,
+  tag_stem, tag_fork, mask30
+]
+
+def lower_rodata = asm_pack_items [
+  x_label "_lstr_user";       x_bytes "user";
+  x_label "_lstr_temporary";  x_bytes "temporary";
+  x_label "_lstr_thunk";      x_bytes "thunk";
+  x_label "_lstr_disc1";      x_bytes "discard_one";
+  x_label "_lstr_disc2";      x_bytes "discard_two";
+  x_label "_lstr_disc_pat";   x_bytes "discard_pat";
+  x_label "_lstr_shared_rhs"; x_bytes "shared_rhs";
+  x_label "_lstr_fix_x";      x_bytes "fix_x";
+  x_label "_lstr_fix_arg";    x_bytes "fix_arg";
+  x_label "_lstr_fix_f";      x_bytes "fix_f";
+  x_label "_lstr_left";       x_bytes "left";
+  x_label "_lstr_right";      x_bytes "right";
+  x_label "_lstr_stem";       x_bytes "stem";
+  x_label "_lstr_bstem";      x_bytes "bstem";
+  x_label "_lstr_scrutinee";  x_bytes "scrutinee";
+  x_label "_lstr_next";       x_bytes "next";
+  x_label "_lstr_bst_fail";   x_bytes "bst_fail";
+  x_label "_lstr_bst_cmp";    x_bytes "bst_cmp";
+  x_label "_lstr_err";        x_bytes "err";
+  x_label "_lstr_match_fail"; x_bytes "match_failure";
+  x_label "_lstr_inv_ast";    x_bytes "invalid_ast";
+  x_label "_lstr_def";        x_bytes "definition";
+  x_label "_lstr_int_cmp";    x_bytes "int.cmp"
+]
+
+-- Lowering context frame [rbp] (272 bytes, re-initialized before every lower_expr):
+--   [0]   prims_h          [8]   h_app_tag (<true,true>) [16]  h_stem_true (<true>)
+--   [24]  h_user           [32]  h_temporary             [40]  h_thunk
+--   [48]  h_disc1          [56]  h_disc2                 [64]  h_disc_pat
+--   [72]  h_eq_const       [80]  h_fixpoint              [88]  h_match_fail_const
+--   [96]  h_thunk_leaf     [104] h_thunk_truth           [112] h_ign1_thunk_leaf
+--   [120] h_ign2_thunk_lf  [128] h_ign1_thunk_truth      [136] h_match_fail_thunk
+--   [144] h_left           [152] h_right                 [160] h_stem_role
+--   [168] h_bstem          [176] h_scrutinee             [184] h_next
+--   [192] h_shared_rhs     [200] h_bst_fail              [208] h_bst_cmp
+--   [216] h_int_0          [224] h_int_m1                [232] h_int_cmp_str
+
+def lower_helpers_code = asm_pack_items [
+  -- _jl_init(rbp = frame, rdi = prims_h)
+  x_label "_jl_init";
+  x_store_disp rbp 0 rdi;
+  x_mov_imm64 rdi 1; x_mov_imm64 rsi 1; x_call "_vm_alloc_fork"; x_store_disp rbp 8 rax;  -- <true,true>
+  x_mov_imm64 rdi 1; x_call "_vm_alloc_stem"; x_store_disp rbp 16 rax;                    -- <true>
+  x_mov_abs64 rdi "_lstr_user";       x_mov_imm64 rsi 4;  x_call "_vm_alloc_bytes_copy"; x_store_disp rbp 24 rax;
+  x_mov_abs64 rdi "_lstr_temporary";  x_mov_imm64 rsi 9;  x_call "_vm_alloc_bytes_copy"; x_store_disp rbp 32 rax;
+  x_mov_abs64 rdi "_lstr_thunk";      x_mov_imm64 rsi 5;  x_call "_vm_alloc_bytes_copy"; x_store_disp rbp 40 rax;
+  x_mov_abs64 rdi "_lstr_disc1";      x_mov_imm64 rsi 11; x_call "_vm_alloc_bytes_copy"; x_store_disp rbp 48 rax;
+  x_mov_abs64 rdi "_lstr_disc2";      x_mov_imm64 rsi 11; x_call "_vm_alloc_bytes_copy"; x_store_disp rbp 56 rax;
+  x_mov_abs64 rdi "_lstr_disc_pat";   x_mov_imm64 rsi 11; x_call "_vm_alloc_bytes_copy"; x_store_disp rbp 64 rax;
+  x_mov_abs64 rdi "_lstr_left";       x_mov_imm64 rsi 4;  x_call "_vm_alloc_bytes_copy"; x_store_disp rbp 144 rax;
+  x_mov_abs64 rdi "_lstr_right";      x_mov_imm64 rsi 5;  x_call "_vm_alloc_bytes_copy"; x_store_disp rbp 152 rax;
+  x_mov_abs64 rdi "_lstr_stem";       x_mov_imm64 rsi 4;  x_call "_vm_alloc_bytes_copy"; x_store_disp rbp 160 rax;
+  x_mov_abs64 rdi "_lstr_bstem";      x_mov_imm64 rsi 5;  x_call "_vm_alloc_bytes_copy"; x_store_disp rbp 168 rax;
+  x_mov_abs64 rdi "_lstr_scrutinee";  x_mov_imm64 rsi 9;  x_call "_vm_alloc_bytes_copy"; x_store_disp rbp 176 rax;
+  x_mov_abs64 rdi "_lstr_next";       x_mov_imm64 rsi 4;  x_call "_vm_alloc_bytes_copy"; x_store_disp rbp 184 rax;
+  x_mov_abs64 rdi "_lstr_shared_rhs"; x_mov_imm64 rsi 10; x_call "_vm_alloc_bytes_copy"; x_store_disp rbp 192 rax;
+  x_mov_abs64 rdi "_lstr_bst_fail";   x_mov_imm64 rsi 8;  x_call "_vm_alloc_bytes_copy"; x_store_disp rbp 200 rax;
+  x_mov_abs64 rdi "_lstr_bst_cmp";    x_mov_imm64 rsi 7;  x_call "_vm_alloc_bytes_copy"; x_store_disp rbp 208 rax;
+  x_mov_imm64 rdi 0;    x_call "_vm_alloc_int"; x_store_disp rbp 216 rax;
+  x_mov_imm64 rdi (-1); x_call "_vm_alloc_int"; x_store_disp rbp 224 rax;
+  x_mov_abs64 rdi "_lstr_int_cmp";    x_mov_imm64 rsi 7;  x_call "_vm_alloc_bytes_copy"; x_store_disp rbp 232 rax;
+  -- h_eq_const = Stem(ExtPrim(0))
+  x_mov_imm64 rdi 0; x_call "_vm_alloc_prim";
+  x_mov_rr rdi rax; x_call "_vm_alloc_stem"; x_store_disp rbp 72 rax;
+  -- h_match_fail_const = Stem(Fork("err", Fork("match_failure", 0)))
+  x_mov_abs64 rdi "_lstr_match_fail"; x_mov_imm64 rsi 13; x_call "_vm_alloc_bytes_copy";
+  x_mov_rr rdi rax; x_mov_imm64 rsi 0; x_call "_vm_alloc_fork"; x_push rax;
+  x_mov_abs64 rdi "_lstr_err"; x_mov_imm64 rsi 3; x_call "_vm_alloc_bytes_copy";
+  x_mov_rr rdi rax; x_pop rsi; x_call "_vm_alloc_fork";
+  x_mov_rr rdi rax; x_call "_vm_alloc_stem"; x_store_disp rbp 88 rax;
+  -- Pre-abstracted constant terms
+  x_mov_imm64 rdi 1; x_call "_jl_thunk"; x_store_disp rbp 96 rax;                         -- thunk(leaf_term)
+  x_load_disp rdi rbp 16; x_call "_jl_thunk"; x_store_disp rbp 104 rax;                   -- thunk(truth)
+  x_load_disp rdi rbp 96; x_call "_jl_ign1"; x_store_disp rbp 112 rax;                    -- ignore_one(thunk leaf)
+  x_load_disp rdi rbp 96; x_call "_jl_ign2"; x_store_disp rbp 120 rax;                    -- ignore_two(thunk leaf)
+  x_load_disp rdi rbp 104; x_call "_jl_ign1"; x_store_disp rbp 128 rax;                   -- ignore_one(thunk truth)
+  x_load_disp rdi rbp 88; x_call "_jl_thunk"; x_store_disp rbp 136 rax;                   -- thunk(match_fail)
+  -- Build fixpoint = abstract #fix_f (apply inner inner)
+  x_push rbx; x_push r12; x_push r13;
+  x_mov_abs64 rdi "_lstr_fix_x";   x_mov_imm64 rsi 5; x_call "_vm_alloc_bytes_copy"; x_mov_rr rbx rax;
+  x_mov_abs64 rdi "_lstr_fix_arg"; x_mov_imm64 rsi 7; x_call "_vm_alloc_bytes_copy"; x_mov_rr r12 rax;
+  x_mov_abs64 rdi "_lstr_fix_f";   x_mov_imm64 rsi 5; x_call "_vm_alloc_bytes_copy"; x_mov_rr r13 rax;
+  x_mov_imm64 rdi 0; x_mov_rr rsi rbx; x_call "_vm_alloc_fork"; -- var #fix_x
+  x_mov_rr rdi rax; x_mov_rr rsi rax; x_call "_jl_app";         -- apply x x
+  x_push rax;
+  x_mov_imm64 rdi 0; x_mov_rr rsi r12; x_call "_vm_alloc_fork"; -- var #fix_arg
+  x_pop rdi; x_mov_rr rsi rax; x_call "_jl_app";                -- call = apply (apply x x) arg
+  x_mov_rr rsi r12; x_mov_rr rdx rax; x_call "_jet_abstract";   -- abstract #fix_arg call
+  x_push rax;
+  x_mov_imm64 rdi 0; x_mov_rr rsi r13; x_call "_vm_alloc_fork"; -- var #fix_f
+  x_mov_rr rdi rax; x_pop rsi; x_call "_jl_app";                -- body
+  x_mov_rr rsi rbx; x_mov_rr rdx rax; x_call "_jet_abstract";   -- inner = abstract #fix_x body
+  x_mov_rr rdi rax; x_mov_rr rsi rax; x_call "_jl_app";         -- apply inner inner
+  x_mov_rr rsi r13; x_mov_rr rdx rax; x_call "_jet_abstract";   -- fixpoint
+  x_store_disp rbp 80 rax;
+  x_pop r13; x_pop r12; x_pop rbx;
+  x_ret;
+
+  -- Term constructors:
+  -- _jl_app(rdi = f, rsi = arg) -> Fork(<true,true>, Fork(f, arg))
+  x_label "_jl_app";
+  x_call "_vm_alloc_fork";
+  x_load_disp rdi rbp 8; x_mov_rr rsi rax; x_jmp "_vm_alloc_fork";
+
+  -- _jl_stem(rdi = t) -> Stem(t) if Stem else Fork(1, t)
+  x_label "_jl_stem";
+  x_load_disp r8 r15 vm_off_nodes;
+  x_load_sib8 rax r8 rdi; x_and_ri rax 3;
+  x_cmp_ri rax tag_stem; x_jz "_vm_alloc_stem";
+  x_mov_rr rsi rdi; x_mov_imm64 rdi 1; x_jmp "_vm_alloc_fork";
+
+  -- _jl_fork(rdi = l, rsi = r) -> Stem(Fork(a, b)) if both stems else Fork(<true>, Fork(l, r))
+  x_label "_jl_fork";
+  x_load_disp r8 r15 vm_off_nodes;
+  x_load_sib8 rax r8 rdi; x_mov_rr rcx rax; x_and_ri rcx 3;
+  x_cmp_ri rcx tag_stem; x_jnz "_jlf_non";
+  x_load_sib8 rdx r8 rsi; x_mov_rr rcx rdx; x_and_ri rcx 3;
+  x_cmp_ri rcx tag_stem; x_jnz "_jlf_non";
+  x_shr_ri rax 2; x_and_ri rax mask30;
+  x_shr_ri rdx 2; x_and_ri rdx mask30;
+  x_mov_rr rdi rax; x_mov_rr rsi rdx; x_call "_vm_alloc_fork";
+  x_mov_rr rdi rax; x_jmp "_vm_alloc_stem";
+  x_label "_jlf_non";
+  x_call "_vm_alloc_fork";
+  x_load_disp rdi rbp 16; x_mov_rr rsi rax; x_jmp "_vm_alloc_fork";
+
+  -- _jl_thunk(rdi = body) -> abstract("thunk", body)
+  x_label "_jl_thunk";
+  x_load_disp rsi rbp 40; x_mov_rr rdx rdi; x_jmp "_jet_abstract";
+
+  -- _jl_ign1(rdi = body) -> abstract("discard_one", body)
+  x_label "_jl_ign1";
+  x_load_disp rsi rbp 48; x_mov_rr rdx rdi; x_jmp "_jet_abstract";
+
+  -- _jl_ign2(rdi = body) -> ign1(abstract("discard_two", body))
+  x_label "_jl_ign2";
+  x_load_disp rsi rbp 56; x_mov_rr rdx rdi; x_call "_jet_abstract";
+  x_mov_rr rdi rax; x_jmp "_jl_ign1";
+
+  -- _jl_triage(rdi = scrut, rsi = on_leaf, rdx = on_stem, rcx = on_fork) -> term
+  x_label "_jl_triage";
+  x_push rdi; x_push rcx;
+  x_mov_rr rdi rsi; x_mov_rr rsi rdx; x_call "_jl_fork";
+  x_mov_rr rdi rax; x_pop rsi; x_call "_jl_fork";
+  x_mov_rr rdi rax; x_pop rsi; x_call "_jl_app";
+  x_mov_rr rdi rax; x_mov_imm64 rsi 1; x_jmp "_jl_app";
+
+  -- _jl_user_name(rdi = name) -> Fork("user", Fork(name, 0))
+  x_label "_jl_user_name";
+  x_mov_imm64 rsi 0; x_call "_vm_alloc_fork";
+  x_load_disp rdi rbp 24; x_mov_rr rsi rax; x_jmp "_vm_alloc_fork";
+
+  -- _jl_user_var(rdi = name) -> Fork(0, user_name(name))
+  x_label "_jl_user_var";
+  x_call "_jl_user_name";
+  x_mov_imm64 rdi 0; x_mov_rr rsi rax; x_jmp "_vm_alloc_fork";
+
+  -- _jl_temp(rdi = role_h, rsi = depth_h) -> Fork("temporary", Fork(role, Fork(depth, 0)))
+  x_label "_jl_temp";
+  x_push rdi;
+  x_mov_rr rdi rsi; x_mov_imm64 rsi 0; x_call "_vm_alloc_fork";
+  x_pop rdi; x_mov_rr rsi rax; x_call "_vm_alloc_fork";
+  x_load_disp rdi rbp 32; x_mov_rr rsi rax; x_jmp "_vm_alloc_fork";
+
+  -- _jl_match_lit(rdi = scrut, rsi = val, rdx = pass, rcx = fail) -> term
+  x_label "_jl_match_lit";
+  x_push rdi; x_push rdx; x_push rcx;
+  x_mov_rr rdi rsi; x_call "_vm_alloc_stem"; -- constant(val)
+  x_mov_rr rsi rax; x_load_disp rdi rsp 16; x_call "_jl_fork";
+  x_load_disp rdi rbp 72; x_mov_rr rsi rax; x_call "_jl_app"; -- test
+  x_store_disp rsp 16 rax;             -- save test
+  x_load_disp rdi rsp 8; x_call "_jl_thunk";
+  x_mov_rr rdi rax; x_call "_jl_ign1";
+  x_mov_rr rdx rax;                    -- on_stem
+  x_pop rsi;                           -- on_leaf = fail
+  x_add_ri rsp 8;                      -- drop pass
+  x_pop rdi;                           -- scrut = test
+  x_load_disp rcx rbp 120;             -- ignore_two(thunk leaf_term)
+  x_jmp "_jl_triage";
+
+  -- _jl_ast_tag(rdi = node) -> rax = b_idx | -1, rdx = args_h
+  x_label "_jl_ast_tag";
+  x_load_disp r8 r15 vm_off_nodes;
+  x_load_sib8 rax r8 rdi;
+  x_mov_rr rcx rax; x_and_ri rcx 3;
+  x_cmp_ri rcx tag_fork; x_jnz "_jlat_no";
+  x_mov_rr rdi rax; x_shr_ri rdi 2; x_and_ri rdi mask30;
+  x_shr_ri rax 32;
+  x_push rax;
+  x_call "_vm_coerce_bytes";
+  x_pop r8;
+  x_test_rr rdx rdx; x_jz "_jlat_no";
+  x_mov_rr rdx r8; x_ret;
+  x_label "_jlat_no";
+  x_mov_imm64 rax (-1); x_ret;
+
+  -- Unpack helpers for rose args (rdi = args_h):
+  -- _jl_u1(rdi) -> rax = a (assuming Fork(a, 0))
+  x_label "_jl_u1";
+  x_load_disp r8 r15 vm_off_nodes;
+  x_load_sib8 rax r8 rdi; x_shr_ri rax 2; x_and_ri rax mask30; x_ret;
+  -- _jl_u2(rdi) -> rax = a, rdx = b
+  x_label "_jl_u2";
+  x_load_disp r8 r15 vm_off_nodes;
+  x_load_sib8 rcx r8 rdi;
+  x_mov_rr rax rcx; x_shr_ri rax 2; x_and_ri rax mask30;
+  x_shr_ri rcx 32;
+  x_load_sib8 rdx r8 rcx; x_shr_ri rdx 2; x_and_ri rdx mask30; x_ret;
+  -- _jl_u3(rdi) -> rax = a, rdx = b, rcx = c
+  x_label "_jl_u3";
+  x_load_disp r8 r15 vm_off_nodes;
+  x_load_sib8 r9 r8 rdi;
+  x_mov_rr rax r9; x_shr_ri rax 2; x_and_ri rax mask30;
+  x_shr_ri r9 32;
+  x_load_sib8 r10 r8 r9;
+  x_mov_rr rdx r10; x_shr_ri rdx 2; x_and_ri rdx mask30;
+  x_shr_ri r10 32;
+  x_load_sib8 rcx r8 r10; x_shr_ri rcx 2; x_and_ri rcx mask30; x_ret;
+
+  -- _jl_has_name(rdi = target, rsi = names) -> rax = 1/0
+  x_label "_jl_has_name";
+  x_push r12; x_push r13;
+  x_mov_rr r12 rdi; x_mov_rr r13 rsi;
+  x_label "_jlhn_lp";
+  x_load_disp r8 r15 vm_off_nodes;
+  x_load_sib8 rax r8 r13;
+  x_mov_rr rcx rax; x_and_ri rcx 3;
+  x_cmp_ri rcx tag_fork; x_jnz "_jlhn_no";
+  x_mov_rr rdi rax; x_shr_ri rdi 2; x_and_ri rdi mask30;
+  x_shr_ri rax 32; x_mov_rr r13 rax;
+  x_mov_rr rsi r12; x_call "_jet_eq_fast";
+  x_test_rr rax rax; x_jz "_jlhn_lp";
+  x_mov_imm64 rax 1; x_pop r13; x_pop r12; x_ret;
+  x_label "_jlhn_no";
+  x_mov_imm64 rax 0; x_pop r13; x_pop r12; x_ret;
+
+  -- _jl_drop_name(rdi = target, rsi = names) -> rax = filtered
+  x_label "_jl_drop_name";
+  x_push rbx; x_push r12; x_push r13;
+  x_mov_rr r12 rdi; x_mov_rr r13 rsi; x_mov_imm64 rbx 0;
+  x_label "_jldn_lp";
+  x_load_disp r8 r15 vm_off_nodes;
+  x_load_sib8 rax r8 r13;
+  x_mov_rr rcx rax; x_and_ri rcx 3;
+  x_cmp_ri rcx tag_fork; x_jnz "_jldn_rev";
+  x_mov_rr rdi rax; x_shr_ri rdi 2; x_and_ri rdi mask30;
+  x_shr_ri rax 32; x_mov_rr r13 rax;
+  x_push rdi;
+  x_mov_rr rsi r12; x_call "_jet_eq_fast";
+  x_pop rdi;
+  x_test_rr rax rax; x_jnz "_jldn_lp";
+  x_mov_rr rsi rbx; x_call "_vm_alloc_fork"; x_mov_rr rbx rax;
+  x_jmp "_jldn_lp";
+  x_label "_jldn_rev";
+  x_mov_rr rdi rbx; x_call "_jp_rev";
+  x_pop r13; x_pop r12; x_pop rbx; x_ret;
+
+  -- _jl_drop_names(rdi = targets, rsi = names) -> rax
+  x_label "_jl_drop_names";
+  x_push r12; x_push r13;
+  x_mov_rr r12 rdi; x_mov_rr r13 rsi;
+  x_label "_jldns_lp";
+  x_load_disp r8 r15 vm_off_nodes;
+  x_load_sib8 rax r8 r12;
+  x_mov_rr rcx rax; x_and_ri rcx 3;
+  x_cmp_ri rcx tag_fork; x_jnz "_jldns_done";
+  x_mov_rr rdi rax; x_shr_ri rdi 2; x_and_ri rdi mask30;
+  x_shr_ri rax 32; x_mov_rr r12 rax;
+  x_mov_rr rsi r13; x_call "_jl_drop_name"; x_mov_rr r13 rax;
+  x_jmp "_jldns_lp";
+  x_label "_jldns_done";
+  x_mov_rr rax r13; x_pop r13; x_pop r12; x_ret;
+
+  -- _jl_pat_env(rdi = pat, rsi = env) -> env2
+  x_label "_jl_pat_env";
+  x_push rbx; x_push r12;
+  x_mov_rr r12 rsi;
+  x_call "_jl_ast_tag";
+  x_cmp_ri rax 0; x_jl "_jlpe_ret";
+  x_load_disp r8 r15 vm_off_b_len; x_load_sib8 rcx r8 rax;
+  x_load_disp r8 r15 vm_off_b_off; x_load_sib8 r9 r8 rax;
+  x_load_disp r8 r15 vm_off_b_buf; x_add_rr r9 r8;
+  x_cmp_ri rcx 3; x_jnz "_jlpe_c4";
+  x_load_u8_disp rax r9 0; x_load_u8_disp r10 r9 1; x_shl_ri r10 8; x_or_rr rax r10;
+  x_load_u8_disp r10 r9 2; x_shl_ri r10 16; x_or_rr rax r10;
+  x_cmp_ri rax 7496054; x_jnz "_jlpe_ret"; -- "var"
+  x_mov_rr rdi rdx; x_call "_jl_u1"; x_mov_rr rbx rax;
+  x_mov_rr rdi rbx; x_call "_jl_user_var";
+  x_mov_rr rdi rbx; x_mov_rr rsi rax; x_call "_vm_alloc_fork";
+  x_mov_rr rdi rax; x_mov_rr rsi r12; x_call "_vm_alloc_fork";
+  x_mov_rr r12 rax; x_jmp "_jlpe_ret";
+  x_label "_jlpe_c4";
+  x_cmp_ri rcx 4; x_jnz "_jlpe_ret";
+  x_load32_disp rax r9 0;
+  x_cmp_ri rax 1835365491; x_jnz "_jlpe_fk"; -- "stem"
+  x_mov_rr rdi rdx; x_call "_jl_u1";
+  x_mov_rr rdi rax; x_mov_rr rsi r12; x_call "_jl_pat_env"; x_mov_rr r12 rax; x_jmp "_jlpe_ret";
+  x_label "_jlpe_fk";
+  x_cmp_ri rax 1802661734; x_jnz "_jlpe_ret"; -- "fork"
+  x_mov_rr rdi rdx; x_call "_jl_u2"; x_mov_rr rbx rax;
+  x_mov_rr rdi rdx; x_mov_rr rsi r12; x_call "_jl_pat_env";
+  x_mov_rr rdi rbx; x_mov_rr rsi rax; x_call "_jl_pat_env"; x_mov_rr r12 rax;
+  x_label "_jlpe_ret";
+  x_mov_rr rax r12; x_pop r12; x_pop rbx; x_ret;
+
+  -- _jl_drop_pat(rdi = pat, rsi = int_env) -> int_env2
+  x_label "_jl_drop_pat";
+  x_push rbx; x_push r12;
+  x_mov_rr r12 rsi;
+  x_call "_jl_ast_tag";
+  x_cmp_ri rax 0; x_jl "_jldp_ret";
+  x_load_disp r8 r15 vm_off_b_len; x_load_sib8 rcx r8 rax;
+  x_load_disp r8 r15 vm_off_b_off; x_load_sib8 r9 r8 rax;
+  x_load_disp r8 r15 vm_off_b_buf; x_add_rr r9 r8;
+  x_cmp_ri rcx 3; x_jnz "_jldp_c4";
+  x_load_u8_disp rax r9 0; x_load_u8_disp r10 r9 1; x_shl_ri r10 8; x_or_rr rax r10;
+  x_load_u8_disp r10 r9 2; x_shl_ri r10 16; x_or_rr rax r10;
+  x_cmp_ri rax 7496054; x_jnz "_jldp_ret"; -- "var"
+  x_mov_rr rdi rdx; x_call "_jl_u1";
+  x_mov_rr rdi rax; x_mov_rr rsi r12; x_call "_jl_drop_name"; x_mov_rr r12 rax; x_jmp "_jldp_ret";
+  x_label "_jldp_c4";
+  x_cmp_ri rcx 4; x_jnz "_jldp_ret";
+  x_load32_disp rax r9 0;
+  x_cmp_ri rax 1835365491; x_jnz "_jldp_fk"; -- "stem"
+  x_mov_rr rdi rdx; x_call "_jl_u1";
+  x_mov_rr rdi rax; x_mov_rr rsi r12; x_call "_jl_drop_pat"; x_mov_rr r12 rax; x_jmp "_jldp_ret";
+  x_label "_jldp_fk";
+  x_cmp_ri rax 1802661734; x_jnz "_jldp_ret"; -- "fork"
+  x_mov_rr rdi rdx; x_call "_jl_u2"; x_mov_rr rbx rax;
+  x_mov_rr rdi rdx; x_mov_rr rsi r12; x_call "_jl_drop_pat";
+  x_mov_rr rdi rbx; x_mov_rr rsi rax; x_call "_jl_drop_pat"; x_mov_rr r12 rax;
+  x_label "_jldp_ret";
+  x_mov_rr rax r12; x_pop r12; x_pop rbx; x_ret;
+
+  -- _jl_is_bool(rdi = expr) -> rax = 1/0
+  x_label "_jl_is_bool";
+  x_call "_jl_ast_tag";
+  x_cmp_ri rax 0; x_jl "_jlib_no";
+  x_load_disp r8 r15 vm_off_b_len; x_load_sib8 rcx r8 rax;
+  x_load_disp r8 r15 vm_off_b_off; x_load_sib8 r9 r8 rax;
+  x_load_disp r8 r15 vm_off_b_buf; x_add_rr r9 r8;
+  x_cmp_ri rcx 3; x_jnz "_jlib_c2";
+  x_load_u8_disp rax r9 0; x_load_u8_disp r10 r9 1; x_shl_ri r10 8; x_or_rr rax r10;
+  x_load_u8_disp r10 r9 2; x_shl_ri r10 16; x_or_rr rax r10;
+  x_cmp_ri rax 7630702; x_jz "_jlib_yes"; -- "not"
+  x_cmp_ri rax 6581857; x_jnz "_jlib_no"; -- "and"
+  x_mov_rr rdi rdx; x_call "_jl_u2"; x_mov_rr rdi rdx; x_jmp "_jl_is_bool";
+  x_label "_jlib_c2";
+  x_cmp_ri rcx 2; x_jnz "_jlib_c4";
+  x_load_u8_disp rax r9 0; x_load_u8_disp r10 r9 1; x_shl_ri r10 8; x_or_rr rax r10;
+  x_cmp_ri rax 29295; x_jnz "_jlib_no"; -- "or"
+  x_mov_rr rdi rdx; x_call "_jl_u2"; x_mov_rr rdi rdx; x_jmp "_jl_is_bool";
+  x_label "_jlib_c4";
+  x_cmp_ri rcx 4; x_jnz "_jlib_no";
+  x_load32_disp rax r9 0; x_cmp_ri rax 1835627120; x_jnz "_jlib_no"; -- "prim"
+  x_mov_rr rdi rdx; x_call "_jl_u2";
+  x_mov_rr rdi rax; x_call "_vm_coerce_bytes";
+  x_test_rr rdx rdx; x_jz "_jlib_no";
+  x_load_disp r8 r15 vm_off_b_len; x_load_sib8 rcx r8 rax;
+  x_load_disp r8 r15 vm_off_b_off; x_load_sib8 r9 r8 rax;
+  x_load_disp r8 r15 vm_off_b_buf; x_add_rr r9 r8;
+  x_cmp_ri rcx 7; x_jnz "_jlib_p8";
+  x_load32_disp rax r9 0; x_cmp_ri rax 1701147252; x_jnz "_jlib_no"; -- "tree"
+  x_load_u8_disp rax r9 4; x_cmp_ri rax 46; x_jnz "_jlib_no";
+  x_load_u8_disp rax r9 5; x_cmp_ri rax 101; x_jnz "_jlib_no";
+  x_load_u8_disp rax r9 6; x_cmp_ri rax 113; x_jz "_jlib_yes"; -- "tree.eq"
+  x_jmp "_jlib_no";
+  x_label "_jlib_p8";
+  x_cmp_ri rcx 8; x_jnz "_jlib_no";
+  x_load32_disp rax r9 0; x_cmp_ri rax 1702132066; x_jnz "_jlib_no"; -- "byte"
+  x_load32_disp rax r9 4; x_cmp_ri rax 1902456435; x_jz "_jlib_yes"; -- "s.eq"
+  x_label "_jlib_no";  x_mov_imm64 rax 0; x_ret;
+  x_label "_jlib_yes"; x_mov_imm64 rax 1; x_ret;
+
+  -- _jl_is_int(rdi = int_env, rsi = expr) -> rax = 1/0
+  x_label "_jl_is_int";
+  x_push r12;
+  x_mov_rr r12 rdi;
+  x_mov_rr rdi rsi; x_call "_jl_ast_tag";
+  x_cmp_ri rax 0; x_jl "_jlii_no";
+  x_load_disp r8 r15 vm_off_b_len; x_load_sib8 rcx r8 rax;
+  x_load_disp r8 r15 vm_off_b_off; x_load_sib8 r9 r8 rax;
+  x_load_disp r8 r15 vm_off_b_buf; x_add_rr r9 r8;
+  x_cmp_ri rcx 7; x_jnz "_jlii_c3";
+  x_load32_disp rax r9 0; x_cmp_ri rax 1601465961; x_jnz "_jlii_no";
+  x_load_u8_disp rax r9 4; x_cmp_ri rax 108; x_jnz "_jlii_no";
+  x_load_u8_disp rax r9 5; x_cmp_ri rax 105; x_jnz "_jlii_no";
+  x_load_u8_disp rax r9 6; x_cmp_ri rax 116; x_jz "_jlii_yes"; -- "int_lit"
+  x_jmp "_jlii_no";
+  x_label "_jlii_c3";
+  x_cmp_ri rcx 3; x_jnz "_jlii_c4";
+  x_load_u8_disp rax r9 0; x_load_u8_disp r10 r9 1; x_shl_ri r10 8; x_or_rr rax r10;
+  x_load_u8_disp r10 r9 2; x_shl_ri r10 16; x_or_rr rax r10;
+  x_cmp_ri rax 7496054; x_jnz "_jlii_no"; -- "var"
+  x_mov_rr rdi rdx; x_call "_jl_u1";
+  x_mov_rr rdi rax; x_mov_rr rsi r12; x_pop r12; x_jmp "_jl_has_name";
+  x_label "_jlii_c4";
+  x_cmp_ri rcx 4; x_jnz "_jlii_no";
+  x_load32_disp rax r9 0; x_cmp_ri rax 1835627120; x_jnz "_jlii_no"; -- "prim"
+  x_mov_rr rdi rdx; x_call "_jl_u2";
+  x_mov_rr rdi rax; x_call "_vm_coerce_bytes";
+  x_test_rr rdx rdx; x_jz "_jlii_no";
+  x_load_disp r8 r15 vm_off_b_len; x_load_sib8 rcx r8 rax;
+  x_load_disp r8 r15 vm_off_b_off; x_load_sib8 r9 r8 rax;
+  x_load_disp r8 r15 vm_off_b_buf; x_add_rr r9 r8;
+  x_cmp_ri rcx 7; x_jl "_jlii_no";
+  x_load32_disp rax r9 0;
+  x_cmp_ri rax 779382377; x_jnz "_jlii_byt"; -- "int."
+  -- int.add/sub/mul/div/mod/cmp/bor/shl/shr (len 7) or int.band/bxor/bnot/ashr (len 8)
+  x_cmp_ri rcx 7; x_jz "_jlii_i7";
+  x_cmp_ri rcx 8; x_jnz "_jlii_no";
+  x_load32_disp rax r9 4;
+  x_cmp_ri rax 1684955490; x_jz "_jlii_yes"; -- band
+  x_cmp_ri rax 1919907938; x_jz "_jlii_yes"; -- bxor
+  x_cmp_ri rax 1953460066; x_jz "_jlii_yes"; -- bnot
+  x_cmp_ri rax 1919447905; x_jz "_jlii_yes"; -- ashr
+  x_jmp "_jlii_no";
+  x_label "_jlii_i7";
+  x_load_u8_disp rax r9 4; x_load_u8_disp r10 r9 5; x_shl_ri r10 8; x_or_rr rax r10;
+  x_load_u8_disp r10 r9 6; x_shl_ri r10 16; x_or_rr rax r10;
+  x_cmp_ri rax 6579297; x_jz "_jlii_yes"; -- add
+  x_cmp_ri rax 6452595; x_jz "_jlii_yes"; -- sub
+  x_cmp_ri rax 7107949; x_jz "_jlii_yes"; -- mul
+  x_cmp_ri rax 7760228; x_jz "_jlii_yes"; -- div
+  x_cmp_ri rax 6582125; x_jz "_jlii_yes"; -- mod
+  x_cmp_ri rax 7368035; x_jz "_jlii_yes"; -- cmp
+  x_cmp_ri rax 7499618; x_jz "_jlii_yes"; -- bor
+  x_cmp_ri rax 7104627; x_jz "_jlii_yes"; -- shl
+  x_cmp_ri rax 7497843; x_jz "_jlii_yes"; -- shr
+  x_jmp "_jlii_no";
+  x_label "_jlii_byt";
+  x_cmp_ri rax 1702132066; x_jnz "_jlii_no"; -- "byte"
+  x_cmp_ri rcx 8; x_jnz "_jlii_b9";
+  x_load32_disp rax r9 4; x_cmp_ri rax 1952525939; x_jz "_jlii_yes"; -- s.at
+  x_jmp "_jlii_no";
+  x_label "_jlii_b9";
+  x_cmp_ri rcx 9; x_jnz "_jlii_b10";
+  x_load32_disp rax r9 4; x_cmp_ri rax 1701588595; x_jnz "_jlii_no"; -- s.le
+  x_load_u8_disp rax r9 8; x_cmp_ri rax 110; x_jz "_jlii_yes";        -- n
+  x_jmp "_jlii_no";
+  x_label "_jlii_b10";
+  x_cmp_ri rcx 10; x_jnz "_jlii_no";
+  x_load32_disp rax r9 4; x_cmp_ri rax 1768296051; x_jnz "_jlii_no"; -- s.fi
+  x_load_u8_disp rax r9 8; x_cmp_ri rax 110; x_jnz "_jlii_no";
+  x_load_u8_disp rax r9 9; x_cmp_ri rax 100; x_jz "_jlii_yes";        -- nd
+  x_label "_jlii_no";  x_mov_imm64 rax 0; x_pop r12; x_ret;
+  x_label "_jlii_yes"; x_mov_imm64 rax 1; x_pop r12; x_ret
+]
+
+-- ── Pattern Compilation & Match Lowering ─────────────────────────────────────
+
+def lower_match_code = asm_pack_items [
+  -- _jl_cpat(rdi = key, rsi = val, rdx = pat, rcx = yes, r8 = fail) -> term
+  x_label "_jl_cpat";
+  x_push rbx; x_push r12; x_push r13; x_push r14;
+  x_push rdi; x_push rsi; x_push rcx; x_push r8; -- [24]=key, [16]=val, [8]=yes, [0]=fail
+  x_mov_rr rdi rdx; x_call "_jl_ast_tag";
+  x_cmp_ri rax 0; x_jl "_jlcp_wild";
+  x_load_disp r8 r15 vm_off_b_len; x_load_sib8 rcx r8 rax;
+  x_load_disp r8 r15 vm_off_b_off; x_load_sib8 r9 r8 rax;
+  x_load_disp r8 r15 vm_off_b_buf; x_add_rr r9 r8;
+  x_cmp_ri rcx 3; x_jz "_jlcp_var";
+  x_cmp_ri rcx 7; x_jz "_jlcp_lit";
+  x_load32_disp rax r9 0;
+  x_cmp_ri rax 1684826487; x_jz "_jlcp_wild"; -- "wild"
+  x_cmp_ri rax 1717658988; x_jz "_jlcp_leaf"; -- "leaf"
+  x_cmp_ri rax 1835365491; x_jz "_jlcp_stem"; -- "stem"
+  -- "fork" | a, b
+  x_mov_rr rdi rdx; x_call "_jl_u2";
+  x_mov_rr r12 rax; x_mov_rr r13 rdx;  -- a, b
+  x_load_disp rdi rbp 144; x_load_disp rsi rsp 24; x_call "_jl_temp"; x_mov_rr rbx rax; -- left
+  x_load_disp rdi rbp 152; x_load_disp rsi rsp 24; x_call "_jl_temp"; x_mov_rr r14 rax; -- right
+  -- rhs = go right (var right) b yes
+  x_mov_imm64 rdi 0; x_mov_rr rsi r14; x_call "_vm_alloc_fork";
+  x_mov_rr rdi r14; x_mov_rr rsi rax; x_mov_rr rdx r13;
+  x_load_disp rcx rsp 8; x_load_disp r8 rsp 0;
+  x_call "_jl_cpat"; x_mov_rr r13 rax; -- rhs
+  -- lhs = go left (var left) a rhs
+  x_mov_imm64 rdi 0; x_mov_rr rsi rbx; x_call "_vm_alloc_fork";
+  x_mov_rr rdi rbx; x_mov_rr rsi rax; x_mov_rr rdx r12;
+  x_mov_rr rcx r13; x_load_disp r8 rsp 0;
+  x_call "_jl_cpat";
+  x_mov_rr rdi rax; x_call "_jl_thunk";
+  x_mov_rr rsi r14; x_mov_rr rdx rax; x_call "_jet_abstract";
+  x_mov_rr rsi rbx; x_mov_rr rdx rax; x_call "_jet_abstract";
+  x_mov_rr r12 rax;                    -- on_fork
+  x_load_disp rdi rsp 0; x_call "_jl_ign1"; x_mov_rr rdx rax; -- ignore_one fail
+  x_load_disp rdi rsp 16; x_load_disp rsi rsp 0; x_mov_rr rcx r12;
+  x_call "_jl_triage";
+  x_jmp "_jlcp_ret";
+
+  x_label "_jlcp_var";
+  x_mov_rr rdi rdx; x_call "_jl_u1";
+  x_mov_rr rdi rax; x_call "_jl_user_name";
+  x_mov_rr rsi rax; x_load_disp rdx rsp 8; x_call "_jet_abstract";
+  x_mov_rr rdi rax; x_load_disp rsi rsp 16; x_call "_jl_app";
+  x_jmp "_jlcp_ret";
+
+  x_label "_jlcp_lit";
+  x_mov_rr rdi rdx; x_call "_jl_u1";
+  x_mov_rr rsi rax; x_load_disp rdi rsp 16; x_load_disp rdx rsp 8; x_load_disp rcx rsp 0;
+  x_call "_jl_match_lit";
+  x_jmp "_jlcp_ret";
+
+  x_label "_jlcp_wild";
+  x_load_disp rax rsp 8;
+  x_jmp "_jlcp_ret";
+
+  x_label "_jlcp_leaf";
+  x_load_disp rdi rsp 8; x_call "_jl_thunk"; x_mov_rr r12 rax;
+  x_load_disp rdi rsp 0; x_call "_jl_ign1"; x_mov_rr r13 rax;
+  x_load_disp rdi rsp 0; x_call "_jl_ign2"; x_mov_rr rcx rax;
+  x_load_disp rdi rsp 16; x_mov_rr rsi r12; x_mov_rr rdx r13;
+  x_call "_jl_triage";
+  x_jmp "_jlcp_ret";
+
+  x_label "_jlcp_stem";
+  x_mov_rr rdi rdx; x_call "_jl_u1"; x_mov_rr r12 rax; -- child
+  x_load_disp rdi rbp 160; x_load_disp rsi rsp 24; x_call "_jl_temp"; x_mov_rr rbx rax; -- name
+  x_mov_imm64 rdi 0; x_mov_rr rsi rbx; x_call "_vm_alloc_fork";
+  x_mov_rr rdi rbx; x_mov_rr rsi rax; x_mov_rr rdx r12;
+  x_load_disp rcx rsp 8; x_load_disp r8 rsp 0;
+  x_call "_jl_cpat";
+  x_mov_rr rdi rax; x_call "_jl_thunk";
+  x_mov_rr rsi rbx; x_mov_rr rdx rax; x_call "_jet_abstract";
+  x_mov_rr r13 rax;                    -- on_stem
+  x_load_disp rdi rsp 0; x_call "_jl_ign2"; x_mov_rr rcx rax;
+  x_load_disp rdi rsp 16; x_load_disp rsi rsp 0; x_mov_rr rdx r13;
+  x_call "_jl_triage";
+
+  x_label "_jlcp_ret";
+  x_add_ri rsp 32;
+  x_pop r14; x_pop r13; x_pop r12; x_pop rbx; x_ret;
+
+  -- Helper: _jl_simple_binder(rdi = pat) -> rax = 1(ok)/0, rdx = binder_name
+  x_label "_jl_simple_binder";
+  x_call "_jl_ast_tag";
+  x_cmp_ri rax 0; x_jl "_jlsb_no";
+  x_load_disp r8 r15 vm_off_b_len; x_load_sib8 rcx r8 rax;
+  x_load_disp r8 r15 vm_off_b_off; x_load_sib8 r9 r8 rax;
+  x_load_disp r8 r15 vm_off_b_buf; x_add_rr r9 r8;
+  x_cmp_ri rcx 4; x_jnz "_jlsb_v";
+  x_load32_disp rax r9 0; x_cmp_ri rax 1684826487; x_jnz "_jlsb_no"; -- "wild"
+  x_mov_imm64 rax 1; x_load_disp rdx rbp 64; x_ret;                   -- #discard_pat
+  x_label "_jlsb_v";
+  x_cmp_ri rcx 3; x_jnz "_jlsb_no";
+  x_load_u8_disp rax r9 0; x_load_u8_disp r10 r9 1; x_shl_ri r10 8; x_or_rr rax r10;
+  x_load_u8_disp r10 r9 2; x_shl_ri r10 16; x_or_rr rax r10;
+  x_cmp_ri rax 7496054; x_jnz "_jlsb_no"; -- "var"
+  x_mov_rr rdi rdx; x_call "_jl_u1";
+  x_mov_rr rdi rax; x_call "_jl_user_name";
+  x_mov_rr rdx rax; x_mov_imm64 rax 1; x_ret;
+  x_label "_jlsb_no";
+  x_mov_imm64 rax 0; x_ret;
+
+  -- Helper: _jl_is_pat_tag(rdi = pat) -> rax = 0(other), 1(leaf), 2(stem(leaf)), 3(fork: rdx=hp,rcx=tp), 4(wild), 5(var: rdx=v), 6(literal: rdx=lit), 7(int_lit: rdx=lit)
+  x_label "_jl_pat_kind";
+  x_call "_jl_ast_tag";
+  x_cmp_ri rax 0; x_jl "_jlpk_0";
+  x_load_disp r8 r15 vm_off_b_len; x_load_sib8 rcx r8 rax;
+  x_load_disp r8 r15 vm_off_b_off; x_load_sib8 r9 r8 rax;
+  x_load_disp r8 r15 vm_off_b_buf; x_add_rr r9 r8;
+  x_cmp_ri rcx 3; x_jnz "_jlpk_4";
+  x_load_u8_disp rax r9 0; x_load_u8_disp r10 r9 1; x_shl_ri r10 8; x_or_rr rax r10;
+  x_load_u8_disp r10 r9 2; x_shl_ri r10 16; x_or_rr rax r10;
+  x_cmp_ri rax 7496054; x_jnz "_jlpk_0";
+  x_mov_rr rdi rdx; x_call "_jl_u1"; x_mov_rr rdx rax; x_mov_imm64 rax 5; x_ret;
+  x_label "_jlpk_4";
+  x_cmp_ri rcx 4; x_jnz "_jlpk_7";
+  x_load32_disp rax r9 0;
+  x_cmp_ri rax 1717658988; x_jnz "_jlpk_w"; x_mov_imm64 rax 1; x_ret; -- leaf
+  x_label "_jlpk_w";
+  x_cmp_ri rax 1684826487; x_jnz "_jlpk_fk"; x_mov_imm64 rax 4; x_ret; -- wild
+  x_label "_jlpk_fk";
+  x_cmp_ri rax 1802661734; x_jnz "_jlpk_st";
+  x_mov_rr rdi rdx; x_call "_jl_u2"; x_mov_rr rcx rdx; x_mov_rr rdx rax; x_mov_imm64 rax 3; x_ret;
+  x_label "_jlpk_st";
+  x_cmp_ri rax 1835365491; x_jnz "_jlpk_0";
+  x_mov_rr rdi rdx; x_call "_jl_u1";
+  x_mov_rr rdi rax; x_call "_jl_ast_tag";
+  x_cmp_ri rax 0; x_jl "_jlpk_0";
+  x_load_disp r8 r15 vm_off_b_len; x_load_sib8 rcx r8 rax; x_cmp_ri rcx 4; x_jnz "_jlpk_0";
+  x_load_disp r8 r15 vm_off_b_off; x_load_sib8 r9 r8 rax;
+  x_load_disp r8 r15 vm_off_b_buf; x_add_rr r9 r8;
+  x_load32_disp rax r9 0; x_cmp_ri rax 1717658988; x_jnz "_jlpk_0";
+  x_mov_imm64 rax 2; x_ret;
+  x_label "_jlpk_7";
+  x_cmp_ri rcx 7; x_jnz "_jlpk_0";
+  x_load32_disp rax r9 0;
+  x_cmp_ri rax 1702127980; x_jnz "_jlpk_il";
+  x_mov_rr rdi rdx; x_call "_jl_u1"; x_mov_rr rdx rax; x_mov_imm64 rax 6; x_ret; -- literal
+  x_label "_jlpk_il";
+  x_cmp_ri rax 1601465961; x_jnz "_jlpk_0";
+  x_mov_rr rdi rdx; x_call "_jl_u1"; x_mov_rr rdx rax; x_mov_imm64 rax 7; x_ret; -- int_lit
+  x_label "_jlpk_0";
+  x_mov_imm64 rax 0; x_ret;
+
+  -- Helper: _jl_bool_arms(rdi = arms) -> rax = 1/0, rdx = t_e, rcx = f_e
+  x_label "_jl_bool_arms";
+  x_push rbx; x_push r12; x_push r13; x_push r14;
+  x_load_disp r8 r15 vm_off_nodes;
+  x_load_sib8 rax r8 rdi; x_mov_rr rcx rax; x_and_ri rcx 3; x_cmp_ri rcx tag_fork; x_jnz "_jlba_no";
+  x_mov_rr r12 rax; x_shr_ri r12 2; x_and_ri r12 mask30; -- arm1
+  x_shr_ri rax 32;
+  x_load_sib8 rbx r8 rax; x_mov_rr rcx rbx; x_and_ri rcx 3; x_cmp_ri rcx tag_fork; x_jnz "_jlba_no";
+  x_mov_rr r13 rbx; x_shr_ri r13 2; x_and_ri r13 mask30; -- arm2
+  x_shr_ri rbx 32; x_load_sib8 rcx r8 rbx; x_test_rr rcx rcx; x_jnz "_jlba_no"; -- must be 2 arms
+  -- Unpack arm1 = <"arm" | p1, g1, b1>
+  x_load_sib8 rax r8 r12; x_shr_ri rax 32; x_mov_rr rdi rax; x_call "_jl_u3";
+  x_test_rr rdx rdx; x_jnz "_jlba_no"; -- g1 must be <>
+  x_mov_rr rbx rcx;                    -- b1
+  x_mov_rr rdi rax; x_call "_jl_pat_kind"; x_mov_rr r12 rax; -- k1
+  -- Unpack arm2
+  x_load_disp r8 r15 vm_off_nodes;
+  x_load_sib8 rax r8 r13; x_shr_ri rax 32; x_mov_rr rdi rax; x_call "_jl_u3";
+  x_test_rr rdx rdx; x_jnz "_jlba_no"; -- g2 must be <>
+  x_mov_rr r14 rcx;                    -- b2
+  x_mov_rr rdi rax; x_call "_jl_pat_kind"; -- k2
+  x_cmp_ri r12 2; x_jnz "_jlba_sw";
+  x_cmp_ri rax 1; x_jnz "_jlba_no";
+  x_mov_imm64 rax 1; x_mov_rr rdx rbx; x_mov_rr rcx r14; x_jmp "_jlba_ret";
+  x_label "_jlba_sw";
+  x_cmp_ri r12 1; x_jnz "_jlba_no";
+  x_cmp_ri rax 2; x_jnz "_jlba_no";
+  x_mov_imm64 rax 1; x_mov_rr rdx r14; x_mov_rr rcx rbx; x_jmp "_jlba_ret";
+  x_label "_jlba_no";
+  x_mov_imm64 rax 0;
+  x_label "_jlba_ret";
+  x_pop r14; x_pop r13; x_pop r12; x_pop rbx; x_ret;
+
+  -- Helper: _jl_eq_var_lit(rdi = expr) -> rax = 1/0, rdx = v_h, rcx = lit_node_h
+  x_label "_jl_eq_var_lit";
+  x_push rbx; x_push r12; x_push r13;
+  x_call "_jl_ast_tag"; x_cmp_ri rax 0; x_jl "_jlev_no";
+  x_load_disp r8 r15 vm_off_b_len; x_load_sib8 rcx r8 rax; x_cmp_ri rcx 4; x_jnz "_jlev_no";
+  x_load_disp r8 r15 vm_off_b_off; x_load_sib8 r9 r8 rax;
+  x_load_disp r8 r15 vm_off_b_buf; x_add_rr r9 r8;
+  x_load32_disp rax r9 0; x_cmp_ri rax 1835627120; x_jnz "_jlev_no"; -- "prim"
+  x_mov_rr rdi rdx; x_call "_jl_u2"; x_mov_rr r12 rdx; -- arg
+  x_mov_rr rdi rax; x_call "_vm_coerce_bytes"; x_test_rr rdx rdx; x_jz "_jlev_no";
+  x_load_disp r8 r15 vm_off_b_len; x_load_sib8 rcx r8 rax; x_cmp_ri rcx 7; x_jnz "_jlev_no";
+  x_load_disp r8 r15 vm_off_b_off; x_load_sib8 r9 r8 rax;
+  x_load_disp r8 r15 vm_off_b_buf; x_add_rr r9 r8;
+  x_load32_disp rax r9 0; x_cmp_ri rax 1701147252; x_jnz "_jlev_no";
+  x_load_u8_disp rax r9 4; x_cmp_ri rax 46; x_jnz "_jlev_no";
+  x_load_u8_disp rax r9 5; x_cmp_ri rax 101; x_jnz "_jlev_no";
+  x_load_u8_disp rax r9 6; x_cmp_ri rax 113; x_jnz "_jlev_no"; -- "tree.eq"
+  -- arg must be <"fork" | a, b>
+  x_mov_rr rdi r12; x_call "_jl_ast_tag"; x_cmp_ri rax 0; x_jl "_jlev_no";
+  x_load_disp r8 r15 vm_off_b_len; x_load_sib8 rcx r8 rax; x_cmp_ri rcx 4; x_jnz "_jlev_no";
+  x_load_disp r8 r15 vm_off_b_off; x_load_sib8 r9 r8 rax;
+  x_load_disp r8 r15 vm_off_b_buf; x_add_rr r9 r8;
+  x_load32_disp rax r9 0; x_cmp_ri rax 1802661734; x_jnz "_jlev_no";
+  x_mov_rr rdi rdx; x_call "_jl_u2";
+  x_mov_rr r12 rax; x_mov_rr r13 rdx;  -- a, b
+  x_mov_rr rdi r12; x_call "_jl_pat_kind"; x_mov_rr rbx rax; x_push rdx; -- k1, v1
+  x_mov_rr rdi r13; x_call "_jl_pat_kind"; -- k2, v2
+  x_pop r8;                            -- v1
+  x_cmp_ri rbx 5; x_jnz "_jlev_sw";
+  x_cmp_ri rax 6; x_jz "_jlev_ok1";
+  x_cmp_ri rax 7; x_jz "_jlev_ok1";
+  x_jmp "_jlev_no";
+  x_label "_jlev_ok1";
+  x_mov_imm64 rax 1; x_mov_rr rdx r8; x_mov_rr rcx r13; x_jmp "_jlev_ret";
+  x_label "_jlev_sw";
+  x_cmp_ri rax 5; x_jnz "_jlev_no";
+  x_cmp_ri rbx 6; x_jz "_jlev_ok2";
+  x_cmp_ri rbx 7; x_jz "_jlev_ok2";
+  x_jmp "_jlev_no";
+  x_label "_jlev_ok2";
+  x_mov_imm64 rax 1; x_mov_rr rcx r12; x_jmp "_jlev_ret"; -- rdx already v2!
+  x_label "_jlev_no";
+  x_mov_imm64 rax 0;
+  x_label "_jlev_ret";
+  x_pop r13; x_pop r12; x_pop rbx; x_ret;
+
+  -- _jl_lower_match(rdi = env, rsi = int_env, rdx = depth, rcx = scrut, r8 = arms) -> term
+  -- Note: `lower` calls _jl_expr with depth+1!
+  x_label "_jl_lower_match";
+  x_push rbx; x_push r12; x_push r13; x_push r14;
+  x_sub_ri rsp 64;
+  -- [rsp+0]=env, [rsp+8]=int_env, [rsp+16]=depth, [rsp+24]=scrut, [rsp+32]=arms, [rsp+40]=d1(depth+1)
+  x_store_disp rsp 0 rdi;
+  x_store_disp rsp 8 rsi;
+  x_store_disp rsp 16 rdx;
+  x_add_ri rdx 1; x_store_disp rsp 40 rdx;
+  x_store_disp rsp 24 rcx;
+  x_store_disp rsp 32 r8;
+
+  x_label "_jlm_restart";
+  -- 1. extract_eq_chain(scrut, arms)
+  x_load_disp rdi rsp 24; x_call "_jl_eq_var_lit";
+  x_test_rr rax rax; x_jz "_jlm_no_eqc";
+  x_mov_rr r12 rdx; x_mov_rr r13 rcx;  -- target_v, lit1
+  x_load_disp rdi rsp 32; x_call "_jl_bool_arms";
+  x_test_rr rax rax; x_jz "_jlm_no_eqc";
+  x_mov_rr r14 rcx;                    -- f1
+  -- Build arm1 = <"arm" | lit1, 0, t1>, acc = Fork(arm1, 0), count = 1
+  x_push rdx;
+  x_mov_abs64 rdi "_pstr_arm"; x_mov_imm64 rsi 3; x_call "_vm_alloc_bytes_copy"; x_mov_rr rbx rax; -- h_arm
+  x_pop rcx;                           -- t1
+  x_mov_rr rdi rbx; x_mov_rr rsi r13; x_mov_imm64 rdx 0; x_call "_jp_rose3";
+  x_mov_rr rdi rax; x_mov_imm64 rsi 0; x_call "_vm_alloc_fork"; x_mov_rr r13 rax; -- acc
+  x_mov_imm64 r8 1;                    -- count
+  x_label "_jlm_peel";
+  x_push r8;
+  x_mov_rr rdi r14; x_call "_jl_ast_tag";
+  x_cmp_ri rax 0; x_jl "_jlm_peel_end";
+  x_load_disp r8 r15 vm_off_b_len; x_load_sib8 rcx r8 rax; x_cmp_ri rcx 5; x_jnz "_jlm_peel_end";
+  x_load_disp r8 r15 vm_off_b_off; x_load_sib8 r9 r8 rax;
+  x_load_disp r8 r15 vm_off_b_buf; x_add_rr r9 r8;
+  x_load32_disp rax r9 0; x_cmp_ri rax 1668571501; x_jnz "_jlm_peel_end";
+  x_load_u8_disp rax r9 4; x_cmp_ri rax 104; x_jnz "_jlm_peel_end"; -- "match"
+  x_mov_rr rdi rdx; x_call "_jl_u2"; x_push rdx; -- a2
+  x_mov_rr rdi rax; x_call "_jl_eq_var_lit";
+  x_pop r9;                            -- a2
+  x_test_rr rax rax; x_jz "_jlm_peel_end";
+  x_push rcx; x_push r9;               -- lit2, a2
+  x_mov_rr rdi rdx; x_mov_rr rsi r12; x_call "_jet_eq_fast";
+  x_pop r9; x_pop r10;                 -- a2, lit2
+  x_test_rr rax rax; x_jz "_jlm_peel_end";
+  x_push r10;
+  x_mov_rr rdi r9; x_call "_jl_bool_arms";
+  x_pop r10;
+  x_test_rr rax rax; x_jz "_jlm_peel_end";
+  x_mov_rr r14 rcx;                    -- f2
+  x_mov_rr rcx rdx; x_mov_rr rdi rbx; x_mov_rr rsi r10; x_mov_imm64 rdx 0;
+  x_call "_jp_rose3";
+  x_mov_rr rdi rax; x_mov_rr rsi r13; x_call "_vm_alloc_fork"; x_mov_rr r13 rax;
+  x_pop r8; x_add_ri r8 1;
+  x_jmp "_jlm_peel";
+  x_label "_jlm_peel_end";
+  x_pop r8;
+  x_cmp_ri r8 2; x_jl "_jlm_no_eqc";
+  -- Build default_arm = <"arm" | <"wild"|>, 0, r14>, flat_arms = rev(default_arm :: acc), scrut = <"var"|r12>
+  x_mov_abs64 rdi "_pstr_wild"; x_mov_imm64 rsi 4; x_call "_vm_alloc_bytes_copy";
+  x_mov_rr rdi rax; x_mov_imm64 rsi 0; x_call "_vm_alloc_fork";
+  x_mov_rr rdi rbx; x_mov_rr rsi rax; x_mov_imm64 rdx 0; x_mov_rr rcx r14;
+  x_call "_jp_rose3";
+  x_mov_rr rdi rax; x_mov_rr rsi r13; x_call "_vm_alloc_fork";
+  x_mov_rr rdi rax; x_call "_jp_rev";
+  x_store_disp rsp 32 rax;
+  x_mov_abs64 rdi "_pstr_var"; x_mov_imm64 rsi 3; x_call "_vm_alloc_bytes_copy";
+  x_mov_rr rdi rax; x_mov_rr rsi r12; x_call "_jp_rose1";
+  x_store_disp rsp 24 rax;
+  x_jmp "_jlm_restart";
+
+  x_label "_jlm_no_eqc";
+  -- 2. lower_match_fast: check exact 2-arm shapes!
+  x_load_disp rdi rsp 32;
+  x_load_disp r8 r15 vm_off_nodes;
+  x_load_sib8 rax r8 rdi; x_mov_rr rcx rax; x_and_ri rcx 3; x_cmp_ri rcx tag_fork; x_jnz "_jlm_gen";
+  x_mov_rr r12 rax; x_shr_ri r12 2; x_and_ri r12 mask30; -- arm1
+  x_shr_ri rax 32;
+  x_load_sib8 rdx r8 rax; x_mov_rr rcx rdx; x_and_ri rcx 3; x_cmp_ri rcx tag_fork; x_jnz "_jlm_gen";
+  x_mov_rr r13 rdx; x_shr_ri r13 2; x_and_ri r13 mask30; -- arm2
+  x_shr_ri rdx 32; x_load_sib8 rcx r8 rdx; x_test_rr rcx rcx; x_jnz "_jlm_gen";
+  -- Unpack arm1 (p1, g1, b1) and arm2 (p2, g2, b2); both guards must be <>
+  x_load_sib8 rax r8 r12; x_shr_ri rax 32; x_mov_rr rdi rax; x_call "_jl_u3";
+  x_test_rr rdx rdx; x_jnz "_jlm_gen";
+  x_store_disp rsp 48 rax; x_store_disp rsp 56 rcx; -- p1, b1
+  x_load_disp r8 r15 vm_off_nodes;
+  x_load_sib8 rax r8 r13; x_shr_ri rax 32; x_mov_rr rdi rax; x_call "_jl_u3";
+  x_test_rr rdx rdx; x_jnz "_jlm_gen";
+  x_mov_rr r13 rax; x_mov_rr r14 rcx;  -- p2, b2
+  x_load_disp rdi rsp 48; x_call "_jl_pat_kind"; x_mov_rr rbx rax; x_push rdx; x_push rcx; -- k1, f1_h, f1_t
+  x_mov_rr rdi r13; x_call "_jl_pat_kind"; -- k2, f2_h, f2_t
+  x_pop r11; x_pop r10;                -- f1_t, f1_h
+  -- Bool: (2,1) or (1,2)
+  x_cmp_ri rbx 2; x_jnz "_jlm_f_b2";
+  x_cmp_ri rax 1; x_jnz "_jlm_gen";
+  x_load_disp r12 rsp 56; x_mov_rr r13 r14; x_jmp "_jlm_fast_bool";
+  x_label "_jlm_f_b2";
+  x_cmp_ri rbx 1; x_jnz "_jlm_f_fk";
+  x_cmp_ri rax 2; x_jnz "_jlm_f_l1";
+  x_mov_rr r12 r14; x_load_disp r13 rsp 56; x_jmp "_jlm_fast_bool";
+  x_label "_jlm_f_l1";
+  -- List: (1, 3): nil=b1, cons=(f2_h, f2_t, b2)
+  x_cmp_ri rax 3; x_jnz "_jlm_gen";
+  x_mov_rr r10 rdx; x_mov_rr r11 rcx; x_load_disp r12 rsp 56; x_mov_rr r13 r14; x_jmp "_jlm_fast_list";
+  x_label "_jlm_f_fk";
+  x_cmp_ri rbx 3; x_jnz "_jlm_gen";
+  x_cmp_ri rax 1; x_jnz "_jlm_f_fw";
+  -- List: (3, 1): nil=b2, cons=(f1_h, f1_t, b1)
+  x_mov_rr r12 r14; x_load_disp r13 rsp 56; x_jmp "_jlm_fast_list";
+  x_label "_jlm_f_fw";
+  -- Fork/Wild: (3, 4) with b2 = literal|int_lit
+  x_cmp_ri rax 4; x_jnz "_jlm_gen";
+  x_push r10; x_push r11;
+  x_mov_rr rdi r14; x_call "_jl_pat_kind";
+  x_pop r11; x_pop r10;
+  x_cmp_ri rax 6; x_jz "_jlm_fw_ok";
+  x_cmp_ri rax 7; x_jnz "_jlm_gen";
+  x_label "_jlm_fw_ok";
+  -- r10=hp, r11=tp, rdx=lit_val, [rsp+56]=fork_e
+  x_mov_rr r12 rdx;                    -- lit_val
+  x_push r10; x_push r11;
+  x_mov_rr rdi r10; x_call "_jl_simple_binder";
+  x_test_rr rax rax; x_jz "_jlm_fw_fail";
+  x_mov_rr rbx rdx;                    -- h_nm
+  x_load_disp rdi rsp 0; x_call "_jl_simple_binder";
+  x_test_rr rax rax; x_jz "_jlm_fw_fail";
+  x_mov_rr r13 rdx;                    -- t_nm
+  x_pop r11; x_pop r10;
+  -- sc = lower(env, ienv, scrut), oth_b = thunk(constant lit_val)
+  x_push r10; x_push r11;
+  x_load_disp rdi rsp 16; x_load_disp rsi rsp 24; x_load_disp rdx rsp 56; x_load_disp rcx rsp 40;
+  x_call "_jl_expr"; x_mov_rr r14 rax; -- sc
+  x_mov_rr rdi r12; x_call "_vm_alloc_stem";
+  x_mov_rr rdi rax; x_call "_jl_thunk"; x_mov_rr r12 rax; -- oth_b
+  -- env2 = pat_env hp (pat_env tp env), ienv2 = drop_pat hp (drop_pat tp ienv)
+  x_load_disp rdi rsp 0; x_load_disp rsi rsp 16; x_call "_jl_pat_env";
+  x_load_disp rdi rsp 8; x_mov_rr rsi rax; x_call "_jl_pat_env"; x_push rax;
+  x_load_disp rdi rsp 8; x_load_disp rsi rsp 32; x_call "_jl_drop_pat";
+  x_load_disp rdi rsp 16; x_mov_rr rsi rax; x_call "_jl_drop_pat";
+  x_pop rdi; x_mov_rr rsi rax;
+  x_add_ri rsp 16;                     -- drop hp, tp
+  x_load_disp rdx rsp 40; x_load_disp rcx rsp 56;
+  x_call "_jl_expr";
+  x_mov_rr rdi rax; x_call "_jl_thunk";
+  x_mov_rr rsi r13; x_mov_rr rdx rax; x_call "_jet_abstract";
+  x_mov_rr rsi rbx; x_mov_rr rdx rax; x_call "_jet_abstract";
+  x_mov_rr rbx rax;                    -- fork_b
+  x_mov_rr rdi r12; x_call "_jl_ign1"; x_mov_rr rdx rax;
+  x_mov_rr rdi r14; x_mov_rr rsi r12; x_mov_rr rcx rbx;
+  x_call "_jl_triage";
+  x_jmp "_jlm_ret";
+  x_label "_jlm_fw_fail";
+  x_add_ri rsp 16; x_jmp "_jlm_gen";
+
+  x_label "_jlm_fast_bool";
+  -- r12 = on_true, r13 = on_false
+  x_load_disp rdi rsp 0; x_load_disp rsi rsp 8; x_load_disp rdx rsp 40; x_load_disp rcx rsp 24;
+  x_call "_jl_expr"; x_mov_rr r14 rax; -- sc
+  x_load_disp rdi rsp 0; x_load_disp rsi rsp 8; x_load_disp rdx rsp 40; x_mov_rr rcx r12;
+  x_call "_jl_expr"; x_mov_rr rdi rax; x_call "_jl_thunk"; x_mov_rr r12 rax; -- t_body
+  x_load_disp rdi rsp 0; x_load_disp rsi rsp 8; x_load_disp rdx rsp 40; x_mov_rr rcx r13;
+  x_call "_jl_expr"; x_mov_rr rdi rax; x_call "_jl_thunk"; x_mov_rr r13 rax; -- f_body
+  x_load_disp rdi rsp 24; x_call "_jl_is_bool";
+  x_test_rr rax rax; x_jz "_jlm_fb_non";
+  x_mov_rr rdi r12; x_call "_jl_ign1"; x_mov_rr rdx rax;
+  x_mov_rr rdi r14; x_mov_rr rsi r13; x_load_disp rcx rbp 120;
+  x_call "_jl_triage"; x_jmp "_jlm_ret";
+  x_label "_jlm_fb_non";
+  x_load_disp rdi rbp 168; x_load_disp rsi rbp 216; x_call "_jl_temp"; x_mov_rr rbx rax; -- sv
+  x_load_disp rdi rbp 136; x_call "_jl_ign1"; x_push rax;
+  x_load_disp rdi rbp 136; x_call "_jl_ign2"; x_push rax;
+  x_mov_imm64 rdi 0; x_mov_rr rsi rbx; x_call "_vm_alloc_fork";
+  x_mov_rr rdi rax; x_mov_rr rsi r12; x_pop rcx; x_pop rdx; x_call "_jl_triage";
+  x_mov_rr rdi rax; x_call "_jl_thunk";
+  x_mov_rr rsi rbx; x_mov_rr rdx rax; x_call "_jet_abstract"; x_mov_rr r12 rax; -- on_stem
+  x_load_disp rdi rbp 136; x_call "_jl_ign2"; x_mov_rr rcx rax;
+  x_mov_rr rdi r14; x_mov_rr rsi r13; x_mov_rr rdx r12;
+  x_call "_jl_triage"; x_jmp "_jlm_ret";
+
+  x_label "_jlm_fast_list";
+  -- r10=hp, r11=tp, r12=on_nil, r13=on_cons
+  x_push r10; x_push r11;
+  x_mov_rr rdi r10; x_call "_jl_simple_binder";
+  x_test_rr rax rax; x_jz "_jlm_fw_fail";
+  x_mov_rr rbx rdx;                    -- h_nm
+  x_load_disp rdi rsp 0; x_call "_jl_simple_binder";
+  x_test_rr rax rax; x_jz "_jlm_fw_fail";
+  x_mov_rr r14 rdx;                    -- t_nm
+  x_load_disp rdi rsp 16; x_load_disp rsi rsp 24; x_load_disp rdx rsp 56; x_load_disp rcx rsp 40;
+  x_call "_jl_expr"; x_push rax;       -- [rsp+0]=sc, [rsp+8]=tp, [rsp+16]=hp
+  x_load_disp rdi rsp 24; x_load_disp rsi rsp 32; x_load_disp rdx rsp 64; x_mov_rr rcx r12;
+  x_call "_jl_expr"; x_mov_rr rdi rax; x_call "_jl_thunk"; x_mov_rr r12 rax; -- nil_b
+  -- env2, ienv2
+  x_load_disp rdi rsp 8;  x_load_disp rsi rsp 24; x_call "_jl_pat_env";
+  x_load_disp rdi rsp 16; x_mov_rr rsi rax; x_call "_jl_pat_env"; x_push rax;
+  x_load_disp rdi rsp 16; x_load_disp rsi rsp 40; x_call "_jl_drop_pat";
+  x_load_disp rdi rsp 24; x_mov_rr rsi rax; x_call "_jl_drop_pat";
+  x_pop rdi; x_mov_rr rsi rax;
+  x_load_disp rdx rsp 64; x_mov_rr rcx r13;
+  x_call "_jl_expr";
+  x_mov_rr rdi rax; x_call "_jl_thunk";
+  x_mov_rr rsi r14; x_mov_rr rdx rax; x_call "_jet_abstract";
+  x_mov_rr rsi rbx; x_mov_rr rdx rax; x_call "_jet_abstract"; x_mov_rr r13 rax; -- cons_b
+  x_load_disp rdi rbp 136; x_call "_jl_ign1"; x_mov_rr rdx rax;
+  x_pop rdi; x_add_ri rsp 16;          -- rdi=sc, drop tp, hp
+  x_mov_rr rsi r12; x_mov_rr rcx r13;
+  x_call "_jl_triage"; x_jmp "_jlm_ret";
+
+  -- 3. General lower_match
+  x_label "_jlm_gen";
+  x_load_disp rdi rsp 8; x_load_disp rsi rsp 24; x_call "_jl_is_int";
+  x_mov_rr r12 rax;                    -- scrut_is_int
+  -- Check if scrut is <"var" | v>
+  x_load_disp rdi rsp 24; x_call "_jl_pat_kind";
+  x_cmp_ri rax 5; x_jnz "_jlm_gen_tmp";
+  x_mov_rr rsi rdx; x_load_disp rdx rsp 0; x_call "_jet_lookup";
+  x_load_disp r8 r15 vm_off_nodes;
+  x_load_sib8 rcx r8 rax; x_mov_rr rdx rcx; x_and_ri rdx 3; x_cmp_ri rdx tag_fork; x_jnz "_jlm_gen_v";
+  x_mov_rr r9 rcx; x_shr_ri r9 2; x_and_ri r9 mask30;
+  x_load_sib8 r10 r8 r9; x_test_rr r10 r10; x_jnz "_jlm_gen_v";
+  -- Existing variable <<>, existing_name>!
+  x_shr_ri rcx 32;                     -- existing_name
+  x_load_disp rdi rsp 0; x_load_disp rsi rsp 8; x_mov_rr rdx r12;
+  x_load_disp r8 rsp 16; x_load_disp r9 rsp 32;
+  x_call "_jl_match_arms";
+  x_jmp "_jlm_ret";
+
+  x_label "_jlm_gen_v";
+  x_mov_rr r13 rax;                    -- sc_val
+  x_jmp "_jlm_gen_bind";
+  x_label "_jlm_gen_tmp";
+  x_load_disp rdi rsp 0; x_load_disp rsi rsp 8; x_load_disp rdx rsp 40; x_load_disp rcx rsp 24;
+  x_call "_jl_expr"; x_mov_rr r13 rax; -- lower(scrut)
+  x_label "_jlm_gen_bind";
+  x_load_disp rdi rsp 16; x_call "_vm_alloc_int";
+  x_load_disp rdi rbp 176; x_mov_rr rsi rax; x_call "_jl_temp"; x_mov_rr r14 rax; -- name
+  x_load_disp rdi rsp 0; x_load_disp rsi rsp 8; x_mov_rr rdx r12; x_mov_rr rcx r14;
+  x_load_disp r8 rsp 16; x_load_disp r9 rsp 32;
+  x_call "_jl_match_arms";
+  x_mov_rr rsi r14; x_mov_rr rdx rax; x_call "_jet_abstract";
+  x_mov_rr rdi rax; x_mov_rr rsi r13; x_call "_jl_app";
+
+  x_label "_jlm_ret";
+  x_add_ri rsp 64;
+  x_pop r14; x_pop r13; x_pop r12; x_pop rbx; x_ret;
+
+  -- _jl_match_arms(rdi=env, rsi=int_env, rdx=scrut_is_int, rcx=name, r8=depth, r9=arms) -> term
+  x_label "_jl_match_arms";
+  x_push rbx; x_push r12; x_push r13; x_push r14;
+  x_sub_ri rsp 80;
+  -- [0]=env, [8]=ienv, [16]=scrut_is_int, [24]=name, [32]=depth, [40]=d1, [48]=arms, [56]=pat, [64]=guard, [72]=body
+  x_store_disp rsp 0 rdi; x_store_disp rsp 8 rsi; x_store_disp rsp 16 rdx;
+  x_store_disp rsp 24 rcx; x_store_disp rsp 32 r8;
+  x_add_ri r8 1; x_store_disp rsp 40 r8;
+  x_store_disp rsp 48 r9;
+
+  x_load_disp r8 r15 vm_off_nodes;
+  x_load_sib8 rax r8 r9; x_mov_rr rcx rax; x_and_ri rcx 3;
+  x_cmp_ri rcx tag_fork; x_jz "_jlma_arm";
+  x_load_disp rax rbp 88; x_jmp "_jlma_ret"; -- constant <"err" | "match_failure">
+
+  x_label "_jlma_arm";
+  x_mov_rr r12 rax; x_shr_ri r12 2; x_and_ri r12 mask30; -- arm
+  x_shr_ri rax 32; x_mov_rr r13 rax;                     -- rest
+  x_load_sib8 rax r8 r12; x_shr_ri rax 32; x_mov_rr rdi rax; x_call "_jl_u3";
+  x_store_disp rsp 56 rax; x_store_disp rsp 64 rdx; x_store_disp rsp 72 rcx;
+  x_mov_rr rdi rax; x_call "_jl_pat_kind";               -- rax=k, rdx=inner
+  x_mov_rr r14 rdx;                                      -- inner (v or lit)
+  x_load_disp rcx rsp 64;                                -- guard
+  x_test_rr rcx rcx; x_jnz "_jlma_guarded";
+
+  -- Unguarded arms:
+  x_cmp_ri rax 4; x_jz "_jlma_wild0";
+  x_cmp_ri rax 5; x_jz "_jlma_var0";
+  x_cmp_ri rax 6; x_jz "_jlma_lit0";
+  x_cmp_ri rax 7; x_jz "_jlma_int0";
+  x_jmp "_jlma_gen";
+
+  x_label "_jlma_wild0";
+  x_load_disp rdi rsp 0; x_load_disp rsi rsp 8; x_load_disp rdx rsp 40; x_load_disp rcx rsp 72;
+  x_call "_jl_expr"; x_jmp "_jlma_ret";
+
+  x_label "_jlma_var0";
+  x_mov_imm64 rdi 0; x_load_disp rsi rsp 24; x_call "_vm_alloc_fork"; -- var name
+  x_mov_rr rdi r14; x_mov_rr rsi rax; x_call "_vm_alloc_fork";
+  x_mov_rr rdi rax; x_load_disp rsi rsp 0; x_call "_vm_alloc_fork"; x_mov_rr rbx rax; -- env2
+  x_load_disp rax rsp 16; x_test_rr rax rax; x_jz "_jlma_v0_d";
+  x_mov_rr rdi r14; x_load_disp rsi rsp 8; x_call "_vm_alloc_fork"; x_jmp "_jlma_v0_go";
+  x_label "_jlma_v0_d";
+  x_mov_rr rdi r14; x_load_disp rsi rsp 8; x_call "_jl_drop_name";
+  x_label "_jlma_v0_go";
+  x_mov_rr rdi rbx; x_mov_rr rsi rax; x_load_disp rdx rsp 40; x_load_disp rcx rsp 72;
+  x_call "_jl_expr"; x_jmp "_jlma_ret";
+
+  x_label "_jlma_int0";
+  x_load_disp rax rsp 16; x_test_rr rax rax; x_jz "_jlma_lit0";
+  -- Check collect_int_prefix(arms): count >= 4 -> BST!
+  x_load_disp rdi rsp 48; x_call "_jl_collect_ints"; -- rax=count, rdx=sorted, rcx=after
+  x_cmp_ri rax 4; x_jl "_jlma_lit0";
+  x_mov_rr r12 rdx; x_mov_rr r13 rcx;  -- sorted, after
+  -- fail_nm = temp("bst_fail", <ExtInt(depth), name>)
+  x_load_disp rdi rsp 32; x_call "_vm_alloc_int";
+  x_mov_rr rdi rax; x_load_disp rsi rsp 24; x_call "_vm_alloc_fork";
+  x_load_disp rdi rbp 200; x_mov_rr rsi rax; x_call "_jl_temp"; x_mov_rr rbx rax; -- fail_nm
+  x_load_disp rsi rbp 0; x_load_disp rdx rbp 232; x_call "_jet_primitive";        -- int_cmp_p
+  -- build_bst(rsp_frame=rsp, int_cmp_p=rax, fail_nm=rbx, node_id=1, entries=r12)
+  x_mov_rr rdi rsp; x_mov_rr rsi rax; x_mov_rr rdx rbx; x_mov_imm64 rcx 1; x_mov_rr r8 r12;
+  x_call "_jl_build_bst";
+  x_mov_rr rsi rbx; x_mov_rr rdx rax; x_call "_jet_abstract"; x_mov_rr r14 rax;
+  -- go after
+  x_load_disp rdi rsp 0; x_load_disp rsi rsp 8; x_load_disp rdx rsp 16;
+  x_load_disp rcx rsp 24; x_load_disp r8 rsp 32; x_mov_rr r9 r13;
+  x_call "_jl_match_arms";
+  x_mov_rr rdi rax; x_call "_jl_thunk";
+  x_mov_rr rdi r14; x_mov_rr rsi rax; x_call "_jl_app";
+  x_jmp "_jlma_ret";
+
+  x_label "_jlma_lit0";
+  -- match_literal (var name) lit (lower body) (thunk (go rest))
+  x_load_disp rdi rsp 0; x_load_disp rsi rsp 8; x_load_disp rdx rsp 40; x_load_disp rcx rsp 72;
+  x_call "_jl_expr"; x_mov_rr rbx rax; -- lower body
+  x_load_disp rdi rsp 0; x_load_disp rsi rsp 8; x_load_disp rdx rsp 16;
+  x_load_disp rcx rsp 24; x_load_disp r8 rsp 32; x_mov_rr r9 r13;
+  x_call "_jl_match_arms";
+  x_mov_rr rdi rax; x_call "_jl_thunk"; x_mov_rr r12 rax; -- fail
+  x_mov_imm64 rdi 0; x_load_disp rsi rsp 24; x_call "_vm_alloc_fork";
+  x_mov_rr rdi rax; x_mov_rr rsi r14; x_mov_rr rdx rbx; x_mov_rr rcx r12;
+  x_call "_jl_match_lit"; x_jmp "_jlma_ret";
+
+  x_label "_jlma_guarded";
+  -- rcx = <g>; check wild/var with is_guaranteed_bool g
+  x_cmp_ri rax 4; x_jz "_jlma_wg";
+  x_cmp_ri rax 5; x_jnz "_jlma_gen";
+  x_load_disp r8 r15 vm_off_nodes;
+  x_load_sib8 rbx r8 rcx; x_shr_ri rbx 2; x_and_ri rbx mask30; -- g
+  x_mov_rr rdi rbx; x_call "_jl_is_bool"; x_test_rr rax rax; x_jz "_jlma_gen";
+  -- var v, <g> (bool)
+  x_mov_imm64 rdi 0; x_load_disp rsi rsp 24; x_call "_vm_alloc_fork";
+  x_mov_rr rdi r14; x_mov_rr rsi rax; x_call "_vm_alloc_fork";
+  x_mov_rr rdi rax; x_load_disp rsi rsp 0; x_call "_vm_alloc_fork"; x_mov_rr r12 rax; -- env2
+  x_load_disp rax rsp 16; x_test_rr rax rax; x_jz "_jlma_vg_d";
+  x_mov_rr rdi r14; x_load_disp rsi rsp 8; x_call "_vm_alloc_fork"; x_jmp "_jlma_vg_go";
+  x_label "_jlma_vg_d";
+  x_mov_rr rdi r14; x_load_disp rsi rsp 8; x_call "_jl_drop_name";
+  x_label "_jlma_vg_go";
+  x_mov_rr r14 rax;                    -- ienv2
+  x_mov_rr rdi r12; x_mov_rr rsi r14; x_load_disp rdx rsp 40; x_mov_rr rcx rbx;
+  x_call "_jl_expr"; x_push rax;       -- g_term
+  x_mov_rr rdi r12; x_mov_rr rsi r14; x_load_disp rdx rsp 48; x_load_disp rcx rsp 80;
+  x_call "_jl_expr"; x_mov_rr rdi rax; x_call "_jl_thunk";
+  x_mov_rr rdi rax; x_call "_jl_ign1"; x_push rax; -- on_stem
+  x_load_disp rdi rsp 16; x_load_disp rsi rsp 24; x_load_disp rdx rsp 32;
+  x_load_disp rcx rsp 40; x_load_disp r8 rsp 48; x_mov_rr r9 r13;
+  x_call "_jl_match_arms"; x_mov_rr rdi rax; x_call "_jl_thunk";
+  x_mov_rr rsi rax; x_pop rdx; x_pop rdi; x_load_disp rcx rbp 120;
+  x_call "_jl_triage"; x_jmp "_jlma_ret";
+
+  x_label "_jlma_wg";
+  x_load_disp r8 r15 vm_off_nodes;
+  x_load_sib8 rbx r8 rcx; x_shr_ri rbx 2; x_and_ri rbx mask30; -- g
+  x_mov_rr rdi rbx; x_call "_jl_is_bool"; x_test_rr rax rax; x_jz "_jlma_gen";
+  x_load_disp rdi rsp 0; x_load_disp rsi rsp 8; x_load_disp rdx rsp 40; x_mov_rr rcx rbx;
+  x_call "_jl_expr"; x_push rax;
+  x_load_disp rdi rsp 8; x_load_disp rsi rsp 16; x_load_disp rdx rsp 48; x_load_disp rcx rsp 80;
+  x_call "_jl_expr"; x_mov_rr rdi rax; x_call "_jl_thunk";
+  x_mov_rr rdi rax; x_call "_jl_ign1"; x_push rax;
+  x_load_disp rdi rsp 16; x_load_disp rsi rsp 24; x_load_disp rdx rsp 32;
+  x_load_disp rcx rsp 40; x_load_disp r8 rsp 48; x_mov_rr r9 r13;
+  x_call "_jl_match_arms"; x_mov_rr rdi rax; x_call "_jl_thunk";
+  x_mov_rr rsi rax; x_pop rdx; x_pop rdi; x_load_disp rcx rbp 120;
+  x_call "_jl_triage"; x_jmp "_jlma_ret";
+
+  -- General arm: next = temp(#next, name); apply(abstract(next, build), thunk(go rest))
+  x_label "_jlma_gen";
+  x_load_disp rdi rbp 184; x_load_disp rsi rsp 24; x_call "_jl_temp"; x_mov_rr rbx rax; -- next
+  x_mov_imm64 rdi 0; x_mov_rr rsi rbx; x_call "_vm_alloc_fork"; x_push rax; -- [rsp+0]=fail = var next
+  x_load_disp rdi rsp 64; x_load_disp rsi rsp 8; x_call "_jl_pat_env"; x_mov_rr r12 rax; -- env2
+  x_load_disp rdi rsp 64; x_load_disp rsi rsp 16; x_call "_jl_drop_pat"; x_mov_rr r14 rax; -- ienv2
+  x_mov_rr rdi r12; x_mov_rr rsi r14; x_load_disp rdx rsp 48; x_load_disp rcx rsp 80;
+  x_call "_jl_expr"; x_push rax;       -- [rsp+0]=on_ok, [rsp+8]=fail
+  x_load_disp rax rsp 80;              -- guard
+  x_test_rr rax rax; x_jz "_jlma_gn_ng";
+  x_load_disp r8 r15 vm_off_nodes;
+  x_load_sib8 rcx r8 rax; x_shr_ri rcx 2; x_and_ri rcx mask30; -- guard expr
+  x_push rcx;
+  x_mov_rr rdi r12; x_mov_rr rsi r14; x_load_disp rdx rsp 64; x_call "_jl_expr";
+  x_mov_rr r12 rax;                    -- g_term
+  x_pop rdi; x_call "_jl_is_bool";
+  x_mov_rr r14 rax;                    -- is_bool
+  x_load_disp rdi rsp 0; x_call "_jl_thunk"; x_mov_rr rdi rax; x_call "_jl_ign1"; x_push rax; -- on_stem
+  x_test_rr r14 r14; x_jz "_jlma_gn_nb";
+  x_load_disp rcx rbp 120; x_jmp "_jlma_gn_tr";
+  x_label "_jlma_gn_nb";
+  x_load_disp rdi rsp 16; x_call "_jl_ign2"; x_mov_rr rcx rax;
+  x_label "_jlma_gn_tr";
+  x_mov_rr rdi r12; x_load_disp rsi rsp 16; x_pop rdx; x_call "_jl_triage";
+  x_store_disp rsp 0 rax;              -- guarded on_ok
+  x_label "_jlma_gn_ng";
+  x_mov_imm64 rdi 0; x_load_disp rsi rsp 40; x_call "_vm_alloc_fork"; -- var name
+  x_mov_rr rsi rax; x_mov_imm64 rdi 0; x_load_disp rdx rsp 72;
+  x_pop rcx; x_pop r8;                 -- yes=on_ok, fail=var next
+  x_call "_jl_cpat";
+  x_mov_rr rsi rbx; x_mov_rr rdx rax; x_call "_jet_abstract"; x_mov_rr r14 rax;
+  x_load_disp rdi rsp 0; x_load_disp rsi rsp 8; x_load_disp rdx rsp 16;
+  x_load_disp rcx rsp 24; x_load_disp r8 rsp 32; x_mov_rr r9 r13;
+  x_call "_jl_match_arms";
+  x_mov_rr rdi rax; x_call "_jl_thunk";
+  x_mov_rr rdi r14; x_mov_rr rsi rax; x_call "_jl_app";
+
+  x_label "_jlma_ret";
+  x_add_ri rsp 80;
+  x_pop r14; x_pop r13; x_pop r12; x_pop rbx; x_ret;
+
+  -- _jl_collect_ints(rdi = arms) -> rax = count, rdx = sorted_list(<k,body>), rcx = after
+  x_label "_jl_collect_ints";
+  x_push rbx; x_push r12; x_push r13; x_push r14;
+  x_mov_rr r12 rdi;                    -- rem
+  x_mov_imm64 r13 0;                   -- sorted
+  x_mov_imm64 r14 0;                   -- count
+  x_label "_jlci_lp";
+  x_load_disp r8 r15 vm_off_nodes;
+  x_load_sib8 rax r8 r12; x_mov_rr rcx rax; x_and_ri rcx 3; x_cmp_ri rcx tag_fork; x_jnz "_jlci_done";
+  x_mov_rr rbx rax; x_shr_ri rbx 2; x_and_ri rbx mask30; -- arm
+  x_shr_ri rax 32; x_push rax;                           -- rest
+  x_load_sib8 rax r8 rbx; x_shr_ri rax 32; x_mov_rr rdi rax; x_call "_jl_u3";
+  x_test_rr rdx rdx; x_jnz "_jlci_stop";
+  x_push rcx;                          -- body
+  x_mov_rr rdi rax; x_call "_jl_pat_kind";
+  x_pop rcx;                           -- body
+  x_cmp_ri rax 7; x_jnz "_jlci_stop";  -- must be int_lit
+  x_pop r12;                           -- advance rem = rest
+  -- Check if k (rdx) already in sorted (r13), else insert ascending by signed int64!
+  x_push rcx; x_push rdx;              -- [8]=body, [0]=k_h
+  x_mov_rr rdi rdx; x_call "_vm_coerce_int64";
+  x_test_rr rdx rdx; x_jz "_jlci_skip";
+  x_mov_rr rbx rax;                    -- k_val
+  -- Insert into sorted list r13 (if duplicate, skip!)
+  x_mov_rr rdi r13; x_mov_rr rsi rbx; x_load_disp rdx rsp 0; x_load_disp rcx rsp 8;
+  x_call "_jl_int_insert";             -- rax=new_sorted, rdx=1(added)/0(dup)
+  x_mov_rr r13 rax;
+  x_add_rr r14 rdx;
+  x_label "_jlci_skip";
+  x_add_ri rsp 16;
+  x_jmp "_jlci_lp";
+  x_label "_jlci_stop";
+  x_add_ri rsp 8;
+  x_label "_jlci_done";
+  x_mov_rr rax r14; x_mov_rr rdx r13; x_mov_rr rcx r12;
+  x_pop r14; x_pop r13; x_pop r12; x_pop rbx; x_ret;
+
+  -- _jl_int_insert(rdi = sorted, rsi = k_val, rdx = k_h, rcx = body_h) -> rax = new_sorted, rdx = 1/0
+  x_label "_jl_int_insert";
+  x_push rbx; x_push r12; x_push r13; x_push r14;
+  x_push rdx; x_push rcx;              -- [8]=k_h, [0]=body_h
+  x_mov_rr r12 rdi; x_mov_rr r13 rsi;  -- cur, k_val
+  x_mov_imm64 rbx 0;                   -- prefix_rev
+  x_label "_jlii_s_lp";
+  x_load_disp r8 r15 vm_off_nodes;
+  x_load_sib8 rax r8 r12; x_mov_rr rcx rax; x_and_ri rcx 3; x_cmp_ri rcx tag_fork; x_jnz "_jlii_s_put";
+  x_mov_rr r14 rax; x_shr_ri r14 2; x_and_ri r14 mask30; -- entry
+  x_load_sib8 r9 r8 r14;
+  x_mov_rr rdi r9; x_shr_ri rdi 2; x_and_ri rdi mask30;  -- hk_h
+  x_push rax;
+  x_call "_vm_coerce_int64";
+  x_pop r10;                           -- node word
+  x_cmp_rr r13 rax; x_jz "_jlii_s_dup";
+  x_jl "_jlii_s_put";
+  x_shr_ri r10 32; x_mov_rr r12 r10;   -- rest
+  x_mov_rr rdi r14; x_mov_rr rsi rbx; x_call "_vm_alloc_fork"; x_mov_rr rbx rax;
+  x_jmp "_jlii_s_lp";
+  x_label "_jlii_s_dup";
+  x_mov_imm64 rdx 0;
+  -- Rebuild original list from rbx onto r12
+  x_label "_jlii_s_rb";
+  x_test_rr rbx rbx; x_jz "_jlii_s_ret";
+  x_load_disp r8 r15 vm_off_nodes;
+  x_load_sib8 rax r8 rbx;
+  x_mov_rr rdi rax; x_shr_ri rdi 2; x_and_ri rdi mask30;
+  x_shr_ri rax 32; x_mov_rr rbx rax;
+  x_mov_rr rsi r12; x_push rdx; x_call "_vm_alloc_fork"; x_pop rdx;
+  x_mov_rr r12 rax;
+  x_jmp "_jlii_s_rb";
+  x_label "_jlii_s_put";
+  x_load_disp rdi rsp 8; x_load_disp rsi rsp 0; x_call "_vm_alloc_fork";
+  x_mov_rr rdi rax; x_mov_rr rsi r12; x_call "_vm_alloc_fork";
+  x_mov_rr r12 rax; x_mov_imm64 rdx 1;
+  x_jmp "_jlii_s_rb";
+  x_label "_jlii_s_ret";
+  x_mov_rr rax r12;
+  x_add_ri rsp 16;
+  x_pop r14; x_pop r13; x_pop r12; x_pop rbx; x_ret;
+
+  -- _jl_build_bst(rdi=ma_frame, rsi=int_cmp_p, rdx=fail_nm, rcx=node_id, r8=entries) -> term
+  x_label "_jl_build_bst";
+  x_push rbx; x_push r12; x_push r13; x_push r14;
+  x_push rdi; x_push rsi; x_push rdx; x_push rcx; -- [24]=ma_frame, [16]=int_cmp_p, [8]=fail_nm, [0]=node_id
+  x_mov_rr r12 r8;                     -- entries
+  -- Count n
+  x_mov_imm64 r13 0; x_mov_rr r9 r12;
+  x_load_disp r10 r15 vm_off_nodes;
+  x_label "_jlbb_cnt";
+  x_load_sib8 rax r10 r9; x_mov_rr rcx rax; x_and_ri rcx 3; x_cmp_ri rcx tag_fork; x_jnz "_jlbb_cntd";
+  x_add_ri r13 1; x_shr_ri rax 32; x_mov_rr r9 rax; x_jmp "_jlbb_cnt";
+  x_label "_jlbb_cntd";
+  x_test_rr r13 r13; x_jnz "_jlbb_n1";
+  x_mov_imm64 rdi 0; x_load_disp rsi rsp 8; x_call "_vm_alloc_fork";
+  x_mov_rr rdi rax; x_mov_imm64 rsi 1; x_call "_jl_app"; x_jmp "_jlbb_ret";
+  x_label "_jlbb_n1";
+  x_cmp_ri r13 1; x_jnz "_jlbb_n2";
+  x_load_sib8 rax r10 r12; x_shr_ri rax 2; x_and_ri rax mask30;
+  x_load_sib8 rbx r10 rax;
+  x_mov_rr r14 rbx; x_shr_ri r14 2; x_and_ri r14 mask30; -- k
+  x_shr_ri rbx 32;                                       -- b
+  x_load_disp r11 rsp 24;
+  x_load_disp rdi r11 0; x_load_disp rsi r11 8; x_load_disp rdx r11 40; x_mov_rr rcx rbx;
+  x_call "_jl_expr"; x_mov_rr r13 rax;
+  x_mov_imm64 rdi 0; x_load_disp rsi rsp 8; x_call "_vm_alloc_fork"; x_mov_rr rbx rax; -- var fail_nm
+  x_load_disp r11 rsp 24;
+  x_mov_imm64 rdi 0; x_load_disp rsi r11 24; x_call "_vm_alloc_fork";
+  x_mov_rr rdi rax; x_mov_rr rsi r14; x_mov_rr rdx r13; x_mov_rr rcx rbx;
+  x_call "_jl_match_lit"; x_jmp "_jlbb_ret";
+  x_label "_jlbb_n2";
+  x_cmp_ri r13 2; x_jnz "_jlbb_n3";
+  -- Unpack (k1,b1) and (k2,b2)
+  x_load_sib8 rax r10 r12;
+  x_mov_rr rbx rax; x_shr_ri rbx 2; x_and_ri rbx mask30;
+  x_shr_ri rax 32;
+  x_load_sib8 rcx r10 rax; x_shr_ri rcx 2; x_and_ri rcx mask30;
+  x_load_sib8 r8 r10 rbx; x_load_sib8 r9 r10 rcx;
+  x_mov_rr rdi r8; x_shr_ri rdi 2; x_and_ri rdi mask30; x_push rdi; -- k1
+  x_shr_ri r8 32; x_push r8;                                        -- b1
+  x_mov_rr rdi r9; x_shr_ri rdi 2; x_and_ri rdi mask30; x_mov_rr r14 rdi; -- k2
+  x_shr_ri r9 32; x_mov_rr rbx r9;                                        -- b2
+  x_load_disp r11 rsp 40;
+  x_load_disp rdi r11 0; x_load_disp rsi r11 8; x_load_disp rdx r11 40; x_mov_rr rcx rbx;
+  x_call "_jl_expr"; x_mov_rr r13 rax;
+  x_mov_imm64 rdi 0; x_load_disp rsi rsp 24; x_call "_vm_alloc_fork"; x_mov_rr rbx rax;
+  x_load_disp r11 rsp 40;
+  x_mov_imm64 rdi 0; x_load_disp rsi r11 24; x_call "_vm_alloc_fork";
+  x_mov_rr rdi rax; x_mov_rr rsi r14; x_mov_rr rdx r13; x_mov_rr rcx rbx;
+  x_call "_jl_match_lit";
+  x_mov_rr rdi rax; x_call "_jl_thunk"; x_mov_rr rbx rax; -- thunk second
+  x_pop rcx;                           -- b1
+  x_load_disp r11 rsp 32;
+  x_load_disp rdi r11 0; x_load_disp rsi r11 8; x_load_disp rdx r11 40;
+  x_call "_jl_expr"; x_mov_rr r13 rax;
+  x_load_disp r11 rsp 32;
+  x_mov_imm64 rdi 0; x_load_disp rsi r11 24; x_call "_vm_alloc_fork";
+  x_pop rsi;                           -- k1
+  x_mov_rr rdi rax; x_mov_rr rdx r13; x_mov_rr rcx rbx;
+  x_call "_jl_match_lit"; x_jmp "_jlbb_ret";
+
+  x_label "_jlbb_n3";
+  -- Split entries at mid = n >> 1 into left_e, (mid_k, mid_b), right_e
+  x_shr_ri r13 1;
+  x_mov_imm64 rbx 0;                   -- left_rev
+  x_label "_jlbb_sp";
+  x_test_rr r13 r13; x_jz "_jlbb_spd";
+  x_load_disp r10 r15 vm_off_nodes;
+  x_load_sib8 rax r10 r12;
+  x_mov_rr rdi rax; x_shr_ri rdi 2; x_and_ri rdi mask30;
+  x_shr_ri rax 32; x_mov_rr r12 rax;
+  x_mov_rr rsi rbx; x_call "_vm_alloc_fork"; x_mov_rr rbx rax;
+  x_sub_ri r13 1;
+  x_jmp "_jlbb_sp";
+  x_label "_jlbb_spd";
+  x_mov_rr rdi rbx; x_call "_jp_rev"; x_push rax; -- [rsp+0]=left_e
+  x_load_disp r10 r15 vm_off_nodes;
+  x_load_sib8 rax r10 r12;
+  x_mov_rr rbx rax; x_shr_ri rbx 2; x_and_ri rbx mask30;
+  x_shr_ri rax 32; x_push rax;         -- [rsp+0]=right_e, [rsp+8]=left_e
+  x_load_sib8 rcx r10 rbx;
+  x_mov_rr rax rcx; x_shr_ri rax 2; x_and_ri rax mask30; x_push rax; -- [rsp+0]=mid_k
+  x_shr_ri rcx 32; x_push rcx;         -- [rsp+0]=mid_b, [8]=mid_k, [16]=right_e, [24]=left_e, [32]=node_id, [40]=fail_nm, [48]=int_cmp_p, [56]=ma_frame
+  -- cmp_v = temp("bst_cmp", <ExtInt(depth), ExtInt(node_id)>)
+  x_load_disp r11 rsp 56;
+  x_load_disp rdi r11 32; x_call "_vm_alloc_int"; x_mov_rr r12 rax;
+  x_load_disp rdi rsp 32; x_call "_vm_alloc_int";
+  x_mov_rr rdi r12; x_mov_rr rsi rax; x_call "_vm_alloc_fork";
+  x_load_disp rdi rbp 208; x_mov_rr rsi rax; x_call "_jl_temp"; x_mov_rr rbx rax; -- cmp_v
+  -- on_mid = lower(mid_b)
+  x_load_disp r11 rsp 56;
+  x_load_disp rdi r11 0; x_load_disp rsi r11 8; x_load_disp rdx r11 40; x_load_disp rcx rsp 0;
+  x_call "_jl_expr"; x_mov_rr r12 rax; -- on_mid
+  -- on_lt = build_bst(node_id*2+1, left_e)
+  x_load_disp rdi rsp 56; x_load_disp rsi rsp 48; x_load_disp rdx rsp 40;
+  x_load_disp rcx rsp 32; x_shl_ri rcx 1; x_add_ri rcx 1;
+  x_load_disp r8 rsp 24;
+  x_call "_jl_build_bst"; x_mov_rr r13 rax; -- on_lt
+  -- on_gt = build_bst(node_id*2+2, right_e)
+  x_load_disp rdi rsp 56; x_load_disp rsi rsp 48; x_load_disp rdx rsp 40;
+  x_load_disp rcx rsp 32; x_shl_ri rcx 1; x_add_ri rcx 2;
+  x_load_disp r8 rsp 16;
+  x_call "_jl_build_bst"; x_mov_rr r14 rax; -- on_gt
+  -- neq_b = triage(lt_test, thunk on_gt, ign1(thunk on_lt), ign2(thunk leaf))
+  x_mov_rr rdi r14; x_call "_jl_thunk"; x_mov_rr r14 rax;
+  x_mov_rr rdi r13; x_call "_jl_thunk"; x_mov_rr rdi rax; x_call "_jl_ign1"; x_mov_rr r13 rax;
+  x_mov_imm64 rdi 0; x_mov_rr rsi rbx; x_call "_vm_alloc_fork"; x_push rax; -- var cmp_v
+  x_load_disp rdi rbp 224; x_call "_vm_alloc_stem";
+  x_load_disp rdi rsp 0; x_mov_rr rsi rax; x_call "_jl_fork";
+  x_load_disp rdi rbp 72; x_mov_rr rsi rax; x_call "_jl_app"; -- lt_test
+  x_mov_rr rdi rax; x_mov_rr rsi r14; x_mov_rr rdx r13; x_load_disp rcx rbp 120;
+  x_call "_jl_triage";
+  x_mov_rr rdi rax; x_call "_jl_thunk"; x_mov_rr r14 rax; -- thunk neq_b
+  x_mov_rr rdi r12; x_call "_jl_thunk"; x_mov_rr rdi rax; x_call "_jl_ign1"; x_mov_rr r13 rax; -- ign1(thunk on_mid)
+  x_load_disp rdi rbp 216; x_call "_vm_alloc_stem";
+  x_pop rdi; x_mov_rr rsi rax; x_call "_jl_fork";
+  x_load_disp rdi rbp 72; x_mov_rr rsi rax; x_call "_jl_app"; -- eq_test
+  x_mov_rr rdi rax; x_mov_rr rsi r14; x_mov_rr rdx r13; x_load_disp rcx rbp 120;
+  x_call "_jl_triage";
+  x_mov_rr rsi rbx; x_mov_rr rdx rax; x_call "_jet_abstract"; x_mov_rr r14 rax;
+  -- cmp_call = apply(int_cmp_p, fork(var name, constant mid_k))
+  x_load_disp rdi rsp 8; x_call "_vm_alloc_stem"; x_mov_rr r13 rax;
+  x_load_disp r11 rsp 56;
+  x_mov_imm64 rdi 0; x_load_disp rsi r11 24; x_call "_vm_alloc_fork";
+  x_mov_rr rdi rax; x_mov_rr rsi r13; x_call "_jl_fork";
+  x_load_disp rdi rsp 48; x_mov_rr rsi rax; x_call "_jl_app";
+  x_mov_rr rdi r14; x_mov_rr rsi rax; x_call "_jl_app";
+  x_add_ri rsp 32;
+  x_label "_jlbb_ret";
+  x_add_ri rsp 32;
+  x_pop r14; x_pop r13; x_pop r12; x_pop rbx; x_ret
+]
+
+-- ── Core Expression Lowerer & Entry Points (Jets 17 & 18) ────────────────────
+
+def lower_expr_entry_code = asm_pack_items [
+  -- _jl_expr(rdi = scope, rsi = int_env, rdx = depth, rcx = node) -> term
+  x_label "_jl_expr";
+  x_push rbx; x_push r12; x_push r13; x_push r14;
+  x_push rdi; x_push rsi; x_push rdx; x_push rcx; -- [24]=scope, [16]=ienv, [8]=depth, [0]=node
+  x_mov_rr rdi rcx; x_call "_jl_ast_tag";
+  x_cmp_ri rax 0; x_jl "_jle_inv";
+  x_mov_rr r12 rdx;                    -- args
+  x_load_disp r8 r15 vm_off_b_len; x_load_sib8 rcx r8 rax;
+  x_load_disp r8 r15 vm_off_b_off; x_load_sib8 r9 r8 rax;
+  x_load_disp r8 r15 vm_off_b_buf; x_add_rr r9 r8;
+  x_cmp_ri rcx 2; x_jz "_jle_2";
+  x_cmp_ri rcx 3; x_jz "_jle_3";
+  x_cmp_ri rcx 4; x_jz "_jle_4";
+  x_cmp_ri rcx 5; x_jz "_jle_5";
+  x_cmp_ri rcx 7; x_jz "_jle_7";
+  x_jmp "_jle_inv";
+
+  -- 7-byte tags: "literal", "int_lit"
+  x_label "_jle_7";
+  x_load32_disp rax r9 0;
+  x_cmp_ri rax 1702127980; x_jz "_jle_lit";
+  x_cmp_ri rax 1601465961; x_jnz "_jle_inv";
+  x_label "_jle_lit";
+  x_mov_rr rdi r12; x_call "_jl_u1";
+  x_mov_rr rdi rax; x_call "_vm_alloc_stem";
+  x_jmp "_jle_ret";
+
+  -- 2-byte tags: "fn", "or"
+  x_label "_jle_2";
+  x_load_u8_disp rax r9 0; x_load_u8_disp r10 r9 1; x_shl_ri r10 8; x_or_rr rax r10;
+  x_cmp_ri rax 28262; x_jz "_jle_fn";
+  x_cmp_ri rax 29295; x_jnz "_jle_inv";
+  -- "or" | a, b
+  x_mov_rr rdi r12; x_call "_jl_u2"; x_mov_rr r13 rax; x_mov_rr r14 rdx; -- a, b
+  x_load_disp rdi rsp 24; x_load_disp rsi rsp 16; x_load_disp rdx rsp 8; x_mov_rr rcx r13;
+  x_call "_jl_expr"; x_mov_rr rbx rax; -- ta
+  x_load_disp rdi rsp 24; x_load_disp rsi rsp 16; x_load_disp rdx rsp 8; x_mov_rr rcx r14;
+  x_call "_jl_expr"; x_mov_rr r14 rax; -- tb
+  x_mov_rr rdi r13; x_call "_jl_is_bool";
+  x_test_rr rax rax; x_jz "_jle_or_disj";
+  x_mov_rr rdi r14; x_call "_jl_thunk";
+  x_mov_rr rdi rbx; x_mov_rr rsi rax; x_load_disp rdx rbp 128; x_load_disp rcx rbp 120;
+  x_call "_jl_triage"; x_jmp "_jle_ret";
+  x_label "_jle_or_disj";
+  x_load_disp rdi rsp 8; x_call "_vm_alloc_int";
+  x_load_disp rdi rbp 192; x_mov_rr rsi rax; x_call "_jl_temp"; x_mov_rr r12 rax; -- shared
+  x_mov_imm64 rdi 0; x_mov_rr rsi r12; x_call "_vm_alloc_fork";
+  x_mov_rr rdi rax; x_mov_imm64 rsi 1; x_call "_jl_app";
+  x_mov_rr rdi rax; x_call "_jl_thunk"; x_mov_rr r13 rax; -- thunk(force(var shared))
+  x_mov_rr rdi r13; x_call "_jl_ign2"; x_mov_rr rcx rax;
+  x_mov_rr rdi rbx; x_mov_rr rsi r13; x_load_disp rdx rbp 128;
+  x_call "_jl_triage";
+  x_mov_rr rsi r12; x_mov_rr rdx rax; x_call "_jet_abstract"; x_mov_rr r13 rax;
+  x_mov_rr rdi r14; x_call "_jl_thunk";
+  x_mov_rr rdi r13; x_mov_rr rsi rax; x_call "_jl_app";
+  x_jmp "_jle_ret";
+
+  x_label "_jle_fn";
+  x_mov_rr rdi r12; x_call "_jl_u2"; x_mov_rr r13 rax; x_mov_rr r14 rdx; -- params, body
+  -- bind_parameters(params, scope)
+  x_mov_rr rbx r13; x_load_disp r12 rsp 24;
+  x_label "_jle_bp";
+  x_load_disp r8 r15 vm_off_nodes;
+  x_load_sib8 rax r8 rbx; x_mov_rr rcx rax; x_and_ri rcx 3; x_cmp_ri rcx tag_fork; x_jnz "_jle_bpd";
+  x_mov_rr rdi rax; x_shr_ri rdi 2; x_and_ri rdi mask30;
+  x_shr_ri rax 32; x_mov_rr rbx rax;
+  x_push rdi; x_call "_jl_user_var"; x_pop rdi;
+  x_mov_rr rsi rax; x_call "_vm_alloc_fork";
+  x_mov_rr rdi rax; x_mov_rr rsi r12; x_call "_vm_alloc_fork"; x_mov_rr r12 rax;
+  x_jmp "_jle_bp";
+  x_label "_jle_bpd";
+  x_mov_rr rdi r13; x_load_disp rsi rsp 16; x_call "_jl_drop_names";
+  x_mov_rr rdi r12; x_mov_rr rsi rax; x_load_disp rdx rsp 8; x_add_ri rdx 1; x_mov_rr rcx r14;
+  x_call "_jl_expr"; x_mov_rr r14 rax; -- lowered body
+  -- lambda(params, body) = fold right using rev(params)
+  x_mov_rr rdi r13; x_call "_jp_rev"; x_mov_rr rbx rax;
+  x_label "_jle_lam";
+  x_test_rr rbx rbx; x_jz "_jle_lamd";
+  x_load_disp r8 r15 vm_off_nodes;
+  x_load_sib8 rax r8 rbx;
+  x_mov_rr rdi rax; x_shr_ri rdi 2; x_and_ri rdi mask30;
+  x_shr_ri rax 32; x_mov_rr rbx rax;
+  x_call "_jl_user_name";
+  x_mov_rr rsi rax; x_mov_rr rdx r14; x_call "_jet_abstract"; x_mov_rr r14 rax;
+  x_jmp "_jle_lam";
+  x_label "_jle_lamd";
+  x_mov_rr rax r14; x_jmp "_jle_ret";
+
+  -- 3-byte tags: "var", "app", "let", "rec", "and", "not"
+  x_label "_jle_3";
+  x_load_u8_disp rax r9 0; x_load_u8_disp r10 r9 1; x_shl_ri r10 8; x_or_rr rax r10;
+  x_load_u8_disp r10 r9 2; x_shl_ri r10 16; x_or_rr rax r10;
+  x_cmp_ri rax 7496054; x_jz "_jle_var";
+  x_cmp_ri rax 7368801; x_jz "_jle_app";
+  x_cmp_ri rax 7628140; x_jz "_jle_let";
+  x_cmp_ri rax 6514034; x_jz "_jle_rec";
+  x_cmp_ri rax 6581857; x_jz "_jle_and";
+  x_cmp_ri rax 7630702; x_jnz "_jle_inv";
+  -- "not"
+  x_mov_rr rdi r12; x_call "_jl_u1";
+  x_load_disp rdi rsp 24; x_load_disp rsi rsp 16; x_load_disp rdx rsp 8; x_mov_rr rcx rax;
+  x_call "_jl_expr";
+  x_mov_rr rdi rax; x_load_disp rsi rbp 104; x_load_disp rdx rbp 112; x_load_disp rcx rbp 120;
+  x_call "_jl_triage"; x_jmp "_jle_ret";
+
+  x_label "_jle_var";
+  x_mov_rr rdi r12; x_call "_jl_u1";
+  x_mov_rr rsi rax; x_load_disp rdx rsp 24; x_call "_jet_lookup"; x_jmp "_jle_ret";
+
+  x_label "_jle_app";
+  x_mov_rr rdi r12; x_call "_jl_u2"; x_mov_rr r14 rdx;
+  x_load_disp rdi rsp 24; x_load_disp rsi rsp 16; x_load_disp rdx rsp 8; x_mov_rr rcx rax;
+  x_call "_jl_expr"; x_mov_rr rbx rax;
+  x_load_disp rdi rsp 24; x_load_disp rsi rsp 16; x_load_disp rdx rsp 8; x_mov_rr rcx r14;
+  x_call "_jl_expr";
+  x_mov_rr rdi rbx; x_mov_rr rsi rax; x_call "_jl_app"; x_jmp "_jle_ret";
+
+  x_label "_jle_and";
+  x_mov_rr rdi r12; x_call "_jl_u2"; x_mov_rr r14 rdx;
+  x_load_disp rdi rsp 24; x_load_disp rsi rsp 16; x_load_disp rdx rsp 8; x_mov_rr rcx rax;
+  x_call "_jl_expr"; x_mov_rr rbx rax;
+  x_load_disp rdi rsp 24; x_load_disp rsi rsp 16; x_load_disp rdx rsp 8; x_mov_rr rcx r14;
+  x_call "_jl_expr";
+  x_mov_rr rdi rax; x_call "_jl_thunk"; x_mov_rr rdi rax; x_call "_jl_ign1"; x_mov_rr rdx rax;
+  x_mov_rr rdi rbx; x_load_disp rsi rbp 96; x_load_disp rcx rbp 120;
+  x_call "_jl_triage"; x_jmp "_jle_ret";
+
+  x_label "_jle_let";
+  x_mov_rr rdi r12; x_call "_jl_u3"; x_mov_rr rbx rax; x_mov_rr r13 rdx; x_mov_rr r14 rcx; -- name, val, body
+  x_mov_rr rdi rbx; x_call "_jl_user_var";
+  x_mov_rr rdi rbx; x_mov_rr rsi rax; x_call "_vm_alloc_fork";
+  x_mov_rr rdi rax; x_load_disp rsi rsp 24; x_call "_vm_alloc_fork"; x_mov_rr r12 rax; -- inner
+  x_load_disp rdi rsp 16; x_mov_rr rsi r13; x_call "_jl_is_int";
+  x_test_rr rax rax; x_jz "_jle_let_ni";
+  x_mov_rr rdi rbx; x_load_disp rsi rsp 16; x_call "_vm_alloc_fork"; x_jmp "_jle_let_go";
+  x_label "_jle_let_ni";
+  x_mov_rr rdi rbx; x_load_disp rsi rsp 16; x_call "_jl_drop_name";
+  x_label "_jle_let_go";
+  x_mov_rr rdi r12; x_mov_rr rsi rax; x_load_disp rdx rsp 8; x_add_ri rdx 1; x_mov_rr rcx r14;
+  x_call "_jl_expr"; x_mov_rr r14 rax;
+  x_mov_rr rdi rbx; x_call "_jl_user_name";
+  x_mov_rr rsi rax; x_mov_rr rdx r14; x_call "_jet_abstract"; x_mov_rr r14 rax;
+  x_load_disp rdi rsp 24; x_load_disp rsi rsp 16; x_load_disp rdx rsp 8; x_mov_rr rcx r13;
+  x_call "_jl_expr";
+  x_mov_rr rdi r14; x_mov_rr rsi rax; x_call "_jl_app"; x_jmp "_jle_ret";
+
+  x_label "_jle_rec";
+  x_mov_rr rdi r12; x_call "_jl_u2"; x_mov_rr rbx rax; x_mov_rr r14 rdx; -- name, body
+  x_mov_rr rdi rbx; x_call "_jl_user_var";
+  x_mov_rr rdi rbx; x_mov_rr rsi rax; x_call "_vm_alloc_fork";
+  x_mov_rr rdi rax; x_load_disp rsi rsp 24; x_call "_vm_alloc_fork"; x_mov_rr r12 rax;
+  x_mov_rr rdi rbx; x_load_disp rsi rsp 16; x_call "_jl_drop_name";
+  x_mov_rr rdi r12; x_mov_rr rsi rax; x_load_disp rdx rsp 8; x_add_ri rdx 1; x_mov_rr rcx r14;
+  x_call "_jl_expr"; x_mov_rr r14 rax;
+  x_mov_rr rdi rbx; x_call "_jl_user_name";
+  x_mov_rr rsi rax; x_mov_rr rdx r14; x_call "_jet_abstract";
+  x_load_disp rdi rbp 80; x_mov_rr rsi rax; x_call "_jl_app"; x_jmp "_jle_ret";
+
+  -- 4-byte tags: "fork", "prim", "stem"
+  x_label "_jle_4";
+  x_load32_disp rax r9 0;
+  x_cmp_ri rax 1802661734; x_jz "_jle_fork";
+  x_cmp_ri rax 1835627120; x_jz "_jle_prim";
+  x_cmp_ri rax 1835365491; x_jnz "_jle_inv";
+  -- "stem"
+  x_mov_rr rdi r12; x_call "_jl_u1";
+  x_load_disp rdi rsp 24; x_load_disp rsi rsp 16; x_load_disp rdx rsp 8; x_mov_rr rcx rax;
+  x_call "_jl_expr"; x_mov_rr rdi rax; x_call "_jl_stem"; x_jmp "_jle_ret";
+
+  x_label "_jle_fork";
+  x_mov_rr rdi r12; x_call "_jl_u2"; x_mov_rr r14 rdx;
+  x_load_disp rdi rsp 24; x_load_disp rsi rsp 16; x_load_disp rdx rsp 8; x_mov_rr rcx rax;
+  x_call "_jl_expr"; x_mov_rr rbx rax;
+  x_load_disp rdi rsp 24; x_load_disp rsi rsp 16; x_load_disp rdx rsp 8; x_mov_rr rcx r14;
+  x_call "_jl_expr";
+  x_mov_rr rdi rbx; x_mov_rr rsi rax; x_call "_jl_fork"; x_jmp "_jle_ret";
+
+  x_label "_jle_prim";
+  x_mov_rr rdi r12; x_call "_jl_u2"; x_mov_rr r13 rax; x_mov_rr r14 rdx;
+  x_load_disp rsi rbp 0; x_mov_rr rdx r13; x_call "_jet_primitive"; x_mov_rr rbx rax;
+  x_load_disp rdi rsp 24; x_load_disp rsi rsp 16; x_load_disp rdx rsp 8; x_mov_rr rcx r14;
+  x_call "_jl_expr";
+  x_mov_rr rdi rbx; x_mov_rr rsi rax; x_call "_jl_app"; x_jmp "_jle_ret";
+
+  -- 5-byte tag: "match"
+  x_label "_jle_5";
+  x_load32_disp rax r9 0; x_cmp_ri rax 1668571501; x_jnz "_jle_inv";
+  x_load_u8_disp rax r9 4; x_cmp_ri rax 104; x_jnz "_jle_inv";
+  x_mov_rr rdi r12; x_call "_jl_u2"; x_mov_rr rcx rax; x_mov_rr r8 rdx;
+  x_load_disp rdi rsp 24; x_load_disp rsi rsp 16; x_load_disp rdx rsp 8;
+  x_call "_jl_lower_match"; x_jmp "_jle_ret";
+
+  x_label "_jle_inv";
+  x_mov_abs64 rdi "_lstr_inv_ast"; x_mov_imm64 rsi 11; x_call "_vm_alloc_bytes_copy";
+  x_mov_rr rdi rax; x_load_disp rsi rsp 0; x_call "_jp_rose1";
+
+  x_label "_jle_ret";
+  x_add_ri rsp 32;
+  x_pop r14; x_pop r13; x_pop r12; x_pop rbx; x_ret;
+
+  -- _jl_term_env(rdi = values) -> rax = env | -1
+  x_label "_jl_term_env";
+  x_push rbx; x_push r12; x_push r13;
+  x_mov_rr r12 rdi; x_mov_imm64 rbx 0;
+  x_label "_jlte_lp";
+  x_load_disp r8 r15 vm_off_nodes;
+  x_load_sib8 rax r8 r12; x_mov_rr rcx rax; x_and_ri rcx 3;
+  x_test_rr rcx rcx; x_jz "_jlte_rev";
+  x_cmp_ri rcx tag_fork; x_jnz "_jlte_bad";
+  x_mov_rr r13 rax; x_shr_ri r13 2; x_and_ri r13 mask30;
+  x_shr_ri rax 32; x_mov_rr r12 rax;
+  x_load_sib8 rax r8 r13; x_mov_rr rcx rax; x_and_ri rcx 3; x_cmp_ri rcx tag_fork; x_jnz "_jlte_bad";
+  x_mov_rr r13 rax; x_shr_ri r13 2; x_and_ri r13 mask30; -- name
+  x_shr_ri rax 32; x_mov_rr rdi rax; x_call "_vm_alloc_stem"; -- constant value
+  x_mov_rr rdi r13; x_mov_rr rsi rax; x_call "_vm_alloc_fork";
+  x_mov_rr rdi rax; x_mov_rr rsi rbx; x_call "_vm_alloc_fork"; x_mov_rr rbx rax;
+  x_jmp "_jlte_lp";
+  x_label "_jlte_rev";
+  x_mov_rr rdi rbx; x_call "_jp_rev";
+  x_pop r13; x_pop r12; x_pop rbx; x_ret;
+  x_label "_jlte_bad";
+  x_mov_imm64 rax (-1); x_pop r13; x_pop r12; x_pop rbx; x_ret;
+
+  -- Jet 17: _jet_compile_with_env(rsi = prims, rdx = values, rcx = defs) -> <true, compiled> | <false, err> | -2
+  x_label "_jet_compile_with_env";
+  x_push rbx; x_push rbp; x_push r12; x_push r13; x_push r14;
+  x_sub_ri rsp 272;
+  x_mov_rr rbp rsp;
+  x_mov_rr r12 rsi;                    -- prims
+  x_mov_rr r14 rcx;                    -- defs
+  -- Validate defs spine upfront (before any _vm_drive!)
+  x_mov_rr r9 r14;
+  x_load_disp r8 r15 vm_off_nodes;
+  x_label "_jcwe_chk";
+  x_load_sib8 rax r8 r9; x_mov_rr rcx rax; x_and_ri rcx 3;
+  x_test_rr rcx rcx; x_jz "_jcwe_chkok";
+  x_cmp_ri rcx tag_fork; x_jnz "_jcwe_fb";
+  x_mov_rr r10 rax; x_shr_ri r10 2; x_and_ri r10 mask30;
+  x_load_sib8 r11 r8 r10; x_and_ri r11 3; x_cmp_ri r11 tag_fork; x_jnz "_jcwe_fb";
+  x_shr_ri rax 32; x_mov_rr r9 rax; x_jmp "_jcwe_chk";
+  x_label "_jcwe_chkok";
+  x_mov_rr rdi rdx; x_call "_jl_term_env";
+  x_cmp_ri rax 0; x_jl "_jcwe_fb";
+  x_mov_rr r13 rax;                    -- env
+  x_mov_imm64 rbx 0;                   -- compiled_rev = Leaf
+
+  x_label "_jcwe_loop";
+  x_load_disp r8 r15 vm_off_nodes;
+  x_load_sib8 rax r8 r14; x_mov_rr rcx rax; x_and_ri rcx 3;
+  x_test_rr rcx rcx; x_jz "_jcwe_done";
+  x_mov_rr r9 rax; x_shr_ri r9 2; x_and_ri r9 mask30; -- <name, body>
+  x_shr_ri rax 32; x_mov_rr r14 rax;                  -- rest
+  x_load_sib8 rax r8 r9;
+  x_mov_rr r10 rax; x_shr_ri r10 2; x_and_ri r10 mask30; -- name
+  x_mov_rr r11 rax; x_shr_ri r11 32;                     -- body
+  x_push r10; x_push r11;
+  x_mov_rr rdi r12; x_call "_jl_init";
+  x_pop rcx;                           -- body
+  x_mov_rr rdi r13; x_mov_imm64 rsi 0; x_mov_imm64 rdx 0;
+  x_call "_jl_expr";                   -- term_h
+  x_pop r10;                           -- name
+  -- Push 5 live handles (prims=r12, env=r13, rest=r14, compiled_rev=rbx, name=r10) onto vm->stack for GC safety!
+  x_push rax;                          -- term_h
+  x_push r10;
+  x_load_disp rcx r15 vm_off_sp; x_add_ri rcx 5;
+  x_load_disp rdx r15 vm_off_k_cap;
+  x_cmp_rr rcx rdx; x_jle "_jcwe_stk_ok";
+  x_call "_vm_grow_stack";
+  x_label "_jcwe_stk_ok";
+  x_pop r10;
+  x_load_disp rcx r15 vm_off_sp;
+  x_load_disp r9 r15 vm_off_stack;
+  x_mov_rr rdx r12; x_shl_ri rdx 2; x_store_sib8 r9 rcx rdx; x_add_ri rcx 1;
+  x_mov_rr rdx r13; x_shl_ri rdx 2; x_store_sib8 r9 rcx rdx; x_add_ri rcx 1;
+  x_mov_rr rdx r14; x_shl_ri rdx 2; x_store_sib8 r9 rcx rdx; x_add_ri rcx 1;
+  x_mov_rr rdx rbx; x_shl_ri rdx 2; x_store_sib8 r9 rcx rdx; x_add_ri rcx 1;
+  x_mov_rr rdx r10; x_shl_ri rdx 2; x_store_sib8 r9 rcx rdx; x_add_ri rcx 1;
+  x_store_disp r15 vm_off_sp rcx;
+  x_pop rsi;                           -- term_h
+  x_call "_jet_eval_term";             -- rax = <true, val> | <false, msg>
+  -- Pop the 5 GC-remapped handles back!
+  x_load_disp rcx r15 vm_off_sp; x_sub_ri rcx 5;
+  x_store_disp r15 vm_off_sp rcx;
+  x_load_disp r9 r15 vm_off_stack;
+  x_load_sib8 r12 r9 rcx; x_shr_ri r12 2; x_and_ri r12 mask30; x_add_ri rcx 1;
+  x_load_sib8 r13 r9 rcx; x_shr_ri r13 2; x_and_ri r13 mask30; x_add_ri rcx 1;
+  x_load_sib8 r14 r9 rcx; x_shr_ri r14 2; x_and_ri r14 mask30; x_add_ri rcx 1;
+  x_load_sib8 rbx r9 rcx; x_shr_ri rbx 2; x_and_ri rbx mask30; x_add_ri rcx 1;
+  x_load_sib8 r10 r9 rcx; x_shr_ri r10 2; x_and_ri r10 mask30;
+  -- Unpack eval result
+  x_load_disp r8 r15 vm_off_nodes;
+  x_load_sib8 rdx r8 rax;
+  x_mov_rr rcx rdx; x_shr_ri rcx 2; x_and_ri rcx mask30; -- flag (1=true, 0=false)
+  x_shr_ri rdx 32;                                       -- val or msg
+  x_cmp_ri rcx 1; x_jnz "_jcwe_err";
+  -- Success! env = <<name, Stem(val)>, env>, compiled_rev = <<name, val>, compiled_rev>
+  x_push r10; x_push rdx;
+  x_mov_rr rdi rdx; x_call "_vm_alloc_stem";
+  x_load_disp rdi rsp 8; x_mov_rr rsi rax; x_call "_vm_alloc_fork";
+  x_mov_rr rdi rax; x_mov_rr rsi r13; x_call "_vm_alloc_fork"; x_mov_rr r13 rax;
+  x_pop rsi; x_pop rdi; x_call "_vm_alloc_fork";
+  x_mov_rr rdi rax; x_mov_rr rsi rbx; x_call "_vm_alloc_fork"; x_mov_rr rbx rax;
+  x_jmp "_jcwe_loop";
+
+  x_label "_jcwe_err";
+  x_push r10; x_push rdx;
+  x_mov_abs64 rdi "_lstr_def"; x_mov_imm64 rsi 10; x_call "_vm_alloc_bytes_copy";
+  x_mov_rr rdi rax; x_pop rdx; x_pop rsi; x_call "_jp_rose2";
+  x_mov_imm64 rdi 0; x_mov_rr rsi rax; x_call "_vm_alloc_fork";
+  x_jmp "_jcwe_ret";
+
+  x_label "_jcwe_done";
+  x_mov_rr rdi rbx; x_call "_jp_rev";
+  x_mov_imm64 rdi 1; x_mov_rr rsi rax; x_call "_vm_alloc_fork";
+  x_jmp "_jcwe_ret";
+
+  x_label "_jcwe_fb";
+  x_mov_imm64 rax (-2);
+  x_label "_jcwe_ret";
+  x_add_ri rsp 272;
+  x_pop r14; x_pop r13; x_pop r12; x_pop rbp; x_pop rbx; x_ret;
+
+  -- Jet 18: _jet_compile_accept(rsi = prims, rdx = values, rcx = expr) -> <true, thunk> | <false, msg> | -2
+  x_label "_jet_compile_accept";
+  x_push rbx; x_push rbp; x_push r12; x_push r13; x_push r14;
+  x_sub_ri rsp 272;
+  x_mov_rr rbp rsp;
+  x_mov_rr r12 rsi; x_mov_rr r14 rcx;
+  x_mov_rr rdi rdx; x_call "_jl_term_env";
+  x_cmp_ri rax 0; x_jl "_jca_fb";
+  x_mov_rr r13 rax;
+  x_mov_rr rdi r12; x_call "_jl_init";
+  x_mov_rr rdi r13; x_mov_imm64 rsi 0; x_mov_imm64 rdx 0; x_mov_rr rcx r14;
+  x_call "_jl_expr";
+  x_mov_rr rdi rax; x_call "_jl_thunk";
+  x_mov_rr rsi rax; x_call "_jet_eval_term";
+  x_jmp "_jca_ret";
+  x_label "_jca_fb";
+  x_mov_imm64 rax (-2);
+  x_label "_jca_ret";
+  x_add_ri rsp 272;
+  x_pop r14; x_pop r13; x_pop r12; x_pop rbp; x_pop rbx; x_ret
+]
+
+export def tcvm_lower_code =
+  list_concat [
+    lower_helpers_code;
+    lower_match_code;
+    lower_expr_entry_code
+  ]
+
+export def tcvm_lower_rodata = lower_rodata
+
+spec tcvm_lower_code
+  "Pure-Tuna x86-64 Merkle-authenticated compiler lowering jets (compile_with_env, compile_accept)."
+  status implemented
+  caps []
+  accept "Assembles lower_helpers_code + lower_rodata cleanly" =
+    match asm_assemble_fast 4096 (list_concat [lower_helpers_code; lower_rodata]) with
+    | <"ok" | bs, _, tbl> ->
+        prim("bytes.len", bs) > 100
+        && asm_find_fast tbl "_jl_init" >= 4096
+        && asm_find_fast tbl "_jl_triage" >= 4096
+    | _ -> false
