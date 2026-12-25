@@ -124,4 +124,44 @@ printf 'a\0b' > "$work/nul.tuna"
 if bin/tuna perf --memory "$work/nul.tuna" >"$work/out" 2>"$work/err"; then exit 1; fi
 grep -F 'NUL byte' "$work/err"
 
+# Shared in-image AST entrypoints: parse once via core/source_check_parse, then run
+# check_ast, memory_ast, and perf_ast directly over the shared AST items.
+sigs_tpack="$work/sigs.tpack"
+if [[ -f bin/.cache/core_source_check_sigs.tpack ]]; then
+  sigs_tpack="bin/.cache/core_source_check_sigs.tpack"
+else
+  TCVM_SELFHOST_FUEL=100000000000 bin/tuna pack core/source_check_sigs packages/core_source_check/sigs.tuna "$sigs_tpack" >/dev/null
+fi
+TCVM_SELFHOST_FUEL=100000000000 bin/tuna pack core/source_check packages/core_source_check/check.tuna "$work/check.tpack" native/core_source_check_parse.tpack "$sigs_tpack" >/dev/null &
+pid_chk=$!
+TCVM_SELFHOST_FUEL=100000000000 bin/tuna pack core/memory packages/core_perf/memory.tuna "$work/memory.tpack" native/core_source_check_parse.tpack >/dev/null &
+pid_mem=$!
+TCVM_SELFHOST_FUEL=100000000000 bin/tuna pack core/perf packages/core_perf/perf.tuna "$work/perf.tpack" >/dev/null &
+pid_prf=$!
+wait "$pid_chk" "$pid_mem" "$pid_prf"
+cat > "$work/ast_driver.tuna" <<'TUNA'
+import "core/source_check_parse" [parse_source_items]
+import "core/source_check" [check_ast]
+import "core/memory" [memory_ast]
+import "core/perf" [perf_ast]
+
+export def run_shared src =
+  match parse_source_items src with
+  | <"ok" | items> ->
+      let c = check_ast [] "shared.tuna" items in
+      let m = memory_ast items in
+      let p = perf_ast "shared.tuna" items true in
+      c ++ "\n---\n" ++ m ++ "\n---\n" ++ p
+  | <"err" | msg> -> "parse_err:" ++ msg
+  | _ -> "parse_err"
+TUNA
+TCVM_SELFHOST_FUEL=100000000000 bin/tuna pack app/ast_driver "$work/ast_driver.tuna" "$work/ast_driver.tpack" \
+  native/core_source_check_parse.tpack "$work/check.tpack" "$work/memory.tpack" "$work/perf.tpack" >/dev/null
+shared_src=$'def rec fib n = match n <= 1 with | true -> n | false -> fib (n - 1) + fib (n - 2)\ndef greet s = s ++ "!"'
+shared_out=$(bin/tcvm eval "$work/ast_driver.tpack" run_shared "$shared_src")
+grep -F 'fib : Nat -> Nat' <<< "$shared_out" >/dev/null
+grep -F 'summary memory candidate=0 slice=0 concat=1' <<< "$shared_out" >/dev/null
+grep -F 'big-o fib : O(2^N)' <<< "$shared_out" >/dev/null
+grep -F 'shared.tuna:0 [HIGH BIG-O] fib:' <<< "$shared_out" >/dev/null
+
 echo 'Native perf checks passed'

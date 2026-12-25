@@ -35,3 +35,4 @@ echo 'Native builds, typing and proof checks passed'
 ./test-fs
 ./test-sha256
 ./test-serve-leak
+./test-image-dispatch

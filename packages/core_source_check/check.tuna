@@ -64,23 +64,37 @@ def rec wrap_checked_args args body =
   | a :: rest -> te_app (te_lam "$pa" (wrap_checked_args rest body)) a
 
 def lower_prim lower name args =
-  match prim_sig name with
-  | <"some" | arity, helper, ret_ty> ->
+  match name == "tree.step" with
+  | true ->
       let? largs = lower_expr_list lower args in
       let n = list_len largs in
-      (match arity == 0 && n == 0 with
-       | true -> ok_r (te_app (te_var helper) te_leaf)
+      (match n == 2 with
+       | true -> ok_r (apply_args (te_var "__prim_2_step") largs)
        | false ->
-           (match arity == 0 && n == 1 with
-            | true -> ok_r (apply_args (te_var helper) largs)
+           (match n == 3 with
+            | true -> ok_r (apply_args (te_var "__prim_3_step") largs)
             | false ->
-                (match n == arity with
+                (match n == 1 with
+                 | true -> ok_r (wrap_checked_args largs (prim_ret_expr ty_tree))
+                 | false -> err_r "wrong arity for primitive tree.step")))
+  | false ->
+      (match prim_sig name with
+       | <"some" | arity, helper, ret_ty> ->
+           let? largs = lower_expr_list lower args in
+           let n = list_len largs in
+           (match arity == 0 && n == 0 with
+            | true -> ok_r (te_app (te_var helper) te_leaf)
+            | false ->
+                (match arity == 0 && n == 1 with
                  | true -> ok_r (apply_args (te_var helper) largs)
                  | false ->
-                     (match n == 1 && arity > 1 with
-                      | true -> ok_r (wrap_checked_args largs (prim_ret_expr ret_ty))
-                      | false -> err_r ("wrong arity for primitive " ++ name)))))
-  | _ -> err_r ("unsupported primitive " ++ name)
+                     (match n == arity with
+                      | true -> ok_r (apply_args (te_var helper) largs)
+                      | false ->
+                          (match n == 1 && arity > 1 with
+                           | true -> ok_r (wrap_checked_args largs (prim_ret_expr ret_ty))
+                           | false -> err_r ("wrong arity for primitive " ++ name)))))
+       | _ -> err_r ("unsupported primitive " ++ name))
 
 def seq_check check_expr cont = te_app (te_lam "$_" cont) check_expr
 
@@ -353,8 +367,7 @@ def select_exports defs =
   in
   collect defs []
 
-def check_module pkg_env source =
-  let? items = parse_source_items source in
+export def check_items pkg_env items =
   let rec pass items env defs specs report =
     match items with
     | [] ->
@@ -375,6 +388,19 @@ def check_module pkg_env source =
     | _ -> err_r "unexpected top-level item"
   in
   pass items checker_internal_env [] [] ""
+
+export def check_ast pkg_env fname items =
+  match check_items pkg_env items with
+  | <"ok" | <report, _>> -> "ok\n" ++ report
+  | <"err" | msg> ->
+      (match fname == "" with
+       | true -> "error\n" ++ msg
+       | false -> "error\n" ++ fname ++ ": " ++ msg)
+  | _ -> "error\ninvalid typechecker result"
+
+def check_module pkg_env source =
+  let? items = parse_source_items source in
+  check_items pkg_env items
 
 -- Multi-package bundle format:
 -- @bundle\n
@@ -465,3 +491,19 @@ spec check_source "Check single-file and multi-package Tuna sources with Hindley
     let bad = "def f x = x + 1\ndef b = f \"no\"" in
     bytes_starts_with "ok\n" (check_source good)
     && bytes_starts_with "error\nb: type mismatch" (check_source bad)
+  accept "checks check_ast, 2-arg/3-arg tree.step, core/ui, and image.* prims" =
+    let src =
+      "import \"core/ui\" [ui_text, ui_validate]\n"
+      ++ "def s2 st = prim(\"tree.step\", 100, st)\n"
+      ++ "def s3 f x = prim(\"tree.step\", 100, f, x)\n"
+      ++ "def res = prim(\"image.resolve\", \"main\")\n"
+      ++ "def defs = prim(\"image.defs\", <>)\n"
+      ++ "def view = ui_validate (ui_text \"hi\" \"default\")\n"
+    in
+    match parse_source_items src with
+    | <"ok" | items> ->
+        let out = check_ast [] "t.tuna" items in
+        bytes_starts_with "ok\n" out
+        && bytes_find out "defs : List(String)" >= 0
+        && bytes_find out "view : Tree" >= 0
+    | _ -> false

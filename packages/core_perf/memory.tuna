@@ -198,9 +198,11 @@ def report items =
   in
   go items (counts []) false []
 
+export def memory_ast items = report items
+
 export def memory_source src =
   match parse_source_items src with
-  | <"ok" | items> -> report items
+  | <"ok" | items> -> memory_ast items
   | <"err" | msg> -> "error\n" ++ msg
   | _ -> "error\ninvalid source"
 
