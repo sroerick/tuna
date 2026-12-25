@@ -870,43 +870,46 @@ def mc_chain_branch_arm_region_ok helpers fname params pat guard body =
       in
       if not base_ok then false
       else
-        match body with
-        | <"e_match" | scrut, arms> ->
-            if not (mc_callee_expr_pure allowed scrut
-                    && mc_scalar_guard_ok scrut) then false
-            else if list_len arms == 0 then false
-            else
-              let rec go xs =
-                match xs with
-                | [] -> true
-                | <"arm" | pat2, guard2, abody2> :: rest ->
-                    let pat2_ok =
-                      match pat2 with
-                      | <"p_wild" |> -> true
-                      | <"p_bool" | _> -> true
-                      | <"p_num" | _> -> true
-                      | <"p_leaf" |> -> true
-                      | _ -> false
-                    in
-                    let gok =
-                      match guard2 with
-                      | <> -> true
-                      | <g> ->
-                          mc_callee_expr_pure allowed g
-                          && mc_scalar_guard_ok g
-                      | _ -> false
-                    in
-                    let bok =
-                      mc_callee_expr_pure allowed abody2
-                      || (match mc_chain_call_target_allowed helpers fname params pat allowed abody2 with
-                          | <"ok" | _, _, _> -> true
-                          | _ -> false)
-                    in
-                    pat2_ok && gok && bok && go rest
-                | _ :: _ -> false
-              in
-              go arms
-        | _ -> false
+        let rec cont allow expr =
+          match expr with
+          | <"e_match" | scrut, arms> ->
+              if not (mc_callee_expr_pure allow scrut
+                      && mc_scalar_guard_ok scrut) then false
+              else if list_len arms == 0 then false
+              else
+                let rec go xs =
+                  match xs with
+                  | [] -> true
+                  | <"arm" | pat2, guard2, abody2> :: rest ->
+                      let pat2_ok =
+                        match pat2 with
+                        | <"p_wild" |> -> true
+                        | <"p_bool" | _> -> true
+                        | <"p_num" | _> -> true
+                        | <"p_leaf" |> -> true
+                        | _ -> false
+                      in
+                      let gok =
+                        match guard2 with
+                        | <> -> true
+                        | <g> ->
+                            mc_callee_expr_pure allow g
+                            && mc_scalar_guard_ok g
+                        | _ -> false
+                      in
+                      let bok =
+                        mc_callee_expr_pure allow abody2
+                        || (match mc_chain_call_target_allowed helpers fname params pat allow abody2 with
+                            | <"ok" | _, _, _> -> true
+                            | _ -> cont allow abody2)
+                      in
+                      pat2_ok && gok && bok && go rest
+                  | _ :: _ -> false
+                in
+                go arms
+          | _ -> false
+        in
+        cont allowed body
 
 def mc_chain_seq_arm_region_ok helpers fname params pat guard body =
   match params with
@@ -1071,24 +1074,29 @@ def mc_chain_branch_matches_val helpers fname val params pat body =
   | [] -> false
   | _param :: extras ->
       let allowed = list_concat [mc_pat_var_names pat; extras] in
+      let rec cont allow expr =
+        match expr with
+        | <"e_match" | _, arms> ->
+            let rec go xs =
+              match xs with
+              | [] -> true
+              | <"arm" | _, _, abody> :: rest ->
+                  let arm_ok =
+                    match mc_chain_call_target_allowed helpers fname params pat allow abody with
+                    | <"ok" | _, iparams, ibody> ->
+                        (match iparams with
+                         | ip0 :: _ -> mc_callee_matches_val val ip0 ibody
+                         | [] -> false)
+                    | _ -> cont allow abody
+                  in
+                  arm_ok && go rest
+              | _ :: rest -> false
+            in
+            go arms
+        | _ -> true
+      in
       match body with
-      | <"e_match" | _, arms> ->
-          let rec go xs =
-            match xs with
-            | [] -> true
-            | <"arm" | _, _, abody> :: rest ->
-                let arm_ok =
-                  match mc_chain_call_target_allowed helpers fname params pat allowed abody with
-                  | <"ok" | _, iparams, ibody> ->
-                      (match iparams with
-                       | ip0 :: _ -> mc_callee_matches_val val ip0 ibody
-                       | [] -> false)
-                  | _ -> true
-                in
-                arm_ok && go rest
-            | _ :: rest -> false
-          in
-          go arms
+      | <"e_match" | _, _> -> cont allowed body
       | _ -> false
 
 def mc_chain_seq_matches_val helpers fname val params pat body =
@@ -1623,41 +1631,58 @@ def rec mc_plan_scalar_ok helpers name val shadows plan =
         in
         if not base_ok then false
         else
+          let rec cont pvs allow budget depth expr =
+            if mc_callee_expr_scalar_inline_ok
+                 pvs pextras forbidden budget expr then true
+            else if budget <= 0 || depth <= 0 then false
+            else
+              match expr with
+              | <"e_match" | scrut, arms> ->
+                  if not (mc_callee_expr_scalar_inline_ok
+                            pvs pextras forbidden budget scrut) then false
+                  else if list_len arms == 0 then false
+                  else
+                    let rem = budget - 1 in
+                    let rec go_arms xs =
+                      match xs with
+                      | [] -> true
+                      | <"arm" | pat2, guard2, abody2> :: rest ->
+                          let pat2_ok =
+                            match pat2 with
+                            | <"p_wild" |> -> true
+                            | <"p_bool" | _> -> true
+                            | <"p_num" | _> -> true
+                            | <"p_leaf" |> -> true
+                            | _ -> false
+                          in
+                          let gok =
+                            match guard2 with
+                            | <> -> true
+                            | <g> ->
+                                rem >= 0
+                                && mc_callee_expr_scalar_inline_ok
+                                     pvs pextras forbidden rem g
+                            | _ -> false
+                          in
+                          let bok =
+                            rem >= 0
+                            && (mc_callee_expr_scalar_inline_ok
+                                  pvs pextras forbidden rem abody2
+                                || (match mc_chain_call_target_allowed helpers fname params pat allow abody2 with
+                                    | <"ok" | _, iparams, ibody> ->
+                                        inner_body_scalar_ok iparams ibody
+                                    | _ ->
+                                        depth > 1
+                                        && cont pvs allow rem (depth - 1) abody2))
+                          in
+                          pat2_ok && gok && bok && go_arms rest
+                      | _ :: _ -> false
+                    in
+                    go_arms arms
+              | _ -> false
+          in
           match abody with
-          | <"e_match" | scrut, arms> ->
-              if not (mc_callee_expr_scalar_inline_ok pvars pextras forbidden 4 scrut) then false
-              else if list_len arms == 0 then false
-              else
-                let rec go xs =
-                  match xs with
-                  | [] -> true
-                  | <"arm" | pat2, guard2, abody2> :: rest ->
-                      let pat2_ok =
-                        match pat2 with
-                        | <"p_wild" |> -> true
-                        | <"p_bool" | _> -> true
-                        | <"p_num" | _> -> true
-                        | <"p_leaf" |> -> true
-                        | _ -> false
-                      in
-                      let gok =
-                        match guard2 with
-                        | <> -> true
-                        | <g> ->
-                            mc_callee_expr_scalar_inline_ok pvars pextras forbidden 3 g
-                        | _ -> false
-                      in
-                      let bok =
-                        mc_callee_expr_scalar_inline_ok pvars pextras forbidden 3 abody2
-                        || (match mc_chain_call_target_allowed helpers fname params pat allowed abody2 with
-                            | <"ok" | _, iparams, ibody> ->
-                                inner_body_scalar_ok iparams ibody
-                            | _ -> false)
-                      in
-                      pat2_ok && gok && bok && go rest
-                  | _ :: _ -> false
-                in
-                go arms
+          | <"e_match" | _, _> -> cont pvars allowed 4 2 abody
           | _ -> false
   in
   let seq_call_scalar_ok fname params pextras pat abody =
@@ -2593,7 +2618,7 @@ export def mc_callee_summary fname param body =
 export def mc_verify_callee_summary fname param body summary =
   mc_verify_callee_summary_params fname [param] body summary
 
-def mc_chain_branch_arm_keys helpers fname params pat allowed body =
+def rec mc_chain_branch_arm_keys helpers fname params pat allowed body =
   match body with
   | <"e_match" | _, arms> ->
       let rec go xs =
@@ -2606,7 +2631,12 @@ def mc_chain_branch_arm_keys helpers fname params pat allowed body =
                   <"chain-call" | inner, iparams,
                     mc_callee_summary_params inner iparams ibody,
                     mc_expr_key abody>
-              | _ -> <"pure-arm" | mc_expr_key abody>
+              | _ ->
+                  (match abody with
+                   | <"e_match" | _, _> ->
+                       <"branch-tail" | mc_expr_key abody,
+                         mc_chain_branch_arm_keys helpers fname params pat allowed abody>
+                   | _ -> <"pure-arm" | mc_expr_key abody>)
             in
             k :: go rest
         | _ :: rest -> <"bad-arm" |> :: go rest

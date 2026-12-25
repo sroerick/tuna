@@ -3709,7 +3709,7 @@ def emit_scalar_chain_arm emit_e args =
   | _ ->
       (match arm_body with
        | <"e_match" | _, _> ->
-           emit_scalar_chain_branch emit_e args
+           emit_scalar_chain_branch2 emit_e args
        | <"e_let" | _, false, [], _, _> ->
            emit_scalar_chain_callseq emit_e args
        | _ -> emit_e ctx env2 lfns next_slot false arm_body acc lid)

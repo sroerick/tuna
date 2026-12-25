@@ -229,14 +229,14 @@ Closed (previously open):
   actor/mailbox, non-handle-meta, arena-bounds, and lazy-bit model laws, plus
   the deterministic refinement checker `examples/memory_refinement_check.py`
   invoked by `test-memory-proofs`. The checker validates the emitted x86-64
-  instruction-list contracts (1499 ordered/absence checks total, including GC
+  instruction-list contracts (1523 ordered/absence checks total, including GC
   and certificate/AOT contracts for flat and bounded 2-hop scalar-helper
   certificate predicates with bounded local scalar bindings and scalar-pure
   conditional/nested-match branch and guard expressions, inline helper/
   chain emission/extras/guards/arms, branching helper-call arm dispatch into
   flat inner helpers (`mc_chain_call_target_allowed`/
-  `mc_chain_branch_arm_region_ok`/`emit_scalar_chain_branch` with branch-chain
-  summary keys), bounded sequential call-binding composition
+  `mc_chain_branch_arm_region_ok`/`emit_scalar_chain_branch2`/`emit_scalar_chain_branch`
+  with branch-chain summary keys and recursive nested branch-tail keys), bounded sequential call-binding composition
   (`mc_chain_seq_arm_region_ok`/`mc_chain_seq_matches_val`/`seq_call_scalar_ok`/
   `mc_chain_seq_call_keys` and `emit_scalar_chain_callseq` with call-chain keys
   for one or two local calls), branching continuations over sequential
@@ -392,10 +392,12 @@ helper-call composition laws in
 sequential callbinding laws in
 `examples/memory_scalar_helper_callseq_compose_obligations.tpf`, and branching
 continuation calllet laws in
-`examples/memory_scalar_helper_calllet_branch_obligations.tpf`, and nested
+`examples/memory_scalar_helper_calllet_branch_obligations.tpf`, nested
 branching-continuation calllet laws in
-`examples/memory_scalar_helper_calllet_nested_branch_obligations.tpf`) currently
-has **331 proved / 0 open** laws: nested leaf-slot order and immediate integer sum value preservation;
+`examples/memory_scalar_helper_calllet_nested_branch_obligations.tpf`, and
+nested outer-branch helper-call laws in
+`examples/memory_scalar_helper_branch_nested_call_obligations.tpf`) currently
+has **349 proved / 0 open** laws: nested leaf-slot order and immediate integer sum value preservation;
 fixed-length `p_list` length/order/projections and slot writes; `p_num`
 multi-arm dispatch and mismatch fallback; unboxed local/arithmetic integer-leaf
 sums and heap/region preservation; guarded scalar arm dispatch (true guard,
@@ -611,12 +613,13 @@ production runtime heap, which is bump-allocation plus copying GC.
      over-2-hop chains, and missing/tampered-summary, inner-chain, branch-chain,
      or guard-key callees force GC. Outer helper arms may also be a scalar-pure
      conditional/match branch (non-binding leaf/bool/num patterns, scalar-pure
-     scrutinee/guards, one branch level) whose arms either evaluate pure scalar
+     scrutinee/guards, up to two nested branch levels) whose arms either evaluate pure scalar
      expressions or directly call a flat inner helper on the outer matched
      parameter with pure scalar extra arguments; region validation accepts
      matching inner shapes via `mc_chain_branch_matches_val`, scalar validation
      additionally requires scalar-compatible inner bodies/shapes, and chain
-     summary keys record per-branch `<"chain-call">`/`<"pure-arm">` entries. A
+     summary keys record per-branch `<"chain-call">`/`<"pure-arm">` entries and
+     recursive `<"branch-tail">` entries for nested branch levels. A
      bounded sequence of one or two local call bindings
      `let r = inner(p, extras) in ...` before a scalar-pure continuation is
      accepted by the same region/scalar arm predicates (fresh non-shadowing
@@ -724,14 +727,15 @@ production runtime heap, which is bump-allocation plus copying GC.
      over-2-hop, outer extra-arg escape, and missing/tampered nested witnesses
      disable reset.
    - Kernel-checked scalar registry
-     (`examples/memory_scalar_obligations.tpf`/`.tsv`, **331 proved / 0 open**),
+     (`examples/memory_scalar_obligations.tpf`/`.tsv`, **349 proved / 0 open**),
      conformance, VM/AOT GC-stress parity, and three-way baseline/region/scalar
      benchmark (GC events 2/1/0, deterministic allocation operations
      4.4M/2.2M/0, scalar wall-time speedup) plus zero-region-write helper/chain
      inline benchmarks (`guard_call_benchmark`, `helper_let_call_benchmark`,
      `cond_let_call_benchmark`, `branch_call_call_benchmark`,
      `calllet_call_benchmark`, `calllet_branch_call_benchmark`,
-     `calllet_nested_branch_call_benchmark`, `multi_arity_call_benchmark`, `chain_call_benchmark`,
+     `calllet_nested_branch_call_benchmark`, `branch_nested_call_benchmark`,
+     `multi_arity_call_benchmark`, `chain_call_benchmark`,
      `loop_call_benchmark`, `local_loop_call_benchmark`,
      `nested_loop_call_benchmark`, `local_nested_loop_call_benchmark` all
      reporting `region_writes=0`, `gc_events=0`, `allocs=0`) are wired into
@@ -746,8 +750,8 @@ production runtime heap, which is bump-allocation plus copying GC.
      with up to four local scalar bindings per arm (no heap constructors/
      closures/calls/escapes/stores or pattern/extra/plan/temp shadowing),
      bounded 2-hop chains whose outer and inner helpers are both
-     scalar-compatible, branching outer helper arm bodies with one branch level
-     of pure scalar expressions or direct flat-inner calls (non-binding branch
+     scalar-compatible, branching outer helper arm bodies with up to two nested
+     branch levels of pure scalar expressions or direct flat-inner calls (non-binding branch
      patterns, pure scalar scrutinee/guards), bounded one/two sequential local
      call bindings with fresh result binders and branching continuations over
      result binders (up to two scalar-pure branch levels of pure scalar or
@@ -757,9 +761,8 @@ production runtime heap, which is bump-allocation plus copying GC.
      bindings over the four-slot bound or shadowing pattern/plan/temp names
      stay region, while inner-helper-body constructors/closures/calls, chains
      deeper than 2 hops, shape-incompatible chain patterns, nested branch-call
-     expressions beyond one branch level in outer helper arms, nested call arms
-     in a calllet continuation beyond two branch levels, more than two
-     sequential call bindings, and arbitrary call-expression inlining stay region/GC; unboxing covers
+     expressions beyond two branch levels in outer helper arm bodies or calllet
+     continuations, more than two sequential call bindings, and arbitrary call-expression inlining stay region/GC; unboxing covers
      leaves already represented by the AOT type (not general aggregate/unboxed
      layouts); benchmark allocation counts are deterministic emitted-path
      operation counts validated against GC events and source contracts rather
