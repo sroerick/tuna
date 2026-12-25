@@ -2420,31 +2420,59 @@ def rim_pack_code = asm_pack_items [
   -- recording the name of every well-formed compiled-primitive stub
   -- (gate-shaped Forks and Primitive nodes).  Runs between VM evals, so
   -- handles are stable; allocations only grow the arenas.
-  -- frame: [0]=done [8]=stk [16]=results [24]=top [32]=sp
-  x_label "_caps_scan";
+  -- _caps_scan_all(r15 = vm*, rdi = def_list_h, rsi = out_arr_ptr) -> rax = count | -1
+  -- Audits all def trees in a single shared-arena pass.
+  -- vis[h]: 0 = unseen, 1..250 = visited in def gen, 255 = proven cap-free forever!
+  -- Any def with results == 0 marks all nodes it touched as 255, turning O(D*N) into O(N)
+  -- while preserving 100% exact capability collection for every impure def.
+  -- frame: [0]=vis [8]=stk [16]=results [24]=top [32]=sp [40]=site_h [48]=b_idx
+  --        [56]=touched [64]=n_touched [72]=def_list [80]=out_arr [88]=count [96]=gen
+  x_label "_caps_scan_all";
   x_push rbx; x_push rbp; x_push r12; x_push r13; x_push r14;
-  x_sub_ri rsp 56;
+  x_sub_ri rsp 112;
+  x_store_disp rsp 72 rdi;             -- def_list
+  x_store_disp rsp 80 rsi;             -- out_arr
+  x_mov_imm64 rax 0; x_store_disp rsp 88 rax; -- count = 0
   x_load_disp rax r15 vm_off_top;
-  x_store_disp rsp 24 rax;
-  x_mov_rr r13 rdi;
-  x_mov_rr rdi rax; x_call "_mmap_anon"; x_store_disp rsp 0 rax;
+  x_store_disp rsp 24 rax;             -- top
+  x_mov_rr rdi rax; x_call "_mmap_anon"; x_store_disp rsp 0 rax; -- vis[top]
   x_load_disp rax rsp 24; x_shl_ri rax 1; x_add_ri rax 16; x_shl_ri rax 3;
-  x_mov_rr rdi rax; x_call "_mmap_anon"; x_store_disp rsp 8 rax;
-  x_mov_imm64 rax 0; x_store_disp rsp 16 rax;
+  x_mov_rr rdi rax; x_call "_mmap_anon"; x_store_disp rsp 8 rax; -- stk[(2*top+16)*8]
+  x_load_disp rax rsp 24; x_shl_ri rax 3;
+  x_mov_rr rdi rax; x_call "_mmap_anon"; x_store_disp rsp 56 rax; -- touched[top*8]
+
+  x_label "_pkcap_outer";
+  x_load_disp rdi rsp 72;
+  x_test_rr rdi rdi; x_jz "_pkcap_all_done";
+  x_call "_vm_unpack_pair";
+  x_test_rr rcx rcx; x_jz "_pkcap_all_err";
+  x_store_disp rsp 72 rdx;
+  x_load_disp rcx rsp 88;
+  x_cmp_ri rcx 250; x_jge "_pkcap_all_err";
+  x_add_ri rcx 1; x_store_disp rsp 96 rcx; -- gen = count + 1 (1..250)
+  x_mov_imm64 rdx 0; x_store_disp rsp 16 rdx; -- results = 0
+  x_store_disp rsp 64 rdx;             -- n_touched = 0
   x_load_disp rbx rsp 8;
-  x_store_sib8 rbx 0 r13;
-  x_mov_imm64 rax 1; x_store_disp rsp 32 rax;
+  x_store_sib8 rbx 0 rax;
+  x_mov_imm64 rdx 1; x_store_disp rsp 32 rdx; -- sp = 1
+
   x_label "_pkcap_loop";
   x_load_disp rax rsp 32;
-  x_test_rr rax rax; x_jz "_pkcap_done";
+  x_test_rr rax rax; x_jz "_pkcap_def_done";
   x_sub_ri rax 1; x_store_disp rsp 32 rax;
   x_load_disp rbx rsp 8;
   x_load_sib8 r12 rbx rax;
   x_test_rr r12 r12; x_jz "_pkcap_loop";
   x_load_disp r8 rsp 0;
   x_load_u8_sib1 rax r8 r12;
-  x_test_rr rax rax; x_jnz "_pkcap_loop";
-  x_mov_imm64 rax 1; x_store_u8_sib1 r8 r12 rax;
+  x_cmp_ri rax 255; x_jz "_pkcap_loop"; -- proven pure forever!
+  x_load_disp rcx rsp 96;
+  x_cmp_rr rax rcx; x_jz "_pkcap_loop"; -- already visited in this def
+  x_store_u8_sib1 r8 r12 rcx;
+  x_load_disp r9 rsp 56;
+  x_load_disp r11 rsp 64;
+  x_store_sib8 r9 r11 r12;
+  x_add_ri r11 1; x_store_disp rsp 64 r11;
   x_load_disp r10 r15 vm_off_nodes;
   x_load_sib8 rax r10 r12;
   x_mov_rr rcx rax; x_and_ri rcx 3;
@@ -2558,13 +2586,40 @@ def rim_pack_code = asm_pack_items [
   x_store_sib8 rbx rcx r14;
   x_add_ri rcx 1; x_store_disp rsp 32 rcx;
   x_jmp "_pkcap_loop";
-  x_label "_pkcap_done";
+
+  x_label "_pkcap_def_done";
+  x_load_disp rax rsp 16;
+  x_test_rr rax rax; x_jnz "_pkcap_store_res";
+  -- Pure def (results == 0): promote all touched nodes to vis = 255 (proven cap-free forever)!
+  x_load_disp r8 rsp 0;
+  x_load_disp r9 rsp 56;
+  x_load_disp r11 rsp 64;
+  x_mov_imm64 rcx 0;
+  x_mov_imm64 rdx 255;
+  x_label "_pkcap_pure_lp";
+  x_cmp_rr rcx r11; x_jge "_pkcap_store_res";
+  x_load_sib8 r12 r9 rcx;
+  x_store_u8_sib1 r8 r12 rdx;
+  x_add_ri rcx 1;
+  x_jmp "_pkcap_pure_lp";
+
+  x_label "_pkcap_store_res";
+  x_load_disp r8 rsp 80;               -- out_arr
+  x_load_disp rcx rsp 88;              -- count
+  x_store_sib8 r8 rcx rax;
+  x_add_ri rcx 1; x_store_disp rsp 88 rcx;
+  x_jmp "_pkcap_outer";
+
+  x_label "_pkcap_all_err";
+  x_mov_imm64 rax (-1); x_store_disp rsp 88 rax;
+  x_label "_pkcap_all_done";
   x_load_disp rdi rsp 0; x_load_disp rsi rsp 24; x_call "_munmap_anon";
   x_load_disp rdi rsp 8;
   x_load_disp rsi rsp 24; x_shl_ri rsi 1; x_add_ri rsi 16; x_shl_ri rsi 3;
   x_call "_munmap_anon";
-  x_load_disp rax rsp 16;
-  x_add_ri rsp 56;
+  x_load_disp rdi rsp 56; x_load_disp rsi rsp 24; x_shl_ri rsi 3; x_call "_munmap_anon";
+  x_load_disp rax rsp 88;
+  x_add_ri rsp 112;
   x_pop r14; x_pop r13; x_pop r12; x_pop rbp; x_pop rbx;
   x_ret;
 
@@ -3207,24 +3262,12 @@ def rim_pack_cli_code = asm_pack_items [
   x_call "_pk_unpack_result";
 
   x_label "_pk_scan";
-  -- rax = list of def trees to audit; scan each at handle level
-  x_store_disp rsp 2896 rax;
-  x_mov_imm64 rax 0; x_store_disp rsp 2928 rax;
-  x_label "_pk_scan_loop";
-  x_load_disp rdi rsp 2896;
-  x_test_rr rdi rdi; x_jz "_pk_scan_done";
-  x_call "_vm_unpack_pair";
-  x_test_rr rcx rcx; x_jz "_cli_err_build";
-  x_store_disp rsp 2896 rdx;
-  x_load_disp rcx rsp 2928;
-  x_cmp_ri rcx 250; x_jge "_cli_err_build";
+  -- rax = list of def trees to audit; scan all in one shared-arena O(N) pass
   x_mov_rr rdi rax;
-  x_call "_caps_scan";
-  x_load_disp rcx rsp 2928;
-  x_mov_rr r8 rsp; x_add_ri r8 808;
-  x_store_sib8 r8 rcx rax;
-  x_add_ri rcx 1; x_store_disp rsp 2928 rcx;
-  x_jmp "_pk_scan_loop";
+  x_mov_rr rsi rsp; x_add_ri rsi 808;
+  x_call "_caps_scan_all";
+  x_cmp_ri rax 0; x_jl "_cli_err_build";
+  x_store_disp rsp 2928 rax;
   x_label "_pk_scan_done";
   x_mov_imm64 r14 0;
   x_load_disp rcx rsp 2928;

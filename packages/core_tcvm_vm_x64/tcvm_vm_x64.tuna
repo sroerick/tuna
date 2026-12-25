@@ -1649,13 +1649,23 @@ def vm_hot_loop_code = asm_pack_items [
   -- Transparent fallback (-2): run exact canonical tree using GC-remapped roots!
   x_load_disp r8 r15 vm_off_reg_f;
   x_load_disp rsi r15 vm_off_reg_x;
-  x_test_ri rdx 33554432;              -- partial-1 jet bit (1 << 25)?
+  x_test_ri rdx 16777216;              -- partial-0 (arity-4, 1 arg applied) bit (1 << 24)?
   x_jnz "_vr_jet_fb_part";
+  x_test_ri rdx 33554432;              -- partial-1 jet bit (1 << 25)?
+  x_jnz "_vr_jet_fb_p1";
   x_test_ri rdx 67108864;              -- partial-2 jet bit (1 << 26)?
   x_jnz "_vr_jet_fb_p2";
   x_jmp "_vd_reload";
+  x_label "_vr_jet_fb_p1";
+  x_and_ri rdx 33554431;
+  x_cmp_ri rdx 70; x_jl "_vr_jet_fb_part";
+  x_cmp_ri rdx 74; x_jle "_vr_jet_fb_a3";
+  x_jmp "_vr_jet_fb_part";
   x_label "_vr_jet_fb_p2";
   x_and_ri rdx 67108863;
+  x_cmp_ri rdx 70; x_jl "_vr_jfp2_chk3";
+  x_cmp_ri rdx 74; x_jle "_vr_jet_fb_a4";
+  x_label "_vr_jfp2_chk3";
   x_cmp_ri rdx 15; x_jz "_vr_jet_fb_a3";
   x_cmp_ri rdx 17; x_jz "_vr_jet_fb_a3";
   x_cmp_ri rdx 18; x_jz "_vr_jet_fb_a3";
@@ -1670,7 +1680,40 @@ def vm_hot_loop_code = asm_pack_items [
   x_cmp_ri rdx 62; x_jz "_vr_jet_fb_a3";
   x_cmp_ri rdx 63; x_jz "_vr_jet_fb_a3";
   x_cmp_ri rdx 66; x_jz "_vr_jet_fb_a3";
+  x_cmp_ri rdx 69; x_jz "_vr_jet_fb_a3";
+  x_cmp_ri rdx 75; x_jz "_vr_jet_fb_a3";
   x_jmp "_vr_jet_fb_part";
+  x_label "_vr_jet_fb_a4";
+  -- Arity-4 partial-3 fallback: r8 = Fork(Fork(Fork(canon_f, arg1), arg2), arg3), rsi = arg4
+  -- Push k_go(arg4), k_go(arg3), k_go(arg2), set reg_f = canon_f, reg_x = arg1
+  x_load_disp r12 r15 vm_off_sp;
+  x_add_ri r12 3;
+  x_load_disp rcx r15 vm_off_k_cap;
+  x_cmp_rr r12 rcx; x_jle "_vr_jfa4_ok";
+  x_push r8; x_push rsi; x_call "_vm_grow_stack"; x_pop rsi; x_pop r8;
+  x_label "_vr_jfa4_ok";
+  x_load_disp r12 r15 vm_off_sp;
+  x_load_disp r13 r15 vm_off_stack;
+  x_load_disp r14 r15 vm_off_nodes;
+  x_load_sib8 rax r14 r8;              -- Fork(p2, arg3)
+  x_mov_rr r9 rax; x_shr_ri r9 2; x_and_ri r9 mask30; -- p2
+  x_shr_ri rax 32;                     -- arg3
+  x_mov_rr rcx rsi; x_shl_ri rcx 2;    -- k_go(arg4)
+  x_store_sib8 r13 r12 rcx; x_add_ri r12 1;
+  x_shl_ri rax 2;                      -- k_go(arg3)
+  x_store_sib8 r13 r12 rax; x_add_ri r12 1;
+  x_load_sib8 rax r14 r9;              -- Fork(p1, arg2)
+  x_mov_rr r9 rax; x_shr_ri r9 2; x_and_ri r9 mask30; -- p1
+  x_shr_ri rax 32;                     -- arg2
+  x_shl_ri rax 2;                      -- k_go(arg2)
+  x_store_sib8 r13 r12 rax; x_add_ri r12 1;
+  x_store_disp r15 vm_off_sp r12;
+  x_load_sib8 rax r14 r9;              -- Fork(canon_f, arg1)
+  x_mov_rr rcx rax; x_shr_ri rcx 2; x_and_ri rcx mask30; -- canon_f
+  x_shr_ri rax 32;                                        -- arg1
+  x_store_disp r15 vm_off_reg_f rcx;
+  x_store_disp r15 vm_off_reg_x rax;
+  x_jmp "_vd_reload";
   x_label "_vr_jet_fb_a3";
   -- Arity-3 partial-2 fallback: r8 = Fork(Fork(canon_f, arg1), arg2), rsi = arg3
   -- Push k_go(arg3), then k_go(arg2), set reg_f = canon_f, reg_x = arg1
@@ -1995,7 +2038,9 @@ def vm_jets_code = asm_pack_items [
 
   -- _vm_exec_jet(rdi = jet_id, rsi = arg_h, rdx = canon_h) -> rax = res_h | -2 (fallback) | -1 (trap)
   x_label "_vm_exec_jet";
-  -- Check if partial-1 (bit 25) or partial-2 (bit 26) jet
+  -- Check if partial-0 (bit 24), partial-1 (bit 25), or partial-2 (bit 26) jet
+  x_test_ri rdi 16777216;
+  x_jnz "_vej_partial0_apply";
   x_test_ri rdi 33554432;
   x_jnz "_vej_partial1_apply";
   x_test_ri rdi 67108864;
@@ -2022,7 +2067,7 @@ def vm_jets_code = asm_pack_items [
   x_cmp_ri rdi 55; x_jz "_jet_parse_sexps";
   x_cmp_ri rdi 68; x_jz "_jet_parse_source_items";
 
-  -- Direct arity-3 built-in jets: 15,17,18,19,20,36,41,42,43,53,54,62,63,66
+  -- Direct arity-3 built-in jets: 15,17,18,19,20,36,41,42,43,53,54,62,63,66,69,75
   x_cmp_ri rdi 15; x_jz "_vej_chk_arity3";
   x_cmp_ri rdi 17; x_jz "_vej_chk_arity3";
   x_cmp_ri rdi 18; x_jz "_vej_chk_arity3";
@@ -2037,6 +2082,13 @@ def vm_jets_code = asm_pack_items [
   x_cmp_ri rdi 62; x_jz "_vej_chk_arity3";
   x_cmp_ri rdi 63; x_jz "_vej_chk_arity3";
   x_cmp_ri rdi 66; x_jz "_vej_chk_arity3";
+  x_cmp_ri rdi 69; x_jz "_vej_chk_arity3";
+  x_cmp_ri rdi 75; x_jz "_vej_chk_arity3";
+
+  -- Direct arity-4 built-in jets: 70..74
+  x_cmp_ri rdi 70; x_jl "_vej_not_bi4";
+  x_cmp_ri rdi 74; x_jle "_vej_chk_arity4";
+  x_label "_vej_not_bi4";
 
   -- AOT user jets: jet_id >= 1000, arity = (jet_id >> 16) & 7, slot = (jet_id & 0xFFFF) - 1000
   x_cmp_ri rdi 1000; x_jl "_vej_chk_arity2";
@@ -2235,8 +2287,161 @@ def vm_jets_code = asm_pack_items [
   x_mov_rr rsi rax;
   x_jmp "_vm_alloc_jet";
 
+  x_label "_vej_partial0_apply";
+  -- Arity-4 partial-1: rdi = base_id | (1<<24), rsi = arg2, rdx = p1 = Fork(canon_f, arg1)
+  x_and_ri rdi 16777215;
+  x_load_disp r8 r15 vm_off_sp;
+  x_load_disp rax r15 vm_off_sp_base;
+  x_mov_rr r11 r8; x_sub_rr r11 rax;   -- depth
+  x_cmp_ri r11 1; x_jl "_vej_fb";
+  x_load_disp r9 r15 vm_off_stack;
+  x_mov_rr r10 r8; x_sub_ri r10 1;
+  x_load_sib8 rax r9 r10;              -- frame1
+  x_mov_rr rcx rax; x_and_ri rcx 3;
+  x_cmp_ri rcx k_stem_first; x_jz "_vp0_cur2";
+  x_test_rr rcx rcx; x_jz "_vp0_f1_ok";
+  x_cmp_ri rcx k_fork_after_first; x_jnz "_vej_fb";
+  x_label "_vp0_f1_ok";
+  x_cmp_ri r11 2; x_jl "_vej_fb";
+  x_sub_ri r10 1;
+  x_load_sib8 r11 r9 r10;              -- frame2
+  x_mov_rr rcx r11; x_and_ri rcx 3;
+  x_cmp_ri rcx k_stem_first; x_jz "_vp0_cur3";
+  x_test_rr rcx rcx; x_jz "_vp0_f2_ok";
+  x_cmp_ri rcx k_fork_after_first; x_jnz "_vej_fb";
+  x_label "_vp0_f2_ok";
+  -- Saturated: unpack arg1 from p1(rdx), arg2=rsi, arg3=frame1(rax), arg4=frame2(r11)
+  x_load_disp r8 r15 vm_off_nodes;
+  x_load_sib8 r9 r8 rdx;               -- Fork(canon_f, arg1)
+  x_shr_ri r9 32;                      -- arg1
+  x_mov_rr rdx rsi;                    -- arg2
+  x_mov_rr rsi r9;                     -- arg1
+  x_mov_rr rcx rax; x_shr_ri rcx 2; x_and_ri rcx mask30; -- arg3
+  x_mov_rr r8 r11;  x_shr_ri r8 2;  x_and_ri r8 mask30;  -- arg4
+  x_sub_ri rsp 8;
+  x_call "_vej_arity4";
+  x_add_ri rsp 8;
+  x_cmp_ri rax 0; x_jl "_vp0_ret";
+  x_load_disp r8 r15 vm_off_sp;
+  x_sub_ri r8 2;
+  x_store_disp r15 vm_off_sp r8;
+  x_label "_vp0_ret";
+  x_ret;
+  x_label "_vp0_cur2";
+  x_push rdi;
+  x_mov_rr rdi rdx;                    -- p1, rsi = arg2
+  x_call "_vm_alloc_fork";             -- p2 = Fork(p1, arg2)
+  x_pop rdi;
+  x_or_ri rdi 33554432;                -- bit 25 (partial-2)
+  x_mov_rr rsi rax;
+  x_jmp "_vm_alloc_jet";
+  x_label "_vp0_cur3";
+  -- frame1 is arg3 (consumed!), frame2 is k_stem_first
+  x_shr_ri rax 2; x_and_ri rax mask30; -- arg3
+  x_push rdi; x_push rax;
+  x_mov_rr rdi rdx;                    -- p1, rsi = arg2
+  x_call "_vm_alloc_fork";             -- p2 = Fork(p1, arg2)
+  x_pop rsi;                           -- arg3
+  x_mov_rr rdi rax;
+  x_call "_vm_alloc_fork";             -- p3 = Fork(p2, arg3)
+  x_pop rdi;
+  x_load_disp r8 r15 vm_off_sp;
+  x_sub_ri r8 1;
+  x_store_disp r15 vm_off_sp r8;
+  x_or_ri rdi 67108864;                -- bit 26 (partial-3)
+  x_mov_rr rsi rax;
+  x_jmp "_vm_alloc_jet";
+
+  -- Direct arity-4 built-in jets: saturated (3 frames) or curried (k_stem_first)
+  x_label "_vej_chk_arity4";
+  x_load_disp r8 r15 vm_off_sp;
+  x_load_disp rax r15 vm_off_sp_base;
+  x_mov_rr r11 r8; x_sub_rr r11 rax;   -- depth
+  x_cmp_ri r11 1; x_jl "_vej_fb";
+  x_load_disp r9 r15 vm_off_stack;
+  x_mov_rr r10 r8; x_sub_ri r10 1;
+  x_load_sib8 rax r9 r10;              -- frame1
+  x_mov_rr rcx rax; x_and_ri rcx 3;
+  x_cmp_ri rcx k_stem_first; x_jz "_va4b_cur1";
+  x_test_rr rcx rcx; x_jz "_va4b_f1_ok";
+  x_cmp_ri rcx k_fork_after_first; x_jnz "_vej_fb";
+  x_label "_va4b_f1_ok";
+  x_cmp_ri r11 2; x_jl "_vej_fb";
+  x_sub_ri r10 1;
+  x_load_sib8 r8 r9 r10;               -- frame2
+  x_mov_rr rcx r8; x_and_ri rcx 3;
+  x_cmp_ri rcx k_stem_first; x_jz "_va4b_cur2";
+  x_test_rr rcx rcx; x_jz "_va4b_f2_ok";
+  x_cmp_ri rcx k_fork_after_first; x_jnz "_vej_fb";
+  x_label "_va4b_f2_ok";
+  x_cmp_ri r11 3; x_jl "_vej_fb";
+  x_sub_ri r10 1;
+  x_load_sib8 r11 r9 r10;              -- frame3
+  x_mov_rr rcx r11; x_and_ri rcx 3;
+  x_cmp_ri rcx k_stem_first; x_jz "_va4b_cur3";
+  x_test_rr rcx rcx; x_jz "_va4b_f3_ok";
+  x_cmp_ri rcx k_fork_after_first; x_jnz "_vej_fb";
+  x_label "_va4b_f3_ok";
+  -- Saturated arity-4: rdi=jet_id, rsi=arg1, rdx=arg2, rcx=arg3, r8=arg4
+  x_mov_rr rdx rax; x_shr_ri rdx 2; x_and_ri rdx mask30; -- arg2
+  x_mov_rr rcx r8;  x_shr_ri rcx 2; x_and_ri rcx mask30; -- arg3
+  x_mov_rr r8 r11;  x_shr_ri r8 2;  x_and_ri r8 mask30;  -- arg4
+  x_sub_ri rsp 8;
+  x_call "_vej_arity4";
+  x_add_ri rsp 8;
+  x_cmp_ri rax 0; x_jl "_va4b_ret";
+  x_load_disp r8 r15 vm_off_sp;
+  x_sub_ri r8 3;
+  x_store_disp r15 vm_off_sp r8;
+  x_label "_va4b_ret";
+  x_ret;
+  x_label "_va4b_cur1";
+  x_push rdi;
+  x_mov_rr rdi rdx;                    -- canon_h, rsi=arg1
+  x_call "_vm_alloc_fork";             -- p1
+  x_pop rdi;
+  x_or_ri rdi 16777216;                -- bit 24 (partial-1 of arity-4)
+  x_mov_rr rsi rax;
+  x_jmp "_vm_alloc_jet";
+  x_label "_va4b_cur2";
+  -- frame1 is arg2 (consumed!), frame2 is k_stem_first
+  x_shr_ri rax 2; x_and_ri rax mask30; -- arg2
+  x_push rdi; x_push rax;
+  x_mov_rr rdi rdx;                    -- canon_h, rsi=arg1
+  x_call "_vm_alloc_fork";             -- p1
+  x_pop rsi;                           -- arg2
+  x_mov_rr rdi rax;
+  x_call "_vm_alloc_fork";             -- p2
+  x_pop rdi;
+  x_load_disp r8 r15 vm_off_sp;
+  x_sub_ri r8 1;
+  x_store_disp r15 vm_off_sp r8;
+  x_or_ri rdi 33554432;                -- bit 25 (partial-2 of arity-4)
+  x_mov_rr rsi rax;
+  x_jmp "_vm_alloc_jet";
+  x_label "_va4b_cur3";
+  -- frame1 is arg2, frame2 is arg3 (both consumed!), frame3 is k_stem_first
+  x_shr_ri rax 2; x_and_ri rax mask30; -- arg2
+  x_shr_ri r8 2;  x_and_ri r8 mask30;  -- arg3
+  x_push rdi; x_push r8; x_push rax;
+  x_mov_rr rdi rdx;                    -- canon_h, rsi=arg1
+  x_call "_vm_alloc_fork";             -- p1
+  x_pop rsi;                           -- arg2
+  x_mov_rr rdi rax;
+  x_call "_vm_alloc_fork";             -- p2
+  x_pop rsi;                           -- arg3
+  x_mov_rr rdi rax;
+  x_call "_vm_alloc_fork";             -- p3
+  x_pop rdi;
+  x_load_disp r8 r15 vm_off_sp;
+  x_sub_ri r8 2;
+  x_store_disp r15 vm_off_sp r8;
+  x_or_ri rdi 67108864;                -- bit 26 (partial-3 of arity-4)
+  x_mov_rr rsi rax;
+  x_jmp "_vm_alloc_jet";
+
   x_label "_vej_partial1_apply";
-  -- rdi = base_id | (1<<25), rsi = arg2, rdx = Fork(canon_f, arg1)
+  -- rdi = base_id | (1<<25), rsi = arg2 (arity-3) or arg3 (arity-4), rdx = p1 or p2
   x_and_ri rdi 33554431;
   x_load_disp r8 r15 vm_off_sp;
   x_load_disp rax r15 vm_off_sp_base;
@@ -2249,6 +2454,9 @@ def vm_jets_code = asm_pack_items [
   x_test_rr rcx rcx; x_jz "_vp1_sat";
   x_cmp_ri rcx k_fork_after_first; x_jnz "_vej_fb";
   x_label "_vp1_sat";
+  x_cmp_ri rdi 70; x_jl "_vp1_sat3";
+  x_cmp_ri rdi 74; x_jle "_vp1_sat4";
+  x_label "_vp1_sat3";
   x_load_disp r8 r15 vm_off_nodes;
   x_load_sib8 r9 r8 rdx;               -- Fork(canon_f, arg1)
   x_shr_ri r9 32;                      -- arg1
@@ -2264,18 +2472,41 @@ def vm_jets_code = asm_pack_items [
   x_store_disp r15 vm_off_sp r8;
   x_label "_vp1_ret";
   x_ret;
+  x_label "_vp1_sat4";
+  -- rdx = p2 = Fork(p1, arg2), rsi = arg3, r10 = frame(arg4)
+  x_load_disp r8 r15 vm_off_nodes;
+  x_load_sib8 r9 r8 rdx;               -- Fork(p1, arg2)
+  x_mov_rr r11 r9; x_shr_ri r11 2; x_and_ri r11 mask30; -- p1
+  x_shr_ri r9 32;                      -- arg2
+  x_load_sib8 rax r8 r11;              -- Fork(canon_f, arg1)
+  x_shr_ri rax 32;                     -- arg1
+  x_mov_rr rcx rsi;                    -- arg3
+  x_mov_rr rdx r9;                     -- arg2
+  x_mov_rr rsi rax;                    -- arg1
+  x_mov_rr r8 r10; x_shr_ri r8 2; x_and_ri r8 mask30; -- arg4
+  x_sub_ri rsp 8;
+  x_call "_vej_arity4";
+  x_add_ri rsp 8;
+  x_cmp_ri rax 0; x_jl "_vp1_ret";
+  x_load_disp r8 r15 vm_off_sp;
+  x_sub_ri r8 1;
+  x_store_disp r15 vm_off_sp r8;
+  x_ret;
   x_label "_vp1_cur2";
   x_push rdi;
-  x_mov_rr rdi rdx;                    -- p1, rsi=arg2
-  x_call "_vm_alloc_fork";             -- p2 = Fork(p1, arg2)
+  x_mov_rr rdi rdx;                    -- p1/p2, rsi=arg2/arg3
+  x_call "_vm_alloc_fork";             -- p2/p3 = Fork(p, arg)
   x_pop rdi;
-  x_or_ri rdi 67108864;                -- bit 26 (partial-2)
+  x_or_ri rdi 67108864;                -- bit 26 (1 arg remaining)
   x_mov_rr rsi rax;
   x_jmp "_vm_alloc_jet";
 
   x_label "_vej_partial_apply";
   -- rdi = base_id | (1<<26), rsi = last_arg, rdx = canon_partial
   x_and_ri rdi 67108863;               -- base_id
+  x_cmp_ri rdi 70; x_jl "_vp2_not4";
+  x_cmp_ri rdi 74; x_jle "_vp3_arity4";
+  x_label "_vp2_not4";
   x_cmp_ri rdi 15; x_jz "_vp2_arity3";
   x_cmp_ri rdi 17; x_jz "_vp2_arity3";
   x_cmp_ri rdi 18; x_jz "_vp2_arity3";
@@ -2290,6 +2521,8 @@ def vm_jets_code = asm_pack_items [
   x_cmp_ri rdi 62; x_jz "_vp2_arity3";
   x_cmp_ri rdi 63; x_jz "_vp2_arity3";
   x_cmp_ri rdi 66; x_jz "_vp2_arity3";
+  x_cmp_ri rdi 69; x_jz "_vp2_arity3";
+  x_cmp_ri rdi 75; x_jz "_vp2_arity3";
   x_load_disp r8 r15 vm_off_nodes;
   x_load_sib8 r9 r8 rdx;               -- Fork word
   x_shr_ri r9 32;                      -- arg1
@@ -2297,6 +2530,28 @@ def vm_jets_code = asm_pack_items [
   x_mov_rr rsi r9;                     -- arg1
   -- fall through to _vej_arity2(rdi=base_id, rsi=arg1, rdx=arg2)
   x_jmp "_vej_arity2";
+  x_label "_vp3_arity4";
+  -- rdx = p3 = Fork(p2, arg3), rsi = arg4
+  x_load_disp r8 r15 vm_off_nodes;
+  x_load_sib8 r9 r8 rdx;               -- Fork(p2, arg3)
+  x_mov_rr r10 r9; x_shr_ri r10 2; x_and_ri r10 mask30; -- p2
+  x_shr_ri r9 32;                      -- arg3
+  x_load_sib8 r11 r8 r10;              -- Fork(p1, arg2)
+  x_mov_rr rcx r11; x_shr_ri rcx 2; x_and_ri rcx mask30; -- p1
+  x_shr_ri r11 32;                     -- arg2
+  x_load_sib8 rax r8 rcx;              -- Fork(canon_f, arg1)
+  x_shr_ri rax 32;                     -- arg1
+  x_mov_rr r8 rsi;                     -- arg4
+  x_mov_rr rcx r9;                     -- arg3
+  x_mov_rr rdx r11;                    -- arg2
+  x_mov_rr rsi rax;                    -- arg1
+  x_label "_vej_arity4";
+  x_cmp_ri rdi 70; x_jz "_jet_mc_callee_body_ok_helpers";
+  x_cmp_ri rdi 71; x_jz "_jet_mc_named_let_region_ok_helpers";
+  x_cmp_ri rdi 72; x_jz "_jet_mc_named_scalar_ok_helpers";
+  x_cmp_ri rdi 73; x_jz "_jet_mc_loop_body_ok_helpers";
+  x_cmp_ri rdi 74; x_jz "_jet_mc_callee_summary_helpers";
+  x_jmp "_vej_fb";
   x_label "_vp2_arity3";
   x_load_disp r8 r15 vm_off_nodes;
   x_load_sib8 r9 r8 rdx;               -- Fork(p1, arg2)
@@ -2322,6 +2577,8 @@ def vm_jets_code = asm_pack_items [
   x_cmp_ri rdi 62; x_jz "_jet_x_load_sib8";
   x_cmp_ri rdi 63; x_jz "_jet_x_store_sib8";
   x_cmp_ri rdi 66; x_jz "_jet_mc_decode_plan";
+  x_cmp_ri rdi 69; x_jz "_jet_mc_callee_body_ok_params";
+  x_cmp_ri rdi 75; x_jz "_jet_mc_callee_summary_params";
   x_jmp "_vej_fb";
 
   x_label "_vej_arity2";
@@ -2360,6 +2617,7 @@ def vm_jets_code = asm_pack_items [
   x_cmp_ri rdi 64; x_jz "_jet_mc_local_outer_scan";
   x_cmp_ri rdi 65; x_jz "_jet_mc_loop_scalar_operand";
   x_cmp_ri rdi 67; x_jz "_jet_mc_loop_nested_keys";
+  x_cmp_ri rdi 76; x_jz "_jet_mc_loop_site_keys";
   x_cmp_ri rdi 1000; x_jl "_vej_fb";
   x_and_ri rdi 65535; x_sub_ri rdi 1000;
   x_shl_ri rdi 3;
