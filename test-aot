@@ -55,6 +55,24 @@ export def lex_join s =
   in
   go 0 []
 
+export def lex_join_all s =
+  let n = bytes_len s in
+  let rec go i acc =
+    if i >= n then bytes_join "-" (list_rev acc)
+    else go (i + 2) (bytes_slice s i 1 :: acc)
+  in
+  go 0 []
+
+export def gc_then_fallback s =
+  let n = bytes_len s in
+  let rec go i acc =
+    if i >= n then
+      let f = fn x -> acc ++ ":" ++ x in
+      f s
+    else go (i + 2) (acc ++ bytes_slice s i 1)
+  in
+  go 0 ""
+
 export def poly3 a b c = a * 100 + b * 10 + c
 export def raw_div a b = a / b
 
@@ -86,6 +104,10 @@ export def main mode =
       ++ int_to_bytes r1.a ++ ":" ++ int_to_bytes r1.pc ++ ":"
       ++ lex_join "abcdef" ++ ":"
       ++ int_to_bytes (g 9)
+  | mode == "bytes_gc_stress" ->
+      lex_join_all "a1b2c3d4e5f6g7h8" ++ ":" ++ int_to_bytes (fnv1a "hello world")
+  | mode == "gc_fallback_stress" ->
+      gc_then_fallback "a1b2c3d4"
   | mode == "div0" ->
       int_to_bytes (raw_div 10 0)
   | _ -> "ok"
@@ -107,5 +129,24 @@ out_a=$("$tmp/smoke_aot" compute)
 err_i=$("$tmp/smoke_interp" div0 2>&1 || true)
 err_a=$("$tmp/smoke_aot" div0 2>&1 || true)
 [[ $err_i == "$err_a" && $err_a == *"division by zero"* ]]
+
+# 4. Unboxed #bytes slots stay rooted across emit_safepoint_gc under TCVM_GC_STRESS=1
+#    and transparent -2 fallback after GC reloads GC-remapped roots cleanly.
+exp_bgc=$("$tmp/smoke_interp" bytes_gc_stress)
+[[ $exp_bgc == a-b-c-d-e-f-g-h:* ]]
+exp_gfb=$("$tmp/smoke_interp" gc_fallback_stress)
+[[ $exp_gfb == abcd:a1b2c3d4 ]]
+for gcmode in 0 1 2; do
+  got_bgc=$(env -i TCVM_GC_MODE="$gcmode" TCVM_GC_STRESS=1 "$tmp/smoke_aot" bytes_gc_stress)
+  [[ $got_bgc == "$exp_bgc" ]] || {
+    echo "AOT #bytes GC stress failure (mode=$gcmode): got=$got_bgc expected=$exp_bgc" >&2
+    exit 1
+  }
+  got_gfb=$(env -i TCVM_GC_MODE="$gcmode" TCVM_GC_STRESS=1 "$tmp/smoke_aot" gc_fallback_stress)
+  [[ $got_gfb == "$exp_gfb" ]] || {
+    echo "AOT fallback-after-GC stress failure (mode=$gcmode): got=$got_gfb expected=$exp_gfb" >&2
+    exit 1
+  }
+done
 
 echo 'Native AOT ext_jet tests passed'

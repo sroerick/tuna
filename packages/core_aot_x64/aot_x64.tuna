@@ -2758,24 +2758,31 @@ def emit_match_arms emit_e ctx env lfns scrut_slot scrut_ty next_slot is_tail ar
   else
     go arms acc lid
 
-def collect_tree_slots env =
+def collect_gc_slots env =
+  let rec has_name k xs =
+    match xs with | [] -> false | h :: t -> if h == k then true else has_name k t
+  in
   let rec has_slot k xs =
-    match xs with | [] -> false | h :: t -> if h == k then true else has_slot k t
+    match xs with | [] -> false | <s, _> :: t -> if s == k then true else has_slot k t
   in
   let rec go es seen acc =
     match es with
     | [] -> acc
     | <v, <slot, ty>> :: rest ->
-        if has_slot v seen then go rest seen acc
+        if has_name v seen then go rest seen acc
         else
-          let acc2 = if ty == #tree && not (has_slot slot acc) then slot :: acc else acc in
+          let acc2 =
+            if (ty == #tree || ty == #bytes) && not (has_slot slot acc) then
+              <slot, ty> :: acc
+            else acc
+          in
           go rest (v :: seen) acc2
     | _ :: rest -> go rest seen acc
   in
   go env [] []
 
 def emit_safepoint_gc cur_id env acc lid =
-  let slots = collect_tree_slots env in
+  let slots = collect_gc_slots env in
   let n = list_len slots in
   if n == 0 then <acc, lid>
   else
@@ -2784,25 +2791,53 @@ def emit_safepoint_gc cur_id env acc lid =
     let rec push_roots xs idx a =
       match xs with
       | [] -> a
-      | sl :: rest ->
-          let a1 = rev_prepend [
-            x_load_disp rax rbp (slot_disp sl);
-            x_shl_ri rax 2;
-            x_mov_rr r10 r9; x_add_ri r10 idx;
-            x_store_sib8 r8 r10 rax
-          ] a in
+      | <sl, ty> :: rest ->
+          let a1 =
+            if ty == #bytes then
+              rev_prepend [
+                x_load_disp rax rbp (slot_disp sl);
+                x_shl_ri rax 5; x_or_ri rax 11;
+                x_mov_rr rdi rax;
+                x_call "_vm_alloc_node_raw";
+                x_shl_ri rax 2;
+                x_load_disp r8 r15 vm_off_stack;
+                x_load_disp r9 r15 vm_off_sp;
+                x_mov_rr r10 r9; x_add_ri r10 idx;
+                x_store_sib8 r8 r10 rax
+              ] a
+            else
+              rev_prepend [
+                x_load_disp rax rbp (slot_disp sl);
+                x_shl_ri rax 2;
+                x_mov_rr r10 r9; x_add_ri r10 idx;
+                x_store_sib8 r8 r10 rax
+              ] a
+          in
           push_roots rest (idx + 1) a1
     in
     let rec pop_roots xs idx a =
       match xs with
       | [] -> a
-      | sl :: rest ->
-          let a1 = rev_prepend [
-            x_mov_rr r10 r9; x_add_ri r10 idx;
-            x_load_sib8 rax r8 r10;
-            x_shr_ri rax 2; x_and_ri rax mask30;
-            x_store_disp rbp (slot_disp sl) rax
-          ] a in
+      | <sl, ty> :: rest ->
+          let a1 =
+            if ty == #bytes then
+              rev_prepend [
+                x_mov_rr r10 r9; x_add_ri r10 idx;
+                x_load_sib8 rax r8 r10;
+                x_shr_ri rax 2; x_and_ri rax mask30;
+                x_load_disp r10 r15 vm_off_nodes;
+                x_load_sib8 rax r10 rax;
+                x_shr_ri rax 5;
+                x_store_disp rbp (slot_disp sl) rax
+              ] a
+            else
+              rev_prepend [
+                x_mov_rr r10 r9; x_add_ri r10 idx;
+                x_load_sib8 rax r8 r10;
+                x_shr_ri rax 2; x_and_ri rax mask30;
+                x_store_disp rbp (slot_disp sl) rax
+              ] a
+          in
           pop_roots rest (idx + 1) a1
     in
     let a0 = rev_prepend [
@@ -3307,6 +3342,7 @@ def mem_scalar_strategy_named ctx env lfns name val body =
     let helpers = named_helpers consts in
     let plan = named_block_plan name body in
     if plan_calls_shadowed env lfns plan then #gc
+    else if plan == <"none" |> then #gc
     else
       match mc_emit_named_scalar_cert_helpers helpers name val body with
       | <"memcert-not-applicable" | _> ->
@@ -4534,7 +4570,7 @@ def emit_entry_wrapper slot fn_id ptypes rty =
   in
   let rec coerce_all ps i acc =
     match ps with
-    | [] -> acc
+    | [] -> list_concat (list_rev acc)
     | <_, ty> :: rest ->
         let load_arg = x_load_disp rdi rbp (0 - (8 + i * 8)) in
         let dst_disp = 0 - (40 + i * 8) in
@@ -4555,7 +4591,7 @@ def emit_entry_wrapper slot fn_id ptypes rty =
                x_test_rr rdx rdx; x_jz fb_lbl;
                x_store_disp rbp dst_disp rax]
         in
-        coerce_all rest (i + 1) (list_concat [acc; step])
+        coerce_all rest (i + 1) (step :: acc)
   in
   let rec load_unboxed i acc =
     if i >= arity then list_rev acc

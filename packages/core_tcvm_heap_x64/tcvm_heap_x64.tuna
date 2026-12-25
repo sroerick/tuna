@@ -1822,24 +1822,27 @@ def heap_gc_code = asm_pack_items [
   x_load_disp rax r15 spare_nodes; x_test_rr rax rax; x_jz "_gc_rel_slab";
   x_mov_rr rdi r15; x_call "_drop_spare";
   x_label "_gc_rel_slab";
-  -- Compute tight capacities: int_cap = max(int_top+64, 64), desc_cap = max(b_desc_top+64, 64),
-  -- buf_cap = align8(max(b_buf_top+256, 512)).
-  x_load_disp r14 r15 vm_off_int_top; x_add_ri r14 64;       -- new_int_cap
+  -- Compute tight capacities: int_cap = int_top+4, desc_cap = b_desc_top+4,
+  -- buf_cap = align8(max(b_buf_top+32, 32)). Pack new_nodes at 8-byte
+  -- alignment immediately after side_end (no 4KB page gap; _vm_detach_slab
+  -- copies out to page-aligned mappings before any grow/trim) so small/medium
+  -- heaps fit in 1-2 pages instead of 2-3 pages, cutting zero-page faults.
+  x_load_disp r14 r15 vm_off_int_top; x_add_ri r14 4;        -- new_int_cap
   x_store_disp rbp 128 r14;
   x_shl_ri r14 3;                                            -- ints_sz
-  x_load_disp rbx r15 vm_off_b_desc_top; x_add_ri rbx 64;    -- new_b_desc_cap
+  x_load_disp rbx r15 vm_off_b_desc_top; x_add_ri rbx 8;     -- new_b_desc_cap
   x_store_disp rbp 136 rbx;
   x_shl_ri rbx 3;                                            -- desc_sz
-  x_load_disp rcx r15 vm_off_b_buf_top; x_add_ri rcx 263;
-  x_shr_ri rcx 3; x_shl_ri rcx 3;                            -- buf_sz (8B aligned, >= 256)
-  x_cmp_ri rcx 512; x_jge "_gc_rel_bsz_ok"; x_mov_imm64 rcx 512;
+  x_load_disp rcx r15 vm_off_b_buf_top; x_add_ri rcx 39;
+  x_shr_ri rcx 3; x_shl_ri rcx 3;                            -- buf_sz (8B aligned, >= 32)
+  x_cmp_ri rcx 32; x_jge "_gc_rel_bsz_ok"; x_mov_imm64 rcx 32;
   x_label "_gc_rel_bsz_ok";
   x_store_disp rbp 96 rcx;                                   -- new_b_buf_cap
-  -- side_end = align4096(ints_sz + 2*desc_sz + buf_sz)
+  -- side_end = ints_sz + 2*desc_sz + buf_sz (8-byte aligned)
   x_mov_rr r12 r14; x_add_rr r12 rbx; x_add_rr r12 rbx; x_add_rr r12 rcx;
-  x_add_ri r12 4095; x_shr_ri r12 12; x_shl_ri r12 12;       -- side_end (page-aligned)
   x_load_disp r13 r15 vm_off_cap; x_shl_ri r13 3;            -- nodes_sz
   x_mov_rr rdi r12; x_add_rr rdi r13;
+  x_add_ri rdi 4095; x_shr_ri rdi 12; x_shl_ri rdi 12;       -- page-aligned total_slab_len
   x_store_disp rbp 112 rdi;                                  -- total_slab_len
   -- Reuse madvise(MADV_DONTNEED)-released empty virtual reservation if size matches
   -- (within [need, need+64KB]), avoiding mmap/munmap VMA write-lock churn while
@@ -2209,6 +2212,17 @@ def heap_gc_code = asm_pack_items [
   x_load_disp rax r15 vm_off_rel_ptr; x_test_rr rax rax; x_jnz "_gc_old_slab_unmap";
   x_load_disp rdi r15 vm_off_slab_ptr; x_load_disp rsi r15 vm_off_slab_len;
   x_store_disp r15 vm_off_rel_ptr rdi; x_store_disp r15 vm_off_rel_len rsi;
+  -- Release only the touched prefix [slab_ptr .. align4096(old_nodes + old_top*8 + 16384))
+  -- (clamped to slab_len; +16KB covers any AOT scoped-region top rollback).
+  -- All pages beyond that prefix were never dirtied, so old-space RSS drops to 0
+  -- while avoiding walking hundreds of untouched PTEs.
+  x_load_disp rax rbp 0; x_sub_rr rax rdi;                   -- old_nodes - slab_ptr
+  x_load_disp rcx rbp 8; x_shl_ri rcx 3;                     -- old_top * 8
+  x_add_rr rax rcx; x_add_ri rax 20479;                      -- + 16384 + 4095
+  x_shr_ri rax 12; x_shl_ri rax 12;                          -- page-aligned used_len
+  x_cmp_rr rax rsi; x_jge "_gc_madv_full";
+  x_mov_rr rsi rax;
+  x_label "_gc_madv_full";
   x_call "_madvise_dontneed";
   x_jmp "_gc_install_arenas";
   x_label "_gc_old_slab_unmap";

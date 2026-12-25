@@ -1632,24 +1632,27 @@ def vm_hot_loop_code = asm_pack_items [
   x_store_disp r15 vm_off_top rbp;
   x_store_disp r15 vm_off_sp r12;
   x_store_disp r15 vm_off_fuel rbx;
+  -- Root canon_h (r8) and arg_h (rsi) in vm->reg_f / vm->reg_x across the jet
+  -- call so that if an AOT jet triggers _vm_compact_bfs() and later returns -2
+  -- (transparent fallback), fallback reloads the GC-remapped handles.
+  x_store_disp r15 vm_off_reg_f r8;
+  x_store_disp r15 vm_off_reg_x rsi;
   x_mov_imm64 rcx (-1);
-  x_store_disp r15 vm_off_reg_f rcx;
-  x_store_disp r15 vm_off_reg_x rcx;
   x_store_disp r15 vm_off_reg_deliver rcx;
-  x_push rdx; x_push rsi; x_push r8;
+  x_push rdx;
   x_mov_rr rdi rdx;                    -- jet_id
   x_mov_rr rdx r8;                     -- canon_h
   x_call "_vm_exec_jet";
-  x_pop r8; x_pop rsi; x_pop rdx;
+  x_pop rdx;
   x_cmp_ri rax 0; x_jge "_vr_jet_ok";
   x_cmp_ri rax (-2); x_jnz "_vr_trapped";
-  -- Transparent fallback (-2): run exact canonical tree!
+  -- Transparent fallback (-2): run exact canonical tree using GC-remapped roots!
+  x_load_disp r8 r15 vm_off_reg_f;
+  x_load_disp rsi r15 vm_off_reg_x;
   x_test_ri rdx 33554432;              -- partial-1 jet bit (1 << 25)?
   x_jnz "_vr_jet_fb_part";
   x_test_ri rdx 67108864;              -- partial-2 jet bit (1 << 26)?
   x_jnz "_vr_jet_fb_p2";
-  x_store_disp r15 vm_off_reg_f r8;
-  x_store_disp r15 vm_off_reg_x rsi;
   x_jmp "_vd_reload";
   x_label "_vr_jet_fb_p2";
   x_and_ri rdx 67108863;
@@ -1713,6 +1716,9 @@ def vm_hot_loop_code = asm_pack_items [
   x_store_disp r15 vm_off_reg_x rax;
   x_jmp "_vd_reload";
   x_label "_vr_jet_ok";
+  x_mov_imm64 rcx (-1);
+  x_store_disp r15 vm_off_reg_f rcx;
+  x_store_disp r15 vm_off_reg_x rcx;
   x_store_disp r15 vm_off_reg_deliver rax;
   x_jmp "_vd_reload";
   x_label "_vr_ext_prim";

@@ -167,7 +167,7 @@ def rec nested_call_over2hop n acc root =
     let res = inner 2 or root in
     nested_call_over2hop (n - 1) (acc + res) root
 
-export def main mode =
+def run_one mode =
   if mode == "nested_call_valid" then
     "nested_call_valid:" ++ prim("int.to_bytes", nested_call_valid 20 0 (<"r", "s">))
   else if mode == "local_nested_call_valid" then
@@ -185,3 +185,30 @@ export def main mode =
   else if mode == "nested_call_over2hop" then
     "nested_call_over2hop:" ++ prim("int.to_bytes", nested_call_over2hop 20 0 (<"r", "s">))
   else "unknown"
+
+def find_comma s pos n =
+  let rec go i =
+    if i >= n then n
+    else if prim("bytes.at", s, i) == 44 then i
+    else go (i + 1)
+  in
+  go pos
+
+def run_batch s =
+  let n = prim("bytes.len", s) in
+  let rec go pos acc =
+    if pos >= n then acc
+    else
+      let c = find_comma s pos n in
+      let mode = prim("bytes.slice", s, pos, c - pos) in
+      let line = mode ++ "=" ++ run_one mode in
+      let next_acc = if pos == 6 then line else acc ++ "\n" ++ line in
+      if c >= n then next_acc else go (c + 1) next_acc
+  in
+  go 6 ""
+
+export def main mode =
+  if prim("bytes.at", mode, 5) == 58 then
+    run_batch mode
+  else
+    run_one mode

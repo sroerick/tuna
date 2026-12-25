@@ -138,7 +138,7 @@ def rec loop_call_rest_escape_region n acc root =
     let r = loop_call_pair tmp root in
     loop_call_rest_escape_region (n - 1) (acc + r) tmp
 
-export def main mode =
+def run_one mode =
   if mode == "loop_call_region" then
     "loop_call_region:" ++ prim("int.to_bytes", loop_call_region 20 0 (<"r", "s">))
   else if mode == "loop_call_arity3_region" then
@@ -164,3 +164,30 @@ export def main mode =
   else if mode == "loop_call_rest_escape" then
     "loop_call_rest_escape:" ++ prim("int.to_bytes", loop_call_rest_escape_region 20 0 (<"r", "s">))
   else "unknown"
+
+def find_comma s pos n =
+  let rec go i =
+    if i >= n then n
+    else if prim("bytes.at", s, i) == 44 then i
+    else go (i + 1)
+  in
+  go pos
+
+def run_batch s =
+  let n = prim("bytes.len", s) in
+  let rec go pos acc =
+    if pos >= n then acc
+    else
+      let c = find_comma s pos n in
+      let mode = prim("bytes.slice", s, pos, c - pos) in
+      let line = mode ++ "=" ++ run_one mode in
+      let next_acc = if pos == 6 then line else acc ++ "\n" ++ line in
+      if c >= n then next_acc else go (c + 1) next_acc
+  in
+  go 6 ""
+
+export def main mode =
+  if prim("bytes.at", mode, 5) == 58 then
+    run_batch mode
+  else
+    run_one mode
