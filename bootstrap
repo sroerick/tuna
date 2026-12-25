@@ -65,8 +65,11 @@ cp "$tmp/libraries/"* libraries/
 # stampede across parallel build --aot and prove suites.
 root=$(readlink -f .)
 (
-  bin/tuna prove "$root/examples/aot_laws.tpf" >/dev/null
-  bin/tuna prove "$root/examples/aot_obligations.tpf" >/dev/null
+  bin/tuna prove "$root/examples/aot_laws.tpf" >/dev/null &
+  p1=$!
+  bin/tuna prove "$root/examples/aot_obligations.tpf" >/dev/null &
+  p2=$!
+  wait "$p1" "$p2"
   key=$(sha256sum "$root/examples/aot_laws.tpf" "$root/examples/aot_obligations.tpf" \
     "$root/bin/tcvm" "$root/libraries/core_tpf.tpack")
   printf '%s\n' "$key" > bin/.cache/.aot-proofs.sha256.$$ \

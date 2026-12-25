@@ -7917,6 +7917,885 @@ def jet_mc_site_nested_keys_code = asm_pack_items [
   x_label "_mckw_fb_top"; x_mov_imm64 rax (-2); x_ret
 ]
 
+-- ── Jets 77-80: mc_plan_key, mc_plan_call_summaries, collect_lits_expr, expr_max_slots ──
+
+def jet_mc_plan_aot_slots_code = asm_pack_items [
+  -- Jet 77: core/memory_cert.mc_plan_key(rsi = plan) -> key_h | -2
+  x_label "_jet_mc_plan_key";
+  x_mov_rr rdi rsi; x_mov_imm64 rsi 0;
+  x_jmp "_mc_plan_key";
+
+  -- Jet 78: core/memory_cert.mc_plan_call_summaries(rsi = helpers, rdx = plan) -> list_h | -2
+  x_label "_jet_mc_plan_call_summaries";
+  x_mov_rr rdi rsi; x_mov_rr rsi rdx;
+  x_mov_imm64 rdx 0; x_mov_imm64 rcx 0;
+  x_call "_mc_plan_call_sums_rev";
+  x_cmp_ri rax 0; x_jl "_jmcpcs_ret";
+  x_mov_rr rsi rax; x_jmp "_jet_list_rev";
+  x_label "_jmcpcs_ret"; x_ret;
+
+  -- ── Jet 79: core/aot_x64.collect_lits_expr(rsi=consts, rdx=expr, rcx=pool) -> pool' | -2 ──
+  -- State st_ptr: [0]=nid_int, [8]=tbl_h, [16]=entries_h, [24]=consts_h
+  -- _aj_intern_lit(rdi = s_h, rsi = st_ptr) -> rax = 0 | -2
+  x_label "_aj_intern_lit";
+  x_push rbx; x_push r12;
+  x_mov_rr rbx rdi; x_mov_rr r12 rsi;
+  x_call "_vm_coerce_bytes";
+  x_test_rr rdx rdx; x_jz "_ajil_fb";
+  x_load_disp r8 r15 vm_off_b_len;
+  x_load_sib8 rcx r8 rax;
+  x_test_rr rcx rcx; x_jz "_ajil_ok";  -- empty bytes -> unchanged
+  x_mov_rr rsi rbx; x_load_disp rdx r12 8;
+  x_call "_jet_kv_get";
+  x_cmp_ri rax 0; x_jl "_ajil_fb";
+  x_mov_rr rdi rax; x_call "_vm_unpack_pair";
+  x_test_rr rcx rcx; x_jz "_ajil_fb";
+  x_test_rr rdx rdx; x_jnz "_ajil_ok"; -- <"some" | _> -> already in tbl
+  -- Insert: nid_h = int(nid); tbl = <s, nid_h> :: tbl; entries = <nid_h, s> :: entries; nid++
+  x_load_disp rdi r12 0; x_call "_vm_alloc_int";
+  x_push rax;
+  x_mov_rr rdi rbx; x_mov_rr rsi rax; x_call "_vm_alloc_fork";
+  x_mov_rr rdi rax; x_load_disp rsi r12 8; x_call "_vm_alloc_fork";
+  x_store_disp r12 8 rax;
+  x_pop rdi;
+  x_mov_rr rsi rbx; x_call "_vm_alloc_fork";
+  x_mov_rr rdi rax; x_load_disp rsi r12 16; x_call "_vm_alloc_fork";
+  x_store_disp r12 16 rax;
+  x_load_disp rax r12 0; x_add_ri rax 1; x_store_disp r12 0 rax;
+  x_label "_ajil_ok"; x_mov_imm64 rax 0; x_pop r12; x_pop rbx; x_ret;
+  x_label "_ajil_fb"; x_mov_imm64 rax (-2); x_pop r12; x_pop rbx; x_ret;
+
+  -- _aj_clits_pat(rdi = st_ptr, rsi = pat_h, rdx = depth) -> 0 | -2
+  x_label "_aj_clits_pat";
+  x_cmp_ri rdx 1024; x_jg "_ajcp_fb_top";
+  x_push rbx; x_push r12; x_push r13; x_push r14;
+  x_mov_rr r12 rdi; x_mov_rr r14 rdx; x_add_ri r14 1;
+  x_mov_rr rdi rsi; x_call "_mc_tag_id";
+  x_mov_rr r13 rdx;
+  x_cmp_ri rax 29; x_jz "_ajcp_lit1";  -- p_str
+  x_cmp_ri rax 30; x_jz "_ajcp_lit1";  -- p_kw
+  x_cmp_ri rax 31; x_jz "_ajcp_un1";   -- p_stem
+  x_cmp_ri rax 32; x_jz "_ajcp_bin2";  -- p_fork
+  x_cmp_ri rax 33; x_jz "_ajcp_bin2";  -- p_cons
+  x_cmp_ri rax 34; x_jz "_ajcp_list";  -- p_list
+  x_cmp_ri rax 35; x_jz "_ajcp_rose";  -- p_rose
+  x_jmp "_ajcp_ok";
+  x_label "_ajcp_lit1";
+  x_mov_rr rdi r13; x_call "_pk_unpack1"; x_test_rr rcx rcx; x_jz "_ajcp_ok";
+  x_mov_rr rdi rax; x_mov_rr rsi r12; x_call "_aj_intern_lit"; x_jmp "_ajcp_ret";
+  x_label "_ajcp_un1";
+  x_mov_rr rdi r13; x_call "_pk_unpack1"; x_test_rr rcx rcx; x_jz "_ajcp_ok";
+  x_mov_rr rdi r12; x_mov_rr rsi rax; x_mov_rr rdx r14; x_call "_aj_clits_pat"; x_jmp "_ajcp_ret";
+  x_label "_ajcp_bin2";
+  x_mov_rr rdi r13; x_call "_pk_unpack2"; x_test_rr rcx rcx; x_jz "_ajcp_ok";
+  x_mov_rr rbx rdx;
+  x_mov_rr rdi r12; x_mov_rr rsi rax; x_mov_rr rdx r14; x_call "_aj_clits_pat";
+  x_cmp_ri rax 0; x_jl "_ajcp_ret";
+  x_mov_rr rdi r12; x_mov_rr rsi rbx; x_mov_rr rdx r14; x_call "_aj_clits_pat"; x_jmp "_ajcp_ret";
+  x_label "_ajcp_rose";
+  x_mov_rr rdi r13; x_call "_pk_unpack2"; x_test_rr rcx rcx; x_jz "_ajcp_ok";
+  x_mov_rr rbx rdx;
+  x_mov_rr rdi rax; x_mov_rr rsi r12; x_call "_aj_intern_lit";
+  x_cmp_ri rax 0; x_jl "_ajcp_ret";
+  x_jmp "_ajcp_lp";
+  x_label "_ajcp_list";
+  x_mov_rr rdi r13; x_call "_pk_unpack1"; x_test_rr rcx rcx; x_jz "_ajcp_ok";
+  x_mov_rr rbx rax;
+  x_label "_ajcp_lp";
+  x_mov_rr rdi rbx; x_call "_mc_is_nil"; x_test_rr rax rax; x_jnz "_ajcp_ok";
+  x_mov_rr rdi rbx; x_call "_vm_unpack_pair"; x_test_rr rcx rcx; x_jz "_ajcp_fb";
+  x_mov_rr rbx rdx;
+  x_mov_rr rdi r12; x_mov_rr rsi rax; x_mov_rr rdx r14; x_call "_aj_clits_pat";
+  x_cmp_ri rax 0; x_jl "_ajcp_ret";
+  x_jmp "_ajcp_lp";
+  x_label "_ajcp_ok"; x_mov_imm64 rax 0; x_jmp "_ajcp_ret";
+  x_label "_ajcp_fb"; x_mov_imm64 rax (-2);
+  x_label "_ajcp_ret"; x_pop r14; x_pop r13; x_pop r12; x_pop rbx; x_ret;
+  x_label "_ajcp_fb_top"; x_mov_imm64 rax (-2); x_ret;
+
+  -- _aj_clits_expr(rdi = st_ptr, rsi = expr_h, rdx = depth) -> 0 | -2
+  x_label "_aj_clits_expr";
+  x_cmp_ri rdx 1024; x_jg "_ajce_fb_top";
+  x_push rbx; x_push r12; x_push r13; x_push r14;
+  x_sub_ri rsp 48;
+  x_mov_rr r12 rdi; x_mov_rr r14 rdx; x_add_ri r14 1;
+  x_mov_rr rdi rsi; x_call "_mc_tag_id";
+  x_mov_rr r13 rdx;
+  x_cmp_ri rax 3;  x_jz "_ajce_lit1";  -- e_str
+  x_cmp_ri rax 4;  x_jz "_ajce_lit1";  -- e_kw
+  x_cmp_ri rax 6;  x_jz "_ajce_var";   -- e_var
+  x_cmp_ri rax 6;  x_jl "_ajce_ok";
+  x_cmp_ri rax 9;  x_jle "_ajce_un1";  -- e_neg, e_not, e_stem
+  x_cmp_ri rax 11; x_jle "_ajce_bin2"; -- e_fork, e_cons
+  x_cmp_ri rax 12; x_jz "_ajce_list1"; -- e_list
+  x_cmp_ri rax 13; x_jz "_ajce_rose";  -- e_rose
+  x_cmp_ri rax 14; x_jz "_ajce_rec";   -- e_record
+  x_cmp_ri rax 15; x_jz "_ajce_field"; -- e_field
+  x_cmp_ri rax 16; x_jz "_ajce_bin3";  -- e_binop
+  x_cmp_ri rax 17; x_jz "_ajce_bin2";  -- e_app
+  x_cmp_ri rax 18; x_jz "_ajce_list2"; -- e_prim
+  x_cmp_ri rax 19; x_jz "_ajce_let";   -- e_let
+  x_cmp_ri rax 20; x_jz "_ajce_lpat";  -- e_let_pat
+  x_cmp_ri rax 22; x_jz "_ajce_match"; -- e_match
+  x_jmp "_ajce_ok";
+
+  x_label "_ajce_lit1";
+  x_mov_rr rdi r13; x_call "_pk_unpack1"; x_test_rr rcx rcx; x_jz "_ajce_ok";
+  x_mov_rr rdi rax; x_mov_rr rsi r12; x_call "_aj_intern_lit"; x_jmp "_ajce_ret";
+
+  x_label "_ajce_var";
+  x_mov_rr rdi r13; x_call "_pk_unpack1"; x_test_rr rcx rcx; x_jz "_ajce_ok";
+  x_mov_rr rsi rax; x_load_disp rdx r12 24; x_call "_jet_kv_get";
+  x_cmp_ri rax 0; x_jl "_ajce_fb";
+  x_mov_rr rdi rax; x_call "_vm_unpack_pair"; x_test_rr rcx rcx; x_jz "_ajce_fb";
+  x_test_rr rdx rdx; x_jz "_ajce_ok";
+  x_mov_rr rdi rdx; x_call "_pk_unpack1"; x_test_rr rcx rcx; x_jz "_ajce_ok";
+  x_mov_rr rdi rax; x_mov_abs64 rsi "_aj_s_c_str"; x_mov_imm64 rdx 5;
+  x_call "_pk_tag_eq"; x_test_rr rax rax; x_jz "_ajce_ok";
+  x_mov_rr rdi rdx; x_call "_pk_unpack1"; x_test_rr rcx rcx; x_jz "_ajce_ok";
+  x_mov_rr rdi rax; x_mov_rr rsi r12; x_call "_aj_intern_lit"; x_jmp "_ajce_ret";
+
+  x_label "_ajce_un1";
+  x_mov_rr rdi r13; x_call "_pk_unpack1"; x_test_rr rcx rcx; x_jz "_ajce_ok";
+  x_mov_rr rdi r12; x_mov_rr rsi rax; x_mov_rr rdx r14; x_call "_aj_clits_expr"; x_jmp "_ajce_ret";
+
+  x_label "_ajce_bin2";
+  x_mov_rr rdi r13; x_call "_pk_unpack2"; x_test_rr rcx rcx; x_jz "_ajce_ok";
+  x_mov_rr rbx rdx;
+  x_mov_rr rdi r12; x_mov_rr rsi rax; x_mov_rr rdx r14; x_call "_aj_clits_expr";
+  x_cmp_ri rax 0; x_jl "_ajce_ret";
+  x_mov_rr rdi r12; x_mov_rr rsi rbx; x_mov_rr rdx r14; x_call "_aj_clits_expr"; x_jmp "_ajce_ret";
+
+  x_label "_ajce_bin3";
+  x_mov_rr rdi r13; x_call "_pk_unpack3"; x_test_rr rcx rcx; x_jz "_ajce_ok";
+  x_mov_rr rbx r8;
+  x_mov_rr rdi r12; x_mov_rr rsi rdx; x_mov_rr rdx r14; x_call "_aj_clits_expr";
+  x_cmp_ri rax 0; x_jl "_ajce_ret";
+  x_mov_rr rdi r12; x_mov_rr rsi rbx; x_mov_rr rdx r14; x_call "_aj_clits_expr"; x_jmp "_ajce_ret";
+
+  x_label "_ajce_field";
+  x_mov_rr rdi r13; x_call "_pk_unpack2"; x_test_rr rcx rcx; x_jz "_ajce_ok";
+  x_mov_rr rbx rax;
+  x_mov_rr rdi rdx; x_mov_rr rsi r12; x_call "_aj_intern_lit";
+  x_cmp_ri rax 0; x_jl "_ajce_ret";
+  x_mov_rr rdi r12; x_mov_rr rsi rbx; x_mov_rr rdx r14; x_call "_aj_clits_expr"; x_jmp "_ajce_ret";
+
+  x_label "_ajce_rose";
+  x_mov_rr rdi r13; x_call "_pk_unpack2"; x_test_rr rcx rcx; x_jz "_ajce_ok";
+  x_mov_rr rbx rdx;
+  x_mov_rr rdi rax; x_mov_rr rsi r12; x_call "_aj_intern_lit";
+  x_cmp_ri rax 0; x_jl "_ajce_ret";
+  x_jmp "_ajce_list_lp";
+  x_label "_ajce_list1";
+  x_mov_rr rdi r13; x_call "_pk_unpack1"; x_test_rr rcx rcx; x_jz "_ajce_ok";
+  x_mov_rr rbx rax; x_jmp "_ajce_list_lp";
+  x_label "_ajce_list2";
+  x_mov_rr rdi r13; x_call "_pk_unpack2"; x_test_rr rcx rcx; x_jz "_ajce_ok";
+  x_mov_rr rbx rdx;
+  x_label "_ajce_list_lp";
+  x_mov_rr rdi rbx; x_call "_mc_is_nil"; x_test_rr rax rax; x_jnz "_ajce_ok";
+  x_mov_rr rdi rbx; x_call "_vm_unpack_pair"; x_test_rr rcx rcx; x_jz "_ajce_fb";
+  x_mov_rr rbx rdx;
+  x_mov_rr rdi r12; x_mov_rr rsi rax; x_mov_rr rdx r14; x_call "_aj_clits_expr";
+  x_cmp_ri rax 0; x_jl "_ajce_ret";
+  x_jmp "_ajce_list_lp";
+
+  x_label "_ajce_rec";
+  x_mov_rr rdi r13; x_call "_pk_unpack1"; x_test_rr rcx rcx; x_jz "_ajce_ok";
+  x_mov_rr rbx rax;
+  x_label "_ajce_rec_lp";
+  x_mov_rr rdi rbx; x_call "_mc_is_nil"; x_test_rr rax rax; x_jnz "_ajce_ok";
+  x_mov_rr rdi rbx; x_call "_vm_unpack_pair"; x_test_rr rcx rcx; x_jz "_ajce_fb";
+  x_mov_rr rbx rdx;
+  x_mov_rr rdi rax; x_call "_vm_unpack_pair"; x_test_rr rcx rcx; x_jz "_ajce_rec_lp";
+  x_store_disp rsp 0 rdx;
+  x_mov_rr rdi rax; x_mov_rr rsi r12; x_call "_aj_intern_lit";
+  x_cmp_ri rax 0; x_jl "_ajce_ret";
+  x_mov_rr rdi r12; x_load_disp rsi rsp 0; x_mov_rr rdx r14; x_call "_aj_clits_expr";
+  x_cmp_ri rax 0; x_jl "_ajce_ret";
+  x_jmp "_ajce_rec_lp";
+
+  x_label "_ajce_let";
+  x_mov_rr rdi r13; x_mov_rr rsi rsp; x_call "_pk_unpack5";
+  x_test_rr rax rax; x_jz "_ajce_ok";
+  x_mov_rr rdi r12; x_load_disp rsi rsp 24; x_mov_rr rdx r14; x_call "_aj_clits_expr";
+  x_cmp_ri rax 0; x_jl "_ajce_ret";
+  x_mov_rr rdi r12; x_load_disp rsi rsp 32; x_mov_rr rdx r14; x_call "_aj_clits_expr";
+  x_jmp "_ajce_ret";
+
+  x_label "_ajce_lpat";
+  x_mov_rr rdi r13; x_call "_pk_unpack3"; x_test_rr rcx rcx; x_jz "_ajce_ok";
+  x_store_disp rsp 0 rdx; x_store_disp rsp 8 r8;
+  x_mov_rr rdi r12; x_mov_rr rsi rax; x_mov_rr rdx r14; x_call "_aj_clits_pat";
+  x_cmp_ri rax 0; x_jl "_ajce_ret";
+  x_mov_rr rdi r12; x_load_disp rsi rsp 0; x_mov_rr rdx r14; x_call "_aj_clits_expr";
+  x_cmp_ri rax 0; x_jl "_ajce_ret";
+  x_mov_rr rdi r12; x_load_disp rsi rsp 8; x_mov_rr rdx r14; x_call "_aj_clits_expr";
+  x_jmp "_ajce_ret";
+
+  x_label "_ajce_match";
+  x_mov_rr rdi r13; x_call "_pk_unpack2"; x_test_rr rcx rcx; x_jz "_ajce_ok";
+  x_mov_rr rbx rdx;
+  x_mov_rr rdi r12; x_mov_rr rsi rax; x_mov_rr rdx r14; x_call "_aj_clits_expr";
+  x_cmp_ri rax 0; x_jl "_ajce_ret";
+  x_label "_ajce_arm_lp";
+  x_mov_rr rdi rbx; x_call "_mc_is_nil"; x_test_rr rax rax; x_jnz "_ajce_ok";
+  x_mov_rr rdi rbx; x_call "_vm_unpack_pair"; x_test_rr rcx rcx; x_jz "_ajce_fb";
+  x_mov_rr rbx rdx;
+  x_mov_rr rdi rax; x_call "_mc_tag_id"; x_cmp_ri rax 36; x_jnz "_ajce_arm_lp";
+  x_mov_rr rdi rdx; x_call "_pk_unpack3"; x_test_rr rcx rcx; x_jz "_ajce_arm_lp";
+  x_store_disp rsp 0 rdx; x_store_disp rsp 8 r8;
+  x_mov_rr rdi r12; x_mov_rr rsi rax; x_mov_rr rdx r14; x_call "_aj_clits_pat";
+  x_cmp_ri rax 0; x_jl "_ajce_ret";
+  x_load_disp rdi rsp 0; x_call "_mc_unpack_guard"; x_cmp_ri rcx 1; x_jnz "_ajce_arm_b";
+  x_mov_rr rdi r12; x_mov_rr rsi rax; x_mov_rr rdx r14; x_call "_aj_clits_expr";
+  x_cmp_ri rax 0; x_jl "_ajce_ret";
+  x_label "_ajce_arm_b";
+  x_mov_rr rdi r12; x_load_disp rsi rsp 8; x_mov_rr rdx r14; x_call "_aj_clits_expr";
+  x_cmp_ri rax 0; x_jl "_ajce_ret";
+  x_jmp "_ajce_arm_lp";
+
+  x_label "_ajce_ok"; x_mov_imm64 rax 0; x_jmp "_ajce_ret";
+  x_label "_ajce_fb"; x_mov_imm64 rax (-2);
+  x_label "_ajce_ret"; x_add_ri rsp 48; x_pop r14; x_pop r13; x_pop r12; x_pop rbx; x_ret;
+  x_label "_ajce_fb_top"; x_mov_imm64 rax (-2); x_ret;
+
+  -- Jet 79 entry: collect_lits_expr(rsi=consts, rdx=expr, rcx=pool) -> pool' | -2
+  x_label "_jet_collect_lits_expr";
+  x_push rbx; x_push r12;
+  x_sub_ri rsp 40;
+  -- [0]=nid_int, [8]=tbl_h, [16]=entries_h, [24]=consts_h
+  x_store_disp rsp 24 rsi;
+  x_mov_rr r12 rdx;                    -- expr
+  -- Unpack pool = Fork(nid_h, Fork(tbl_h, entries_h))
+  x_mov_rr rdi rcx; x_call "_vm_unpack_pair"; x_test_rr rcx rcx; x_jz "_jcle_fb";
+  x_mov_rr rbx rdx;
+  x_mov_rr rdi rax; x_call "_vm_coerce_int64"; x_test_rr rdx rdx; x_jz "_jcle_fb";
+  x_store_disp rsp 0 rax;
+  x_mov_rr rdi rbx; x_call "_vm_unpack_pair"; x_test_rr rcx rcx; x_jz "_jcle_fb";
+  x_store_disp rsp 8 rax; x_store_disp rsp 16 rdx;
+  x_mov_rr rdi rsp; x_mov_rr rsi r12; x_mov_imm64 rdx 0;
+  x_call "_aj_clits_expr";
+  x_cmp_ri rax 0; x_jl "_jcle_fb";
+  x_load_disp rdi rsp 8; x_load_disp rsi rsp 16; x_call "_vm_alloc_fork";
+  x_mov_rr rbx rax;
+  x_load_disp rdi rsp 0; x_call "_vm_alloc_int";
+  x_mov_rr rdi rax; x_mov_rr rsi rbx; x_call "_vm_alloc_fork";
+  x_jmp "_jcle_ret";
+  x_label "_jcle_fb"; x_mov_imm64 rax (-2);
+  x_label "_jcle_ret"; x_add_ri rsp 40; x_pop r12; x_pop rbx; x_ret;
+
+  -- ── Jet 80: core/aot_x64.expr_max_slots(rsi=cur_h, rdx=expr_h) -> max_h | -2 ──
+  -- _aj_pat_slot_cnt(rdi = pat, rsi = depth) -> rax = count | -2
+  x_label "_aj_pat_slot_cnt";
+  x_cmp_ri rsi 1024; x_jg "_ajpsc_fb_top";
+  x_push rbx; x_push r12; x_push r13; x_push r14;
+  x_mov_rr r14 rsi; x_add_ri r14 1;
+  x_call "_mc_tag_id"; x_mov_rr r13 rdx;
+  x_cmp_ri rax 25; x_jz "_ajpsc_one";  -- p_var
+  x_cmp_ri rax 31; x_jz "_ajpsc_stem"; -- p_stem
+  x_cmp_ri rax 32; x_jz "_ajpsc_bin";  -- p_fork
+  x_cmp_ri rax 33; x_jz "_ajpsc_bin";  -- p_cons
+  x_cmp_ri rax 34; x_jz "_ajpsc_list"; -- p_list
+  x_cmp_ri rax 35; x_jz "_ajpsc_rose"; -- p_rose
+  x_mov_imm64 rax 0; x_jmp "_ajpsc_ret";
+  x_label "_ajpsc_one"; x_mov_imm64 rax 1; x_jmp "_ajpsc_ret";
+  x_label "_ajpsc_stem";
+  x_mov_rr rdi r13; x_call "_pk_unpack1"; x_test_rr rcx rcx; x_jz "_ajpsc_zero";
+  x_mov_rr rdi rax; x_mov_rr rsi r14; x_call "_aj_pat_slot_cnt";
+  x_cmp_ri rax 0; x_jl "_ajpsc_ret"; x_add_ri rax 1; x_jmp "_ajpsc_ret";
+  x_label "_ajpsc_bin";
+  x_mov_rr rdi r13; x_call "_pk_unpack2"; x_test_rr rcx rcx; x_jz "_ajpsc_zero";
+  x_mov_rr rbx rdx;
+  x_mov_rr rdi rax; x_mov_rr rsi r14; x_call "_aj_pat_slot_cnt";
+  x_cmp_ri rax 0; x_jl "_ajpsc_ret"; x_mov_rr r12 rax;
+  x_mov_rr rdi rbx; x_mov_rr rsi r14; x_call "_aj_pat_slot_cnt";
+  x_cmp_ri rax 0; x_jl "_ajpsc_ret"; x_add_rr rax r12; x_add_ri rax 2; x_jmp "_ajpsc_ret";
+  x_label "_ajpsc_rose";
+  x_mov_rr rdi r13; x_call "_pk_unpack2"; x_test_rr rcx rcx; x_jz "_ajpsc_zero";
+  x_mov_rr rbx rdx; x_mov_imm64 r12 2; x_jmp "_ajpsc_lp";
+  x_label "_ajpsc_list";
+  x_mov_rr rdi r13; x_call "_pk_unpack1"; x_test_rr rcx rcx; x_jz "_ajpsc_zero";
+  x_mov_rr rbx rax; x_mov_imm64 r12 0;
+  x_label "_ajpsc_lp";
+  x_mov_rr rdi rbx; x_call "_mc_is_nil"; x_test_rr rax rax; x_jnz "_ajpsc_r12";
+  x_mov_rr rdi rbx; x_call "_vm_unpack_pair"; x_test_rr rcx rcx; x_jz "_ajpsc_fb";
+  x_mov_rr rbx rdx;
+  x_mov_rr rdi rax; x_mov_rr rsi r14; x_call "_aj_pat_slot_cnt";
+  x_cmp_ri rax 0; x_jl "_ajpsc_ret";
+  x_add_rr r12 rax; x_add_ri r12 2; x_jmp "_ajpsc_lp";
+  x_label "_ajpsc_r12"; x_mov_rr rax r12; x_jmp "_ajpsc_ret";
+  x_label "_ajpsc_zero"; x_mov_imm64 rax 0; x_jmp "_ajpsc_ret";
+  x_label "_ajpsc_fb"; x_mov_imm64 rax (-2);
+  x_label "_ajpsc_ret"; x_pop r14; x_pop r13; x_pop r12; x_pop rbx; x_ret;
+  x_label "_ajpsc_fb_top"; x_mov_imm64 rax (-2); x_ret;
+
+  -- _aj_leaf_cnt(rdi = expr, rsi = is_scalar(0|1), rdx = depth) -> rax = count | -2
+  x_label "_aj_leaf_cnt";
+  x_cmp_ri rdx 1024; x_jg "_ajlc_fb_top";
+  x_push rbx; x_push rbp; x_push r12; x_push r13; x_push r14;
+  x_mov_rr rbp rsi; x_mov_rr r14 rdx; x_add_ri r14 1;
+  x_call "_mc_tag_id"; x_mov_rr r13 rdx;
+  x_cmp_ri rax 9;  x_jz "_ajlc_stem";
+  x_cmp_ri rax 10; x_jz "_ajlc_bin";
+  x_cmp_ri rax 11; x_jz "_ajlc_bin";
+  x_cmp_ri rax 12; x_jnz "_ajlc_one";
+  x_test_rr rbp rbp; x_jz "_ajlc_one";
+  x_mov_rr rdi r13; x_call "_pk_unpack1"; x_test_rr rcx rcx; x_jz "_ajlc_one";
+  x_mov_rr rbx rax; x_mov_imm64 r12 0;
+  x_label "_ajlc_lp";
+  x_mov_rr rdi rbx; x_call "_mc_is_nil"; x_test_rr rax rax; x_jnz "_ajlc_r12";
+  x_mov_rr rdi rbx; x_call "_vm_unpack_pair"; x_test_rr rcx rcx; x_jz "_ajlc_fb";
+  x_mov_rr rbx rdx;
+  x_mov_rr rdi rax; x_mov_rr rsi rbp; x_mov_rr rdx r14; x_call "_aj_leaf_cnt";
+  x_cmp_ri rax 0; x_jl "_ajlc_ret"; x_add_rr r12 rax; x_jmp "_ajlc_lp";
+  x_label "_ajlc_stem";
+  x_mov_rr rdi r13; x_call "_pk_unpack1"; x_test_rr rcx rcx; x_jz "_ajlc_one";
+  x_mov_rr rdi rax; x_mov_rr rsi rbp; x_mov_rr rdx r14; x_call "_aj_leaf_cnt"; x_jmp "_ajlc_ret";
+  x_label "_ajlc_bin";
+  x_mov_rr rdi r13; x_call "_pk_unpack2"; x_test_rr rcx rcx; x_jz "_ajlc_one";
+  x_mov_rr rbx rdx;
+  x_mov_rr rdi rax; x_mov_rr rsi rbp; x_mov_rr rdx r14; x_call "_aj_leaf_cnt";
+  x_cmp_ri rax 0; x_jl "_ajlc_ret"; x_mov_rr r12 rax;
+  x_mov_rr rdi rbx; x_mov_rr rsi rbp; x_mov_rr rdx r14; x_call "_aj_leaf_cnt";
+  x_cmp_ri rax 0; x_jl "_ajlc_ret"; x_add_rr rax r12; x_jmp "_ajlc_ret";
+  x_label "_ajlc_r12"; x_mov_rr rax r12; x_jmp "_ajlc_ret";
+  x_label "_ajlc_one"; x_mov_imm64 rax 1; x_jmp "_ajlc_ret";
+  x_label "_ajlc_fb";  x_mov_imm64 rax (-2);
+  x_label "_ajlc_ret"; x_pop r14; x_pop r13; x_pop r12; x_pop rbp; x_pop rbx; x_ret;
+  x_label "_ajlc_fb_top"; x_mov_imm64 rax (-2); x_ret;
+
+  -- _aj_leaves_max(rdi = cur, rsi = expr, rdx = is_scalar(0|1), rcx = depth) -> rax = max | -2
+  x_label "_aj_leaves_max";
+  x_cmp_ri rcx 1024; x_jg "_ajlm_fb_top";
+  x_push rbx; x_push rbp; x_push r12; x_push r13; x_push r14;
+  x_sub_ri rsp 16;
+  x_mov_rr r12 rdi; x_store_disp rsp 0 rsi; x_mov_rr rbp rdx;
+  x_mov_rr r14 rcx; x_add_ri r14 1;
+  x_mov_rr rdi rsi; x_call "_mc_tag_id"; x_mov_rr r13 rdx;
+  x_cmp_ri rax 9;  x_jz "_ajlm_stem";
+  x_cmp_ri rax 10; x_jz "_ajlm_bin";
+  x_cmp_ri rax 11; x_jz "_ajlm_bin";
+  x_cmp_ri rax 12; x_jnz "_ajlm_leaf";
+  x_test_rr rbp rbp; x_jz "_ajlm_leaf";
+  x_mov_rr rdi r13; x_call "_pk_unpack1"; x_test_rr rcx rcx; x_jz "_ajlm_leaf";
+  x_mov_rr rbx rax; x_store_disp rsp 8 r12;
+  x_label "_ajlm_lp";
+  x_mov_rr rdi rbx; x_call "_mc_is_nil"; x_test_rr rax rax; x_jnz "_ajlm_done";
+  x_mov_rr rdi rbx; x_call "_vm_unpack_pair"; x_test_rr rcx rcx; x_jz "_ajlm_fb";
+  x_mov_rr rbx rdx;
+  x_mov_rr rdi r12; x_mov_rr rsi rax; x_mov_rr rdx rbp; x_mov_rr rcx r14;
+  x_call "_aj_leaves_max"; x_cmp_ri rax 0; x_jl "_ajlm_ret";
+  x_load_disp rcx rsp 8; x_cmp_rr rax rcx; x_jle "_ajlm_lp";
+  x_store_disp rsp 8 rax; x_jmp "_ajlm_lp";
+  x_label "_ajlm_done"; x_load_disp rax rsp 8; x_jmp "_ajlm_ret";
+  x_label "_ajlm_stem";
+  x_mov_rr rdi r13; x_call "_pk_unpack1"; x_test_rr rcx rcx; x_jz "_ajlm_leaf";
+  x_mov_rr rdi r12; x_mov_rr rsi rax; x_mov_rr rdx rbp; x_mov_rr rcx r14;
+  x_call "_aj_leaves_max"; x_jmp "_ajlm_ret";
+  x_label "_ajlm_bin";
+  x_mov_rr rdi r13; x_call "_pk_unpack2"; x_test_rr rcx rcx; x_jz "_ajlm_leaf";
+  x_mov_rr rbx rdx;
+  x_mov_rr rdi r12; x_mov_rr rsi rax; x_mov_rr rdx rbp; x_mov_rr rcx r14;
+  x_call "_aj_leaves_max"; x_cmp_ri rax 0; x_jl "_ajlm_ret";
+  x_store_disp rsp 8 rax;
+  x_mov_rr rdi r12; x_mov_rr rsi rbx; x_mov_rr rdx rbp; x_mov_rr rcx r14;
+  x_call "_aj_leaves_max"; x_cmp_ri rax 0; x_jl "_ajlm_ret";
+  x_load_disp rcx rsp 8; x_cmp_rr rax rcx; x_jge "_ajlm_ret";
+  x_mov_rr rax rcx; x_jmp "_ajlm_ret";
+  x_label "_ajlm_leaf";
+  x_mov_rr rdi r12; x_load_disp rsi rsp 0; x_mov_rr rdx r14;
+  x_call "_aj_ems_rec"; x_jmp "_ajlm_ret";
+  x_label "_ajlm_fb"; x_mov_imm64 rax (-2);
+  x_label "_ajlm_ret"; x_add_ri rsp 16; x_pop r14; x_pop r13; x_pop r12; x_pop rbp; x_pop rbx; x_ret;
+  x_label "_ajlm_fb_top"; x_mov_imm64 rax (-2); x_ret;
+
+  -- _mc_plan_region_cand(rdi=name, rsi=val, rdx=plan, rcx=depth) -> 0|1|-2
+  x_label "_mc_plan_region_cand";
+  x_cmp_ri rcx 512; x_jg "_mcprc_fb_top";
+  x_push rbx; x_push r12; x_push r13; x_push r14;
+  x_sub_ri rsp 48;
+  x_mov_rr r12 rdi; x_mov_rr r13 rsi; x_store_disp rsp 0 rdx;
+  x_mov_rr r14 rcx; x_add_ri r14 1;
+  -- "lets"
+  x_mov_rr rdi rdx; x_mov_abs64 rsi "_mc_s_lets"; x_mov_imm64 rdx 4;
+  x_call "_pk_tag_eq"; x_test_rr rax rax; x_jz "_mcprc_match";
+  x_mov_rr rdi rdx; x_call "_pk_unpack2"; x_test_rr rcx rcx; x_jz "_mcprc_no";
+  x_mov_rr rdi r12; x_mov_rr rsi r13; x_mov_rr rcx r14;
+  x_call "_mc_plan_region_cand"; x_jmp "_mcprc_ret";
+  -- "match"
+  x_label "_mcprc_match";
+  x_load_disp rdi rsp 0; x_mov_abs64 rsi "_mc_s_match"; x_mov_imm64 rdx 5;
+  x_call "_pk_tag_eq"; x_test_rr rax rax; x_jz "_mcprc_br";
+  x_mov_rr rdi rdx; x_call "_pk_unpack1"; x_test_rr rcx rcx; x_jz "_mcprc_no";
+  x_mov_rr rdi rax; x_call "_mc_tag_id"; x_cmp_ri rax 22; x_jnz "_mcprc_no";
+  x_mov_rr rdi rdx; x_call "_pk_unpack2"; x_test_rr rcx rcx; x_jz "_mcprc_no";
+  x_mov_rr rbx rdx;
+  x_mov_rr rdi rax; x_call "_mc_tag_id"; x_cmp_ri rax 6; x_jnz "_mcprc_no";
+  x_mov_rr rdi rdx; x_call "_pk_unpack1"; x_test_rr rcx rcx; x_jz "_mcprc_no";
+  x_mov_rr rdi rax; x_mov_rr rsi r12; x_call "_jet_eq_fast"; x_test_rr rax rax; x_jz "_mcprc_no";
+  x_mov_rr rdi rbx; x_call "_mc_is_nil"; x_test_rr rax rax; x_jnz "_mcprc_no";
+  x_mov_rr rdi r12; x_mov_rr rsi r13; x_mov_rr rdx rbx; x_mov_imm64 rcx 0;
+  x_call "_mc_arms_check_match"; x_jmp "_mcprc_ret";
+  -- "branch"
+  x_label "_mcprc_br";
+  x_load_disp rdi rsp 0; x_mov_abs64 rsi "_mc_s_branch"; x_mov_imm64 rdx 6;
+  x_call "_pk_tag_eq"; x_test_rr rax rax; x_jz "_mcprc_sw";
+  x_mov_rr rdi rdx; x_call "_pk_unpack3"; x_test_rr rcx rcx; x_jz "_mcprc_no";
+  x_store_disp rsp 8 rax; x_store_disp rsp 16 rdx; x_store_disp rsp 24 r8;
+  x_mov_rr rdi r12; x_mov_rr rsi rax; x_mov_imm64 rdx 0; x_call "_mc_refs_rec";
+  x_cmp_ri rax 0; x_jl "_mcprc_ret"; x_jnz "_mcprc_no";
+  x_mov_rr rdi r12; x_load_disp rsi rsp 8; x_mov_imm64 rdx 0; x_call "_mc_ebinds_rec";
+  x_cmp_ri rax 0; x_jl "_mcprc_ret"; x_jnz "_mcprc_no";
+  x_mov_rr rdi r12; x_mov_rr rsi r13; x_load_disp rdx rsp 16; x_mov_rr rcx r14;
+  x_call "_mc_plan_region_cand"; x_cmp_ri rax 1; x_jnz "_mcprc_ret";
+  x_mov_rr rdi r12; x_mov_rr rsi r13; x_load_disp rdx rsp 24; x_mov_rr rcx r14;
+  x_call "_mc_plan_region_cand"; x_jmp "_mcprc_ret";
+  -- "switch"
+  x_label "_mcprc_sw";
+  x_load_disp rdi rsp 0; x_mov_abs64 rsi "_mc_s_switch"; x_mov_imm64 rdx 6;
+  x_call "_pk_tag_eq"; x_test_rr rax rax; x_jz "_mcprc_call";
+  x_mov_rr rdi rdx; x_call "_pk_unpack2"; x_test_rr rcx rcx; x_jz "_mcprc_no";
+  x_store_disp rsp 8 rax; x_mov_rr rbx rdx;
+  x_mov_rr rdi r12; x_mov_rr rsi rax; x_mov_imm64 rdx 0; x_call "_mc_refs_rec";
+  x_cmp_ri rax 0; x_jl "_mcprc_ret"; x_jnz "_mcprc_no";
+  x_mov_rr rdi r12; x_load_disp rsi rsp 8; x_mov_imm64 rdx 0; x_call "_mc_ebinds_rec";
+  x_cmp_ri rax 0; x_jl "_mcprc_ret"; x_jnz "_mcprc_no";
+  x_mov_rr rdi rbx; x_call "_mc_is_nil"; x_test_rr rax rax; x_jnz "_mcprc_no";
+  x_label "_mcprc_sw_lp";
+  x_mov_rr rdi rbx; x_call "_mc_is_nil"; x_test_rr rax rax; x_jnz "_mcprc_yes";
+  x_mov_rr rdi rbx; x_call "_vm_unpack_pair"; x_test_rr rcx rcx; x_jz "_mcprc_fb";
+  x_mov_rr rbx rdx;
+  x_mov_rr rdi rax; x_mov_abs64 rsi "_mc_s_plan_arm"; x_mov_imm64 rdx 8;
+  x_call "_pk_tag_eq"; x_test_rr rax rax; x_jz "_mcprc_no";
+  x_mov_rr rdi rdx; x_call "_pk_unpack3"; x_test_rr rcx rcx; x_jz "_mcprc_no";
+  x_store_disp rsp 8 rdx; x_store_disp rsp 16 r8;
+  x_mov_rr rdi r12; x_mov_rr rsi rax; x_mov_imm64 rdx 0; x_call "_mc_pbinds_rec";
+  x_cmp_ri rax 0; x_jl "_mcprc_ret"; x_jnz "_mcprc_no";
+  x_load_disp rdi rsp 8; x_call "_mc_unpack_guard";
+  x_cmp_ri rcx 0; x_jl "_mcprc_no"; x_jz "_mcprc_sw_bp";
+  x_store_disp rsp 24 rax;
+  x_mov_rr rdi r12; x_mov_rr rsi rax; x_mov_imm64 rdx 0; x_call "_mc_refs_rec";
+  x_cmp_ri rax 0; x_jl "_mcprc_ret"; x_jnz "_mcprc_no";
+  x_mov_rr rdi r12; x_load_disp rsi rsp 24; x_mov_imm64 rdx 0; x_call "_mc_ebinds_rec";
+  x_cmp_ri rax 0; x_jl "_mcprc_ret"; x_jnz "_mcprc_no";
+  x_label "_mcprc_sw_bp";
+  x_mov_rr rdi r12; x_mov_rr rsi r13; x_load_disp rdx rsp 16; x_mov_rr rcx r14;
+  x_call "_mc_plan_region_cand"; x_cmp_ri rax 1; x_jnz "_mcprc_ret";
+  x_jmp "_mcprc_sw_lp";
+  -- "call"
+  x_label "_mcprc_call";
+  x_load_disp rdi rsp 0; x_mov_abs64 rsi "_mc_s_call"; x_mov_imm64 rdx 4;
+  x_call "_pk_tag_eq"; x_test_rr rax rax; x_jz "_mcprc_cs";
+  x_mov_rr rdi rdx; x_call "_pk_unpack2"; x_test_rr rcx rcx; x_jz "_mcprc_no";
+  x_mov_rr rdi rax; x_mov_rr rsi r12; x_call "_jet_eq_fast"; x_test_rr rax rax; x_jnz "_mcprc_no";
+  x_mov_rr rdi r13; x_call "_mc_region_node_expr"; x_jmp "_mcprc_ret";
+  -- "callseq"
+  x_label "_mcprc_cs";
+  x_load_disp rdi rsp 0; x_mov_abs64 rsi "_mc_s_callseq"; x_mov_imm64 rdx 7;
+  x_call "_pk_tag_eq"; x_test_rr rax rax; x_jz "_mcprc_inert";
+  x_mov_rr rdi rdx; x_mov_rr rsi rsp; x_add_ri rsi 8; x_call "_pk_unpack4";
+  x_test_rr rax rax; x_jz "_mcprc_no";
+  -- [8]=fname, [16]=extras, [24]=bname, [32]=rest
+  x_load_disp rdi rsp 8; x_mov_rr rsi r12; x_call "_jet_eq_fast"; x_test_rr rax rax; x_jnz "_mcprc_no";
+  x_load_disp rdi rsp 24; x_mov_rr rsi r12; x_call "_jet_eq_fast"; x_test_rr rax rax; x_jnz "_mcprc_no";
+  x_mov_rr rdi r13; x_call "_mc_region_node_expr"; x_test_rr rax rax; x_jz "_mcprc_no";
+  x_mov_rr rdi r12; x_load_disp rsi rsp 32; x_mov_imm64 rdx 0; x_call "_mc_refs_rec";
+  x_cmp_ri rax 0; x_jl "_mcprc_ret"; x_jnz "_mcprc_no";
+  x_mov_rr rdi r12; x_load_disp rsi rsp 32; x_mov_imm64 rdx 0; x_call "_mc_ebinds_rec";
+  x_cmp_ri rax 0; x_jl "_mcprc_ret"; x_jnz "_mcprc_no";
+  x_jmp "_mcprc_yes";
+  -- "inert"
+  x_label "_mcprc_inert";
+  x_load_disp rdi rsp 0; x_mov_abs64 rsi "_mc_s_inert"; x_mov_imm64 rdx 5;
+  x_call "_pk_tag_eq"; x_test_rr rax rax; x_jz "_mcprc_no";
+  x_mov_rr rdi rdx; x_call "_pk_unpack1"; x_test_rr rcx rcx; x_jz "_mcprc_no";
+  x_store_disp rsp 8 rax;
+  x_mov_rr rdi r12; x_mov_rr rsi rax; x_mov_imm64 rdx 0; x_call "_mc_refs_rec";
+  x_cmp_ri rax 0; x_jl "_mcprc_ret"; x_jnz "_mcprc_no";
+  x_mov_rr rdi r12; x_load_disp rsi rsp 8; x_mov_imm64 rdx 0; x_call "_mc_ebinds_rec";
+  x_cmp_ri rax 0; x_jl "_mcprc_ret"; x_jnz "_mcprc_no";
+  x_label "_mcprc_yes"; x_mov_imm64 rax 1; x_jmp "_mcprc_ret";
+  x_label "_mcprc_no";  x_mov_imm64 rax 0; x_jmp "_mcprc_ret";
+  x_label "_mcprc_fb";  x_mov_imm64 rax (-2);
+  x_label "_mcprc_ret"; x_add_ri rsp 48; x_pop r14; x_pop r13; x_pop r12; x_pop rbx; x_ret;
+  x_label "_mcprc_fb_top"; x_mov_imm64 rax (-2); x_ret;
+
+  -- _aj_arms_max_slots(rdi = cur, rsi = arms, rdx = depth) -> rax = max | -2
+  x_label "_aj_arms_max_slots";
+  x_push rbx; x_push rbp; x_push r12; x_push r13; x_push r14;
+  x_sub_ri rsp 24;
+  x_mov_rr r12 rdi; x_mov_rr rbp rdi; x_mov_rr rbx rsi; x_mov_rr r14 rdx;
+  x_label "_ajams_lp";
+  x_mov_rr rdi rbx; x_call "_mc_is_nil"; x_test_rr rax rax; x_jnz "_ajams_done";
+  x_mov_rr rdi rbx; x_call "_vm_unpack_pair"; x_test_rr rcx rcx; x_jz "_ajams_fb";
+  x_mov_rr rbx rdx;
+  x_mov_rr rdi rax; x_call "_mc_tag_id"; x_cmp_ri rax 36; x_jnz "_ajams_lp";
+  x_mov_rr rdi rdx; x_call "_pk_unpack3"; x_test_rr rcx rcx; x_jz "_ajams_lp";
+  x_store_disp rsp 0 rdx; x_store_disp rsp 8 r8;
+  x_mov_rr rdi rax; x_mov_imm64 rsi 0; x_call "_aj_pat_slot_cnt";
+  x_cmp_ri rax 0; x_jl "_ajams_ret";
+  x_add_rr rax r12; x_mov_rr r13 rax;  -- c2 = cur + pat_slot_count pat
+  x_cmp_rr r13 rbp; x_jle "_ajams_g"; x_mov_rr rbp r13;
+  x_label "_ajams_g";
+  x_load_disp rdi rsp 0; x_call "_mc_unpack_guard"; x_cmp_ri rcx 1; x_jnz "_ajams_b";
+  x_mov_rr rdi r13; x_mov_rr rsi rax; x_mov_rr rdx r14; x_call "_aj_ems_rec";
+  x_cmp_ri rax 0; x_jl "_ajams_ret";
+  x_cmp_rr rax rbp; x_jle "_ajams_b"; x_mov_rr rbp rax;
+  x_label "_ajams_b";
+  x_mov_rr rdi r13; x_load_disp rsi rsp 8; x_mov_rr rdx r14; x_call "_aj_ems_rec";
+  x_cmp_ri rax 0; x_jl "_ajams_ret";
+  x_cmp_rr rax rbp; x_jle "_ajams_lp"; x_mov_rr rbp rax;
+  x_jmp "_ajams_lp";
+  x_label "_ajams_done"; x_mov_rr rax rbp; x_jmp "_ajams_ret";
+  x_label "_ajams_fb";   x_mov_imm64 rax (-2);
+  x_label "_ajams_ret";  x_add_ri rsp 24; x_pop r14; x_pop r13; x_pop r12; x_pop rbp; x_pop rbx; x_ret;
+
+  -- _aj_plan_max_slots(rdi = cur, rsi = plan, rdx = depth) -> rax = max | -2
+  x_label "_aj_plan_max_slots";
+  x_cmp_ri rdx 512; x_jg "_ajpms_fb_top";
+  x_push rbx; x_push rbp; x_push r12; x_push r13; x_push r14;
+  x_sub_ri rsp 48;
+  x_mov_rr r12 rdi; x_mov_rr r13 rsi; x_mov_rr r14 rdx; x_add_ri r14 1;
+  -- "lets"
+  x_mov_rr rdi r13; x_mov_abs64 rsi "_mc_s_lets"; x_mov_imm64 rdx 4;
+  x_call "_pk_tag_eq"; x_test_rr rax rax; x_jz "_ajpms_match";
+  x_mov_rr rdi rdx; x_call "_pk_unpack2"; x_test_rr rcx rcx; x_jz "_ajpms_cur";
+  x_mov_rr rbx rax; x_store_disp rsp 0 rdx; -- lets, next
+  x_mov_rr rbp r12;                    -- max_a = cur
+  x_label "_ajpms_lb_lp";
+  x_mov_rr rdi rbx; x_call "_mc_is_nil"; x_test_rr rax rax; x_jnz "_ajpms_lb_dn";
+  x_mov_rr rdi rbx; x_call "_vm_unpack_pair"; x_test_rr rcx rcx; x_jz "_ajpms_fb";
+  x_mov_rr rbx rdx;
+  x_mov_rr rdi rax; x_mov_abs64 rsi "_mc_s_letbind"; x_mov_imm64 rdx 7;
+  x_call "_pk_tag_eq"; x_test_rr rax rax; x_jz "_ajpms_lb_nx";
+  x_mov_rr rdi rdx; x_call "_pk_unpack2"; x_test_rr rcx rcx; x_jz "_ajpms_lb_nx";
+  x_mov_rr rdi r12; x_mov_rr rsi rdx; x_mov_rr rdx r14; x_call "_aj_ems_rec";
+  x_cmp_ri rax 0; x_jl "_ajpms_ret";
+  x_cmp_rr rax rbp; x_jle "_ajpms_lb_nx"; x_mov_rr rbp rax;
+  x_label "_ajpms_lb_nx";
+  x_add_ri r12 1;
+  x_cmp_rr r12 rbp; x_jle "_ajpms_lb_lp"; x_mov_rr rbp r12;
+  x_jmp "_ajpms_lb_lp";
+  x_label "_ajpms_lb_dn";
+  x_mov_rr rdi r12; x_load_disp rsi rsp 0; x_mov_rr rdx r14; x_call "_aj_plan_max_slots";
+  x_cmp_ri rax 0; x_jl "_ajpms_ret";
+  x_cmp_rr rax rbp; x_jge "_ajpms_ret"; x_mov_rr rax rbp; x_jmp "_ajpms_ret";
+  -- "match"
+  x_label "_ajpms_match";
+  x_mov_rr rdi r13; x_mov_abs64 rsi "_mc_s_match"; x_mov_imm64 rdx 5;
+  x_call "_pk_tag_eq"; x_test_rr rax rax; x_jz "_ajpms_br";
+  x_mov_rr rdi rdx; x_call "_pk_unpack1"; x_test_rr rcx rcx; x_jz "_ajpms_cur";
+  x_mov_rr rdi rax; x_call "_mc_tag_id"; x_cmp_ri rax 22; x_jnz "_ajpms_cur";
+  x_mov_rr rdi rdx; x_call "_pk_unpack2"; x_test_rr rcx rcx; x_jz "_ajpms_cur";
+  x_mov_rr rdi r12; x_mov_rr rsi rdx; x_mov_rr rdx r14; x_call "_aj_arms_max_slots";
+  x_jmp "_ajpms_ret";
+  -- "branch"
+  x_label "_ajpms_br";
+  x_mov_rr rdi r13; x_mov_abs64 rsi "_mc_s_branch"; x_mov_imm64 rdx 6;
+  x_call "_pk_tag_eq"; x_test_rr rax rax; x_jz "_ajpms_sw";
+  x_mov_rr rdi rdx; x_call "_pk_unpack3"; x_test_rr rcx rcx; x_jz "_ajpms_cur";
+  x_store_disp rsp 0 rdx; x_store_disp rsp 8 r8;
+  x_mov_rr rdi r12; x_mov_rr rsi rax; x_mov_rr rdx r14; x_call "_aj_ems_rec";
+  x_cmp_ri rax 0; x_jl "_ajpms_ret"; x_mov_rr rbp rax;
+  x_mov_rr rdi r12; x_load_disp rsi rsp 0; x_mov_rr rdx r14; x_call "_aj_plan_max_slots";
+  x_cmp_ri rax 0; x_jl "_ajpms_ret";
+  x_cmp_rr rax rbp; x_jle "_ajpms_br_e"; x_mov_rr rbp rax;
+  x_label "_ajpms_br_e";
+  x_mov_rr rdi r12; x_load_disp rsi rsp 8; x_mov_rr rdx r14; x_call "_aj_plan_max_slots";
+  x_cmp_ri rax 0; x_jl "_ajpms_ret";
+  x_cmp_rr rax rbp; x_jge "_ajpms_ret"; x_mov_rr rax rbp; x_jmp "_ajpms_ret";
+  -- "switch"
+  x_label "_ajpms_sw";
+  x_mov_rr rdi r13; x_mov_abs64 rsi "_mc_s_switch"; x_mov_imm64 rdx 6;
+  x_call "_pk_tag_eq"; x_test_rr rax rax; x_jz "_ajpms_call";
+  x_mov_rr rdi rdx; x_call "_pk_unpack2"; x_test_rr rcx rcx; x_jz "_ajpms_cur";
+  x_mov_rr rbx rdx;
+  x_mov_rr rdi r12; x_mov_rr rsi rax; x_mov_rr rdx r14; x_call "_aj_ems_rec";
+  x_cmp_ri rax 0; x_jl "_ajpms_ret";
+  x_mov_rr rbp r12; x_cmp_rr rax rbp; x_jle "_ajpms_sw_lp"; x_mov_rr rbp rax;
+  x_label "_ajpms_sw_lp";
+  x_mov_rr rdi rbx; x_call "_mc_is_nil"; x_test_rr rax rax; x_jnz "_ajpms_bp";
+  x_mov_rr rdi rbx; x_call "_vm_unpack_pair"; x_test_rr rcx rcx; x_jz "_ajpms_fb";
+  x_mov_rr rbx rdx;
+  x_mov_rr rdi rax; x_mov_abs64 rsi "_mc_s_plan_arm"; x_mov_imm64 rdx 8;
+  x_call "_pk_tag_eq"; x_test_rr rax rax; x_jz "_ajpms_sw_lp";
+  x_mov_rr rdi rdx; x_call "_pk_unpack3"; x_test_rr rcx rcx; x_jz "_ajpms_sw_lp";
+  x_store_disp rsp 0 rdx; x_store_disp rsp 8 r8;
+  x_mov_rr rdi rax; x_mov_imm64 rsi 0; x_call "_aj_pat_slot_cnt";
+  x_cmp_ri rax 0; x_jl "_ajpms_ret";
+  x_add_rr rax r12; x_add_ri rax 1; x_store_disp rsp 16 rax; -- c2 = cur + 1 + psc
+  x_cmp_rr rax rbp; x_jle "_ajpms_sw_g"; x_mov_rr rbp rax;
+  x_label "_ajpms_sw_g";
+  x_load_disp rdi rsp 0; x_call "_mc_unpack_guard"; x_cmp_ri rcx 1; x_jnz "_ajpms_sw_b";
+  x_load_disp rdi rsp 16; x_mov_rr rsi rax; x_mov_rr rdx r14; x_call "_aj_ems_rec";
+  x_cmp_ri rax 0; x_jl "_ajpms_ret";
+  x_cmp_rr rax rbp; x_jle "_ajpms_sw_b"; x_mov_rr rbp rax;
+  x_label "_ajpms_sw_b";
+  x_load_disp rdi rsp 16; x_load_disp rsi rsp 8; x_mov_rr rdx r14; x_call "_aj_plan_max_slots";
+  x_cmp_ri rax 0; x_jl "_ajpms_ret";
+  x_cmp_rr rax rbp; x_jle "_ajpms_sw_lp"; x_mov_rr rbp rax;
+  x_jmp "_ajpms_sw_lp";
+  -- "call"
+  x_label "_ajpms_call";
+  x_mov_rr rdi r13; x_mov_abs64 rsi "_mc_s_call"; x_mov_imm64 rdx 4;
+  x_call "_pk_tag_eq"; x_test_rr rax rax; x_jz "_ajpms_cs";
+  x_mov_rr rdi rdx; x_call "_pk_unpack2"; x_test_rr rcx rcx; x_jz "_ajpms_cur";
+  x_mov_rr rbx rdx;
+  x_mov_rr rbp r12; x_add_ri rbp 14;
+  x_mov_rr rdi rbx; x_call "_mc_list_len"; x_cmp_ri rax 0; x_jl "_ajpms_fb";
+  x_add_rr rax r12; x_cmp_rr rax rbp; x_jle "_ajpms_c_lp"; x_mov_rr rbp rax;
+  x_label "_ajpms_c_lp";
+  x_mov_rr rdi rbx; x_call "_mc_is_nil"; x_test_rr rax rax; x_jnz "_ajpms_bp";
+  x_mov_rr rdi rbx; x_call "_vm_unpack_pair"; x_test_rr rcx rcx; x_jz "_ajpms_fb";
+  x_mov_rr rbx rdx;
+  x_mov_rr rdi r12; x_mov_rr rsi rax; x_mov_rr rdx r14; x_call "_aj_ems_rec";
+  x_cmp_ri rax 0; x_jl "_ajpms_ret";
+  x_cmp_rr rax rbp; x_jle "_ajpms_c_lp"; x_mov_rr rbp rax; x_jmp "_ajpms_c_lp";
+  -- "callseq"
+  x_label "_ajpms_cs";
+  x_mov_rr rdi r13; x_mov_abs64 rsi "_mc_s_callseq"; x_mov_imm64 rdx 7;
+  x_call "_pk_tag_eq"; x_test_rr rax rax; x_jz "_ajpms_inert";
+  x_mov_rr rdi rdx; x_mov_rr rsi rsp; x_call "_pk_unpack4";
+  x_test_rr rax rax; x_jz "_ajpms_cur";
+  -- [8]=extras, [24]=rest
+  x_load_disp rbx rsp 8;
+  x_mov_rr rbp r12; x_add_ri rbp 14;
+  x_mov_rr rdi rbx; x_call "_mc_list_len"; x_cmp_ri rax 0; x_jl "_ajpms_fb";
+  x_add_rr rax r12; x_cmp_rr rax rbp; x_jle "_ajpms_cs_lp"; x_mov_rr rbp rax;
+  x_label "_ajpms_cs_lp";
+  x_mov_rr rdi rbx; x_call "_mc_is_nil"; x_test_rr rax rax; x_jnz "_ajpms_cs_r";
+  x_mov_rr rdi rbx; x_call "_vm_unpack_pair"; x_test_rr rcx rcx; x_jz "_ajpms_fb";
+  x_mov_rr rbx rdx;
+  x_mov_rr rdi r12; x_mov_rr rsi rax; x_mov_rr rdx r14; x_call "_aj_ems_rec";
+  x_cmp_ri rax 0; x_jl "_ajpms_ret";
+  x_cmp_rr rax rbp; x_jle "_ajpms_cs_lp"; x_mov_rr rbp rax; x_jmp "_ajpms_cs_lp";
+  x_label "_ajpms_cs_r";
+  x_mov_rr rdi r12; x_add_ri rdi 1; x_load_disp rsi rsp 24; x_mov_rr rdx r14;
+  x_call "_aj_ems_rec"; x_cmp_ri rax 0; x_jl "_ajpms_ret";
+  x_cmp_rr rax rbp; x_jge "_ajpms_ret"; x_mov_rr rax rbp; x_jmp "_ajpms_ret";
+  -- "inert"
+  x_label "_ajpms_inert";
+  x_mov_rr rdi r13; x_mov_abs64 rsi "_mc_s_inert"; x_mov_imm64 rdx 5;
+  x_call "_pk_tag_eq"; x_test_rr rax rax; x_jz "_ajpms_cur";
+  x_mov_rr rdi rdx; x_call "_pk_unpack1"; x_test_rr rcx rcx; x_jz "_ajpms_cur";
+  x_mov_rr rdi r12; x_mov_rr rsi rax; x_mov_rr rdx r14; x_call "_aj_ems_rec";
+  x_jmp "_ajpms_ret";
+  x_label "_ajpms_bp";  x_mov_rr rax rbp; x_jmp "_ajpms_ret";
+  x_label "_ajpms_cur"; x_mov_rr rax r12; x_jmp "_ajpms_ret";
+  x_label "_ajpms_fb";  x_mov_imm64 rax (-2);
+  x_label "_ajpms_ret"; x_add_ri rsp 48; x_pop r14; x_pop r13; x_pop r12; x_pop rbp; x_pop rbx; x_ret;
+  x_label "_ajpms_fb_top"; x_mov_imm64 rax (-2); x_ret;
+
+  -- _aj_ems_rec(rdi = cur, rsi = expr, rdx = depth) -> rax = max | -2
+  x_label "_aj_ems_rec";
+  x_cmp_ri rdx 1024; x_jg "_ajems_fb_top";
+  x_push rbx; x_push rbp; x_push r12; x_push r13; x_push r14;
+  x_sub_ri rsp 72;
+  x_mov_rr r12 rdi; x_mov_rr r14 rdx; x_add_ri r14 1;
+  x_mov_rr rdi rsi; x_call "_mc_tag_id"; x_mov_rr r13 rdx;
+  x_cmp_ri rax 6;  x_jle "_ajems_cur";
+  x_cmp_ri rax 9;  x_jle "_ajems_un1";
+  x_cmp_ri rax 11; x_jle "_ajems_bin2";
+  x_cmp_ri rax 12; x_jz "_ajems_list1";
+  x_cmp_ri rax 13; x_jz "_ajems_list2";
+  x_cmp_ri rax 14; x_jz "_ajems_rec";
+  x_cmp_ri rax 15; x_jz "_ajems_field";
+  x_cmp_ri rax 16; x_jz "_ajems_bin3";
+  x_cmp_ri rax 17; x_jz "_ajems_bin2";
+  x_cmp_ri rax 18; x_jz "_ajems_list2";
+  x_cmp_ri rax 19; x_jz "_ajems_let";
+  x_cmp_ri rax 20; x_jz "_ajems_lpat";
+  x_cmp_ri rax 22; x_jz "_ajems_match";
+  x_jmp "_ajems_cur";
+
+  x_label "_ajems_un1";
+  x_mov_rr rdi r13; x_call "_pk_unpack1"; x_test_rr rcx rcx; x_jz "_ajems_cur";
+  x_mov_rr rdi r12; x_mov_rr rsi rax; x_mov_rr rdx r14; x_call "_aj_ems_rec"; x_jmp "_ajems_ret";
+  x_label "_ajems_field";
+  x_mov_rr rdi r13; x_call "_pk_unpack2"; x_test_rr rcx rcx; x_jz "_ajems_cur";
+  x_mov_rr rdi r12; x_mov_rr rsi rax; x_mov_rr rdx r14; x_call "_aj_ems_rec"; x_jmp "_ajems_ret";
+  x_label "_ajems_bin2";
+  x_mov_rr rdi r13; x_call "_pk_unpack2"; x_test_rr rcx rcx; x_jz "_ajems_cur";
+  x_mov_rr rbx rdx;
+  x_mov_rr rdi r12; x_mov_rr rsi rax; x_mov_rr rdx r14; x_call "_aj_ems_rec";
+  x_cmp_ri rax 0; x_jl "_ajems_ret"; x_mov_rr rbp rax;
+  x_mov_rr rdi r12; x_mov_rr rsi rbx; x_mov_rr rdx r14; x_call "_aj_ems_rec";
+  x_cmp_ri rax 0; x_jl "_ajems_ret";
+  x_cmp_rr rax rbp; x_jge "_ajems_ret"; x_mov_rr rax rbp; x_jmp "_ajems_ret";
+  x_label "_ajems_bin3";
+  x_mov_rr rdi r13; x_call "_pk_unpack3"; x_test_rr rcx rcx; x_jz "_ajems_cur";
+  x_mov_rr rbx r8;
+  x_mov_rr rdi r12; x_mov_rr rsi rdx; x_mov_rr rdx r14; x_call "_aj_ems_rec";
+  x_cmp_ri rax 0; x_jl "_ajems_ret"; x_mov_rr rbp rax;
+  x_mov_rr rdi r12; x_mov_rr rsi rbx; x_mov_rr rdx r14; x_call "_aj_ems_rec";
+  x_cmp_ri rax 0; x_jl "_ajems_ret";
+  x_cmp_rr rax rbp; x_jge "_ajems_ret"; x_mov_rr rax rbp; x_jmp "_ajems_ret";
+  x_label "_ajems_list1";
+  x_mov_rr rdi r13; x_call "_pk_unpack1"; x_test_rr rcx rcx; x_jz "_ajems_cur";
+  x_mov_rr rbx rax; x_mov_rr rbp r12; x_jmp "_ajems_l_lp";
+  x_label "_ajems_list2";
+  x_mov_rr rdi r13; x_call "_pk_unpack2"; x_test_rr rcx rcx; x_jz "_ajems_cur";
+  x_mov_rr rbx rdx; x_mov_rr rbp r12;
+  x_label "_ajems_l_lp";
+  x_mov_rr rdi rbx; x_call "_mc_is_nil"; x_test_rr rax rax; x_jnz "_ajems_bp";
+  x_mov_rr rdi rbx; x_call "_vm_unpack_pair"; x_test_rr rcx rcx; x_jz "_ajems_fb";
+  x_mov_rr rbx rdx;
+  x_mov_rr rdi r12; x_mov_rr rsi rax; x_mov_rr rdx r14; x_call "_aj_ems_rec";
+  x_cmp_ri rax 0; x_jl "_ajems_ret";
+  x_cmp_rr rax rbp; x_jle "_ajems_l_lp"; x_mov_rr rbp rax; x_jmp "_ajems_l_lp";
+  x_label "_ajems_rec";
+  x_mov_rr rdi r13; x_call "_pk_unpack1"; x_test_rr rcx rcx; x_jz "_ajems_cur";
+  x_mov_rr rbx rax; x_mov_rr rbp r12;
+  x_label "_ajems_r_lp";
+  x_mov_rr rdi rbx; x_call "_mc_is_nil"; x_test_rr rax rax; x_jnz "_ajems_bp";
+  x_mov_rr rdi rbx; x_call "_vm_unpack_pair"; x_test_rr rcx rcx; x_jz "_ajems_fb";
+  x_mov_rr rbx rdx;
+  x_mov_rr rdi rax; x_call "_vm_unpack_pair"; x_test_rr rcx rcx; x_jz "_ajems_r_lp";
+  x_mov_rr rdi r12; x_mov_rr rsi rdx; x_mov_rr rdx r14; x_call "_aj_ems_rec";
+  x_cmp_ri rax 0; x_jl "_ajems_ret";
+  x_cmp_rr rax rbp; x_jle "_ajems_r_lp"; x_mov_rr rbp rax; x_jmp "_ajems_r_lp";
+
+  -- e_let
+  x_label "_ajems_let";
+  x_mov_rr rdi r13; x_mov_rr rsi rsp; x_call "_pk_unpack5";
+  x_test_rr rax rax; x_jz "_ajems_cur";
+  -- [0]=name, [8]=is_rec, [16]=params, [24]=val, [32]=body
+  x_load_disp rdi rsp 8; x_call "_mc_bool_val"; x_test_rr rax rax; x_jnz "_ajems_let_fn";
+  x_load_disp rdi rsp 16; x_call "_mc_is_nil"; x_test_rr rax rax; x_jz "_ajems_let_fn";
+  -- Non-rec value let: check mc_scalar_val_expr val
+  x_load_disp rdi rsp 24; x_call "_mc_scalar_val_expr"; x_test_rr rax rax; x_jz "_ajems_let_plain";
+  -- Check (named_let_region_candidate || named_scalar_ok || named_let_region_ok)
+  -- Decode plan once!
+  x_load_disp rdi rsp 0; x_mov_imm64 rsi 0; x_load_disp rdx rsp 32; x_mov_imm64 rcx 0;
+  x_call "_mc_dp_rec"; x_cmp_ri rax 0; x_jl "_ajems_ret";
+  x_test_rr rdx rdx; x_jz "_ajems_let_plain"; -- bad-plan fails all 3 checks!
+  x_mov_rr rdi rax; x_call "_vm_unpack_pair"; x_mov_rr rdi rdx; x_call "_pk_unpack1";
+  x_store_disp rsp 40 rax;             -- plan
+  -- 1) named_let_region_candidate: mc_region_node_expr val && _mc_plan_region_cand(name, val, plan)
+  x_load_disp rdi rsp 24; x_call "_mc_region_node_expr"; x_test_rr rax rax; x_jz "_ajems_let_chk_sc";
+  x_load_disp rdi rsp 0; x_load_disp rsi rsp 24; x_load_disp rdx rsp 40; x_mov_imm64 rcx 0;
+  x_call "_mc_plan_region_cand"; x_cmp_ri rax 0; x_jl "_ajems_ret"; x_jnz "_ajems_let_opt";
+  -- 2) named_scalar_ok(name, val, body) = mc_named_scalar_ok_helpers([], name, val, body)
+  x_label "_ajems_let_chk_sc";
+  x_mov_imm64 rsi 0; x_load_disp rdx rsp 0; x_load_disp rcx rsp 24; x_load_disp r8 rsp 32;
+  x_call "_jet_mc_named_scalar_ok_helpers"; x_cmp_ri rax 0; x_jl "_ajems_ret"; x_jnz "_ajems_let_opt";
+  -- 3) named_let_region_ok(name, val, body) = mc_named_let_region_ok_helpers([], name, val, body)
+  x_mov_imm64 rdi 0; x_load_disp rsi rsp 0; x_load_disp rdx rsp 24; x_load_disp rcx rsp 32;
+  x_call "_mc_named_let_region_ok_helpers"; x_cmp_ri rax 0; x_jl "_ajems_ret"; x_jz "_ajems_let_plain";
+  x_label "_ajems_let_opt";
+  x_load_disp rdi rsp 24; x_mov_imm64 rsi 0; x_mov_imm64 rdx 0; x_call "_aj_leaf_cnt";
+  x_cmp_ri rax 0; x_jl "_ajems_ret"; x_mov_rr rbp rax;
+  x_load_disp rdi rsp 24; x_mov_imm64 rsi 1; x_mov_imm64 rdx 0; x_call "_aj_leaf_cnt";
+  x_cmp_ri rax 0; x_jl "_ajems_ret";
+  x_cmp_rr rax rbp; x_jle "_ajems_lo1"; x_mov_rr rbp rax;
+  x_label "_ajems_lo1";
+  x_add_rr rbp r12; x_add_ri rbp 2;    -- lets_start = cur + leaf_slots + 2
+  x_store_disp rsp 48 rbp;
+  x_mov_rr rdi rbp; x_load_disp rsi rsp 24; x_mov_imm64 rdx 0; x_mov_rr rcx r14;
+  x_call "_aj_leaves_max"; x_cmp_ri rax 0; x_jl "_ajems_ret"; x_store_disp rsp 56 rax;
+  x_load_disp rdi rsp 48; x_load_disp rsi rsp 24; x_mov_imm64 rdx 1; x_mov_rr rcx r14;
+  x_call "_aj_leaves_max"; x_cmp_ri rax 0; x_jl "_ajems_ret";
+  x_load_disp rcx rsp 56; x_cmp_rr rax rcx; x_jle "_ajems_lo2"; x_store_disp rsp 56 rax;
+  x_label "_ajems_lo2";
+  x_load_disp rdi rsp 48; x_load_disp rsi rsp 40; x_mov_rr rdx r14;
+  x_call "_aj_plan_max_slots"; x_cmp_ri rax 0; x_jl "_ajems_ret";
+  x_load_disp rcx rsp 56; x_cmp_rr rax rcx; x_jge "_ajems_ret";
+  x_mov_rr rax rcx; x_jmp "_ajems_ret";
+  x_label "_ajems_let_plain";
+  x_mov_rr rdi r12; x_load_disp rsi rsp 24; x_mov_rr rdx r14; x_call "_aj_ems_rec";
+  x_cmp_ri rax 0; x_jl "_ajems_ret"; x_mov_rr rbp rax;
+  x_mov_rr rdi r12; x_add_ri rdi 1; x_load_disp rsi rsp 32; x_mov_rr rdx r14; x_call "_aj_ems_rec";
+  x_cmp_ri rax 0; x_jl "_ajems_ret";
+  x_cmp_rr rax rbp; x_jge "_ajems_ret"; x_mov_rr rax rbp; x_jmp "_ajems_ret";
+  x_label "_ajems_let_fn";
+  x_load_disp rdi rsp 16; x_call "_mc_list_len"; x_cmp_ri rax 0; x_jl "_ajems_fb";
+  x_mov_rr rdi r12; x_add_rr rdi rax; x_add_ri rdi 1;
+  x_load_disp rsi rsp 24; x_mov_rr rdx r14; x_call "_aj_ems_rec";
+  x_cmp_ri rax 0; x_jl "_ajems_ret";
+  x_mov_rr rdi rax; x_load_disp rsi rsp 32; x_mov_rr rdx r14; x_call "_aj_ems_rec";
+  x_jmp "_ajems_ret";
+
+  -- e_let_pat
+  x_label "_ajems_lpat";
+  x_mov_rr rdi r13; x_call "_pk_unpack3"; x_test_rr rcx rcx; x_jz "_ajems_cur";
+  x_store_disp rsp 0 rax; x_store_disp rsp 8 rdx; x_store_disp rsp 16 r8;
+  -- Check site_is_region(val, pat) || scalar_direct_ok(val, pat)
+  x_mov_rr rdi rdx; x_call "_mc_scalar_val_expr"; x_test_rr rax rax; x_jz "_ajems_lp_plain";
+  x_load_disp rdi rsp 0; x_mov_imm64 rsi 0; x_call "_mc_prp_rec";
+  x_cmp_ri rax 0; x_jl "_ajems_ret"; x_jz "_ajems_lp_plain";
+  x_load_disp rdi rsp 8; x_call "_mc_region_node_expr"; x_test_rr rax rax; x_jz "_ajems_lp_sc";
+  x_load_disp rsi rsp 8; x_load_disp rdx rsp 0; x_call "_jet_mc_pat_consumes_tree";
+  x_cmp_ri rax 0; x_jl "_ajems_ret"; x_jnz "_ajems_lp_opt";
+  x_label "_ajems_lp_sc";
+  x_load_disp rdi rsp 8; x_load_disp rsi rsp 0; x_mov_imm64 rdx 0; x_call "_mc_sso_rec";
+  x_cmp_ri rax 0; x_jl "_ajems_ret"; x_jz "_ajems_lp_plain";
+  x_label "_ajems_lp_opt";
+  x_load_disp rdi rsp 8; x_mov_imm64 rsi 0; x_mov_imm64 rdx 0; x_call "_aj_leaf_cnt";
+  x_cmp_ri rax 0; x_jl "_ajems_ret"; x_mov_rr rbp rax;
+  x_load_disp rdi rsp 8; x_mov_imm64 rsi 1; x_mov_imm64 rdx 0; x_call "_aj_leaf_cnt";
+  x_cmp_ri rax 0; x_jl "_ajems_ret";
+  x_cmp_rr rax rbp; x_jle "_ajems_lpo1"; x_mov_rr rbp rax;
+  x_label "_ajems_lpo1";
+  x_add_rr rbp r12; x_add_ri rbp 2; x_store_disp rsp 24 rbp; -- base_next
+  x_mov_rr rdi rbp; x_load_disp rsi rsp 8; x_mov_imm64 rdx 0; x_mov_rr rcx r14;
+  x_call "_aj_leaves_max"; x_cmp_ri rax 0; x_jl "_ajems_ret"; x_store_disp rsp 32 rax;
+  x_load_disp rdi rsp 24; x_load_disp rsi rsp 8; x_mov_imm64 rdx 1; x_mov_rr rcx r14;
+  x_call "_aj_leaves_max"; x_cmp_ri rax 0; x_jl "_ajems_ret";
+  x_load_disp rcx rsp 32; x_cmp_rr rax rcx; x_jle "_ajems_lpo2"; x_store_disp rsp 32 rax;
+  x_label "_ajems_lpo2";
+  x_load_disp rdi rsp 0; x_mov_imm64 rsi 0; x_call "_aj_pat_slot_cnt";
+  x_cmp_ri rax 0; x_jl "_ajems_ret";
+  x_load_disp rdi rsp 24; x_add_rr rdi rax;
+  x_load_disp rsi rsp 16; x_mov_rr rdx r14; x_call "_aj_ems_rec";
+  x_cmp_ri rax 0; x_jl "_ajems_ret";
+  x_load_disp rcx rsp 32; x_cmp_rr rax rcx; x_jge "_ajems_ret";
+  x_mov_rr rax rcx; x_jmp "_ajems_ret";
+  x_label "_ajems_lp_plain";
+  x_load_disp rdi rsp 0; x_mov_imm64 rsi 0; x_call "_aj_pat_slot_cnt";
+  x_cmp_ri rax 0; x_jl "_ajems_ret";
+  x_add_rr rax r12; x_add_ri rax 1; x_store_disp rsp 24 rax; -- after_pat
+  x_mov_rr rdi r12; x_load_disp rsi rsp 8; x_mov_rr rdx r14; x_call "_aj_ems_rec";
+  x_cmp_ri rax 0; x_jl "_ajems_ret"; x_mov_rr rbp rax;
+  x_load_disp rdi rsp 24; x_load_disp rsi rsp 16; x_mov_rr rdx r14; x_call "_aj_ems_rec";
+  x_cmp_ri rax 0; x_jl "_ajems_ret";
+  x_cmp_rr rax rbp; x_jge "_ajems_ret"; x_mov_rr rax rbp; x_jmp "_ajems_ret";
+
+  -- e_match
+  x_label "_ajems_match";
+  x_mov_rr rdi r13; x_call "_pk_unpack2"; x_test_rr rcx rcx; x_jz "_ajems_cur";
+  x_store_disp rsp 0 rax; x_mov_rr rbx rdx;
+  x_mov_rr rdi rax; x_call "_mc_tag_id";
+  x_cmp_ri rax 5; x_jnz "_ajems_m_scrut";
+  x_mov_rr rdi rdx; x_call "_mc_is_nil"; x_test_rr rax rax; x_jz "_ajems_m_scrut";
+  x_mov_rr rdi r12; x_mov_rr rsi rbx; x_mov_rr rdx r14; x_call "_aj_arms_max_slots";
+  x_jmp "_ajems_ret";
+  x_label "_ajems_m_scrut";
+  x_mov_rr rdi r12; x_load_disp rsi rsp 0; x_mov_rr rdx r14; x_call "_aj_ems_rec";
+  x_cmp_ri rax 0; x_jl "_ajems_ret"; x_mov_rr rbp rax;
+  x_mov_rr rdi r12; x_add_ri rdi 1; x_mov_rr rsi rbx; x_mov_rr rdx r14; x_call "_aj_arms_max_slots";
+  x_cmp_ri rax 0; x_jl "_ajems_ret";
+  x_cmp_rr rax rbp; x_jge "_ajems_ret"; x_mov_rr rax rbp; x_jmp "_ajems_ret";
+
+  x_label "_ajems_bp";  x_mov_rr rax rbp; x_jmp "_ajems_ret";
+  x_label "_ajems_cur"; x_mov_rr rax r12; x_jmp "_ajems_ret";
+  x_label "_ajems_fb";  x_mov_imm64 rax (-2);
+  x_label "_ajems_ret"; x_add_ri rsp 72; x_pop r14; x_pop r13; x_pop r12; x_pop rbp; x_pop rbx; x_ret;
+  x_label "_ajems_fb_top"; x_mov_imm64 rax (-2); x_ret;
+
+  -- Jet 80 entry: expr_max_slots(rsi=cur_h, rdx=expr_h) -> max_h | -2
+  x_label "_jet_expr_max_slots";
+  x_push r12;
+  x_mov_rr r12 rdx;
+  x_mov_rr rdi rsi; x_call "_vm_coerce_int64";
+  x_test_rr rdx rdx; x_jz "_jems_fb";
+  x_mov_rr rdi rax; x_mov_rr rsi r12; x_mov_imm64 rdx 0;
+  x_call "_aj_ems_rec";
+  x_cmp_ri rax 0; x_jl "_jems_fb";
+  x_mov_rr rdi rax; x_pop r12; x_jmp "_vm_alloc_int";
+  x_label "_jems_fb"; x_mov_imm64 rax (-2); x_pop r12; x_ret
+]
+
 export def tcvm_aot_jets_rodata = aot_jets_rodata
 
 export def tcvm_aot_jets_code = list_concat [
@@ -7940,7 +8819,8 @@ export def tcvm_aot_jets_code = list_concat [
   jet_mc_scalar_ok_code;
   jet_mc_loop_ok_code;
   jet_mc_summary_code;
-  jet_mc_site_nested_keys_code
+  jet_mc_site_nested_keys_code;
+  jet_mc_plan_aot_slots_code
 ]
 
 spec tcvm_aot_jets_code

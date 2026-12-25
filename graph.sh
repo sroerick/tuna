@@ -7,7 +7,7 @@ max_jobs=${TUNA_JOBS:-$(nproc 2>/dev/null || echo 4)}
 if (( max_jobs < 1 )); then max_jobs=1; fi
 
 all_pkgs=()
-declare -A ver_of=() src_of=() deps_of=() state_of=() pid_to_pkg=()
+declare -A ver_of=() src_of=() deps_of=() state_of=() pid_to_pkg=() depth_of=()
 
 while read -r name version source deps; do
   [[ $name == core/* ]] || continue
@@ -16,7 +16,34 @@ while read -r name version source deps; do
   src_of[$name]=$source
   deps_of[$name]=$deps
   state_of[$name]=pending
+  depth_of[$name]=0
 done < "$manifest"
+
+# Schedule critical-path packages (longest downstream dependency chain) first
+# so deep chains (e.g. proof_kernel -> prover -> tpf) never stall behind leaves.
+for (( i = ${#all_pkgs[@]} - 1; i >= 0; i-- )); do
+  name=${all_pkgs[$i]}
+  d_cur=$(( depth_of[$name] + 1 ))
+  deps=${deps_of[$name]}
+  if [[ $deps != - ]]; then
+    for dep in ${deps//,/ }; do
+      if [[ -n ${depth_of[$dep]:-} ]] && (( d_cur > depth_of[$dep] )); then
+        depth_of[$dep]=$d_cur
+      fi
+    done
+  fi
+done
+sorted_pkgs=()
+max_d=0
+for name in "${all_pkgs[@]}"; do
+  (( depth_of[$name] > max_d )) && max_d=${depth_of[$name]}
+done
+for (( d = max_d; d >= 0; d-- )); do
+  for name in "${all_pkgs[@]}"; do
+    (( depth_of[$name] == d )) && sorted_pkgs+=("$name")
+  done
+done
+all_pkgs=("${sorted_pkgs[@]}")
 
 total=${#all_pkgs[@]}
 done_cnt=0
