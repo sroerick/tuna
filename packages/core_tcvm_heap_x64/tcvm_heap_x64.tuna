@@ -2032,12 +2032,12 @@ def heap_gc_code = asm_pack_items [
   x_jmp "_gc_ext_loop";
   x_label "_gc_ext_done";
 
-  -- Scan only the copied region (inline non-ext fast path for stem/fork).
+  -- Scan only the copied region (single-branch range check + combined tag test).
   x_load_disp r12 rbp 16;              -- scan cursor
   x_load_disp rbx rbp 24;              -- new_nodes (callee-saved)
   x_load_disp r13 rbp 0;               -- old_nodes (callee-saved)
   x_load_disp r8 rbp 16;               -- min_h
-  x_load_disp r9 rbp 8;                -- old_top
+  x_load_disp r9 rbp 8; x_sub_rr r9 r8;-- span = old_top - min_h
   x_load_disp r11 rbp 32;              -- new_top
   x_label "_gc_bfs";
   x_cmp_rr r12 r11;
@@ -2049,11 +2049,11 @@ def heap_gc_code = asm_pack_items [
   -- Inline remap for tag_stem child
   x_mov_rr rdi r14; x_shr_ri rdi 2; x_and_ri rdi mask30;
   x_mov_rr rax rdi;
-  x_cmp_rr rdi r8; x_jl "_bfs_s_ok";
-  x_cmp_rr rdi r9; x_jge "_bfs_s_ok";
+  x_mov_rr rcx rdi; x_sub_rr rcx r8;
+  x_cmp_rr rcx r9; x_jae "_bfs_s_ok";
   x_load_sib8 r10 r13 rdi;
-  x_test_ri r10 3; x_jz "_bfs_s_fwd";
   x_mov_rr rcx r10; x_and_ri rcx 3;
+  x_jz "_bfs_s_fwd";
   x_cmp_ri rcx tag_ext; x_jz "_bfs_s_slow";
   x_mov_rr rax r11; x_add_ri r11 1;
   x_mov_rr rdx rax; x_shl_ri rdx 2; x_store_sib8 r13 rdi rdx;
@@ -2065,11 +2065,12 @@ def heap_gc_code = asm_pack_items [
   x_label "_bfs_s_slow";
   x_store_disp rbp 32 r11;
   x_call "_gc_remap_one";
-  x_load_disp r8 rbp 16; x_load_disp r9 rbp 8; x_load_disp r11 rbp 32;
+  x_load_disp r8 rbp 16; x_load_disp r9 rbp 8; x_sub_rr r9 r8; x_load_disp r11 rbp 32;
   x_label "_bfs_s_ok";
   x_shl_ri rax 2; x_or_ri rax tag_stem;
   x_store_sib8 rbx r12 rax;
-  x_jmp "_gc_bfs_next";
+  x_add_ri r12 1;
+  x_jmp "_gc_bfs";
 
   x_label "_gc_bfs_fork";
   x_cmp_ri rcx tag_fork;
@@ -2077,11 +2078,11 @@ def heap_gc_code = asm_pack_items [
   -- Inline remap for tag_fork child 1 -> rsi
   x_mov_rr rdi r14; x_shr_ri rdi 2; x_and_ri rdi mask30;
   x_mov_rr rsi rdi;
-  x_cmp_rr rdi r8; x_jl "_bfs_f2";
-  x_cmp_rr rdi r9; x_jge "_bfs_f2";
+  x_mov_rr rcx rdi; x_sub_rr rcx r8;
+  x_cmp_rr rcx r9; x_jae "_bfs_f2";
   x_load_sib8 r10 r13 rdi;
-  x_test_ri r10 3; x_jz "_bfs_f1_fwd";
   x_mov_rr rcx r10; x_and_ri rcx 3;
+  x_jz "_bfs_f1_fwd";
   x_cmp_ri rcx tag_ext; x_jz "_bfs_f1_slow";
   x_mov_rr rsi r11; x_add_ri r11 1;
   x_mov_rr rdx rsi; x_shl_ri rdx 2; x_store_sib8 r13 rdi rdx;
@@ -2094,16 +2095,16 @@ def heap_gc_code = asm_pack_items [
   x_store_disp rbp 32 r11;
   x_call "_gc_remap_one";
   x_mov_rr rsi rax;
-  x_load_disp r8 rbp 16; x_load_disp r9 rbp 8; x_load_disp r11 rbp 32;
+  x_load_disp r8 rbp 16; x_load_disp r9 rbp 8; x_sub_rr r9 r8; x_load_disp r11 rbp 32;
   -- Inline remap for tag_fork child 2 -> rax
   x_label "_bfs_f2";
   x_mov_rr rdi r14; x_shr_ri rdi 32;
   x_mov_rr rax rdi;
-  x_cmp_rr rdi r8; x_jl "_bfs_f_ok";
-  x_cmp_rr rdi r9; x_jge "_bfs_f_ok";
+  x_mov_rr rcx rdi; x_sub_rr rcx r8;
+  x_cmp_rr rcx r9; x_jae "_bfs_f_ok";
   x_load_sib8 r10 r13 rdi;
-  x_test_ri r10 3; x_jz "_bfs_f2_fwd";
   x_mov_rr rcx r10; x_and_ri rcx 3;
+  x_jz "_bfs_f2_fwd";
   x_cmp_ri rcx tag_ext; x_jz "_bfs_f2_slow";
   x_mov_rr rax r11; x_add_ri r11 1;
   x_mov_rr rdx rax; x_shl_ri rdx 2; x_store_sib8 r13 rdi rdx;
@@ -2117,12 +2118,13 @@ def heap_gc_code = asm_pack_items [
   x_store_disp rbp 32 r11;
   x_call "_gc_remap_one";
   x_pop rsi;
-  x_load_disp r8 rbp 16; x_load_disp r9 rbp 8; x_load_disp r11 rbp 32;
+  x_load_disp r8 rbp 16; x_load_disp r9 rbp 8; x_sub_rr r9 r8; x_load_disp r11 rbp 32;
   x_label "_bfs_f_ok";
   x_shl_ri rsi 2; x_shl_ri rax 32;
   x_or_rr rax rsi; x_or_ri rax tag_fork;
   x_store_sib8 rbx r12 rax;
-  x_jmp "_gc_bfs_next";
+  x_add_ri r12 1;
+  x_jmp "_gc_bfs";
 
   x_label "_gc_bfs_chk_jet";
   x_cmp_ri rcx tag_ext; x_jnz "_gc_bfs_next";
@@ -2131,7 +2133,7 @@ def heap_gc_code = asm_pack_items [
   x_store_disp rbp 32 r11;
   x_mov_rr rdi r14; x_shr_ri rdi 32;
   x_call "_gc_remap_one";
-  x_load_disp r8 rbp 16; x_load_disp r9 rbp 8; x_load_disp r11 rbp 32;
+  x_load_disp r8 rbp 16; x_load_disp r9 rbp 8; x_sub_rr r9 r8; x_load_disp r11 rbp 32;
   x_shl_ri rax 32;
   x_shl_ri r14 32; x_shr_ri r14 32;
   x_or_rr rax r14;

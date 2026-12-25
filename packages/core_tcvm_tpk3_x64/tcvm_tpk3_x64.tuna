@@ -141,7 +141,8 @@ export def tcvm_tpk3_bss = [
   x_label "_mh_leaf_raw";    x_space 32;
   x_label "_mh_one_raw";     x_space 32;
   x_label "_mh_gate_raw";    x_space 32;
-  x_label "_jet_bmap";       x_space 256;   -- bit 0: built-in jet, bit 1: AOT jet
+  x_label "_jet_bmap";       x_space 8192;  -- 65536-bit first-16-bit filter (0.13% FP rate)
+  x_label "_aot_has_jets";   x_space 8;     -- nonzero iff _aot_jet_table is non-empty
   x_label "_mh_byte_hashes"; x_space 8192   -- 256 * 32 bytes
 ]
 
@@ -444,20 +445,25 @@ def tpk3_merkle_code = asm_pack_items [
   x_add_ri rbx 1;
   x_jmp "_mhi_bytes";
   x_label "_mhi_done";
-  -- Populate 256-byte first-byte filter _jet_bmap (bit 0 = built-in, bit 1 = AOT)
+  -- Populate 65536-bit (8KB) first-16-bit filter _jet_bmap for built-in + AOT jets
   x_mov_abs64 r8 "_jet_bmap";
   x_mov_abs64 r9 "_jet_hash_table";
   x_label "_mhi_jb1";
   x_load_disp rcx r9 32; x_test_rr rcx rcx; x_jz "_mhi_jb2_start";
-  x_load_u8_disp rax r9 0;
-  x_load_u8_sib1 rdx r8 rax; x_or_ri rdx 1; x_store_u8_sib1 r8 rax rdx;
+  x_load32_disp rax r9 0; x_and_ri rax 65535;
+  x_mov_rr rcx rax; x_shr_ri rax 3; x_and_ri rcx 7;
+  x_mov_imm64 rdx 1; x_shl_cl rdx;
+  x_load_u8_sib1 r10 r8 rax; x_or_rr r10 rdx; x_store_u8_sib1 r8 rax r10;
   x_add_ri r9 40; x_jmp "_mhi_jb1";
   x_label "_mhi_jb2_start";
   x_mov_abs64 r9 "_aot_jet_table";
   x_label "_mhi_jb2";
   x_load_disp rcx r9 32; x_test_rr rcx rcx; x_jz "_mhi_jb_done";
-  x_load_u8_disp rax r9 0;
-  x_load_u8_sib1 rdx r8 rax; x_or_ri rdx 2; x_store_u8_sib1 r8 rax rdx;
+  x_mov_abs64 r10 "_aot_has_jets"; x_mov_imm64 rdx 1; x_store_disp r10 0 rdx;
+  x_load32_disp rax r9 0; x_and_ri rax 65535;
+  x_mov_rr rcx rax; x_shr_ri rax 3; x_and_ri rcx 7;
+  x_mov_imm64 rdx 1; x_shl_cl rdx;
+  x_load_u8_sib1 r10 r8 rax; x_or_rr r10 rdx; x_store_u8_sib1 r8 rax r10;
   x_add_ri r9 40; x_jmp "_mhi_jb2";
   x_label "_mhi_jb_done";
   x_mov_abs64 rax "_mh_inited";
@@ -777,19 +783,25 @@ def tpk3_decode_code = asm_pack_items [
   -- _tpk3_decode(r15 = vm*, rdi = buf, rsi = len, rdx = out_hash32_or_0) -> rax = root_h | -1
 
   -- _td_maybe_jet(rdi = &hash[32], rsi = canon_h) -> rax = canon_h | ext_jet_h
-  -- Fast 256-byte first-byte filter rejects ~90% of nodes in 4 instructions.
+  -- 65536-bit (8KB L1-resident) first-16-bit filter rejects 99.87% of nodes in ~6 insns.
   x_label "_td_maybe_jet";
-  x_load_u8_disp rax rdi 0;
+  x_load32_disp rax rdi 0;
+  x_and_ri rax 65535;
+  x_mov_rr rcx rax;
+  x_shr_ri rax 3;
   x_mov_abs64 r9 "_jet_bmap";
   x_load_u8_sib1 r11 r9 rax;
   x_test_rr r11 r11; x_jz "_tmj_ret_same";
+  x_and_ri rcx 7;
+  x_mov_imm64 rdx 1; x_shl_cl rdx;
+  x_test_rr r11 rdx; x_jz "_tmj_ret_same";
   x_load_disp r8 rdi 0;                -- first 8 bytes of node's SHA-256
-  x_test_ri r11 1; x_jz "_tmj_try_aot";
   x_mov_abs64 r9 "_jet_hash_table";
   x_call "_tmj_scan_table";
   x_test_rr rax rax; x_jnz "_tmj_hit";
-  x_label "_tmj_try_aot";
-  x_test_ri r11 2; x_jz "_tmj_ret_same";
+  x_mov_abs64 r9 "_aot_has_jets";
+  x_load_disp rax r9 0;
+  x_test_rr rax rax; x_jz "_tmj_ret_same";
   x_mov_abs64 r9 "_aot_jet_table";
   x_call "_tmj_scan_table";
   x_test_rr rax rax; x_jnz "_tmj_hit";
@@ -872,21 +884,21 @@ def tpk3_decode_code = asm_pack_items [
   x_push rcx; x_push r12; x_call "_vm_grow_nodes"; x_pop r12; x_pop rcx;
   x_jmp "_td_presize";
   x_label "_td_presize_ok";
-  -- Single contiguous mmap slab for hashes(32) + ref_a(8) + ref_b(8) + handles(8) + tags(1) + state(1) = 58*(N+1)
-  x_mov_rr rdi r12; x_shl_ri rdi 6;    -- 64*(N+1) >= 58*(N+1), 8-byte aligned
+  -- Single contiguous mmap slab for hashes(32) + packed refs(8) + handles(8) + tags(1) + state(1) = 50*(N+1)
+  x_mov_rr rdi r12; x_shl_ri rdi 5;    -- 32*(N+1)
+  x_mov_rr rcx r12; x_shl_ri rcx 4; x_add_rr rdi rcx; -- +16*(N+1) = 48*(N+1)
+  x_mov_rr rcx r12; x_shl_ri rcx 2; x_add_rr rdi rcx; -- +4*(N+1) = 52*(N+1) >= 50*(N+1)
   x_store_disp rsp 104 rdi;            -- slab_len
   x_call "_mmap_anon";
   x_store_disp rsp 72 rax;             -- hashes: +0 (32*(N+1))
   x_mov_rr rcx r12; x_shl_ri rcx 5; x_add_rr rax rcx;
-  x_store_disp rsp 48 rax;             -- ref_a:  +32*(N+1) (8*(N+1))
+  x_store_disp rsp 48 rax;             -- refs:   +32*(N+1) (8*(N+1): a_id | (b_id<<32))
   x_mov_rr rcx r12; x_shl_ri rcx 3; x_add_rr rax rcx;
-  x_store_disp rsp 56 rax;             -- ref_b:  +40*(N+1) (8*(N+1))
+  x_store_disp rsp 80 rax;             -- handles:+40*(N+1) (8*(N+1))
   x_add_rr rax rcx;
-  x_store_disp rsp 80 rax;             -- handles:+48*(N+1) (8*(N+1))
-  x_add_rr rax rcx;
-  x_store_disp rsp 40 rax;             -- tags:   +56*(N+1) (1*(N+1))
+  x_store_disp rsp 40 rax;             -- tags:   +48*(N+1) (1*(N+1))
   x_add_rr rax r12;
-  x_store_disp rsp 64 rax;             -- state:  +57*(N+1) (1*(N+1))
+  x_store_disp rsp 64 rax;             -- state:  +49*(N+1) (1*(N+1))
 
   -- Parse records 1..N
   x_mov_imm64 r13 1;                   -- id
@@ -925,8 +937,8 @@ def tpk3_decode_code = asm_pack_items [
   x_cmp_rr rax rbx; x_jg "_td_err_free";
   x_mov_rr r14 rdx;
   x_load_disp r8 rsp 40; x_mov_imm64 rcx 2; x_store_u8_sib1 r8 r13 rcx;
+  x_shl_ri rax 32; x_or_rr rbp rax;
   x_load_disp r8 rsp 48; x_store_sib8 r8 r13 rbp;
-  x_load_disp r8 rsp 56; x_store_sib8 r8 r13 rax;
   x_add_ri r13 1;
   x_jmp "_td_parse";
 
@@ -975,9 +987,10 @@ def tpk3_decode_code = asm_pack_items [
   x_shl_ri rax 1; x_store_sib8 r14 r13 rax; x_add_ri r13 1;
   x_jmp "_td_dfs";
   x_label "_td_push_ab";
-  x_load_disp r10 rsp 56; x_load_sib8 rax r10 r12;
+  x_load_disp r10 rsp 48; x_load_sib8 r9 r10 r12;
+  x_mov_rr rax r9; x_shr_ri rax 32;
   x_shl_ri rax 1; x_store_sib8 r14 r13 rax; x_add_ri r13 1;
-  x_load_disp r10 rsp 48; x_load_sib8 rax r10 r12;
+  x_mov_rr rax r9; x_and_ri rax mask30;
   x_shl_ri rax 1; x_store_sib8 r14 r13 rax; x_add_ri r13 1;
   x_jmp "_td_dfs";
 
@@ -985,7 +998,8 @@ def tpk3_decode_code = asm_pack_items [
   x_cmp_ri rdx 2; x_jz "_td_dfs";
   x_load_disp r9 rsp 40;
   x_load_u8_sib1 rcx r9 r12;           -- tag (1 or 2)
-  x_load_disp r10 rsp 48; x_load_sib8 rbp r10 r12; -- a_id
+  x_load_disp r10 rsp 48; x_load_sib8 r11 r10 r12; -- a_id | (b_id << 32)
+  x_mov_rr rbp r11; x_and_ri rbp mask30;           -- a_id
   x_load_u8_sib1 rax r8 rbp;
   x_cmp_ri rax 2; x_jnz "_td_err_free_dfs";
   x_cmp_ri rcx 1; x_jnz "_td_res_fork";
@@ -1008,7 +1022,7 @@ def tpk3_decode_code = asm_pack_items [
   x_jmp "_td_dfs";
 
   x_label "_td_res_fork";
-  x_load_disp r10 rsp 56; x_load_sib8 r11 r10 r12; -- b_id
+  x_shr_ri r11 32;                     -- b_id (already loaded!)
   x_load_u8_sib1 rax r8 r11;
   x_cmp_ri rax 2; x_jnz "_td_err_free_dfs";
   x_load_disp rax rsp 72;
