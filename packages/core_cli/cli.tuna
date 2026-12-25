@@ -1,0 +1,255 @@
+-- core/cli: standard CLI argument parsing, streaming stdio, and exit codes.
+-- Argument parsing is pure (caps []); OS stdio/argv/exit helpers use caps [cli].
+
+import "core/std" [
+  bytes_len, bytes_slice, bytes_slice_from, bytes_starts_with, bytes_find,
+  bytes_join, list_rev, kv_get, kv_set, kv_has
+]
+
+export def cli_chunk_size = 65536
+export def cli_default_max_stdin = 67108864
+
+-- ── Low-level CLI host primitives (caps [cli]) ──────────────────────────────
+
+export def cli_args _ = prim("cli.args", <>)
+
+export def cli_stdin_read max_bytes = prim("cli.stdin_read", max_bytes)
+
+export def cli_stdout_write data = prim("cli.stdout_write", data)
+
+export def cli_stderr_write data = prim("cli.stderr_write", data)
+
+export def cli_exit code = prim("cli.exit", code)
+
+export def cli_print s = cli_stdout_write s
+
+export def cli_println s = cli_stdout_write (s ++ "\n")
+
+export def cli_eprint s = cli_stderr_write s
+
+export def cli_eprintln s = cli_stderr_write (s ++ "\n")
+
+export def cli_die msg code =
+  let _ = cli_stderr_write (msg ++ "\n") in
+  cli_exit code
+
+def cli_stdin_finish_at_cap chunks chunk =
+  match cli_stdin_read 1 with
+  | <"err" | code> -> <"err" | code>
+  | <"ok" | extra> ->
+      (match bytes_len extra == 0 with
+       | true -> <"ok" | bytes_join "" (list_rev (chunk :: chunks))>
+       | false -> <"err" | "etoolarge">)
+  | _ -> <"err" | "eio">
+
+def rec cli_stdin_loop max_total total chunks =
+  let rem = max_total - total in
+  let want =
+    match rem < cli_chunk_size with
+    | true -> rem
+    | false -> cli_chunk_size
+  in
+  match cli_stdin_read want with
+  | <"err" | code> -> <"err" | code>
+  | <"ok" | chunk> ->
+      let n = bytes_len chunk in
+      (match n == 0 with
+       | true -> <"ok" | bytes_join "" (list_rev chunks)>
+       | false ->
+           let next_total = total + n in
+           (match next_total == max_total with
+            | true -> cli_stdin_finish_at_cap chunks chunk
+            | false -> cli_stdin_loop max_total next_total (chunk :: chunks)))
+  | _ -> <"err" | "eio">
+
+export def cli_stdin_read_all max_total =
+  match max_total < 0 with
+  | true -> <"err" | "einval">
+  | false ->
+      (match max_total == 0 with
+       | true ->
+           (match cli_stdin_read 1 with
+            | <"err" | code> -> <"err" | code>
+            | <"ok" | extra> ->
+                (match bytes_len extra == 0 with
+                 | true -> <"ok" | "">
+                 | false -> <"err" | "etoolarge">))
+       | false -> cli_stdin_loop max_total 0 [])
+
+-- ── Pure CLI flag & argument parser (caps []) ───────────────────────────────
+
+export def cli_flag_bool long_name short_name =
+  <"flag_bool" | long_name, short_name>
+
+export def cli_flag_val long_name short_name =
+  <"flag_val" | long_name, short_name>
+
+def rec find_long_spec specs name =
+  match specs with
+  | [] -> <"none" |>
+  | <"flag_bool" | long_name, _> :: rest ->
+      (match long_name == name with
+       | true -> <"some" | "bool", long_name>
+       | false -> find_long_spec rest name)
+  | <"flag_val" | long_name, _> :: rest ->
+      (match long_name == name with
+       | true -> <"some" | "val", long_name>
+       | false -> find_long_spec rest name)
+  | _ :: rest -> find_long_spec rest name
+
+def rec find_short_spec specs name =
+  match specs with
+  | [] -> <"none" |>
+  | <"flag_bool" | long_name, short_name> :: rest ->
+      (match short_name != "" && short_name == name with
+       | true -> <"some" | "bool", long_name>
+       | false -> find_short_spec rest name)
+  | <"flag_val" | long_name, short_name> :: rest ->
+      (match short_name != "" && short_name == name with
+       | true -> <"some" | "val", long_name>
+       | false -> find_short_spec rest name)
+  | _ :: rest -> find_short_spec rest name
+
+def rec push_all_rev xs acc =
+  match xs with
+  | [] -> acc
+  | h :: t -> push_all_rev t (h :: acc)
+
+def parse_long_eq specs tok body flags pos rest =
+  let eq_idx = bytes_find body "=" in
+  let name = bytes_slice body 0 eq_idx in
+  let val = bytes_slice_from body (eq_idx + 1) in
+  match find_long_spec specs name with
+  | <"some" | "val", canon> -> <"step" | kv_set canon val flags, pos, rest>
+  | <"some" | "bool", _> -> <"err" | "unexpected_value", tok>
+  | _ -> <"err" | "unknown_flag", tok>
+
+def parse_long_arg specs tok rest flags pos =
+  let body = bytes_slice_from tok 2 in
+  let eq_idx = bytes_find body "=" in
+  match eq_idx >= 0 with
+  | true -> parse_long_eq specs tok body flags pos rest
+  | false ->
+      (match find_long_spec specs body with
+       | <"some" | "bool", canon> -> <"step" | kv_set canon "true" flags, pos, rest>
+       | <"some" | "val", canon> ->
+           (match rest with
+            | [] -> <"err" | "missing_value", tok>
+            | v :: tail -> <"step" | kv_set canon v flags, pos, tail>)
+       | _ -> <"err" | "unknown_flag", tok>)
+
+def parse_short_arg specs tok rest flags pos =
+  let name = bytes_slice_from tok 1 in
+  match find_short_spec specs name with
+  | <"some" | "bool", canon> -> <"step" | kv_set canon "true" flags, pos, rest>
+  | <"some" | "val", canon> ->
+      (match rest with
+       | [] -> <"err" | "missing_value", tok>
+       | v :: tail -> <"step" | kv_set canon v flags, pos, tail>)
+  | _ -> <"err" | "unknown_flag", tok>
+
+def parse_one_token specs tok rest flags pos =
+  match bytes_starts_with "--" tok && bytes_len tok > 2 with
+  | true -> parse_long_arg specs tok rest flags pos
+  | false ->
+      (match bytes_starts_with "-" tok && bytes_len tok > 1 with
+       | true -> parse_short_arg specs tok rest flags pos
+       | false -> <"step" | flags, tok :: pos, rest>)
+
+def rec parse_loop specs args flags pos =
+  match args with
+  | [] -> <"ok" | { flags = flags; positionals = list_rev pos }>
+  | tok :: rest ->
+      (match tok == "--" with
+       | true ->
+           <"ok" | { flags = flags; positionals = list_rev (push_all_rev rest pos) }>
+       | false ->
+           (match parse_one_token specs tok rest flags pos with
+            | <"step" | f2, p2, r2> -> parse_loop specs r2 f2 p2
+            | err -> err))
+
+export def cli_parse_args specs args =
+  parse_loop specs args [] []
+
+export def cli_has_flag parsed name =
+  kv_has name parsed.flags
+
+export def cli_get_flag_opt parsed name =
+  kv_get name parsed.flags
+
+export def cli_get_flag parsed name fallback =
+  match kv_get name parsed.flags with
+  | <"some" | v> -> v
+  | _ -> fallback
+
+export def cli_positionals parsed =
+  parsed.positionals
+
+export def cli_subcommand parsed =
+  match parsed.positionals with
+  | [] -> <"none" |>
+  | cmd :: rest -> <"some" | cmd, rest>
+
+-- ── Pure unit acceptance tests ──────────────────────────────────────────────
+
+spec cli_parse_args "Parses long/short boolean and value flags plus -- and positionals."
+  status implemented
+  caps []
+  accept "parses mixed flags, = syntax, short flags, and -- separator" =
+    let specs = [
+      cli_flag_bool "verbose" "v";
+      cli_flag_val "output" "o";
+      cli_flag_val "format" "f"
+    ] in
+    match cli_parse_args specs ["-v"; "--output=bin/app"; "-f"; "json"; "build"; "--"; "--literal"] with
+    | <"ok" | p> ->
+        cli_has_flag p "verbose"
+        && cli_get_flag p "output" "" == "bin/app"
+        && cli_get_flag p "format" "" == "json"
+        && cli_get_flag p "missing" "def" == "def"
+        && (match cli_subcommand p with
+            | <"some" | "build", ["--literal"]> -> true
+            | _ -> false)
+    | _ -> false
+  accept "rejects unknown flags and missing values" =
+    let specs = [cli_flag_val "output" "o"] in
+    let bad1 =
+      match cli_parse_args specs ["--bogus"] with
+      | <"err" | "unknown_flag", "--bogus"> -> true
+      | _ -> false
+    in
+    let bad2 =
+      match cli_parse_args specs ["-o"] with
+      | <"err" | "missing_value", "-o"> -> true
+      | _ -> false
+    in
+    bad1 && bad2
+  accept "treats bare dash as positional stdin marker" =
+    match cli_parse_args [] ["-"] with
+    | <"ok" | p> -> cli_positionals p == ["-"]
+    | _ -> false
+
+spec cli_args "Returns user CLI arguments passed to the process."
+  status implemented
+  caps [cli]
+  accept [cli] "cli.args returns a list" =
+    match cli_args <> with
+    | [] -> true
+    | _ :: _ -> true
+    | _ -> false
+
+spec cli_stdin_read_all "Streams stdin up to max_total bytes without quadratic copying."
+  status implemented
+  caps [cli]
+  accept "negative limit returns einval" =
+    match cli_stdin_read_all (-1) with
+    | <"err" | "einval"> -> true
+    | _ -> false
+
+spec cli_println "Writes a line to stdout."
+  status implemented
+  caps [cli]
+  accept [cli] "prints empty string without crashing" =
+    match cli_stdout_write "" with
+    | <"ok" | 0> -> true
+    | _ -> false

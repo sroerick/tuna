@@ -382,6 +382,7 @@ def host_prim_names = [
   "fs.truncate"; "fs.sync";
   "gpu.alloc"; "gpu.free"; "gpu.upload"; "gpu.upload_file";
   "gpu.download"; "gpu.load_ptx"; "gpu.launch"; "gpu.gemm";
+  "cli.args"; "cli.stdin_read"; "cli.stdout_write"; "cli.stderr_write"; "cli.exit";
   "actor.self"; "actor.spawn"; "actor.send"; "actor.recv"
 ]
 
@@ -464,6 +465,11 @@ def pack_prims = [
   <"gpu.load_ptx", prim_gate "gpu.load_ptx">;
   <"gpu.launch", prim_gate "gpu.launch">;
   <"gpu.gemm", prim_gate "gpu.gemm">;
+  <"cli.args", prim_gate "cli.args">;
+  <"cli.stdin_read", prim_gate "cli.stdin_read">;
+  <"cli.stdout_write", prim_gate "cli.stdout_write">;
+  <"cli.stderr_write", prim_gate "cli.stderr_write">;
+  <"cli.exit", prim_gate "cli.exit">;
   <"actor.self", fn x -> prim("actor.self", x)>;
   <"actor.spawn", fn x -> prim("actor.spawn", x)>;
   <"actor.send", fn x -> prim("actor.send", x)>;

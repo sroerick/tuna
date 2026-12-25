@@ -893,6 +893,30 @@ def import_sigs = [
   <"tcvm_pp_import_smoke", poly1 (fn1 ta ty_tree)>
 ]
 
+def cli_sigs = [
+  <"cli_chunk_size", mono ty_nat>;
+  <"cli_default_max_stdin", mono ty_nat>;
+  <"cli_args", poly1 (fn1 ta (ty_list ty_string))>;
+  <"cli_stdin_read", mono (fn1 ty_nat ty_tree)>;
+  <"cli_stdin_read_all", mono (fn1 ty_nat ty_tree)>;
+  <"cli_stdout_write", mono (fn1 ty_string ty_tree)>;
+  <"cli_stderr_write", mono (fn1 ty_string ty_tree)>;
+  <"cli_exit", poly1 (fn1 ty_nat ta)>;
+  <"cli_print", mono (fn1 ty_string ty_tree)>;
+  <"cli_println", mono (fn1 ty_string ty_tree)>;
+  <"cli_eprint", mono (fn1 ty_string ty_tree)>;
+  <"cli_eprintln", mono (fn1 ty_string ty_tree)>;
+  <"cli_die", poly1 (fn2 ty_string ty_nat ta)>;
+  <"cli_flag_bool", mono (fn2 ty_string ty_string ty_tree)>;
+  <"cli_flag_val", mono (fn2 ty_string ty_string ty_tree)>;
+  <"cli_parse_args", mono (fn2 (ty_list ty_tree) (ty_list ty_string) ty_tree)>;
+  <"cli_has_flag", poly1 (fn2 ta ty_string ty_bool)>;
+  <"cli_get_flag_opt", poly1 (fn2 ta ty_string ty_tree)>;
+  <"cli_get_flag", poly1 (fn3 ta ty_string ty_string ty_string)>;
+  <"cli_positionals", poly1 (fn1 ta (ty_list ty_string))>;
+  <"cli_subcommand", poly1 (fn1 ta ty_tree)>
+]
+
 export def core_pkg_sigs pkg =
   match pkg with
   | "core/std" ->
@@ -909,6 +933,7 @@ export def core_pkg_sigs pkg =
   | "core/prover" -> <"some" | proof_sigs>
   | "core/tpf" -> <"some" | proof_sigs>
   | "core/typing" -> <"some" | typing_pkg_sigs>
+  | "core/cli" -> <"some" | cli_sigs>
   | "pkg/tcvm_pp_onetree" -> <"some" | onetree_sigs>
   | "pkg/tcvm_pp_notes" -> <"some" | notes_sigs>
   | "pkg/tcvm_pp_pads" -> <"some" | pads_sigs>
@@ -991,6 +1016,11 @@ export def prim_sig name =
   | "fs.rename" -> <"some" | 2, "__prim_2_str_str_tree", ty_tree>
   | "fs.truncate" -> <"some" | 2, "__prim_2_any_nat_tree", ty_tree>
   | "fs.sync" -> <"some" | 1, "__prim_1_any_tree", ty_tree>
+  | "cli.args" -> <"some" | 0, "__prim_1_any_list_str", ty_list ty_string>
+  | "cli.stdin_read" -> <"some" | 1, "__prim_1_nat_tree", ty_tree>
+  | "cli.stdout_write" -> <"some" | 1, "__prim_1_str_tree", ty_tree>
+  | "cli.stderr_write" -> <"some" | 1, "__prim_1_str_tree", ty_tree>
+  | "cli.exit" -> <"some" | 1, "__prim_1_nat_any", ty_tree>
   | _ -> <"none" |>
 
 -- Internal polymorphic combinators used by the checker to lower cons, patterns, and primitives.
@@ -1002,6 +1032,8 @@ export def checker_internal_env = [
   <"__prim_1_nat_nat", mono (fn1 ty_nat ty_nat)>;
   <"__prim_2_nat_nat", mono (fn2 ty_nat ty_nat ty_nat)>;
   <"__prim_1_nat_str", mono (fn1 ty_nat ty_string)>;
+  <"__prim_1_nat_tree", mono (fn1 ty_nat ty_tree)>;
+  <"__prim_1_nat_any", poly1 (fn1 ty_nat ta)>;
   <"__prim_1_str_nat", mono (fn1 ty_string ty_nat)>;
   <"__prim_2_str_nat_nat", mono (fn2 ty_string ty_nat ty_nat)>;
   <"__prim_3_str_nat_nat_str", mono (fn3 ty_string ty_nat ty_nat ty_string)>;
@@ -1038,3 +1070,5 @@ spec core_pkg_sigs "Provides typed stdlib and primitive signatures for the nativ
   accept "resolves bitwise and bytes primitives" =
     (match prim_sig "int.band" with | <"some" | 2, _, _> -> true | _ -> false)
     && (match prim_sig "bytes.slice" with | <"some" | 3, _, _> -> true | _ -> false)
+    && (match prim_sig "cli.args" with | <"some" | 0, _, _> -> true | _ -> false)
+    && (match prim_sig "cli.exit" with | <"some" | 1, _, _> -> true | _ -> false)

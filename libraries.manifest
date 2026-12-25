@@ -22,3 +22,4 @@ core/llm          0.1.0 packages/core_llm/llm.tuna                   core/std,co
 core/repl         0.1.0 packages/core_repl/repl.tuna                 -
 core/ui           0.1.0 packages/core_ui/ui.tuna          core/std
 core/tui          0.1.0 packages/core_tui/tui.tuna        core/std,core/ui,core/utf8
+core/cli          0.1.0 packages/core_cli/cli.tuna        core/std
