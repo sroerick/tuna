@@ -20,7 +20,7 @@
 -- and the witness, rejects unknown obligation ids / duplicates / malformed
 -- entries, and requires the claimed strategy bits to agree with the proof.
 
-import "core/std" [list_len, list_concat]
+import "core/std" [list_len, list_concat, list_mem]
 
 -- ── AST predicates (shared by analysis and independent verification) ────────
 
@@ -526,10 +526,7 @@ export def mc_named_block_plan name body =
 
 -- ── Single-hop interprocedural helper call summaries ───────────────────────
 
-def rec mc_name_in name xs =
-  match xs with
-  | [] -> false
-  | h :: t -> h == name || mc_name_in name t
+def mc_name_in name xs = list_mem name xs
 
 def rec mc_pat_var_names pat =
   match pat with
@@ -2551,7 +2548,7 @@ export def mc_local_loop_ok fname params fbody outer =
 
 -- ── Deterministic AST witnesses bound into certificate obligations ──────────
 
-def rec mc_node_key x =
+export def rec mc_node_key x =
   match x with
   | <"e_num" | n> -> <"num" | n>
   | <"e_bool" | b> -> <"bool" | b>

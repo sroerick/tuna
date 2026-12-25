@@ -533,7 +533,7 @@ def pat_scrut_hint pat =
   | <"p_kw" | _> -> <"some" | #tree>
   | _ -> <"none" |>
 
-def rec propagate_call_hints sigs expr hints =
+export def rec propagate_call_hints sigs expr hints =
   match expr with
   | <"e_neg" | e> -> propagate_call_hints sigs e hints
   | <"e_not" | e> -> propagate_call_hints sigs e hints
@@ -592,7 +592,7 @@ def rec propagate_call_hints sigs expr hints =
        | _ -> hints)
   | _ -> hints
 
-def rec collect_hints_expr std_map expr hints =
+export def rec collect_hints_expr std_map expr hints =
   match expr with
   | <"e_not" | e> -> collect_hints_expr std_map e (hint_var e #bool hints)
   | <"e_neg" | e> -> collect_hints_expr std_map e (hint_var e #int hints)
@@ -714,15 +714,32 @@ def rec collect_hints_expr std_map expr hints =
   | _ -> hints
 
 def build_param_types_raw std_map params body =
-  let hints = collect_hints_expr std_map body [] in
-  let rec go ps acc =
+  let rec all_wild ps =
     match ps with
-    | [] -> list_rev acc
-    | p :: rest ->
-        let ty = match kv_get p hints with | <"some" | t> -> t | _ -> #any in
-        go rest (<p, ty> :: acc)
+    | [] -> true
+    | "_" :: rest -> all_wild rest
+    | _ -> false
   in
-  go params []
+  if all_wild params then
+    let rec go_w ps acc =
+      match ps with
+      | [] -> list_rev acc
+      | p :: rest -> go_w rest (<p, #tree> :: acc)
+    in
+    go_w params []
+  else
+    let hints = collect_hints_expr std_map body [] in
+    let rec go ps acc =
+      match ps with
+      | [] -> list_rev acc
+      | p :: rest ->
+          let ty =
+            if p == "_" then #tree
+            else match kv_get p hints with | <"some" | t> -> t | _ -> #any
+          in
+          go rest (<p, ty> :: acc)
+    in
+    go params []
 
 def resolve_any_cands cands =
   let make_sigs cs =
@@ -957,7 +974,8 @@ def rec extend_env_ptypes ptypes env =
   | [] -> env
   | <pn, pt> :: rest -> extend_env_ptypes rest (map_put pn pt env)
 
-def check_expr consts std_map env0 lfns0 sigs0 expr0 =
+export def check_expr_packed ctx sigs0 expr0 =
+  let <consts, <std_map, <env0, lfns0>>> = ctx in
   let mod_defs =
     match kv_get "$aot_mod_defs" consts with
     | <"some" | m> -> m
@@ -1173,6 +1191,9 @@ def check_expr consts std_map env0 lfns0 sigs0 expr0 =
   in
   ce env0 lfns0 sigs0 expr0
 
+def check_expr consts std_map env0 lfns0 sigs0 expr0 =
+  check_expr_packed (<consts, <std_map, <env0, lfns0>>>) sigs0 expr0
+
 def extract_candidate_defs std_map items =
   let rec go xs acc =
     match xs with
@@ -1198,21 +1219,25 @@ def build_optimistic_sigs cands =
   go cands []
 
 def refine_sigs_once consts std_map cands sigs =
-  let rec go xs acc dropped changed =
+  let rec go xs cur_sigs acc dropped changed =
     match xs with
     | [] -> <list_rev acc, dropped, changed>
     | <"cand" | name, _, _, ptypes, body> :: rest ->
         (match kv_get name sigs with
          | <"some" | <"sig" | _, old_rty>> ->
-             (match check_expr consts std_map ptypes [] sigs body with
+             (match check_expr consts std_map ptypes [] cur_sigs body with
               | <"ok" | rty> ->
                   let ch = changed || (rty != old_rty) in
-                  go rest (<name, <"sig" | ptypes, rty>> :: acc) dropped ch
-              | _ -> go rest acc true true)
-         | _ -> go rest acc dropped changed)
-    | _ :: rest -> go rest acc dropped changed
+                  let next_sigs =
+                    if rty != old_rty then map_put name (<"sig" | ptypes, rty>) cur_sigs
+                    else cur_sigs
+                  in
+                  go rest next_sigs (<name, <"sig" | ptypes, rty>> :: acc) dropped ch
+              | _ -> go rest cur_sigs acc true true)
+         | _ -> go rest cur_sigs acc dropped changed)
+    | _ :: rest -> go rest cur_sigs acc dropped changed
   in
-  go cands [] false false
+  go cands sigs [] false false
 
 def solve_eligible_sigs consts std_map cands =
   let rec loop iters sigs =
@@ -1987,7 +2012,7 @@ def arg_reg i =
   | 4 -> r8
   | _ -> r9
 
-def rev_prepend xs acc =
+export def rev_prepend xs acc =
   let rec go l a =
     match l with
     | [] -> a

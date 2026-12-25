@@ -1041,13 +1041,13 @@ def jet_asm_pack_code = asm_pack_items [
 -- ── Jet 13: core/asm.asm_assemble_fast(rsi = base, rdx = items) ──────────────
 -- Two-pass native x86-64 assembler with O(1) FNV-1a label table + exact 16-bucket trie.
 -- Frame [rbp]:
---   [0]=base, [8]=items_h, [16]=tbl_mem (262144B), [24]=n_labels,
+--   [0]=base, [8]=items_h, [16]=tbl_mem (1048576B), [24]=n_labels,
 --   [32]=addr, [40]=emitsz, [48]=out_buf, [56]=out_map_sz, [64]=memsz,
 --   [72..199]=trie_L[0..15] (16 qwords)
--- tbl_mem layout (262144 bytes):
---   [0 .. 131071]      : 4096 hash slots * 32B: (+0=used, +8=key_h, +16=b_idx, +24=addr)
---   [131072 .. 196607] : 16 buckets * 512 qwords (slot_idx in insertion order)
---   [196608 .. 196735] : bucket_cnt[0..15] (16 qwords)
+-- tbl_mem layout (1048576 bytes):
+--   [0 .. 524287]      : 16384 hash slots * 32B: (+0=used, +8=key_h, +16=b_idx, +24=addr)
+--   [524288 .. 786431] : 16 buckets * 2048 qwords (slot_idx in insertion order)
+--   [786432 .. 786559] : bucket_cnt[0..15] (16 qwords)
 
 def jet_asm_assemble_code = asm_pack_items [
   x_label "_jet_asm_assemble_fast";
@@ -1067,8 +1067,8 @@ def jet_asm_assemble_code = asm_pack_items [
   x_store_disp rbp 48 rax;             -- out_buf = 0
   x_store_disp rbp 56 rax;             -- out_map_sz = 0
 
-  -- Allocate 256 KB temporary label table (zeroed)
-  x_mov_imm64 rdi 262144;
+  -- Allocate 1 MB temporary label table (zeroed)
+  x_mov_imm64 rdi 1048576;
   x_call "_mmap_anon";
   x_store_disp rbp 16 rax;             -- tbl_mem
 
@@ -1154,7 +1154,7 @@ def jet_asm_assemble_code = asm_pack_items [
   x_mov_rr rsi r14;
   x_call "_jaaf_eq_bidx";
   x_test_rr rax rax; x_jnz "_jaaf_ins_upd";
-  x_add_ri rbx 1; x_and_ri rbx 4095;
+  x_add_ri rbx 1; x_and_ri rbx 16383;
   x_jmp "_jaaf_ins_probe";
   x_label "_jaaf_ins_upd";
   x_load_disp rax rbp 32;
@@ -1162,7 +1162,7 @@ def jet_asm_assemble_code = asm_pack_items [
   x_jmp "_jaaf_p1";
   x_label "_jaaf_ins_new";
   x_load_disp rax rbp 24;
-  x_cmp_ri rax 3072; x_jge "_jaaf_fb";
+  x_cmp_ri rax 12288; x_jge "_jaaf_fb";
   x_add_ri rax 1; x_store_disp rbp 24 rax;
   x_mov_imm64 rax 1; x_store_disp r11 0 rax;
   x_store_disp r11 8 r13;              -- key_h
@@ -1184,11 +1184,11 @@ def jet_asm_assemble_code = asm_pack_items [
   x_imul_ri rdx rcx 3;
   x_add_rr rax rdx; x_and_ri rax 15;   -- b (0..15)
   x_load_disp r10 rbp 16;
-  x_mov_rr r8 r10; x_add_ri r8 196608; -- &bucket_cnt[0]
+  x_mov_rr r8 r10; x_add_ri r8 786432; -- &bucket_cnt[0]
   x_load_sib8 rcx r8 rax;              -- cnt = bucket_cnt[b]
-  x_cmp_ri rcx 512; x_jge "_jaaf_fb";
-  x_mov_rr r9 rax; x_shl_ri r9 12;     -- b * 4096 (512 * 8)
-  x_add_rr r9 r10; x_add_ri r9 131072; -- &bucket[b][0]
+  x_cmp_ri rcx 2048; x_jge "_jaaf_fb";
+  x_mov_rr r9 rax; x_shl_ri r9 14;     -- b * 16384 (2048 * 8)
+  x_add_rr r9 r10; x_add_ri r9 524288; -- &bucket[b][0]
   x_store_sib8 r9 rcx rbx;             -- bucket[b][cnt] = slot_idx
   x_add_ri rcx 1;
   x_store_sib8 r8 rax rcx;             -- bucket_cnt[b] = cnt + 1
@@ -1307,14 +1307,14 @@ def jet_asm_assemble_code = asm_pack_items [
   x_label "_jaaf_bk_lp";
   x_cmp_ri r13 16; x_jge "_jaaf_trie_fold";
   x_load_disp r10 rbp 16;
-  x_mov_rr r8 r10; x_add_ri r8 196608;
+  x_mov_rr r8 r10; x_add_ri r8 786432;
   x_load_sib8 r14 r8 r13;              -- k = bucket_cnt[b]
   x_mov_imm64 rbx 0;                   -- list = Leaf
   x_label "_jaaf_bk_ent";
   x_test_rr r14 r14; x_jz "_jaaf_bk_st";
   x_sub_ri r14 1;
   x_load_disp r10 rbp 16;
-  x_mov_rr r9 r13; x_shl_ri r9 12; x_add_rr r9 r10; x_add_ri r9 131072;
+  x_mov_rr r9 r13; x_shl_ri r9 14; x_add_rr r9 r10; x_add_ri r9 524288;
   x_load_sib8 rcx r9 r14;              -- slot_idx
   x_shl_ri rcx 5; x_add_rr rcx r10;    -- slot_ptr
   x_load_disp rdi rcx 24;              -- addr
@@ -1361,7 +1361,7 @@ def jet_asm_assemble_code = asm_pack_items [
 
   x_label "_jaaf_tf_done";
   x_load_disp r13 rbp 72;              -- tbl_h
-  x_load_disp rdi rbp 16; x_mov_imm64 rsi 262144;
+  x_load_disp rdi rbp 16; x_mov_imm64 rsi 1048576;
   x_call "_munmap_anon";
 
   -- Return <"ok" | bytes_h, memsz_h, tbl_h>
@@ -1392,8 +1392,8 @@ def jet_asm_assemble_code = asm_pack_items [
   x_add_ri rdx 1;
   x_jmp "_jhb_lp";
   x_label "_jhb_done";
-  x_mov_rr rdx rax; x_shr_ri rdx 12; x_xor_rr rax rdx;
-  x_and_ri rax 4095;
+  x_mov_rr rdx rax; x_shr_ri rdx 14; x_xor_rr rax rdx;
+  x_and_ri rax 16383;
   x_ret;
 
   -- Helper: _jaaf_eq_bidx(rdi = b_idx1, rsi = b_idx2) -> rax = 1/0
@@ -1428,7 +1428,7 @@ def jet_asm_assemble_code = asm_pack_items [
   x_load_disp rdi r11 16; x_mov_rr rsi r12;
   x_call "_jaaf_eq_bidx";
   x_test_rr rax rax; x_jnz "_jll_hit";
-  x_add_ri rbx 1; x_and_ri rbx 4095;
+  x_add_ri rbx 1; x_and_ri rbx 16383;
   x_jmp "_jll_pr";
   x_label "_jll_hit";
   x_load_disp r10 rbp 16;
@@ -1511,7 +1511,7 @@ def jet_asm_assemble_code = asm_pack_items [
   x_load_disp rdi rbp 48; x_test_rr rdi rdi; x_jz "_jaaf_fb_t";
   x_load_disp rsi rbp 56; x_call "_munmap_anon";
   x_label "_jaaf_fb_t";
-  x_load_disp rdi rbp 16; x_mov_imm64 rsi 262144;
+  x_load_disp rdi rbp 16; x_mov_imm64 rsi 1048576;
   x_call "_munmap_anon";
   x_label "_jaaf_fb0";
   x_mov_imm64 rax (-2);

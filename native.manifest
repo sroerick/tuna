@@ -11,9 +11,10 @@ core/tcvm_jets_x64  0.1.0 packages/core_tcvm_jets_x64/tcvm_jets_x64.tuna     cor
 core/tcvm_parse_x64 0.1.0 packages/core_tcvm_parse_x64/tcvm_parse_x64.tuna   core/std,core/asm,core/tcvm_heap_x64
 core/tcvm_lower_x64 0.1.0 packages/core_tcvm_lower_x64/tcvm_lower_x64.tuna   core/std,core/asm,core/tcvm_heap_x64
 core/tcvm_proof_x64 0.1.0 packages/core_tcvm_proof_x64/tcvm_proof_x64.tuna   core/std,core/asm,core/tcvm_heap_x64
+core/tcvm_aot_jets_x64 0.1.0 packages/core_tcvm_aot_jets_x64/tcvm_aot_jets_x64.tuna core/std,core/asm,core/tcvm_heap_x64
 core/tcvm_tpk3_x64  0.1.0 packages/core_tcvm_tpk3_x64/tcvm_tpk3_x64.tuna     core/std,core/asm,core/linux_sys,core/tcvm_heap_x64
 core/tcvm_host_x64  0.1.0 packages/core_tcvm_host_x64/tcvm_host_x64.tuna     core/std,core/asm,core/linux_sys,core/tcvm_heap_x64
-core/tcvm_rim_x64   0.1.0 packages/core_tcvm_rim_x64/tcvm_rim_x64.tuna       core/std,core/asm,core/elf,core/native_rt,core/linux_sys,core/tcvm_heap_x64,core/tcvm_vm_x64,core/tcvm_jets_x64,core/tcvm_parse_x64,core/tcvm_lower_x64,core/tcvm_proof_x64,core/tcvm_tpk3_x64,core/tcvm_host_x64
+core/tcvm_rim_x64   0.1.0 packages/core_tcvm_rim_x64/tcvm_rim_x64.tuna       core/std,core/asm,core/elf,core/native_rt,core/linux_sys,core/tcvm_heap_x64,core/tcvm_vm_x64,core/tcvm_jets_x64,core/tcvm_parse_x64,core/tcvm_lower_x64,core/tcvm_proof_x64,core/tcvm_aot_jets_x64,core/tcvm_tpk3_x64,core/tcvm_host_x64
 core/source_check_parse 0.1.0 packages/core_source_check/parse.tuna          core/std
 core/memory_cert     0.1.0 packages/core_memory_cert/cert.tuna             core/std
 core/aot_x64        0.2.7 packages/core_aot_x64/aot_x64.tuna                 core/std,core/asm,core/tcvm_heap_x64,core/source_check_parse,core/tcvm_rim_x64,core/memory_cert

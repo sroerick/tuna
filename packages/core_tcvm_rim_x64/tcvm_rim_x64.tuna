@@ -50,6 +50,7 @@ import "core/tcvm_jets_x64" [tcvm_jets_code, tcvm_jets_rodata]
 import "core/tcvm_parse_x64" [tcvm_parse_code, tcvm_parse_rodata]
 import "core/tcvm_lower_x64" [tcvm_lower_code, tcvm_lower_rodata]
 import "core/tcvm_proof_x64" [tcvm_proof_code, tcvm_proof_rodata]
+import "core/tcvm_aot_jets_x64" [tcvm_aot_jets_code, tcvm_aot_jets_rodata]
 import "core/tcvm_tpk3_x64" [tcvm_tpk3_code, tcvm_tpk3_rodata, tcvm_tpk3_bss]
 import "core/tcvm_host_x64" [
   tcvm_host_code, tcvm_host_rodata,
@@ -3376,6 +3377,7 @@ def tcvm_elf_items_full aot_code aot_table embed =
     tcvm_parse_code;
     tcvm_lower_code;
     tcvm_proof_code;
+    tcvm_aot_jets_code;
     tcvm_heap_code;
     rt_sha256_code;
     rt_sha256_reentrant_code;
@@ -3388,6 +3390,7 @@ def tcvm_elf_items_full aot_code aot_table embed =
     tcvm_parse_rodata;
     tcvm_lower_rodata;
     tcvm_proof_rodata;
+    tcvm_aot_jets_rodata;
     tcvm_heap_rodata;
     rt_sha256_rodata;
     aot_table;

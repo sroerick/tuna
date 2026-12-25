@@ -900,7 +900,7 @@ def skip_comment s i0 =
   in
   go i0
 
-def lex_with_cols source =
+export def lex_with_cols source =
   let s = prim("bytes.concat", "", source) in
   let rec go i col acc =
     match byte s i with

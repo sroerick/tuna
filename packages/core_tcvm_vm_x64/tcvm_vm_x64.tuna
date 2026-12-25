@@ -1658,6 +1658,10 @@ def vm_hot_loop_code = asm_pack_items [
   x_cmp_ri rdx 18; x_jz "_vr_jet_fb_a3";
   x_cmp_ri rdx 19; x_jz "_vr_jet_fb_a3";
   x_cmp_ri rdx 20; x_jz "_vr_jet_fb_a3";
+  x_cmp_ri rdx 36; x_jz "_vr_jet_fb_a3";
+  x_cmp_ri rdx 41; x_jz "_vr_jet_fb_a3";
+  x_cmp_ri rdx 42; x_jz "_vr_jet_fb_a3";
+  x_cmp_ri rdx 43; x_jz "_vr_jet_fb_a3";
   x_jmp "_vr_jet_fb_part";
   x_label "_vr_jet_fb_a3";
   -- Arity-3 partial-2 fallback: r8 = Fork(Fork(canon_f, arg1), arg2), rsi = arg3
@@ -1994,13 +1998,25 @@ def vm_jets_code = asm_pack_items [
   x_cmp_ri rdi 14; x_jz "_jet_asm_pack_items";
   x_cmp_ri rdi 16; x_jz "_jet_definition_tokens";
   x_cmp_ri rdi 23; x_jz "_jet_list_concat";
+  x_cmp_ri rdi 24; x_jz "_jet_lex_with_cols";
+  x_cmp_ri rdi 29; x_jz "_jet_mc_node_key";
+  x_cmp_ri rdi 30; x_jz "_jet_mc_pat_region_pure";
+  x_cmp_ri rdi 32; x_jz "_jet_mc_pat_region_pure";
+  x_cmp_ri rdi 35; x_jz "_jet_mc_scalar_guard_ok";
+  x_cmp_ri rdi 38; x_jz "_jet_byte_of";
+  x_cmp_ri rdi 39; x_jz "_jet_u32_le";
+  x_cmp_ri rdi 40; x_jz "_jet_u64_le";
 
-  -- Direct arity-3 built-in jets: 15=parse_expression, 17=compile_with_env, 18=compile_accept, 19=subst_expr, 20=subst_many
+  -- Direct arity-3 built-in jets: 15,17,18,19,20,36,41,42,43
   x_cmp_ri rdi 15; x_jz "_vej_chk_arity3";
   x_cmp_ri rdi 17; x_jz "_vej_chk_arity3";
   x_cmp_ri rdi 18; x_jz "_vej_chk_arity3";
   x_cmp_ri rdi 19; x_jz "_vej_chk_arity3";
   x_cmp_ri rdi 20; x_jz "_vej_chk_arity3";
+  x_cmp_ri rdi 36; x_jz "_vej_chk_arity3";
+  x_cmp_ri rdi 41; x_jz "_vej_chk_arity3";
+  x_cmp_ri rdi 42; x_jz "_vej_chk_arity3";
+  x_cmp_ri rdi 43; x_jz "_vej_chk_arity3";
 
   -- AOT user jets: jet_id >= 1000, arity = (jet_id >> 16) & 7, slot = (jet_id & 0xFFFF) - 1000
   x_cmp_ri rdi 1000; x_jl "_vej_chk_arity2";
@@ -2245,6 +2261,10 @@ def vm_jets_code = asm_pack_items [
   x_cmp_ri rdi 18; x_jz "_vp2_arity3";
   x_cmp_ri rdi 19; x_jz "_vp2_arity3";
   x_cmp_ri rdi 20; x_jz "_vp2_arity3";
+  x_cmp_ri rdi 36; x_jz "_vp2_arity3";
+  x_cmp_ri rdi 41; x_jz "_vp2_arity3";
+  x_cmp_ri rdi 42; x_jz "_vp2_arity3";
+  x_cmp_ri rdi 43; x_jz "_vp2_arity3";
   x_load_disp r8 r15 vm_off_nodes;
   x_load_sib8 r9 r8 rdx;               -- Fork word
   x_shr_ri r9 32;                      -- arg1
@@ -2268,6 +2288,10 @@ def vm_jets_code = asm_pack_items [
   x_cmp_ri rdi 18; x_jz "_jet_compile_accept";
   x_cmp_ri rdi 19; x_jz "_jet_subst_expr";
   x_cmp_ri rdi 20; x_jz "_jet_subst_many";
+  x_cmp_ri rdi 36; x_jz "_jet_mc_loop_arg_safe";
+  x_cmp_ri rdi 41; x_jz "_jet_propagate_call_hints";
+  x_cmp_ri rdi 42; x_jz "_jet_collect_hints_expr";
+  x_cmp_ri rdi 43; x_jz "_jet_check_expr_packed";
   x_jmp "_vej_fb";
 
   x_label "_vej_arity2";
@@ -2282,6 +2306,14 @@ def vm_jets_code = asm_pack_items [
   x_cmp_ri rdi 13; x_jz "_jet_asm_assemble_fast";
   x_cmp_ri rdi 21; x_jz "_jet_check_step";
   x_cmp_ri rdi 22; x_jz "_jet_norm_cbv_rw";
+  x_cmp_ri rdi 25; x_jz "_jet_rev_prepend";
+  x_cmp_ri rdi 26; x_jz "_jet_mc_expr_refs_name";
+  x_cmp_ri rdi 27; x_jz "_jet_mc_expr_binds_name";
+  x_cmp_ri rdi 28; x_jz "_jet_mc_pat_binds_name";
+  x_cmp_ri rdi 31; x_jz "_jet_mc_pat_consumes_tree";
+  x_cmp_ri rdi 33; x_jz "_jet_mc_scalar_shape_ok";
+  x_cmp_ri rdi 34; x_jz "_jet_mc_callee_expr_pure";
+  x_cmp_ri rdi 37; x_jz "_jet_mc_loop_no_shadow";
   x_cmp_ri rdi 1000; x_jl "_vej_fb";
   x_and_ri rdi 65535; x_sub_ri rdi 1000;
   x_shl_ri rdi 3;
