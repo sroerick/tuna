@@ -3547,6 +3547,71 @@ def emit_scalar_chain_target emit_e ctx env2 lfns leaf_base types next_slot fb_l
 
 def scalar_chain_lbl_prefix cur_id = "_ac_" ++ int_to_bytes cur_id ++ "_"
 
+def emit_scalar_chain_call_at emit_e ctx env lfns leaf_base types slot fb_lbl val outer_param inner call_args acc lid target_ty =
+  match call_args with
+  | first :: iargs ->
+      (match first with
+       | <"e_var" | v> ->
+           if v != outer_param then <x_jmp fb_lbl :: acc, lid, target_ty>
+           else emit_scalar_chain_target emit_e ctx env lfns leaf_base types slot fb_lbl val inner iargs acc lid target_ty
+       | _ -> <x_jmp fb_lbl :: acc, lid, target_ty>)
+  | [] -> <x_jmp fb_lbl :: acc, lid, target_ty>
+
+def emit_scalar_chain_branch_lets2 emit_e ctx env2 lfns leaf_base types slot fb_lbl val outer_param rest2 acc lid target_ty =
+  match rest2 with
+  | <"e_let" | b3, false, [], rhs3, rest3> ->
+      (match collect_app rhs3 with
+       | <"call" | inner3, args3> ->
+           let <a3, l3, t3> =
+             emit_scalar_chain_call_at emit_e ctx env2 lfns leaf_base types slot fb_lbl val outer_param inner3 args3 acc lid target_ty
+           in
+           let st3 = x_store_disp rbp (slot_disp slot) rax :: a3 in
+           let env3 = map_put b3 (<slot, t3>) env2 in
+           let <af, lf, tf> = emit_e ctx env3 lfns (slot + 1) false rest3 st3 l3 in
+           <af, lf, tf>
+       | _ ->
+           let <af, lf, tf> = emit_e ctx env2 lfns slot false rest2 acc lid in
+           <af, lf, tf>)
+  | _ ->
+      let <af, lf, tf> = emit_e ctx env2 lfns slot false rest2 acc lid in
+      <af, lf, tf>
+
+def emit_scalar_chain_branch_lets1 emit_e ctx env1 lfns leaf_base types slot fb_lbl val outer_param rest1 acc lid target_ty =
+  match rest1 with
+  | <"e_let" | b2, false, [], rhs2, rest2> ->
+      (match collect_app rhs2 with
+       | <"call" | inner2, args2> ->
+           let <a2, l2, t2> =
+             emit_scalar_chain_call_at emit_e ctx env1 lfns leaf_base types slot fb_lbl val outer_param inner2 args2 acc lid target_ty
+           in
+           let st2 = x_store_disp rbp (slot_disp slot) rax :: a2 in
+           let env2 = map_put b2 (<slot, t2>) env1 in
+           emit_scalar_chain_branch_lets2 emit_e ctx env2 lfns leaf_base types (slot + 1) fb_lbl val outer_param rest2 st2 l2 target_ty
+       | _ ->
+           let <af, lf, tf> = emit_e ctx env1 lfns slot false rest1 acc lid in
+           <af, lf, tf>)
+  | _ ->
+      let <af, lf, tf> = emit_e ctx env1 lfns slot false rest1 acc lid in
+      <af, lf, tf>
+
+def emit_scalar_chain_branch_lets emit_e ctx env3 lfns leaf_base types ns3 fb_lbl val outer_param abody a_grd l3 target_ty =
+  match abody with
+  | <"e_let" | b1, false, [], rhs1, rest1> ->
+      (match collect_app rhs1 with
+       | <"call" | inner1, args1> ->
+           let <a1, l1, t1> =
+             emit_scalar_chain_call_at emit_e ctx env3 lfns leaf_base types ns3 fb_lbl val outer_param inner1 args1 a_grd l3 target_ty
+           in
+           let st1 = x_store_disp rbp (slot_disp ns3) rax :: a1 in
+           let env1 = map_put b1 (<ns3, t1>) env3 in
+           emit_scalar_chain_branch_lets1 emit_e ctx env1 lfns leaf_base types (ns3 + 1) fb_lbl val outer_param rest1 st1 l1 target_ty
+       | _ ->
+           let <af, lf, tf> = emit_e ctx env3 lfns ns3 false abody a_grd l3 in
+           <af, lf, tf>)
+  | _ ->
+      let <af, lf, tf> = emit_e ctx env3 lfns ns3 false abody a_grd l3 in
+      <af, lf, tf>
+
 def emit_scalar_chain_branch_body emit_e ctx env3 lfns leaf_base types ns3 fb_lbl val outer_param abody a_grd l3 target_ty =
   match collect_app abody with
   | <"call" | inner, call_args> ->
@@ -3558,7 +3623,11 @@ def emit_scalar_chain_branch_body emit_e ctx env3 lfns leaf_base types ns3 fb_lb
                 else emit_scalar_chain_target emit_e ctx env3 lfns leaf_base types ns3 fb_lbl val inner iargs a_grd l3 target_ty
             | _ -> <x_jmp fb_lbl :: a_grd, l3, target_ty>)
        | [] -> <x_jmp fb_lbl :: a_grd, l3, target_ty>)
-  | _ -> emit_e ctx env3 lfns ns3 false abody a_grd l3
+  | _ ->
+      (match abody with
+       | <"e_let" | _, false, [], _, _> ->
+           emit_scalar_chain_branch_lets emit_e ctx env3 lfns leaf_base types ns3 fb_lbl val outer_param abody a_grd l3 target_ty
+       | _ -> emit_e ctx env3 lfns ns3 false abody a_grd l3)
 
 def emit_scalar_chain_branch emit_e args =
   let <ctx, env2, lfns, leaf_base, types, next_slot, fb_lbl, val, outer_param, arm_body, acc, lid, target_ty> = args in
@@ -3596,16 +3665,6 @@ def emit_scalar_chain_branch emit_e args =
       go arms a2 (l1 + 2)
   | _ -> <x_jmp fb_lbl :: acc, lid, target_ty>
 
-def emit_scalar_chain_call_at emit_e ctx env lfns leaf_base types slot fb_lbl val outer_param inner call_args acc lid target_ty =
-  match call_args with
-  | first :: iargs ->
-      (match first with
-       | <"e_var" | v> ->
-           if v != outer_param then <x_jmp fb_lbl :: acc, lid, target_ty>
-           else emit_scalar_chain_target emit_e ctx env lfns leaf_base types slot fb_lbl val inner iargs acc lid target_ty
-       | _ -> <x_jmp fb_lbl :: acc, lid, target_ty>)
-  | [] -> <x_jmp fb_lbl :: acc, lid, target_ty>
-
 def emit_scalar_chain_branch2_body emit_e ctx env3 lfns leaf_base types ns3 fb_lbl val outer_param abody a_grd l3 target_ty =
   match collect_app abody with
   | <"call" | inner, call_args> ->
@@ -3614,6 +3673,8 @@ def emit_scalar_chain_branch2_body emit_e ctx env3 lfns leaf_base types ns3 fb_l
       (match abody with
        | <"e_match" | _, _> ->
            emit_scalar_chain_branch emit_e (<ctx, env3, lfns, leaf_base, types, ns3, fb_lbl, val, outer_param, abody, a_grd, l3, target_ty>)
+       | <"e_let" | _, false, [], _, _> ->
+           emit_scalar_chain_branch_lets emit_e ctx env3 lfns leaf_base types ns3 fb_lbl val outer_param abody a_grd l3 target_ty
        | _ -> emit_e ctx env3 lfns ns3 false abody a_grd l3)
 
 def emit_scalar_chain_branch2 emit_e args =
