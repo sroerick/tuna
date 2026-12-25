@@ -1,0 +1,52 @@
+#!/bin/bash
+set -euo pipefail
+cd "$(dirname "$0")"
+vm=${1:-"$PWD/bin/tcvm"}
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+
+cat > "$work/sha256_edge.tuna" <<'TUNA'
+export def hash s = prim("bytes.sha256", s)
+
+spec hash "SHA-256 across single-block and two-block padding boundaries."
+  status implemented
+  caps []
+  accept "empty input" =
+    hash "" == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  accept "55 bytes (1 tail block)" =
+    hash "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      == "9f4390f8d30c2dd92ec9f095b65e2b9ae9b0a925a5258e241c9f1e910f734318"
+  accept "56 bytes (2 tail blocks)" =
+    hash "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      == "b35439a4ac6f0948b6d6f9e3c6af0f5f590ce20f1bde7090ef7970686ec6738a"
+  accept "63 bytes (2 tail blocks)" =
+    hash "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      == "7d3e74a05d7db15bce4ad9ec0658ea98e3f06eeecf16b4c6fff2da457ddc2f34"
+  accept "64 bytes (full block + 1 tail block)" =
+    hash "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      == "ffe054fe7ae0cb6dc65c3af9b61d5209f439851db43d0ba5997337df154668eb"
+TUNA
+
+env -i "$vm" pack --no-stdlib --toolchain "$PWD/seed" test/sha256_edge 0.1.0 \
+  "$work/sha256_edge.tuna" "$work/sha256_edge.tpack" >/dev/null
+
+env -i "$vm" verify "$work/sha256_edge.tpack" >/dev/null
+
+python3 - "$vm" "$work/sha256_edge.tpack" <<'PY'
+import hashlib, subprocess, sys
+
+vm, tpack = sys.argv[1], sys.argv[2]
+lengths = list(range(0, 131)) + [191, 192, 248, 255, 256, 511, 512]
+for n in lengths:
+    # Deterministic varied payload so padding bytes are non-trivial
+    payload = ''.join(chr(97 + (i % 26)) for i in range(n))
+    expected = hashlib.sha256(payload.encode('ascii')).hexdigest()
+    res = subprocess.run([vm, 'eval', tpack, 'hash', payload], capture_output=True, text=True)
+    if res.returncode != 0:
+        raise SystemExit(f'sha256 crashed for len={n}: rc={res.returncode} stderr={res.stderr!r}')
+    got = res.stdout.strip()
+    if got != expected:
+        raise SystemExit(f'sha256 mismatch for len={n}: got={got!r} expected={expected!r}')
+
+print(f'Native bytes.sha256 checks passed ({len(lengths)} lengths, 0..130 + multi-block)')
+PY

@@ -61,6 +61,8 @@ export def rim_off_gpu_out       = 6424  -- parent read fd from persistent helpe
 export def rim_off_gpu_pid       = 6432  -- persistent helper pid (0 if not running)
 export def rim_off_gpu_wlen      = 6440  -- buffered bytes queued in rim_off_gpu_wbuf
 export def rim_off_gpu_wbuf      = 6448  -- 65536B mmap write buffer for pipelined WT1 RPCs
+export def rim_off_cur_pid       = 6456  -- pid of actor currently running a host effect (0 = none)
+export def rim_off_fd_owner      = 6464  -- 256 * 8 = 2048B actor pid owning each TCP fd
 
 export def rim_fd_cap            = 256
 export def rim_file_cap          = 256
@@ -312,9 +314,10 @@ def host_init_code = asm_pack_items [
   x_label "_rim_create";
   x_push rbx; x_push r12; x_push r13; x_push r14;
   x_mov_rr r12 rdi; x_mov_rr r13 rsi; x_mov_rr r14 rdx;
-  x_mov_imm64 rdi 8192; x_call "_mmap_anon";
+  x_mov_imm64 rdi 12288; x_call "_mmap_anon";
   x_mov_rr rbx rax;
   x_store_disp rbx rim_off_cap_mask r13;
+  x_mov_imm64 rax 0; x_store_disp rbx rim_off_cur_pid rax;
   x_store_disp rbx rim_off_store r12;
   x_store_disp rbx rim_off_envp r14;
   x_mov_imm64 rcx 0; x_mov_imm64 rdx (-1);
@@ -332,6 +335,14 @@ def host_init_code = asm_pack_items [
   x_store_sib8 r8 rcx rdx;
   x_add_ri rcx 1; x_jmp "_rc_ft_init";
   x_label "_rc_ft_done";
+  -- Clear TCP fd ownership table.
+  x_mov_imm64 rcx 0; x_mov_imm64 rdx 0;
+  x_mov_rr r8 rbx; x_add_ri r8 rim_off_fd_owner;
+  x_label "_rc_own_init";
+  x_cmp_ri rcx rim_fd_cap; x_jge "_rc_own_done";
+  x_store_sib8 r8 rcx rdx;
+  x_add_ri rcx 1; x_jmp "_rc_own_init";
+  x_label "_rc_own_done";
   x_mov_imm64 rax (-1); x_store_disp rbx rim_off_fs_root_fd rax;
   x_mov_rr rdi rbx; x_call "_rim_fs_init_root";
   x_mov_imm64 rax (-1);
@@ -722,6 +733,9 @@ def host_sys_handlers_code = asm_pack_items [
   x_label "_raf_put";
   x_store_sib8 r8 rcx rdi;
   x_mov_imm64 rax 0; x_store_sib8 r9 rcx rax;
+  x_mov_rr r10 r14; x_add_ri r10 rim_off_fd_owner;
+  x_load_disp rdx r14 rim_off_cur_pid;
+  x_store_sib8 r10 rcx rdx;
   x_mov_rr rax rcx; x_ret;
   x_label "_raf_full"; x_mov_imm64 rax (-1); x_ret;
 
@@ -744,9 +758,47 @@ def host_sys_handlers_code = asm_pack_items [
   x_mov_imm64 rax (-1); x_store_sib8 r8 rdi rax;
   x_mov_rr r9 r14; x_add_ri r9 rim_off_fd_write_off;
   x_mov_imm64 rax 0; x_store_sib8 r9 rdi rax;
+  x_mov_rr r9 r14; x_add_ri r9 rim_off_fd_owner;
+  x_mov_imm64 rax 0; x_store_sib8 r9 rdi rax;
   x_mov_rr rdi rsi; x_mov_imm64 rax nr_close; x_syscall;
   x_mov_imm64 rax 1; x_ret;
   x_label "_rcf_no"; x_mov_imm64 rax 0; x_ret;
+
+  -- _rim_set_fd_owner(r14 = rim*, rdi = rim_fd, rsi = actor pid)
+  x_label "_rim_set_fd_owner";
+  x_cmp_ri rdi 1; x_jl "_rsfo_ret";
+  x_cmp_ri rdi rim_fd_cap; x_jge "_rsfo_ret";
+  x_mov_rr r8 r14; x_add_ri r8 rim_off_fd_owner;
+  x_store_sib8 r8 rdi rsi;
+  x_label "_rsfo_ret";
+  x_ret;
+
+  -- _rim_close_actor_fds(r14 = rim*, rdi = actor pid) -> closes/clears all TCP fds
+  -- owned by that actor (idempotent: entries already closed by the handler are gone).
+  x_label "_rim_close_actor_fds";
+  x_push rbx; x_push r12;
+  x_mov_rr rbx rdi;                    -- pid
+  x_test_rr rbx rbx; x_jz "_rcaf_done";
+  x_mov_rr r8 r14; x_add_ri r8 rim_off_fd_owner;
+  x_mov_rr r9 r14; x_add_ri r9 rim_off_fd_table;
+  x_mov_rr r10 r14; x_add_ri r10 rim_off_fd_write_off;
+  x_mov_imm64 rcx 1;
+  x_label "_rcaf_scan";
+  x_cmp_ri rcx rim_fd_cap; x_jge "_rcaf_done";
+  x_load_sib8 rax r8 rcx;
+  x_cmp_rr rax rbx; x_jnz "_rcaf_next";
+  x_load_sib8 rdx r9 rcx;              -- os fd
+  x_mov_imm64 rax (-1); x_store_sib8 r9 rcx rax;
+  x_mov_imm64 rax 0; x_store_sib8 r10 rcx rax;
+  x_mov_imm64 rax 0; x_store_sib8 r8 rcx rax;
+  x_cmp_ri rdx 2; x_jle "_rcaf_next";
+  x_push rcx;
+  x_mov_imm64 rax nr_close; x_mov_rr rdi rdx; x_syscall;
+  x_pop rcx;
+  x_label "_rcaf_next";
+  x_add_ri rcx 1; x_jmp "_rcaf_scan";
+  x_label "_rcaf_done";
+  x_pop r12; x_pop rbx; x_ret;
 
   -- _parse_ipv4(rdi = ptr, rsi = len) -> rax = sin_addr_u32 (network order in low 32 bits) | -1
   x_label "_parse_ipv4";

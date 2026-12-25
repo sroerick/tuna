@@ -1521,7 +1521,17 @@ def vm_hot_loop_code = asm_pack_items [
   x_ret;
 
   -- _vm_continue(rdi = vm*, rsi = fuel) -> rax = status
+  -- If a host/actor primitive is still pending (e.g. actor woke from wait_io
+  -- or wait_recv), re-surface status_pending so the scheduler re-dispatches it
+  -- instead of entering _vm_drive with sentinel reg_f = -1.
   x_label "_vm_continue";
+  x_load_disp rax rdi vm_off_pending_op;
+  x_cmp_ri rax 0;
+  x_jl "_vc_run";
+  x_mov_imm64 rax status_pending;
+  x_store_disp rdi vm_off_status rax;
+  x_ret;
+  x_label "_vc_run";
   x_push r15;
   x_mov_rr r15 rdi;
   x_store_disp r15 vm_off_fuel rsi;

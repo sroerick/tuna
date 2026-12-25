@@ -6,8 +6,17 @@ vm=$root/bin/tcvm
 pack() {
   local name=$1 src=$2 dst=$3
   shift 3
+  local -A needed=()
+  local imp
+  if [[ -f $src ]]; then
+    while IFS= read -r imp; do
+      [[ -n $imp ]] && needed["${imp//\//_}.tpack"]=1
+    done < <(grep -oE '"core/[A-Za-z0-9_]+"' "$src" 2>/dev/null | tr -d '"' | sort -u || true)
+  fi
   local args=() dep
   while read -r dep _; do
+    [[ -z ${dep:-} || $dep == \#* ]] && continue
+    [[ -n ${needed[$dep]:-} ]] || continue
     [[ -f $root/libraries/$dep ]] || exit 1
     args+=(--dep "$root/libraries/$dep")
   done < "$root/libraries/bundles.order"
@@ -17,6 +26,28 @@ pack() {
     fuel+=("TCVM_SELFHOST_FUEL=$TCVM_SELFHOST_FUEL")
   fi
   env -i "${fuel[@]}" "$vm" pack --no-stdlib --toolchain "$root/seed" "${args[@]}" "$name" 0.1.0 "$src" "$dst"
+}
+
+ensure_aot_proofs() {
+  local cache_dir=$root/bin/.cache
+  local stamp_file=$cache_dir/.aot-proofs.sha256
+  local p1="$root/examples/aot_laws.tpf"
+  local p2="$root/examples/aot_obligations.tpf"
+  local cur_key
+  cur_key=$(sha256sum "$p1" "$p2" "$vm" "$root/libraries/core_tpf.tpack" 2>/dev/null || true)
+  if [[ -n $cur_key && -f $stamp_file ]] && [[ $(< "$stamp_file") == "$cur_key" ]]; then
+    return 0
+  fi
+  local proof
+  for proof in "$p1" "$p2"; do
+    if ! "$root/bin/tuna" prove "$proof" >/dev/null; then
+      echo "AOT proof obligation check failed: $proof" >&2
+      return 1
+    fi
+  done
+  if [[ -n $cur_key ]] && mkdir -p "$cache_dir" 2>/dev/null && [[ -w $cache_dir ]]; then
+    printf '%s\n' "$cur_key" > "$stamp_file.$$" && mv -f "$stamp_file.$$" "$stamp_file"
+  fi
 }
 
 bundle_deps_stale() {
@@ -45,34 +76,36 @@ ensure_cached_dep() {
   shift 3
   local cache_dir=$root/bin/.cache
   local cached=$cache_dir/$tpack_name
-  local need_build=0
-  if [[ ! -f $cached || $src -nt $cached || $vm -nt $cached || $root/libraries/bundles.order -nt $cached ]]; then
-    need_build=1
-  elif bundle_deps_stale "$cached"; then
-    need_build=1
-  else
-    local dep
-    for dep in "$@"; do
-      if [[ $dep -nt $cached ]]; then
+  if mkdir -p "$cache_dir" 2>/dev/null && [[ -w $cache_dir ]]; then
+    (
+      exec 9>"$cache_dir/.${tpack_name}.lock"
+      flock 9
+      local need_build=0
+      if [[ ! -f $cached || $src -nt $cached || $vm -nt $cached || $root/libraries/bundles.order -nt $cached ]]; then
         need_build=1
-        break
+      elif bundle_deps_stale "$cached"; then
+        need_build=1
+      else
+        local dep
+        for dep in "$@"; do
+          if [[ $dep -nt $cached ]]; then
+            need_build=1
+            break
+          fi
+        done
       fi
-    done
-  fi
-  if (( need_build )); then
-    if mkdir -p "$cache_dir" 2>/dev/null && [[ -w $cache_dir ]]; then
-      local tmp_out="$cache_dir/.${tpack_name}.$$"
-      TCVM_SELFHOST_FUEL=${TCVM_SELFHOST_FUEL:-100000000000} pack "$pkg_name" "$src" "$tmp_out" "$@" >/dev/null
-      mv -f "$tmp_out" "$cached"
-      printf '%s\n' "$cached"
-    else
-      local tmp_dir
-      tmp_dir=$(mktemp -d)
-      TCVM_SELFHOST_FUEL=${TCVM_SELFHOST_FUEL:-100000000000} pack "$pkg_name" "$src" "$tmp_dir/$tpack_name" "$@" >/dev/null
-      printf '%s\n' "$tmp_dir/$tpack_name"
-    fi
-  else
+      if (( need_build )); then
+        local tmp_out="$cache_dir/.${tpack_name}.$$"
+        TCVM_SELFHOST_FUEL=${TCVM_SELFHOST_FUEL:-100000000000} pack "$pkg_name" "$src" "$tmp_out" "$@" >/dev/null
+        mv -f "$tmp_out" "$cached"
+      fi
+    )
     printf '%s\n' "$cached"
+  else
+    local tmp_dir
+    tmp_dir=$(mktemp -d)
+    TCVM_SELFHOST_FUEL=${TCVM_SELFHOST_FUEL:-100000000000} pack "$pkg_name" "$src" "$tmp_dir/$tpack_name" "$@" >/dev/null
+    printf '%s\n' "$tmp_dir/$tpack_name"
   fi
 }
 
@@ -81,34 +114,36 @@ ensure_tool() {
   shift 2
   local cache_dir=$root/bin/.cache
   local cached=$cache_dir/$tool_name
-  local need_build=0
-  if [[ ! -x $cached || $src -nt $cached || $vm -nt $cached || $root/libraries/bundles.order -nt $cached ]]; then
-    need_build=1
-  elif bundle_deps_stale "$cached"; then
-    need_build=1
-  else
-    local dep
-    for dep in "$@"; do
-      if [[ $dep -nt $cached ]]; then
+  if mkdir -p "$cache_dir" 2>/dev/null && [[ -w $cache_dir ]]; then
+    (
+      exec 9>"$cache_dir/.${tool_name}.lock"
+      flock 9
+      local need_build=0
+      if [[ ! -x $cached || $src -nt $cached || $vm -nt $cached || $root/libraries/bundles.order -nt $cached ]]; then
         need_build=1
-        break
+      elif bundle_deps_stale "$cached"; then
+        need_build=1
+      else
+        local dep
+        for dep in "$@"; do
+          if [[ $dep -nt $cached ]]; then
+            need_build=1
+            break
+          fi
+        done
       fi
-    done
-  fi
-  if (( need_build )); then
-    if mkdir -p "$cache_dir" 2>/dev/null && [[ -w $cache_dir ]]; then
-      local tmp_out="$cache_dir/.${tool_name}.$$"
-      TCVM_SELFHOST_FUEL=${TCVM_SELFHOST_FUEL:-100000000000} "$root/bin/tuna" build "$src" "$tmp_out" "$@" >/dev/null
-      mv -f "$tmp_out" "$cached"
-      printf '%s\n' "$cached"
-    else
-      local tmp_dir
-      tmp_dir=$(mktemp -d)
-      TCVM_SELFHOST_FUEL=${TCVM_SELFHOST_FUEL:-100000000000} "$root/bin/tuna" build "$src" "$tmp_dir/$tool_name" "$@" >/dev/null
-      printf '%s\n' "$tmp_dir/$tool_name"
-    fi
-  else
+      if (( need_build )); then
+        local tmp_out="$cache_dir/.${tool_name}.$$"
+        TCVM_SELFHOST_FUEL=${TCVM_SELFHOST_FUEL:-100000000000} "$root/bin/tuna" build "$src" "$tmp_out" "$@" >/dev/null
+        mv -f "$tmp_out" "$cached"
+      fi
+    )
     printf '%s\n' "$cached"
+  else
+    local tmp_dir
+    tmp_dir=$(mktemp -d)
+    TCVM_SELFHOST_FUEL=${TCVM_SELFHOST_FUEL:-100000000000} "$root/bin/tuna" build "$src" "$tmp_dir/$tool_name" "$@" >/dev/null
+    printf '%s\n' "$tmp_dir/$tool_name"
   fi
 }
 
@@ -450,12 +485,7 @@ case ${1:-} in
     shift 2
     pack app/main "$src" "$tmp/app.tpack" "$@" > "$tmp/app.manifest"
     if (( aot )); then
-      for proof in "$root/examples/aot_laws.tpf" "$root/examples/aot_obligations.tpf"; do
-        if ! "$root/bin/tuna" prove "$proof" >/dev/null; then
-          echo "AOT proof obligation check failed: $proof" >&2
-          exit 1
-        fi
-      done
+      ensure_aot_proofs || exit 1
       blen=$(wc -c < "$tmp/app.tpack")
       mlen=$(wc -c < "$tmp/app.manifest")
       printf 'AOT2' > "$tmp/app.aot2"
@@ -464,7 +494,7 @@ case ${1:-} in
       cat "$tmp/app.tpack" "$tmp/app.manifest" "$src" >> "$tmp/app.aot2"
       env -i "$vm" build "$root/native/core_aot_x64.tpack" "$tmp/app.aot2" main "$tmp/program"
     else
-      env -i "$vm" build "$root/native/core_tcvm_rim_x64.tpack" "$tmp/app.tpack" main "$tmp/program"
+      env -i "$vm" build --self "$tmp/app.tpack" main "$tmp/program"
     fi
     chmod 755 "$tmp/program"
     mv -T "$tmp/program" "$out" ;;

@@ -1,0 +1,166 @@
+#!/bin/bash
+set -euo pipefail
+cd "$(dirname "$0")"
+vm=${1:-"$PWD/bin/tcvm"}
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+
+env -i "$vm" boot "$work/store" \
+  libraries/core_std.tpack \
+  libraries/core_utf8.tpack \
+  libraries/core_json.tpack \
+  libraries/core_http.tpack >/dev/null
+
+python3 - "$vm" "$work/store" <<'PY'
+import hashlib, os, re, socket, struct, subprocess, sys, time
+
+vm, store = sys.argv[1], sys.argv[2]
+
+proc = subprocess.Popen(
+    [vm, 'serve', store, '--port', '0'],
+    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+)
+try:
+    banner = proc.stdout.readline().strip()
+    m = re.match(r'^listening 127\.0\.0\.1:(\d+)$', banner)
+    if not m:
+        raise SystemExit(f'unexpected serve banner: {banner!r} stderr={proc.stderr.read()!r}')
+    port = int(m.group(1))
+    pid = proc.pid
+
+    def read_stats():
+        with open(f'/proc/{pid}/status') as f:
+            status = f.read().splitlines()
+        rss_kb = int([l for l in status if l.startswith('VmRSS:')][0].split()[1])
+        fds = os.listdir(f'/proc/{pid}/fd')
+        sockets = 0
+        for fd in fds:
+            try:
+                if os.readlink(f'/proc/{pid}/fd/{fd}').startswith('socket:'):
+                    sockets += 1
+            except FileNotFoundError:
+                pass
+        return rss_kb, len(fds), sockets
+
+    def http_req(method, path, body=b'', delay_before_send=0.0, split_headers=False):
+        s = socket.create_connection(('127.0.0.1', port), timeout=5.0)
+        try:
+            if delay_before_send > 0:
+                time.sleep(delay_before_send)
+            hdr = (
+                f'{method} {path} HTTP/1.1\r\n'
+                f'Host: localhost\r\n'
+                f'Content-Length: {len(body)}\r\n'
+                f'\r\n'
+            ).encode('ascii')
+            if split_headers:
+                s.sendall(hdr[:10])
+                time.sleep(0.03)
+                s.sendall(hdr[10:] + body)
+            else:
+                s.sendall(hdr + body)
+            chunks = []
+            while True:
+                b = s.recv(4096)
+                if not b:
+                    break
+                chunks.append(b)
+            return b''.join(chunks)
+        finally:
+            s.close()
+
+    rss_start, fds_start, sock_start = read_stats()
+    print(f'serve start:   rss_kb={rss_start} fds={fds_start} sockets={sock_start}', flush=True)
+
+    # 1. Warmup + 160 normal requests (well past 64-slot actor table), including
+    #    POST /hash over sha256 padding-edge lengths 55..65 and 119..129.
+    rss_warm = None
+    peak_rss = rss_start
+    for i in range(1, 161):
+        if i % 4 == 0:
+            edge_lens = list(range(55, 66)) + list(range(119, 130))
+            n = edge_lens[(i // 4) % len(edge_lens)]
+            body = ('x' * n).encode('ascii')
+            exp_hex = hashlib.sha256(body).hexdigest().encode('ascii')
+            resp = http_req('POST', '/hash', body=body)
+            if b'200 OK' not in resp or exp_hex not in resp:
+                raise SystemExit(f'POST /hash len={n} failed: {resp!r}')
+        else:
+            resp = http_req('GET', '/health')
+            if b'200 OK' not in resp or b'"status":"ok"' not in resp:
+                raise SystemExit(f'GET /health #{i} failed: {resp!r}')
+        if i == 20:
+            rss_warm, _, _ = read_stats()
+        if i % 40 == 0:
+            r, fd_c, sk_c = read_stats()
+            peak_rss = max(peak_rss, r)
+            print(f'serve req-{i:3d}: rss_kb={r} fds={fd_c} sockets={sk_c}', flush=True)
+
+    # 2. Delayed & split-header requests (exercises EAGAIN -> act_wait_io -> epoll resume)
+    for j in range(5):
+        resp = http_req('GET', '/health', delay_before_send=0.05, split_headers=(j % 2 == 1))
+        if b'200 OK' not in resp or b'"status":"ok"' not in resp:
+            raise SystemExit(f'delayed/split request #{j} failed: {resp!r}')
+    r_del, fd_del, sk_del = read_stats()
+    peak_rss = max(peak_rss, r_del)
+    print(f'serve delayed: rss_kb={r_del} fds={fd_del} sockets={sk_del}', flush=True)
+
+    # 3. Abruptly closed & half-closed client connections (3 rounds x 30 = 90)
+    for rnd in range(3):
+        for _ in range(30):
+            s = socket.create_connection(('127.0.0.1', port), timeout=5.0)
+            if rnd == 0:
+                # Immediate FIN with zero bytes sent
+                s.close()
+            elif rnd == 1:
+                # Partial HTTP header then FIN
+                s.sendall(b'GET /he')
+                s.close()
+            else:
+                # Full request followed immediately by TCP RST (SO_LINGER 1,0)
+                s.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack('ii', 1, 0))
+                s.sendall(b'GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n')
+                s.close()
+        time.sleep(0.25)
+        r_ab, fd_ab, sk_ab = read_stats()
+        peak_rss = max(peak_rss, r_ab)
+        print(f'serve abrupt-{rnd}: rss_kb={r_ab} fds={fd_ab} sockets={sk_ab}', flush=True)
+
+    # Wait briefly for any in-flight closed sockets to drain and reap
+    time.sleep(0.5)
+
+    # 4. Post-abrupt health check: 20 more normal requests
+    for i in range(20):
+        resp = http_req('GET', '/health')
+        if b'200 OK' not in resp or b'"status":"ok"' not in resp:
+            raise SystemExit(f'post-abrupt GET /health #{i} failed: {resp!r}')
+
+    time.sleep(0.2)
+    rss_final, fds_final, sock_final = read_stats()
+    peak_rss = max(peak_rss, rss_final)
+    print(
+        f'serve final:   rss_kb={rss_final} (warm={rss_warm}, peak={peak_rss}) '
+        f'fds={fds_final} (start={fds_start}) sockets={sock_final} (start={sock_start})',
+        flush=True,
+    )
+
+    if fds_final != fds_start or sock_final != sock_start:
+        raise SystemExit(
+            f'FD/socket leak detected: final fds={fds_final} (start={fds_start}), '
+            f'sockets={sock_final} (start={sock_start})'
+        )
+    # Bounded RSS: final must stay within +8 MB of post-warmup, peak within +32 MB
+    if rss_final > rss_warm + 8192:
+        raise SystemExit(f'RSS leak detected: final={rss_final}KB > warm+8MB ({rss_warm + 8192}KB)')
+    if peak_rss > rss_warm + 32768:
+        raise SystemExit(f'Excessive RSS spike: peak={peak_rss}KB > warm+32MB ({rss_warm + 32768}KB)')
+
+    print('Native tcvm serve RSS and FD/socket leak checks passed')
+finally:
+    proc.terminate()
+    try:
+        proc.wait(timeout=3)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait()
+PY

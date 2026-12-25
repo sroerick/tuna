@@ -10,7 +10,7 @@ import "core/asm" [
   x_mov_imm64, x_mov_abs64, x_mov_rr, x_add_rr, x_sub_rr, x_imul_rr,
   x_cmp_rr, x_cmp_ri, x_test_rr, x_test_ri, x_add_ri, x_sub_ri,
   x_shl_ri, x_shr_ri, x_sar_ri, x_shl_cl, x_and_ri, x_and_rr, x_or_rr, x_xor_rr, x_or_ri,
-  x_div_r, x_bswap32_r,
+  x_div_r, x_bswap32_r, x_bswap64_r,
   x_push, x_pop, x_load_disp, x_store_disp, x_load_sib8, x_store_sib8,
   x_load32_disp, x_store32_disp,
   x_load_u8_sib1, x_store_u8_sib1, x_load_u8_disp, x_store_u8_disp,
@@ -23,7 +23,7 @@ import "core/linux_sys" [
 ]
 import "core/tcvm_heap_x64" [
   vm_off_nodes, vm_off_top, vm_off_ints, vm_off_b_off, vm_off_b_len, vm_off_b_buf,
-  vm_off_err_ptr, vm_off_err_len,
+  vm_off_err_ptr, vm_off_err_len, vm_off_hcache_ptr, vm_off_hcache_cnt,
   tag_leaf, tag_stem, tag_fork, tag_ext, mask30,
   ext_prim, ext_int, ext_bytes, ext_jet
 ]
@@ -79,61 +79,185 @@ def tpk3_merkle_code = asm_pack_items [
   x_load_disp rax rsi 24; x_store_disp rdi 24 rax;
   x_ret;
 
-  -- _cmp32_unsigned(rdi = a, rsi = b) -> rax = -1 / 0 / 1
+  -- _cmp32_unsigned(rdi = a, rsi = b) -> rax = -1 / 0 / 1 (4x 64-bit BE words)
   x_label "_cmp32_unsigned";
-  x_mov_imm64 rcx 0;
-  x_label "_c32_loop";
-  x_cmp_ri rcx 32; x_jge "_c32_eq";
-  x_load_u8_sib1 rax rdi rcx;
-  x_load_u8_sib1 rdx rsi rcx;
-  x_cmp_rr rax rdx;
-  x_jb "_c32_lt";
-  x_ja "_c32_gt";
-  x_add_ri rcx 1;
-  x_jmp "_c32_loop";
+  x_load_disp rax rdi 0;  x_bswap64_r rax; x_load_disp rdx rsi 0;  x_bswap64_r rdx;
+  x_cmp_rr rax rdx; x_jb "_c32_lt"; x_ja "_c32_gt";
+  x_load_disp rax rdi 8;  x_bswap64_r rax; x_load_disp rdx rsi 8;  x_bswap64_r rdx;
+  x_cmp_rr rax rdx; x_jb "_c32_lt"; x_ja "_c32_gt";
+  x_load_disp rax rdi 16; x_bswap64_r rax; x_load_disp rdx rsi 16; x_bswap64_r rdx;
+  x_cmp_rr rax rdx; x_jb "_c32_lt"; x_ja "_c32_gt";
+  x_load_disp rax rdi 24; x_bswap64_r rax; x_load_disp rdx rsi 24; x_bswap64_r rdx;
+  x_cmp_rr rax rdx; x_jb "_c32_lt"; x_ja "_c32_gt";
+  x_mov_imm64 rax 0;  x_ret;
   x_label "_c32_lt"; x_mov_imm64 rax (-1); x_ret;
   x_label "_c32_gt"; x_mov_imm64 rax 1;  x_ret;
-  x_label "_c32_eq"; x_mov_imm64 rax 0;  x_ret;
 
   -- _hash_stem_raw(rdi = ha32, rsi = out32)
+  -- Fixed 33-byte message (0x01 || ha32): single pre-padded 64-byte block.
+  -- Frame on stack (384 bytes): [0..255]=W, [256..287]=H, [288..319]=V, [320..383]=blk0
   x_label "_hash_stem_raw";
   x_push rbx;
-  x_sub_ri rsp 40;
+  x_sub_ri rsp 384;
   x_mov_rr rbx rsi;                    -- out32
+  -- Zero [blk+32..63], write 0x01 || ha32, 0x80 at +33, BE bitlen 264 at +56
+  x_mov_imm64 rax 0;
+  x_store_disp rsp 352 rax;
+  x_store_disp rsp 360 rax;
+  x_store_disp rsp 368 rax;
+  x_store_disp rsp 376 rax;
   x_mov_imm64 rax 1;
-  x_store_u8_disp rsp 0 rax;
-  x_mov_rr rdx rdi;
-  x_mov_rr rdi rsp; x_add_ri rdi 1;
-  x_mov_rr rsi rdx;
-  x_call "_copy32";
-  x_mov_rr rdi rsp;
-  x_mov_imm64 rsi 33;
-  x_mov_rr rdx rbx;
-  x_call "_rt_sha256_buf";
-  x_add_ri rsp 40;
+  x_store_u8_disp rsp 320 rax;
+  x_load_disp rax rdi 0;  x_store_disp rsp 321 rax;
+  x_load_disp rax rdi 8;  x_store_disp rsp 329 rax;
+  x_load_disp rax rdi 16; x_store_disp rsp 337 rax;
+  x_load_disp rax rdi 24; x_store_disp rsp 345 rax;
+  x_mov_imm64 rax 128;
+  x_store_u8_disp rsp 353 rax;
+  x_mov_imm64 rax 264;
+  x_bswap64_r rax;
+  x_store_disp rsp 376 rax;
+  -- Init H[0..7] at [rsp+256] from _sha_iv (4 qwords)
+  x_mov_abs64 r8 "_sha_iv";
+  x_load_disp rax r8 0;  x_store_disp rsp 256 rax;
+  x_load_disp rax r8 8;  x_store_disp rsp 264 rax;
+  x_load_disp rax r8 16; x_store_disp rsp 272 rax;
+  x_load_disp rax r8 24; x_store_disp rsp 280 rax;
+  -- Compress single block
+  x_mov_rr rdi rsp; x_add_ri rdi 320;
+  x_mov_rr rsi rsp;
+  x_call "_rt_sha256_compress_frame";
+  -- Write H[0..7] big-endian to out32 (rbx)
+  x_load32_disp rax rsp 256; x_bswap32_r rax; x_store32_disp rbx 0  rax;
+  x_load32_disp rax rsp 260; x_bswap32_r rax; x_store32_disp rbx 4  rax;
+  x_load32_disp rax rsp 264; x_bswap32_r rax; x_store32_disp rbx 8  rax;
+  x_load32_disp rax rsp 268; x_bswap32_r rax; x_store32_disp rbx 12 rax;
+  x_load32_disp rax rsp 272; x_bswap32_r rax; x_store32_disp rbx 16 rax;
+  x_load32_disp rax rsp 276; x_bswap32_r rax; x_store32_disp rbx 20 rax;
+  x_load32_disp rax rsp 280; x_bswap32_r rax; x_store32_disp rbx 24 rax;
+  x_load32_disp rax rsp 284; x_bswap32_r rax; x_store32_disp rbx 28 rax;
+  x_add_ri rsp 384;
   x_pop rbx;
   x_ret;
 
   -- _hash_fork_raw(rdi = ha32, rsi = hb32, rdx = out32)
+  -- Fixed 65-byte message (0x02 || ha32 || hb32): two pre-padded 64-byte blocks.
+  -- Frame on stack (448 bytes): [0..255]=W, [256..287]=H, [288..319]=V, [320..447]=blk0..blk1
   x_label "_hash_fork_raw";
-  x_push rbx; x_push r12;
-  x_sub_ri rsp 72;
+  x_push rbx;
+  x_sub_ri rsp 448;
   x_mov_rr rbx rdx;                    -- out32
-  x_mov_rr r12 rsi;                    -- hb32
+  -- Zero block 1 [rsp+384..447]
+  x_mov_imm64 rax 0;
+  x_store_disp rsp 384 rax;
+  x_store_disp rsp 392 rax;
+  x_store_disp rsp 400 rax;
+  x_store_disp rsp 408 rax;
+  x_store_disp rsp 416 rax;
+  x_store_disp rsp 424 rax;
+  x_store_disp rsp 432 rax;
+  x_store_disp rsp 440 rax;
+  -- Write 0x02 || ha32 || hb32 (note hb32[31] lands at rsp+384 = blk1[0]!)
   x_mov_imm64 rax 2;
-  x_store_u8_disp rsp 0 rax;
-  x_mov_rr rsi rdi;
-  x_mov_rr rdi rsp; x_add_ri rdi 1;
-  x_call "_copy32";
-  x_mov_rr rdi rsp; x_add_ri rdi 33;
-  x_mov_rr rsi r12;
-  x_call "_copy32";
-  x_mov_rr rdi rsp;
-  x_mov_imm64 rsi 65;
-  x_mov_rr rdx rbx;
-  x_call "_rt_sha256_buf";
-  x_add_ri rsp 72;
+  x_store_u8_disp rsp 320 rax;
+  x_load_disp rax rdi 0;  x_store_disp rsp 321 rax;
+  x_load_disp rax rdi 8;  x_store_disp rsp 329 rax;
+  x_load_disp rax rdi 16; x_store_disp rsp 337 rax;
+  x_load_disp rax rdi 24; x_store_disp rsp 345 rax;
+  x_load_disp rax rsi 0;  x_store_disp rsp 353 rax;
+  x_load_disp rax rsi 8;  x_store_disp rsp 361 rax;
+  x_load_disp rax rsi 16; x_store_disp rsp 369 rax;
+  x_load_disp rax rsi 24; x_store_disp rsp 377 rax;
+  x_mov_imm64 rax 128;
+  x_store_u8_disp rsp 385 rax;         -- blk1[1] = 0x80
+  x_mov_imm64 rax 520;
+  x_bswap64_r rax;
+  x_store_disp rsp 440 rax;            -- blk1[56..63] = BE bitlen 520
+  -- Init H[0..7] at [rsp+256] from _sha_iv
+  x_mov_abs64 r8 "_sha_iv";
+  x_load_disp rax r8 0;  x_store_disp rsp 256 rax;
+  x_load_disp rax r8 8;  x_store_disp rsp 264 rax;
+  x_load_disp rax r8 16; x_store_disp rsp 272 rax;
+  x_load_disp rax r8 24; x_store_disp rsp 280 rax;
+  -- Compress block 0 and block 1
+  x_mov_rr rdi rsp; x_add_ri rdi 320;
+  x_mov_rr rsi rsp;
+  x_call "_rt_sha256_compress_frame";
+  x_mov_rr rdi rsp; x_add_ri rdi 384;
+  x_mov_rr rsi rsp;
+  x_call "_rt_sha256_compress_frame";
+  -- Write H[0..7] big-endian to out32 (rbx)
+  x_load32_disp rax rsp 256; x_bswap32_r rax; x_store32_disp rbx 0  rax;
+  x_load32_disp rax rsp 260; x_bswap32_r rax; x_store32_disp rbx 4  rax;
+  x_load32_disp rax rsp 264; x_bswap32_r rax; x_store32_disp rbx 8  rax;
+  x_load32_disp rax rsp 268; x_bswap32_r rax; x_store32_disp rbx 12 rax;
+  x_load32_disp rax rsp 272; x_bswap32_r rax; x_store32_disp rbx 16 rax;
+  x_load32_disp rax rsp 276; x_bswap32_r rax; x_store32_disp rbx 20 rax;
+  x_load32_disp rax rsp 280; x_bswap32_r rax; x_store32_disp rbx 24 rax;
+  x_load32_disp rax rsp 284; x_bswap32_r rax; x_store32_disp rbx 28 rax;
+  x_add_ri rsp 448;
+  x_pop rbx;
+  x_ret;
+
+  -- _vm_hcache_get(r15 = vm*, rdi = handle, rsi = out32_ptr) -> rax = 1 (hit) | 0 (miss)
+  x_label "_vm_hcache_get";
+  x_load_disp rcx r15 vm_off_hcache_cnt;
+  x_test_rr rcx rcx; x_jz "_vhg_miss";
+  x_load_disp r8 r15 vm_off_hcache_ptr;
+  x_label "_vhg_loop";
+  x_load_disp rax r8 0;
+  x_cmp_rr rax rdi; x_jz "_vhg_hit";
+  x_add_ri r8 40;
+  x_sub_ri rcx 1;
+  x_jnz "_vhg_loop";
+  x_label "_vhg_miss";
+  x_mov_imm64 rax 0;
+  x_ret;
+  x_label "_vhg_hit";
+  x_load_disp rax r8 8;  x_store_disp rsi 0  rax;
+  x_load_disp rax r8 16; x_store_disp rsi 8  rax;
+  x_load_disp rax r8 24; x_store_disp rsi 16 rax;
+  x_load_disp rax r8 32; x_store_disp rsi 24 rax;
+  x_mov_imm64 rax 1;
+  x_ret;
+
+  -- _vm_hcache_put(r15 = vm*, rdi = handle, rsi = in32_ptr)
+  x_label "_vm_hcache_put";
+  x_test_rr rdi rdi; x_jz "_vhp_ret";
+  x_push rbx; x_push r12;
+  x_mov_rr rbx rdi;                    -- handle
+  x_mov_rr r12 rsi;                    -- in32_ptr
+  x_load_disp r8 r15 vm_off_hcache_ptr;
+  x_test_rr r8 r8; x_jnz "_vhp_have";
+  x_mov_imm64 rdi 4096; x_call "_mmap_anon";
+  x_store_disp r15 vm_off_hcache_ptr rax;
+  x_mov_rr r8 rax;
+  x_label "_vhp_have";
+  x_load_disp rcx r15 vm_off_hcache_cnt;
+  x_mov_rr r9 r8;
+  x_mov_rr rdx rcx;
+  x_label "_vhp_scan";
+  x_test_rr rdx rdx; x_jz "_vhp_ins";
+  x_load_disp rax r9 0;
+  x_cmp_rr rax rbx; x_jz "_vhp_write";
+  x_add_ri r9 40;
+  x_sub_ri rdx 1;
+  x_jmp "_vhp_scan";
+  x_label "_vhp_ins";
+  x_cmp_ri rcx 100; x_jge "_vhp_full";
+  x_add_ri rcx 1;
+  x_store_disp r15 vm_off_hcache_cnt rcx;
+  x_jmp "_vhp_write";
+  x_label "_vhp_full";
+  x_sub_ri r9 40;                      -- overwrite slot 99, keeping first 99 roots pinned
+  x_label "_vhp_write";
+  x_store_disp r9 0 rbx;
+  x_load_disp rax r12 0;  x_store_disp r9 8  rax;
+  x_load_disp rax r12 8;  x_store_disp r9 16 rax;
+  x_load_disp rax r12 16; x_store_disp r9 24 rax;
+  x_load_disp rax r12 24; x_store_disp r9 32 rax;
   x_pop r12; x_pop rbx;
+  x_label "_vhp_ret";
   x_ret;
 
   -- _hash_uint64_bits_raw(rdi = unsigned_u64, rsi = out32)
@@ -244,6 +368,20 @@ def tpk3_merkle_code = asm_pack_items [
 
   -- _vm_merkle_hash_raw(r15 = vm*, rdi = root_h, rsi = out32_ptr)
   x_label "_vm_merkle_hash_raw";
+  -- Fast Leaf shortcut and per-VM hash cache check (avoids mmap + DFS + SHA-256)
+  x_test_rr rdi rdi; x_jnz "_mhr_chk_cache";
+  x_push rsi;
+  x_call "_vm_merkle_init";
+  x_pop rdi;
+  x_mov_abs64 rsi "_mh_leaf_raw";
+  x_jmp "_copy32";
+  x_label "_mhr_chk_cache";
+  x_push rdi; x_push rsi;
+  x_call "_vm_hcache_get";
+  x_pop rsi; x_pop rdi;
+  x_test_rr rax rax; x_jz "_mhr_compute";
+  x_ret;
+  x_label "_mhr_compute";
   x_push rbx; x_push rbp; x_push r12; x_push r13; x_push r14;
   x_sub_ri rsp 72;                     -- [0]=root_h, [8]=out32, [16]=top, [24]=done_buf, [32]=hash_buf, [40]=dfs_stk, [48]=dfs_cap, [56]=dfs_sp
   x_store_disp rsp 0 rdi;
@@ -435,6 +573,10 @@ def tpk3_merkle_code = asm_pack_items [
   x_load_disp rdi rsp 24; x_load_disp rsi rsp 16; x_call "_munmap_anon";
   x_load_disp rdi rsp 32; x_load_disp rsi rsp 16; x_shl_ri rsi 5; x_call "_munmap_anon";
   x_mov_rr rdi rbx; x_load_disp rsi rsp 48; x_call "_munmap_anon";
+
+  x_load_disp rdi rsp 0;
+  x_load_disp rsi rsp 8;
+  x_call "_vm_hcache_put";
 
   x_add_ri rsp 72;
   x_pop r14; x_pop r13; x_pop r12; x_pop rbp; x_pop rbx;
@@ -709,10 +851,14 @@ def tpk3_decode_code = asm_pack_items [
   x_push r11;
   x_call "_hash_fork_raw";
   x_pop r11;
-  -- Check if a_id is cprim_gate!
+  -- Check if a_id is cprim_gate! (Fast 8-byte pre-check rejects >99.99% of forks inline)
   x_load_disp rax rsp 72;
   x_mov_rr rdi rbp; x_shl_ri rdi 5; x_add_rr rdi rax;
-  x_mov_abs64 rsi "_mh_gate_raw"; x_mov_imm64 rdx 32;
+  x_mov_abs64 rsi "_mh_gate_raw";
+  x_load_disp rcx rdi 0;
+  x_load_disp rdx rsi 0;
+  x_cmp_rr rcx rdx; x_jnz "_td_plain_fork";
+  x_mov_imm64 rdx 32;
   x_push r11;
   x_call "_memeq_bytes";
   x_pop r11;
@@ -791,6 +937,10 @@ def tpk3_decode_code = asm_pack_items [
   x_load_disp r8 rsp 80;
   x_load_disp r9 rsp 32;
   x_load_sib8 rbx r8 r9;               -- root_h
+  x_mov_rr rdi rbx;
+  x_mov_rr rax r9; x_shl_ri rax 5;
+  x_load_disp rsi rsp 72; x_add_rr rsi rax;
+  x_call "_vm_hcache_put";
   x_call "_td_free_tbls";
   x_mov_rr rax rbx;
   x_add_ri rsp 120;

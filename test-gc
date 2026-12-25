@@ -44,4 +44,41 @@ if grep -q '^gc ' "$work/err4"; then
   exit 1
 fi
 
+# Regression test: overlapping zero-copy bytes.slice descriptors whose summed
+# length exceeds vm->b_buf_cap must grow new_b_buf during full Cheney GC.
+cat > "$work/gc_slices.tuna" <<'TUNA'
+def rec repeat_doubling s k =
+  match k == 0 with
+  | true -> s
+  | false -> repeat_doubling (prim("bytes.concat", s, s)) (k - 1)
+
+def rec make_overlapping base n acc =
+  match n == 0 with
+  | true -> acc
+  | false ->
+      let sl = prim("bytes.slice", base, 0, prim("bytes.len", base)) in
+      make_overlapping base (n - 1) (sl :: acc)
+
+def rec sum_lens xs acc =
+  match xs with
+  | [] -> acc
+  | h :: t -> sum_lens t (acc + prim("bytes.len", h))
+
+export def test_overlap _ =
+  let base = repeat_doubling "0123456789abcdef" 10 in
+  let slices = make_overlapping base 40 [] in
+  sum_lens slices 0 == 40 * 16384 && prim("bytes.eq", base, prim("bytes.slice", base, 0, 16384))
+
+spec test_overlap "Full GC grows new_b_buf for overlapping bytes.slice descriptors."
+  status implemented
+  caps []
+  accept "overlapping slices survive full GC" = test_overlap <>
+TUNA
+
+env -i "$vm" pack --no-stdlib --toolchain "$PWD/seed" test/gc_slices 0.1.0 \
+  "$work/gc_slices.tuna" "$work/gc_slices.tpack" >/dev/null
+env -i TCVM_GC_MODE=0 TCVM_GC_STRESS=1 \
+  "$vm" verify "$work/gc_slices.tpack" > "$work/out5" 2> "$work/err5"
+grep -Fx 'PASS overlapping slices survive full GC' "$work/err5"
+
 echo 'Native GC control checks passed'

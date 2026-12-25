@@ -5,16 +5,40 @@ export PATH=/usr/bin:/bin
 sha256sum -c SEED.sha256
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
+
 bash compiler.sh seed/tcvm seed "$tmp/tools"
-bash graph.sh seed/tcvm "$tmp/tools" "$tmp/native" native.manifest
+
+# Split core/aot_x64 out of native.manifest so self-hosting starts as soon as
+# core/tcvm_rim_x64 is ready (while source_check_parse and memory_cert already
+# built in parallel with tcvm_*), overlapping heavy core/aot_x64 with selfhost
+# + compiler fixed-point + parallel library rebuild.
+awk '$1 ~ /^core\// && $1 != "core/aot_x64"' native.manifest > "$tmp/native_rim.manifest"
+awk '$1 == "core/aot_x64"' native.manifest > "$tmp/native_post.manifest"
+
+bash graph.sh seed/tcvm "$tmp/tools" "$tmp/native" "$tmp/native_rim.manifest"
 rim=$tmp/native/core_tcvm_rim_x64.tpack
+
+# Overlap post-rim native packages (source_check_parse, memory_cert, aot_x64)
+# with selfhost, compiler fixed-point, and parallel library rebuild.
+post_pid=""
+if [[ -s $tmp/native_post.manifest ]]; then
+  bash graph.sh seed/tcvm "$tmp/tools" "$tmp/native" "$tmp/native_post.manifest" &
+  post_pid=$!
+fi
+
 env -i seed/tcvm selfhost "$rim" "$tmp/first"
 env -i "$tmp/first" selfhost "$rim" "$tmp/second"
 cmp seed/tcvm "$tmp/first"
 cmp "$tmp/first" "$tmp/second"
+
 bash compiler.sh "$tmp/second" "$tmp/tools" "$tmp/rebuilt"
 bash graph.sh "$tmp/second" "$tmp/rebuilt" "$tmp/libraries" libraries.manifest
 bash order.sh "$tmp/second" "$tmp/libraries" > "$tmp/libraries/bundles.order"
+
+if [[ -n $post_pid ]]; then
+  wait "$post_pid"
+fi
+
 mkdir -p native libraries bin
 cp "$tmp/second" bin/.tcvm.new
 mv -f bin/.tcvm.new bin/tcvm

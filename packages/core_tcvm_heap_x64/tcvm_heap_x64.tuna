@@ -73,6 +73,8 @@ export def vm_off_watch = 344
 def nursery_base = 352
 def minor_left = 360
 export def vm_off_no_jets = 368
+export def vm_off_hcache_ptr = 376
+export def vm_off_hcache_cnt = 384
 
 -- GC test controls, set by the rim entry point from the environment.
 export def tcvm_heap_bss = [
@@ -289,6 +291,7 @@ def heap_create_code = asm_pack_items [
   x_mov_rr rbx rdi;
 
   x_mov_rr rdi rbx; x_call "_drop_spare";
+  x_load_disp rdi rbx vm_off_hcache_ptr; x_mov_imm64 rsi 4096; x_call "_munmap_anon";
   x_load_disp rdi rbx eq_ptr; x_load_disp rsi rbx eq_cap; x_call "_munmap_anon";
   x_load_disp rdi rbx vm_off_nodes; x_load_disp rsi rbx vm_off_cap; x_shl_ri rsi 3; x_call "_munmap_anon";
   x_load_disp rdi rbx vm_off_ints; x_load_disp rsi rbx vm_off_int_cap; x_shl_ri rsi 3; x_call "_munmap_anon";
@@ -1603,7 +1606,31 @@ def heap_gc_code = asm_pack_items [
   x_load_sib8 r12 r8 r10;              -- ooff
   x_load_sib8 r13 r9 r10;              -- olen
   x_load_disp rbx rbp 88;              -- noff = new_b_buf_top
-  x_mov_rr rax rbx; x_add_rr rax r13;
+  x_mov_rr rax rbx; x_add_rr rax r13;  -- need = noff + olen
+  x_load_disp rcx rbp 96;              -- ncap = new_b_buf_cap
+  x_cmp_rr rax rcx; x_jle "_gro_bytes_fit";
+  x_cmp_ri rcx 4096; x_jge "_gro_bytes_grow_cap";
+  x_mov_imm64 rcx 4096;
+  x_label "_gro_bytes_grow_cap";
+  x_shl_ri rcx 1;
+  x_cmp_rr rcx rax; x_jl "_gro_bytes_grow_cap";
+  x_push r11; x_push rax; x_push rcx;  -- save nid, need, new_cap
+  x_mov_rr rdi rcx; x_call "_mmap_anon";
+  x_push rax;                          -- save new_buf
+  x_mov_rr rdi rax;                    -- dst = new_buf
+  x_load_disp rsi rbp 80;              -- src = old new_b_buf
+  x_mov_rr rdx rbx;                    -- len = noff
+  x_call "_memcpy_bytes";
+  x_load_disp rdi rbp 80;              -- old new_b_buf
+  x_load_disp rsi rbp 96;              -- old new_b_buf_cap
+  x_call "_munmap_anon";
+  x_pop r8;                            -- new_buf
+  x_pop rcx;                           -- new_cap
+  x_pop rax;                           -- need
+  x_pop r11;                           -- nid
+  x_store_disp rbp 80 r8;
+  x_store_disp rbp 96 rcx;
+  x_label "_gro_bytes_fit";
   x_store_disp rbp 88 rax;
   x_push r11;
   x_load_disp rdi rbp 80; x_add_rr rdi rbx;
@@ -1684,7 +1711,9 @@ def heap_gc_code = asm_pack_items [
   x_store_disp rbp 64 rax;
   x_mov_imm64 rcx 0; x_store_disp rbp 72 rcx;
 
-  x_load_disp rdi r15 vm_off_b_buf_cap; x_call "_mmap_anon";
+  x_load_disp rdi r15 vm_off_b_buf_cap;
+  x_store_disp rbp 96 rdi;
+  x_call "_mmap_anon";
   x_store_disp rbp 80 rax;
   x_mov_imm64 rcx 0; x_store_disp rbp 88 rcx;
 
@@ -1788,6 +1817,43 @@ def heap_gc_code = asm_pack_items [
   x_add_ri r12 1;
   x_jmp "_gc_bfs";
   x_label "_gc_bfs_done";
+  -- Weak-remap per-VM Merkle hash cache entries before old_nodes is swapped/freed.
+  x_load_disp r8 r15 vm_off_hcache_cnt;
+  x_test_rr r8 r8; x_jz "_gc_hc_done";
+  x_load_disp r9 r15 vm_off_hcache_ptr;
+  x_mov_rr rdi r9;                     -- src entry ptr
+  x_mov_rr rsi r9;                     -- dst entry ptr
+  x_mov_imm64 r10 0;                   -- i
+  x_mov_imm64 r11 0;                   -- out_cnt
+  x_label "_gc_hc_loop";
+  x_cmp_rr r10 r8; x_jge "_gc_hc_store";
+  x_load_disp rax rdi 0;               -- old handle
+  x_load_disp rcx rbp 16;              -- immutable prefix boundary
+  x_cmp_rr rax rcx; x_jl "_gc_hc_keep";
+  x_load_disp rcx rbp 8;               -- old_top
+  x_cmp_rr rax rcx; x_jge "_gc_hc_next";
+  x_load_disp rcx rbp 0;               -- old_nodes
+  x_load_sib8 rdx rcx rax;
+  x_test_ri rdx 3; x_jnz "_gc_hc_next"; -- not forwarded -> unreachable
+  x_shr_ri rdx 2;
+  x_mov_rr rax rdx;
+  x_label "_gc_hc_keep";
+  x_store_disp rsi 0 rax;
+  x_cmp_rr rdi rsi; x_jz "_gc_hc_nocp";
+  x_load_disp rax rdi 8;  x_store_disp rsi 8 rax;
+  x_load_disp rax rdi 16; x_store_disp rsi 16 rax;
+  x_load_disp rax rdi 24; x_store_disp rsi 24 rax;
+  x_load_disp rax rdi 32; x_store_disp rsi 32 rax;
+  x_label "_gc_hc_nocp";
+  x_add_ri rsi 40;
+  x_add_ri r11 1;
+  x_label "_gc_hc_next";
+  x_add_ri rdi 40;
+  x_add_ri r10 1;
+  x_jmp "_gc_hc_loop";
+  x_label "_gc_hc_store";
+  x_store_disp r15 vm_off_hcache_cnt r11;
+  x_label "_gc_hc_done";
   x_load_disp rcx rbp 16; x_cmp_ri rcx 2; x_jz "_gc_full_done";
   x_mov_rr rdx r12; x_sub_rr rdx rcx;
   x_shl_ri rcx 3;
@@ -1823,6 +1889,7 @@ def heap_gc_code = asm_pack_items [
   x_load_disp rax rbp 72; x_store_disp r15 vm_off_b_desc_top rax;
   x_load_disp rax rbp 80; x_store_disp r15 vm_off_b_buf rax;
   x_load_disp rax rbp 88; x_store_disp r15 vm_off_b_buf_top rax;
+  x_load_disp rax rbp 96; x_store_disp r15 vm_off_b_buf_cap rax;
 
   x_label "_gc_installed";
   -- All roots have been remapped and the new arenas are installed.
@@ -2070,6 +2137,11 @@ def heap_copy_code = asm_pack_items [
 
   -- _vm_copy_tree(rdi = src_vm, rsi = dst_vm, rdx = src_h) -> rax = dst_h
   x_label "_vm_copy_tree";
+  -- Leaf(0) copies to Leaf(0); avoid allocating/scanning a forwarding table
+  -- sized by src_vm->top for the common empty-arg case.
+  x_test_rr rdx rdx; x_jnz "_ct_nonleaf";
+  x_mov_imm64 rax 0; x_ret;
+  x_label "_ct_nonleaf";
   x_push rbx; x_push rbp; x_push r12; x_push r13; x_push r14; x_push r15;
   x_mov_rr r12 rdi;                    -- src_vm
   x_mov_rr r15 rsi;                    -- dst_vm

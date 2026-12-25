@@ -29,7 +29,7 @@ import "core/native_rt" [
 import "core/linux_sys" [
   nr_read, nr_write, nr_close, nr_fstat, nr_accept, nr_socket, nr_bind, nr_listen,
   nr_getsockname, nr_setsockopt, nr_fcntl, nr_openat, nr_epoll_create1, nr_epoll_ctl,
-  nr_epoll_wait, nr_exit, nr_getcwd, nr_readlink,
+  nr_epoll_wait, nr_clock_gettime, nr_exit, nr_getcwd, nr_readlink,
   at_fdcwd, o_rdonly, o_wronly_creat_trunc, af_inet, f_getfl, f_setfl, o_nonblock,
   epollin, epollout, epoll_ctl_add, epoll_ctl_del
 ]
@@ -48,6 +48,7 @@ import "core/tcvm_host_x64" [
   tcvm_host_code, tcvm_host_rodata,
   rim_off_cap_mask, rim_off_env_allow, rim_off_env_allow_len,
   rim_off_compiler_vm, rim_off_compile_fn_h, rim_off_compile_expr_fn_h,
+  rim_off_cur_pid,
   cap_mask_public, cap_mask_data, cap_mask_all,
   rim_out_ok, rim_out_wait_read, rim_out_wait_write
 ]
@@ -95,8 +96,11 @@ def act_off_ioev   = 80
 def act_off_mhead  = 88
 def act_off_mtail  = 96
 def act_off_mcnt   = 104
+def act_off_iodeadline = 112
 def act_off_mbox   = 128
 def act_off_ecopy  = 640
+
+def io_wait_timeout_ns = 30000000000  -- 30s idle wait_io timeout in serve
 
 def beam_off_rim     = 0
 def beam_off_nextpid = 8
@@ -190,6 +194,7 @@ def rim_rodata = asm_pack_items [
   x_label "_err_selfhost"; x_bytes "selfhost evaluation failed\n";
   x_label "_err_build";    x_bytes "program build failed\n";
   x_label "_err_crashed";  x_bytes "actor crashed: ";
+  x_label "_err_io_timeout"; x_bytes "io timeout";
   x_label "_err_srv";      x_bytes "serve bind/listen failed\n";
   x_label "_cmd_pack";     x_bytes "pack\x00";
   x_label "_flg_dep";      x_bytes "--dep\x00";
@@ -197,6 +202,7 @@ def rim_rodata = asm_pack_items [
   x_label "_flg_nostd";    x_bytes "--no-stdlib\x00";
   x_label "_flg_stats";    x_bytes "--stats\x00";
   x_label "_flg_compiler"; x_bytes "--compiler\x00";
+  x_label "_flg_self";     x_bytes "--self\x00";
   x_label "_be_seed";      x_bytes "seed\x00";
   x_label "_be_ocaml";     x_bytes "ocaml\x00";
   x_label "_be_self";      x_bytes "selfhosted\x00";
@@ -727,6 +733,7 @@ def rim_beam_code = asm_pack_items [
   x_label "_bs_z"; x_cmp_ri rcx 96; x_jge "_bs_zd";
   x_store_sib8 r9 rcx rax; x_add_ri rcx 1; x_jmp "_bs_z";
   x_label "_bs_zd";
+  x_mov_imm64 rax (-1); x_store_disp r9 act_off_iofd rax;
   x_store_disp r9 act_off_vm r8;
   x_mov_rr rax r9; x_add_ri rax act_off_mbox;
   x_store_disp r8 vm_off_extra_ptrs rax;
@@ -771,6 +778,111 @@ def rim_beam_code = asm_pack_items [
   x_store_disp r12 act_off_errl rcx;
   x_mov_rr rsi rdx; x_mov_rr rdx rcx; x_call "_memcpy_bytes";
   x_pop r12; x_pop rbx; x_ret;
+
+  -- _now_mono_ns() -> rax = monotonic clock nanoseconds
+  x_label "_now_mono_ns";
+  x_sub_ri rsp 16;
+  x_mov_imm64 rax nr_clock_gettime;
+  x_mov_imm64 rdi 1;                   -- CLOCK_MONOTONIC
+  x_mov_rr rsi rsp;
+  x_syscall;
+  x_load_disp rax rsp 0;
+  x_load_disp rcx rsp 8;
+  x_add_ri rsp 16;
+  x_mov_imm64 rdx 1000000000;
+  x_imul_rr rax rdx;
+  x_add_rr rax rcx;
+  x_ret;
+
+  -- _beam_reap_slot(rdi = beam*, rsi = slot)
+  -- Reclaims a single actor slot if in done/crashed state: closes any TCP fds
+  -- still owned by the actor, destroys its private VM (all mmap arenas), and
+  -- frees the slot so long-running serve loops never leak FDs or RSS.
+  -- active/finished counters are intentionally preserved.
+  x_label "_beam_reap_slot";
+  x_push rbx; x_push r12; x_push r14;
+  x_mov_rr rbx rdi;                    -- beam*
+  x_load_disp r12 rbx beam_off_rim;    -- rim*
+  x_call "_beam_slot_ptr";
+  x_mov_rr r14 rax;                    -- actor*
+  x_load_disp rax r14 act_off_state;
+  x_cmp_ri rax act_done; x_jz "_brs_free";
+  x_cmp_ri rax act_crashed; x_jnz "_brs_done";
+  x_label "_brs_free";
+  x_load_disp rdi r14 act_off_pid;
+  x_push r14;
+  x_mov_rr r14 r12;                    -- host helpers take rim* in r14
+  x_call "_rim_close_actor_fds";
+  x_pop r14;
+  x_load_disp rdi r14 act_off_vm;
+  x_test_rr rdi rdi; x_jz "_brs_zero";
+  x_call "_vm_destroy";
+  x_label "_brs_zero";
+  x_mov_imm64 rcx 0; x_mov_imm64 rax 0;
+  x_label "_brs_z";
+  x_cmp_ri rcx 16; x_jge "_brs_zd";
+  x_store_sib8 r14 rcx rax;
+  x_add_ri rcx 1; x_jmp "_brs_z";
+  x_label "_brs_zd";
+  x_mov_imm64 rax (-1); x_store_disp r14 act_off_iofd rax;
+  x_label "_brs_done";
+  x_pop r14; x_pop r12; x_pop rbx; x_ret;
+
+  -- _beam_reap(rdi = beam*)
+  -- Reclaims all actors in done/crashed state across the 64-slot table.
+  x_label "_beam_reap";
+  x_push rbx; x_push r13;
+  x_mov_rr rbx rdi;                    -- beam*
+  x_mov_imm64 r13 0;                   -- slot index
+  x_label "_breap_loop";
+  x_cmp_ri r13 act_max; x_jge "_breap_done";
+  x_mov_rr rdi rbx; x_mov_rr rsi r13; x_call "_beam_reap_slot";
+  x_add_ri r13 1; x_jmp "_breap_loop";
+  x_label "_breap_done";
+  x_pop r13; x_pop rbx; x_ret;
+
+  -- _beam_sweep_io_timeouts(rdi = beam*)
+  -- Expires actors stuck in act_wait_io past their idle deadline so half-open
+  -- or abandoned connections cannot pin actor slots or FDs indefinitely.
+  x_label "_beam_sweep_io_timeouts";
+  x_load_disp rax rdi beam_off_waitio;
+  x_test_rr rax rax; x_jnz "_bsit_go";
+  x_ret;
+  x_label "_bsit_go";
+  x_push rbx; x_push r12; x_push r13; x_push r14;
+  x_mov_rr rbx rdi;                    -- beam*
+  x_call "_now_mono_ns";
+  x_mov_rr r12 rax;                    -- now_ns
+  x_mov_imm64 r13 0;                   -- slot
+  x_label "_bsit_loop";
+  x_cmp_ri r13 act_max; x_jge "_bsit_done";
+  x_mov_rr rdi rbx; x_mov_rr rsi r13; x_call "_beam_slot_ptr";
+  x_mov_rr r14 rax;                    -- actor*
+  x_load_disp rax r14 act_off_state;
+  x_cmp_ri rax act_wait_io; x_jnz "_bsit_next";
+  x_load_disp rax r14 act_off_iodeadline;
+  x_cmp_ri rax 0; x_jle "_bsit_next";
+  x_cmp_rr r12 rax; x_jl "_bsit_next";
+  -- Remove from epoll and crash + reap actor
+  x_load_disp rdx r14 act_off_iofd;
+  x_cmp_ri rdx 0; x_jl "_bsit_no_del";
+  x_mov_imm64 rax nr_epoll_ctl;
+  x_load_disp rdi rbx beam_off_epfd;
+  x_mov_imm64 rsi epoll_ctl_del;
+  x_mov_imm64 r10 0;
+  x_syscall;
+  x_label "_bsit_no_del";
+  x_load_disp r8 rbx beam_off_waitio; x_sub_ri r8 1; x_store_disp rbx beam_off_waitio r8;
+  x_mov_imm64 rax (-1); x_store_disp r14 act_off_iofd rax;
+  x_mov_imm64 rax 0; x_store_disp r14 act_off_iodeadline rax;
+  x_mov_rr rdi rbx; x_mov_rr rsi r14;
+  x_mov_abs64 rdx "_err_io_timeout"; x_mov_imm64 rcx 10;
+  x_call "_beam_crash_actor";
+  x_mov_rr rdi rbx; x_mov_rr rsi r13; x_call "_beam_reap_slot";
+  x_label "_bsit_next";
+  x_add_ri r13 1; x_jmp "_bsit_loop";
+  x_label "_bsit_done";
+  x_pop r14; x_pop r13; x_pop r12; x_pop rbx; x_ret;
 
   -- _beam_step_actor(rdi = beam*, rsi = slot)
   x_label "_beam_step_actor";
@@ -923,6 +1035,8 @@ def rim_beam_code = asm_pack_items [
   -- 3. Dispatch host effect via _rim_dispatch
   x_label "_bsa_rim";
   x_load_disp rdi rbx beam_off_rim;
+  x_load_disp rax r12 act_off_pid;
+  x_store_disp rdi rim_off_cur_pid rax;
   x_mov_rr rsi rbp;
   x_mov_rr rdx r13;
   x_load_disp rcx r15 vm_off_pending_arg;
@@ -948,7 +1062,12 @@ def rim_beam_code = asm_pack_items [
   x_mov_imm64 rax act_wait_io; x_store_disp r12 act_off_state rax;
   x_store_disp r12 act_off_iofd rdx;
   x_store_disp r12 act_off_ioev r8;
-  x_load_disp rax rbx beam_off_waitio; x_add_ri rax 1; x_store_disp rbx beam_off_waitio rax;
+  x_push rdx; x_push r8;
+  x_call "_now_mono_ns";
+  x_mov_imm64 rcx io_wait_timeout_ns;
+  x_add_rr rax rcx;
+  x_store_disp r12 act_off_iodeadline rax;
+  x_pop r8; x_pop rdx;
   -- struct epoll_event ev (12B on stack): +0 events (u32), +4 data (u64 = slot)
   x_sub_ri rsp 16;
   x_store32_disp rsp 0 r8;
@@ -959,6 +1078,15 @@ def rim_beam_code = asm_pack_items [
   x_mov_rr r10 rsp;
   x_syscall;
   x_add_ri rsp 16;
+  x_cmp_ri rax 0; x_jl "_bsa_reg_io_err";
+  x_load_disp rax rbx beam_off_waitio; x_add_ri rax 1; x_store_disp rbx beam_off_waitio rax;
+  x_jmp "_bsa_ret";
+  x_label "_bsa_reg_io_err";
+  x_mov_imm64 rax (-1); x_store_disp r12 act_off_iofd rax;
+  x_mov_imm64 rax 0; x_store_disp r12 act_off_iodeadline rax;
+  x_mov_rr rdi rbx; x_mov_rr rsi r12;
+  x_mov_abs64 rdx "_err_crashed"; x_mov_imm64 rcx 15;
+  x_call "_beam_crash_actor";
 
   x_label "_bsa_ret";
   x_pop r15; x_pop r14; x_pop r13; x_pop r12; x_pop rbp; x_pop rbx; x_ret;
@@ -996,6 +1124,8 @@ def rim_beam_code = asm_pack_items [
   x_mov_rr rdi rbx; x_call "_beam_slot_ptr";
   x_pop r13; x_pop r12;
   x_mov_rr r9 rax;                     -- actor*
+  x_load_disp rax r9 act_off_state;
+  x_cmp_ri rax act_wait_io; x_jnz "_bra_ev_next";
   x_load_disp rdx r9 act_off_iofd;
   x_push r9; x_push rsi;
   x_mov_imm64 rax nr_epoll_ctl;
@@ -1004,10 +1134,13 @@ def rim_beam_code = asm_pack_items [
   x_mov_imm64 r10 0;
   x_syscall;
   x_pop rsi; x_pop r9;
+  x_mov_imm64 rax (-1); x_store_disp r9 act_off_iofd rax;
+  x_mov_imm64 rax 0; x_store_disp r9 act_off_iodeadline rax;
   x_load_disp r8 rbx beam_off_waitio; x_sub_ri r8 1; x_store_disp rbx beam_off_waitio r8;
   x_mov_imm64 rax act_runnable; x_store_disp r9 act_off_state rax;
   x_mov_rr rdi rbx;
   x_call "_beam_rq_push";
+  x_label "_bra_ev_next";
   x_add_ri r13 1; x_jmp "_bra_ev_l";
 
   x_label "_bra_done";
@@ -1636,7 +1769,10 @@ def rim_cli_code = asm_pack_items [
 
   -- Serve reactor loop
   x_label "_cs_loop";
-  -- 1. Try accepting connections while max_conns == 0 or accepted_cnt < max_conns
+  -- [rsp + 152] = accepted_one (1 if we accepted a connection this turn)
+  x_mov_imm64 rax 0; x_store_disp rsp 152 rax;
+  -- 1. Try accepting at most one connection per reactor turn so bursts do not
+  -- spawn 64 child VMs concurrently before earlier actors finish and get reaped.
   x_load_disp rcx rsp 64;
   x_test_rr rcx rcx; x_jz "_cs_try_acc";
   x_load_disp rax rsp 120;
@@ -1649,32 +1785,56 @@ def rim_cli_code = asm_pack_items [
   x_mov_rr rdx rax; x_or_ri rdx o_nonblock;
   x_mov_imm64 rax nr_fcntl; x_mov_rr rdi r12; x_mov_imm64 rsi f_setfl; x_syscall;
   x_load_disp r14 rsp 80;              -- rim*
+  x_mov_imm64 rax 0; x_store_disp r14 rim_off_cur_pid rax;
   x_mov_rr rdi r12; x_call "_rim_alloc_fd";
   x_cmp_ri rax 0; x_jge "_cs_acc_ok";
   x_mov_imm64 rax nr_close; x_mov_rr rdi r12; x_syscall;
   x_jmp "_cs_drain";
   x_label "_cs_acc_ok";
-  x_mov_rr r12 rax;                    -- cid
+  x_mov_rr r12 rax;                    -- rim_fd (client_fd handle value)
   x_load_disp r9 rsp 96;               -- img*
   x_load_disp r15 r9 0;                -- img_vm*
-  x_mov_rr rdi r12; x_call "_vm_alloc_int";
-  x_mov_rr rcx rax;                    -- cid handle in img_vm
+  -- Spawn first with Leaf arg; the rim fd int is then allocated directly in
+  -- the child VM so img_vm does not retain a node+int per connection.
   x_load_disp rdi rsp 88;              -- beam*
   x_mov_rr rsi r15;
   x_load_disp rdx rsp 104;             -- handler_h
+  x_mov_imm64 rcx 0;
   x_call "_beam_spawn";
+  x_cmp_ri rax 0; x_jl "_cs_acc_full";
+  x_mov_rr rsi r8;                     -- slot
+  x_load_disp rdi rsp 88;              -- beam*
+  x_call "_beam_slot_ptr";
+  x_mov_rr rbx rax;                    -- actor*
+  x_load_disp r15 rbx act_off_vm;      -- child_vm*
+  x_load_disp rsi rbx act_off_pid;
+  x_load_disp r14 rsp 80;              -- rim*
+  x_mov_rr rdi r12; x_call "_rim_set_fd_owner";
+  x_mov_rr rdi r12; x_call "_vm_alloc_int";
+  x_store_disp rbx act_off_arg rax;
   x_load_disp rax rsp 120; x_add_ri rax 1; x_store_disp rsp 120 rax;
-  x_load_disp rcx rsp 64;
-  x_test_rr rcx rcx; x_jz "_cs_try_acc";
-  x_cmp_rr rax rcx; x_jl "_cs_try_acc";
+  x_mov_imm64 rax 1; x_store_disp rsp 152 rax;
+  x_jmp "_cs_drain";
+
+  x_label "_cs_acc_full";
+  -- No free actor slot: close the accepted fd and let the reactor drain/reap
+  -- before accepting more connections.
+  x_load_disp r14 rsp 80;              -- rim*
+  x_mov_rr rdi r12; x_call "_rim_close_fd";
+  x_jmp "_cs_drain";
 
   x_label "_cs_drain";
   x_load_disp rdi rsp 88; x_call "_beam_rq_pop";
   x_cmp_ri rax 0; x_jl "_cs_chk_exit";
-  x_load_disp rdi rsp 88; x_mov_rr rsi rax; x_call "_beam_step_actor";
+  x_push rax;
+  x_load_disp rdi rsp 96; x_mov_rr rsi rax; x_call "_beam_step_actor";
+  x_pop rsi;
+  x_load_disp rdi rsp 88; x_call "_beam_reap_slot";
   x_jmp "_cs_drain";
 
   x_label "_cs_chk_exit";
+  x_load_disp rdi rsp 88; x_call "_beam_sweep_io_timeouts";
+  x_load_disp rdi rsp 88; x_call "_beam_reap";
   x_load_disp rcx rsp 64;
   x_test_rr rcx rcx; x_jz "_cs_wait";
   x_load_disp r8 rsp 88;
@@ -1686,11 +1846,18 @@ def rim_cli_code = asm_pack_items [
   x_mov_imm64 rdi 0; x_jmp "_exit_code";
 
   x_label "_cs_wait";
+  -- Non-blocking poll when we accepted a connection this turn so queued accepts
+  -- drain immediately while still servicing ready wait_io actors without starvation.
+  x_mov_imm64 r10 500;
+  x_load_disp rax rsp 152;
+  x_test_rr rax rax; x_jz "_cs_wait_go";
+  x_mov_imm64 r10 0;
+  x_label "_cs_wait_go";
   x_mov_imm64 rax nr_epoll_wait;
   x_load_disp r8 rsp 88;
   x_load_disp rdi r8 beam_off_epfd;
   x_mov_rr rsi rsp; x_add_ri rsi 160;
-  x_mov_imm64 rdx 64; x_mov_imm64 r10 500;
+  x_mov_imm64 rdx 64;
   x_syscall;
   x_cmp_ri rax 0; x_jle "_cs_loop";
   x_mov_rr r12 rax; x_mov_imm64 r13 0;
@@ -1702,11 +1869,15 @@ def rim_cli_code = asm_pack_items [
   x_load_disp rbx rsp 88;
   x_mov_rr rdi rbx; x_call "_beam_slot_ptr";
   x_mov_rr r9 rax;
+  x_load_disp rax r9 act_off_state;
+  x_cmp_ri rax act_wait_io; x_jnz "_cs_ev_next";
   x_load_disp rdx r9 act_off_iofd;
   x_push r9; x_push rsi;
   x_mov_imm64 rax nr_epoll_ctl; x_load_disp rdi rbx beam_off_epfd;
   x_mov_imm64 rsi epoll_ctl_del; x_mov_imm64 r10 0; x_syscall;
   x_pop rsi; x_pop r9;
+  x_mov_imm64 rax (-1); x_store_disp r9 act_off_iofd rax;
+  x_mov_imm64 rax 0; x_store_disp r9 act_off_iodeadline rax;
   x_load_disp r8 rbx beam_off_waitio; x_sub_ri r8 1; x_store_disp rbx beam_off_waitio r8;
   x_mov_imm64 rax act_runnable; x_store_disp r9 act_off_state rax;
   x_mov_rr rdi rbx; x_call "_beam_rq_push";
@@ -1793,6 +1964,8 @@ def rim_cli_code = asm_pack_items [
   x_mov_rr rdi rax; x_call "_beam_create"; x_store_disp rsp 80 rax;
 
   x_call "_vm_create"; x_mov_rr r15 rax;
+  x_mov_abs64 rax "_emb_file_off"; x_load_disp rcx rax 0;
+  x_test_rr rcx rcx; x_jnz "_emb_load_trailer";
   x_mov_abs64 rdi "_emb_bundle";
   x_mov_abs64 rax "_emb_bundle_len"; x_load_disp rsi rax 0;
   x_mov_imm64 rdx 0; x_call "_tpk3_decode";
@@ -1806,6 +1979,31 @@ def rim_cli_code = asm_pack_items [
   x_call "_kv_lookup";
   x_cmp_ri rax 0; x_jl "_cli_err_def";
   x_store_disp rsp 144 rax;
+  x_jmp "_emb_loaded";
+
+  x_label "_emb_load_trailer";
+  x_mov_abs64 rdi "_fr_selfexe";
+  x_call "_read_file_mmap";
+  x_cmp_ri rax 0; x_jl "_cli_err_io";
+  x_store_disp rsp 168 rax; x_store_disp rsp 176 rdx;
+  x_mov_abs64 rcx "_emb_file_off"; x_load_disp rcx rcx 0;
+  x_mov_rr rdi rax; x_add_rr rdi rcx;
+  x_mov_abs64 rax "_emb_bundle_len"; x_load_disp rsi rax 0;
+  x_mov_imm64 rdx 0; x_call "_tpk3_decode";
+  x_cmp_ri rax 0; x_jl "_cli_err_pkg";
+  x_mov_rr rdi rax; x_mov_rr rsi rsp; x_add_ri rsi 88;
+  x_call "_pkg_unpack"; x_test_rr rax rax; x_jz "_cli_err_pkg";
+  x_load_disp rdi rsp 120;
+  x_load_disp rsi rsp 168;
+  x_mov_abs64 rax "_emb_file_off"; x_load_disp rcx rax 0; x_add_rr rsi rcx;
+  x_mov_abs64 rax "_emb_bundle_len"; x_load_disp rcx rax 0; x_add_rr rsi rcx;
+  x_mov_abs64 rax "_emb_def_len"; x_load_disp rdx rax 0;
+  x_call "_kv_lookup";
+  x_cmp_ri rax 0; x_jl "_cli_err_def";
+  x_store_disp rsp 144 rax;
+  x_load_disp rdi rsp 168; x_load_disp rsi rsp 176; x_call "_munmap_anon";
+
+  x_label "_emb_loaded";
 
   x_load_disp rsi rsp 136; x_mov_imm64 rcx 0;
   x_test_rr rsi rsi; x_jz "_emb_arg_ready";
@@ -1834,9 +2032,61 @@ def rim_cli_code = asm_pack_items [
   x_mov_imm64 rdi 2; x_mov_abs64 rsi "_str_nl"; x_mov_imm64 rdx 1; x_call "_write_fd_str";
   x_mov_imm64 rdi 1; x_jmp "_exit_code";
 
-  -- build <runtime.tpack> <program.tpack> <entry_def> <out_elf_path>
+  -- build <--self | runtime.tpack> <program.tpack> <entry_def> <out_elf_path>
   x_label "_cli_build";
   x_cmp_ri r12 6; x_jl "_cli_bad_usage";
+  x_load_disp rdi r13 16;
+  x_mov_abs64 rsi "_flg_self"; x_call "_cstr_eq";
+  x_test_rr rax rax; x_jz "_cbld_tpack";
+  -- Fast O(1) ELF stamping: copy /proc/self/exe, append <bundle><def>, patch header
+  x_sub_ri rsp 192;
+  -- [0]=self_buf, [8]=self_len, [16]=prog_buf, [24]=prog_len, [32]=def_len,
+  -- [40]=total_len, [48]=out_buf, [64..95]=sha32, [96..159]=hex64
+  x_mov_abs64 rdi "_fr_selfexe"; x_call "_read_file_mmap";
+  x_cmp_ri rax 0; x_jl "_cli_err_io";
+  x_store_disp rsp 0 rax; x_store_disp rsp 8 rdx;
+  x_load_disp rdi r13 24; x_call "_read_file_mmap";
+  x_cmp_ri rax 0; x_jl "_cli_err_io";
+  x_store_disp rsp 16 rax; x_store_disp rsp 24 rdx;
+  x_load_disp rdi r13 32; x_call "_cstr_len";
+  x_store_disp rsp 32 rax;
+  x_load_disp rcx rsp 8; x_load_disp rdx rsp 24;
+  x_add_rr rax rcx; x_add_rr rax rdx;
+  x_store_disp rsp 40 rax;
+  x_mov_rr rdi rax; x_call "_mmap_anon";
+  x_store_disp rsp 48 rax;
+  -- Copy self_buf, prog_buf, def_str
+  x_mov_rr rdi rax; x_load_disp rsi rsp 0; x_load_disp rdx rsp 8; x_call "_memcpy_bytes";
+  x_load_disp rdi rsp 48; x_load_disp rax rsp 8; x_add_rr rdi rax;
+  x_load_disp rsi rsp 16; x_load_disp rdx rsp 24; x_call "_memcpy_bytes";
+  x_load_disp rdi rsp 48; x_load_disp rax rsp 8; x_add_rr rdi rax;
+  x_load_disp rax rsp 24; x_add_rr rdi rax;
+  x_load_disp rsi r13 32; x_load_disp rdx rsp 32; x_call "_memcpy_bytes";
+  -- Patch _emb_bundle_len, _emb_def_len, _emb_file_off at file offset (vaddr - 0x400000)
+  x_mov_abs64 rax "_emb_bundle_len"; x_sub_ri rax 4194304;
+  x_load_disp rcx rsp 48; x_add_rr rax rcx;
+  x_load_disp rdx rsp 24; x_store_disp rax 0 rdx;
+  x_load_disp rdx rsp 32; x_store_disp rax 8 rdx;
+  x_load_disp rdx rsp 8;  x_store_disp rax 16 rdx;
+  -- Write output ELF with mode 0755 (493)
+  x_load_disp rbx rsp 48; x_load_disp rbp rsp 40;
+  x_mov_imm64 rax nr_openat; x_mov_imm64 rdi at_fdcwd;
+  x_load_disp rsi r13 40;
+  x_mov_imm64 rdx o_wronly_creat_trunc; x_mov_imm64 r10 493;
+  x_syscall; x_cmp_ri rax 0; x_jl "_cli_err_io";
+  x_mov_rr r12 rax;
+  x_mov_rr rdi r12; x_mov_rr rsi rbx; x_mov_rr rdx rbp; x_call "_write_all_fd";
+  x_push rax; x_mov_imm64 rax nr_close; x_mov_rr rdi r12; x_syscall; x_pop rax;
+  x_test_rr rax rax; x_jnz "_cli_err_io";
+  x_mov_rr rdi rbx; x_mov_rr rsi rbp; x_mov_rr rdx rsp; x_add_ri rdx 64; x_call "_rt_sha256_buf";
+  x_mov_rr rdi rsp; x_add_ri rdi 64; x_mov_rr rsi rsp; x_add_ri rsi 96; x_call "_rt_sha256_to_hex";
+  x_mov_imm64 rdi 1; x_mov_rr rsi rsp; x_add_ri rsi 96; x_mov_imm64 rdx 64; x_call "_write_fd_str";
+  x_mov_imm64 rdi 1; x_mov_abs64 rsi "_str_spc"; x_mov_imm64 rdx 1; x_call "_write_fd_str";
+  x_mov_rr rdi rbp; x_call "_write_i64_stdout";
+  x_mov_imm64 rdi 1; x_mov_abs64 rsi "_str_nl"; x_mov_imm64 rdx 1; x_call "_write_fd_str";
+  x_mov_imm64 rdi 0; x_jmp "_exit_code";
+
+  x_label "_cbld_tpack";
   x_load_disp rdi r13 16;
   x_call "_read_file_mmap";
   x_cmp_ri rax 0; x_jl "_cli_err_io";
@@ -2624,17 +2874,13 @@ def rim_pack_cli_code = asm_pack_items [
   x_load_disp rdi rsp 608; x_call "_pack_read_decode";
   x_cmp_ri rax 0; x_jl "_cli_err_pkg";
   x_store_disp rsp 696 rax;
-  -- compiler-package.tpack decoded; bytes stay mapped for the manifest phase.
+  -- compiler-package.tpack decoded once (single VM for compile, plan, apply, manifest)
   x_load_disp rdi rsp 608;
   x_load_disp rsi rsp 600;
   x_call "_pstr_copy";
   x_mov_rr rsi rax; x_load_disp rdi rsp 608;
   x_mov_abs64 rdx "_fr_pkgcomp"; x_call "_pstr_cat";
-  x_load_disp rdi rsp 608; x_call "_read_file_mmap";
-  x_cmp_ri rax 0; x_jl "_cli_err_io";
-  x_store_disp rsp 712 rax; x_store_disp rsp 720 rdx;
-  x_mov_rr rdi rax; x_mov_rr rsi rdx; x_mov_imm64 rdx 0;
-  x_call "_tpk3_decode";
+  x_load_disp rdi rsp 608; x_call "_pack_read_decode";
   x_cmp_ri rax 0; x_jl "_cli_err_pkg";
   x_store_disp rsp 704 rax;
   x_mov_rr rdi rax; x_mov_rr rsi rsp; x_add_ri rsi 648;
@@ -2649,12 +2895,17 @@ def rim_pack_cli_code = asm_pack_items [
   x_mov_abs64 rsi "_fn_pack_plan"; x_mov_imm64 rdx 16;
   x_call "_kv_lookup";
   x_cmp_ri rax 0; x_jl "_cli_err_def";
-  x_store_disp rsp 2944 rax;
+  x_store_disp rsp 2992 rax;           -- GC-rooted slot 3
   x_load_disp rdi rsp 680;
   x_mov_abs64 rsi "_fn_pack_apply"; x_mov_imm64 rdx 17;
   x_call "_kv_lookup";
   x_cmp_ri rax 0; x_jl "_cli_err_def";
-  x_store_disp rsp 2984 rax;
+  x_store_disp rsp 2984 rax;           -- GC-rooted slot 2
+  x_load_disp rdi rsp 680;
+  x_mov_abs64 rsi "_fn_pack_manifest"; x_mov_imm64 rdx 13;
+  x_call "_kv_lookup";
+  x_cmp_ri rax 0; x_jl "_cli_err_def";
+  x_store_disp rsp 3000 rax;           -- GC-rooted slot 4
   -- source, name and version as bytes
   x_load_disp rdi rsp 64; x_call "_pack_read_bytes";
   x_cmp_ri rax 0; x_jl "_cli_err_io";
@@ -2863,41 +3114,30 @@ def rim_pack_cli_code = asm_pack_items [
   x_cmp_ri rax 0; x_jle "_pk_run";
   x_store_disp rsp 2880 rax;
   x_label "_pk_run";
-  x_load_disp rax rsp 2936;
-  x_cmp_ri rax 2; x_jz "_pk_run_plan";
+  -- Phase 1: compile in VM #1 with full fuel
   x_load_disp rdi rsp 632;
   x_load_disp rsi rsp 640;
   x_load_disp rdx rsp 2968;
-  x_jmp "_pk_run_go";
-  x_label "_pk_run_plan";
-  -- decode the compiled module tree handed over from the compile VM
-  x_load_disp rdi rsp 784;
-  x_load_disp rsi rsp 792;
-  x_mov_imm64 rdx 0;
-  x_call "_tpk3_decode";
-  x_cmp_ri rax 0; x_jl "_cli_err_pkg";
-  x_store_disp rsp 2976 rax;
-  x_mov_rr rsi rax;
-  x_load_disp rdi rsp 2968;
-  x_call "_vm_alloc_fork";
-  x_mov_rr rdx rax;
-  x_load_disp rdi rsp 632;
-  x_load_disp rsi rsp 2944;
-  x_label "_pk_run_go";
   x_load_disp rcx rsp 2880;
   x_call "_vm_start";
   x_cmp_ri rax status_normal; x_jnz "_pk_err_eval";
   x_load_disp r15 rsp 632;
   x_call "_pk_unpack_result";
-  x_load_disp rcx rsp 2936;
-  x_cmp_ri rcx 2; x_jz "_pk_scan";
-  -- phase 1 result is the compiled module tree: hand it to a fresh VM
-  x_mov_rr rdi rax; x_mov_imm64 rsi 0;
-  x_call "_tpk3_encode";
-  x_store_disp rsp 784 rax; x_store_disp rsp 792 rdx;
-  -- (compile VM intentionally leaked; the process is short-lived)
-  x_mov_imm64 rax 2; x_store_disp rsp 2936 rax;
-  x_jmp "_pk_tc_found";
+  x_store_disp rsp 2976 rax;           -- GC-rooted module_tree (slot 1)
+
+  -- Phase 2a: plan + pure accepts in SAME VM with fresh fuel (zero re-decode!)
+  x_mov_rr rsi rax;
+  x_load_disp rdi rsp 2968;
+  x_call "_vm_alloc_fork";
+  x_mov_rr rdx rax;
+  x_load_disp rdi rsp 632;
+  x_load_disp rsi rsp 2992;            -- GC-rooted pack_finish_plan
+  x_load_disp rcx rsp 2880;
+  x_call "_vm_start";
+  x_cmp_ri rax status_normal; x_jnz "_pk_err_eval";
+  x_load_disp r15 rsp 632;
+  x_call "_pk_unpack_result";
+
   x_label "_pk_scan";
   -- rax = list of def trees to audit; scan each at handle level
   x_store_disp rsp 2896 rax;
@@ -2945,9 +3185,14 @@ def rim_pack_cli_code = asm_pack_items [
   x_cmp_ri rax status_normal; x_jnz "_pk_err_eval";
   x_load_disp r15 rsp 632;
   x_call "_pk_unpack_result";
+  x_store_disp rsp 3008 rax;           -- GC-rooted pkg_tree (slot 5)
   x_mov_rr rdi rax; x_mov_imm64 rsi 0;
   x_call "_tpk3_encode";
   x_store_disp rsp 784 rax; x_store_disp rsp 792 rdx;
+  -- Cache pkg_tree's computed TPK3 root hash so pack_manifest hits O(1) cache!
+  x_load_disp rdi rsp 3008;
+  x_mov_rr rsi rax; x_add_ri rsi 12;
+  x_call "_vm_hcache_put";
   x_label "_pk_write";
 
   x_mov_imm64 rax nr_openat; x_mov_imm64 rdi at_fdcwd;
@@ -2964,28 +3209,8 @@ def rim_pack_cli_code = asm_pack_items [
   x_mov_imm64 rax nr_close; x_load_disp rdi rsp 2904; x_syscall;
   x_pop rax;
   x_test_rr rax rax; x_jnz "_cli_err_io";
-  -- manifest phase in a fresh VM: pack_manifest(pkg_tree, byte_count)
-  x_call "_vm_create"; x_mov_rr r15 rax;
-  x_store_disp rsp 632 rax;
-  x_load_disp rdi rsp 712;
-  x_load_disp rsi rsp 720;
-  x_mov_imm64 rdx 0;
-  x_call "_tpk3_decode";
-  x_cmp_ri rax 0; x_jl "_cli_err_pkg";
-  x_mov_rr rdi rax; x_mov_rr rsi rsp; x_add_ri rsi 648;
-  x_call "_pkg_unpack";
-  x_test_rr rax rax; x_jz "_cli_err_pkg";
-  x_load_disp rdi rsp 680;
-  x_mov_abs64 rsi "_fn_pack_manifest"; x_mov_imm64 rdx 13;
-  x_call "_kv_lookup";
-  x_cmp_ri rax 0; x_jl "_cli_err_def";
-  x_store_disp rsp 800 rax;
-  x_load_disp rdi rsp 784;
-  x_load_disp rsi rsp 792;
-  x_mov_imm64 rdx 0;
-  x_call "_tpk3_decode";
-  x_cmp_ri rax 0; x_jl "_cli_err_pkg";
-  x_store_disp rsp 2896 rax;
+  -- Phase 3: manifest in SAME VM directly on pkg_tree (zero re-decode!)
+  x_load_disp r15 rsp 632;
   x_load_disp rdi rsp 40;
   x_call "_vm_alloc_int";
   x_store_disp rsp 2904 rax;
@@ -2995,11 +3220,11 @@ def rim_pack_cli_code = asm_pack_items [
   x_load_disp rsi rsp 2904;
   x_call "_vm_alloc_fork";
   x_mov_rr rsi rax;
-  x_load_disp rdi rsp 2896;
+  x_load_disp rdi rsp 3008;
   x_call "_vm_alloc_fork";
   x_mov_rr rdx rax;
   x_mov_rr rdi r15;
-  x_load_disp rsi rsp 800;
+  x_load_disp rsi rsp 3000;            -- GC-rooted pack_manifest
   x_load_disp rcx rsp 2880;
   x_call "_vm_start";
   x_cmp_ri rax status_normal; x_jnz "_pk_err_eval";
@@ -3047,6 +3272,7 @@ def tcvm_embed_rodata_empty = [
   x_align 8;
   x_label "_emb_bundle_len"; x_bytes (u64_le 0);
   x_label "_emb_def_len"; x_bytes (u64_le 0);
+  x_label "_emb_file_off"; x_bytes (u64_le 0);
   x_label "_emb_bundle";
   x_label "_emb_def"
 ]
@@ -3055,6 +3281,7 @@ def tcvm_embed_rodata bundle def_name = [
   x_align 8;
   x_label "_emb_bundle_len"; x_bytes (u64_le (prim("bytes.len", bundle)));
   x_label "_emb_def_len"; x_bytes (u64_le (prim("bytes.len", def_name)));
+  x_label "_emb_file_off"; x_bytes (u64_le 0);
   x_align 8;
   x_label "_emb_bundle"; x_bytes bundle;
   x_align 8;

@@ -6,10 +6,10 @@
 
 import "core/std" [list_concat]
 import "core/asm" [
-  u32_le,
+  byte_of, u32_le, asm_pack_items,
   rax, rbx, rcx, rdx, rsi, rdi, rbp, rsp, r8, r9, r10, r11, r12, r13, r14, r15,
   x_bytes, x_label, x_space, x_align,
-  x_mov_imm64, x_mov_abs64, x_mov_rr, x_add_rr, x_sub_rr, x_cmp_rr, x_cmp_ri, x_test_rr,
+  x_mov_imm64, x_mov_abs64, x_mov_rr, x_add_rr, x_sub_rr, x_cmp_rr, x_cmp_ri, x_test_rr, x_test_ri,
   x_add_ri, x_sub_ri, x_shl_ri, x_shr_ri, x_and_ri,
   x_push, x_pop, x_load_disp, x_store_disp, x_store_sib1,
   x_mov32_imm, x_mov32_rr, x_add32_rr, x_xor32_rr, x_and32_rr, x_or32_rr,
@@ -31,7 +31,7 @@ def u32_list xs =
   go "" xs
 
 export def rt_sha256_rodata = [
-  x_align 4;
+  x_align 16;
   x_label "_sha_iv";
   x_bytes (u32_list [
     1779033703; 3144134277; 1013904242; 2773480762;
@@ -57,14 +57,89 @@ export def rt_sha256_rodata = [
     2428436474; 2756734187; 3204031479; 3329325298
   ]);
   x_label "_hex_tab";
-  x_bytes "0123456789abcdef"
+  x_bytes "0123456789abcdef";
+  x_align 16;
+  x_label "_sha_bswap_mask";
+  x_bytes "\x03\x02\x01\x00\x07\x06\x05\x04\x0b\x0a\x09\x08\x0f\x0e\x0d\x0c"
 ]
 
 export def rt_sha256_bss = [
   x_label "_sha_h"; x_space 32;
   x_label "_sha_v"; x_space 32;
   x_label "_sha_w"; x_space 256;
-  x_label "_hexout"; x_space 128
+  x_label "_hexout"; x_space 128;
+  x_align 8;
+  x_label "_sha_ni_state"; x_space 8
+]
+
+-- ── Local SSE / SHA-NI Encoders (xmm0..xmm7) & Registerized Scalar Round ────
+
+def s_modrm mod reg rm = byte_of (mod * 64 + (reg % 8) * 8 + (rm % 8))
+def s_rex_b base = match base >= 8 with | true -> "\x41" | false -> ""
+
+def x_cpuid = x_bytes "\x0f\xa2"
+def x_movdqu_load xmm base disp =
+  x_bytes ("\xf3" ++ s_rex_b base ++ "\x0f\x6f" ++ s_modrm 2 xmm base ++ u32_le disp)
+def x_movdqu_store base disp xmm =
+  x_bytes ("\xf3" ++ s_rex_b base ++ "\x0f\x7f" ++ s_modrm 2 xmm base ++ u32_le disp)
+def x_movdqa dst src = x_bytes ("\x66\x0f\x6f" ++ s_modrm 3 dst src)
+def x_pshufd dst src imm = x_bytes ("\x66\x0f\x70" ++ s_modrm 3 dst src ++ byte_of imm)
+def x_shufps dst src imm = x_bytes ("\x0f\xc6" ++ s_modrm 3 dst src ++ byte_of imm)
+def x_paddd_rr dst src = x_bytes ("\x66\x0f\xfe" ++ s_modrm 3 dst src)
+def x_paddd_mem dst base disp =
+  x_bytes ("\x66" ++ s_rex_b base ++ "\x0f\xfe" ++ s_modrm 2 dst base ++ u32_le disp)
+def x_pshufb dst src = x_bytes ("\x66\x0f\x38\x00" ++ s_modrm 3 dst src)
+def x_palignr dst src imm = x_bytes ("\x66\x0f\x3a\x0f" ++ s_modrm 3 dst src ++ byte_of imm)
+def x_sha256rnds2 dst src = x_bytes ("\x0f\x38\xcb" ++ s_modrm 3 dst src)
+def x_sha256msg1 dst src = x_bytes ("\x0f\x38\xcc" ++ s_modrm 3 dst src)
+def x_sha256msg2 dst src = x_bytes ("\x0f\x38\xcd" ++ s_modrm 3 dst src)
+
+-- 4 SHA-NI rounds using M = xmm(m_cur), K at [r15 + k_off]; optionally advance M.
+def shani_step4 m0 m1 m2 m3 k_off do_msg =
+  let rnds = [
+    x_movdqa 0 m0;
+    x_paddd_mem 0 r15 k_off;
+    x_sha256rnds2 2 1;
+    x_pshufd 0 0 14;
+    x_sha256rnds2 1 2
+  ] in
+  match do_msg with
+  | false -> rnds
+  | true ->
+      list_concat [
+        rnds;
+        [
+          x_sha256msg1 m0 m1;
+          x_movdqa 7 m3;
+          x_palignr 7 m2 4;
+          x_paddd_rr m0 7;
+          x_sha256msg2 m0 m3
+        ]
+      ]
+
+-- 1 registerized scalar SHA-256 round (a..h in r8..r15, W in rbp, K in rsi).
+def sha_scalar_rnd a b c d e f g h off = [
+  x_mov32_rr rbx e; x_ror32_ri rbx 6;
+  x_mov32_rr rax e; x_ror32_ri rax 11;
+  x_xor32_rr rbx rax;
+  x_mov32_rr rax e; x_ror32_ri rax 25;
+  x_xor32_rr rbx rax;
+  x_mov32_rr rdi f; x_xor32_rr rdi g; x_and32_rr rdi e; x_xor32_rr rdi g;
+  x_add32_rr h rbx;
+  x_add32_rr h rdi;
+  x_load32_disp rax rsi off; x_add32_rr h rax;
+  x_load32_disp rax rbp off; x_add32_rr h rax;
+  x_add32_rr d h;
+  x_mov32_rr rbx a; x_ror32_ri rbx 2;
+  x_mov32_rr rax a; x_ror32_ri rax 13;
+  x_xor32_rr rbx rax;
+  x_mov32_rr rax a; x_ror32_ri rax 22;
+  x_xor32_rr rbx rax;
+  x_mov32_rr rdi a; x_or32_rr rdi b; x_and32_rr rdi c;
+  x_mov32_rr rax a; x_and32_rr rax b;
+  x_or32_rr rdi rax;
+  x_add32_rr h rbx;
+  x_add32_rr h rdi
 ]
 
 -- ── Native x86-64 SHA-256 Block Compression & Full Message Hashing ──────────
@@ -72,7 +147,8 @@ export def rt_sha256_bss = [
 -- _rt_sha256_hash(rdi = msg_buf [must have >= 128B slack], rsi = msg_len)
 --   -> writes 32-byte digest in _sha_h and 64-char hex + '\n' in _hexout.
 
-export def rt_sha256_code = [
+export def rt_sha256_code = asm_pack_items (list_concat [
+  [
   x_label "_rt_sha256_compress";
   x_push rbx; x_push rbp; x_push r12; x_push r13; x_push r14; x_push r15;
   x_mov_abs64 r12 "_sha_w";
@@ -81,12 +157,81 @@ export def rt_sha256_code = [
   x_mov_abs64 r15 "_sha_k";
 
   x_label "_rt_sha256_compress_core";
+  -- Fast runtime dispatch: 0 = probe CPUID once, 1 = scalar, 2 = SHA-NI
+  x_mov_abs64 rax "_sha_ni_state";
+  x_load_disp rcx rax 0;
+  x_cmp_ri rcx 2; x_jz "_sh_ni";
+  x_cmp_ri rcx 1; x_jz "_sh_scalar";
+  -- Probe CPUID(0), CPUID(1) SSSE3 (ECX bit 9), CPUID(7,0) SHA-NI (EBX bit 29)
+  x_mov_imm64 rax 0; x_cpuid;
+  x_cmp_ri rax 7; x_jb "_sh_no_ni";
+  x_mov_imm64 rax 1; x_cpuid;
+  x_test_ri rcx 512; x_jz "_sh_no_ni";
+  x_mov_imm64 rax 7; x_mov_imm64 rcx 0; x_cpuid;
+  x_test_ri rbx 536870912; x_jz "_sh_no_ni";
+  x_mov_abs64 rax "_sha_ni_state";
+  x_mov_imm64 rcx 2; x_store_disp rax 0 rcx;
+  x_jmp "_sh_ni";
+  x_label "_sh_no_ni";
+  x_mov_abs64 rax "_sha_ni_state";
+  x_mov_imm64 rcx 1; x_store_disp rax 0 rcx;
+  x_jmp "_sh_scalar";
 
+  -- ── Hardware SHA-NI path (uses xmm0..xmm7, rdi=blk, r13=H, r15=K) ──
+  x_label "_sh_ni";
+  x_movdqu_load 7 r13 0;             -- [d, c, b, a]
+  x_movdqu_load 2 r13 16;            -- [h, g, f, e]
+  x_pshufd 7 7 177;                  -- 0xB1 -> [c, d, a, b]
+  x_pshufd 2 2 27;                   -- 0x1B -> [e, f, g, h]
+  x_movdqa 1 7;
+  x_palignr 1 2 8;                   -- xmm1 = STATE0 = [a, b, e, f]
+  x_shufps 2 7 228;                  -- 0xE4 -> xmm2 = STATE1 = [c, d, g, h]
+
+  x_mov_abs64 rax "_sha_bswap_mask";
+  x_movdqu_load 7 rax 0;
+  x_movdqu_load 3 rdi 0;  x_pshufb 3 7;
+  x_movdqu_load 4 rdi 16; x_pshufb 4 7;
+  x_movdqu_load 5 rdi 32; x_pshufb 5 7;
+  x_movdqu_load 6 rdi 48; x_pshufb 6 7;
+
+  x_mov_imm64 rcx 3;
+  x_label "_sh_ni_loop"
+  ];
+  shani_step4 3 4 5 6 0  true;
+  shani_step4 4 5 6 3 16 true;
+  shani_step4 5 6 3 4 32 true;
+  shani_step4 6 3 4 5 48 true;
+  [
+  x_add_ri r15 64;
+  x_sub_ri rcx 1;
+  x_jnz "_sh_ni_loop"
+  ];
+  shani_step4 3 4 5 6 0  false;
+  shani_step4 4 5 6 3 16 false;
+  shani_step4 5 6 3 4 32 false;
+  shani_step4 6 3 4 5 48 false;
+  [
+  -- Unpack STATE0=[a,b,e,f], STATE1=[c,d,g,h] back to H[0..3], H[4..7] and add saved H
+  x_pshufd 1 1 27;                   -- [f, e, b, a]
+  x_pshufd 2 2 177;                  -- [d, c, h, g]
+  x_movdqa 7 1;
+  x_shufps 7 2 228;                  -- [d, c, b, a]
+  x_palignr 2 1 8;                   -- [h, g, f, e]
+  x_movdqu_load 0 r13 0;
+  x_paddd_rr 7 0;
+  x_movdqu_load 3 r13 16;
+  x_paddd_rr 2 3;
+  x_movdqu_store r13 0 7;
+  x_movdqu_store r13 16 2;
+  x_pop r15; x_pop r14; x_pop r13; x_pop r12; x_pop rbp; x_pop rbx;
+  x_ret;
+
+  -- ── Portable Registerized 8x-Unrolled Scalar SHA-256 Fallback ──────
+  x_label "_sh_scalar";
   -- 1. Load W[0..15] from block (big-endian -> little-endian via bswap32)
   x_mov_imm64 rcx 0;
   x_label "_sh_w0";
-  x_mov_imm64 rax 16;
-  x_cmp_rr rcx rax;
+  x_cmp_ri rcx 16;
   x_jge "_sh_w0_done";
   x_load32_sib4 rax rdi rcx;
   x_bswap32_r rax;
@@ -95,129 +240,73 @@ export def rt_sha256_code = [
   x_jmp "_sh_w0";
   x_label "_sh_w0_done";
 
-  -- 2. Expand W[16..63]
-  x_mov_imm64 rcx 16;
+  -- 2. Expand W[16..63] via sliding pointer rbx = &W[i-16]
+  x_mov_rr rbx r12;
+  x_mov_imm64 rcx 48;
   x_label "_sh_w1";
-  x_mov_imm64 rax 64;
-  x_cmp_rr rcx rax;
-  x_jge "_sh_w1_done";
-  -- s0 = ror(W[i-15],7) ^ ror(W[i-15],18) ^ shr(W[i-15],3) -> r8
-  x_mov_rr rdx rcx; x_sub_ri rdx 15;
-  x_load32_sib4 rax r12 rdx;
+  x_load32_disp rax rbx 4;           -- W[i-15]
   x_mov32_rr r8 rax; x_ror32_ri r8 7;
   x_mov32_rr r9 rax; x_ror32_ri r9 18;
   x_xor32_rr r8 r9;
   x_shr32_ri rax 3;
-  x_xor32_rr r8 rax;
-  -- s1 = ror(W[i-2],17) ^ ror(W[i-2],19) ^ shr(W[i-2],10) -> r10
-  x_mov_rr rdx rcx; x_sub_ri rdx 2;
-  x_load32_sib4 rax r12 rdx;
+  x_xor32_rr r8 rax;                 -- s0
+  x_load32_disp rax rbx 56;          -- W[i-2]
   x_mov32_rr r10 rax; x_ror32_ri r10 17;
   x_mov32_rr r9 rax; x_ror32_ri r9 19;
   x_xor32_rr r10 r9;
   x_shr32_ri rax 10;
-  x_xor32_rr r10 rax;
-  -- W[i] = W[i-16] + s0 + W[i-7] + s1
-  x_mov_rr rdx rcx; x_sub_ri rdx 16;
-  x_load32_sib4 rax r12 rdx;
+  x_xor32_rr r10 rax;                -- s1
+  x_load32_disp rax rbx 0;           -- W[i-16]
   x_add32_rr rax r8;
-  x_mov_rr rdx rcx; x_sub_ri rdx 7;
-  x_load32_sib4 r9 r12 rdx;
+  x_load32_disp r9 rbx 36;           -- W[i-7]
   x_add32_rr rax r9;
   x_add32_rr rax r10;
-  x_store32_sib4 r12 rcx rax;
-  x_add_ri rcx 1;
-  x_jmp "_sh_w1";
-  x_label "_sh_w1_done";
+  x_store32_disp rbx 64 rax;         -- W[i]
+  x_add_ri rbx 4;
+  x_sub_ri rcx 1;
+  x_jnz "_sh_w1";
 
-  -- 3. Copy H[0..7] -> V[0..7] (a..h)
-  x_mov_imm64 rcx 0;
-  x_label "_sh_cpv";
-  x_mov_imm64 rax 8;
-  x_cmp_rr rcx rax;
-  x_jge "_sh_cpv_done";
-  x_load32_sib4 rax r13 rcx;
-  x_store32_sib4 r14 rcx rax;
-  x_add_ri rcx 1;
-  x_jmp "_sh_cpv";
-  x_label "_sh_cpv_done";
+  -- 3. Load H[0..7] directly into r8..r15; rbp = W, rsi = K, [rsp] = H
+  x_push r13;
+  x_mov_rr rbp r12;
+  x_mov_rr rsi r15;
+  x_load32_disp r8  r13 0;
+  x_load32_disp r9  r13 4;
+  x_load32_disp r10 r13 8;
+  x_load32_disp r11 r13 12;
+  x_load32_disp r12 r13 16;
+  x_load32_disp r14 r13 24;
+  x_load32_disp r15 r13 28;
+  x_load32_disp r13 r13 20;
 
-  -- 4. 64 compression rounds
-  x_mov_imm64 rcx 0;
-  x_label "_sh_rnd";
-  x_mov_imm64 rax 64;
-  x_cmp_rr rcx rax;
-  x_jge "_sh_rnd_done";
-  -- S1 = ror(e,6) ^ ror(e,11) ^ ror(e,25) -> r8
-  x_load32_disp rax r14 16;          -- e
-  x_mov32_rr r8 rax; x_ror32_ri r8 6;
-  x_mov32_rr r9 rax; x_ror32_ri r9 11;
-  x_xor32_rr r8 r9;
-  x_mov32_rr r9 rax; x_ror32_ri r9 25;
-  x_xor32_rr r8 r9;
-  -- ch = (e & f) ^ ((~e) & g) -> r9
-  x_load32_disp r9 r14 20;           -- f
-  x_and32_rr r9 rax;                 -- e & f
-  x_mov32_rr r10 rax;
-  x_not32_r r10;                     -- ~e
-  x_load32_disp r11 r14 24;          -- g
-  x_and32_rr r10 r11;                -- (~e) & g
-  x_xor32_rr r9 r10;                 -- ch
-  -- temp1 = h + S1 + ch + K[i] + W[i] -> rbx
-  x_load32_disp rbx r14 28;          -- h
-  x_add32_rr rbx r8;
-  x_add32_rr rbx r9;
-  x_load32_sib4 rax r15 rcx;         -- K[i]
-  x_add32_rr rbx rax;
-  x_load32_sib4 rax r12 rcx;         -- W[i]
-  x_add32_rr rbx rax;
+  -- 4. 8 iterations x 8 unrolled rounds = 64 rounds (zero memory/rotate traffic!)
+  x_mov_imm64 rcx 8;
+  x_label "_sh_rnd"
+  ];
+  sha_scalar_rnd r8  r9  r10 r11 r12 r13 r14 r15 0;
+  sha_scalar_rnd r15 r8  r9  r10 r11 r12 r13 r14 4;
+  sha_scalar_rnd r14 r15 r8  r9  r10 r11 r12 r13 8;
+  sha_scalar_rnd r13 r14 r15 r8  r9  r10 r11 r12 12;
+  sha_scalar_rnd r12 r13 r14 r15 r8  r9  r10 r11 16;
+  sha_scalar_rnd r11 r12 r13 r14 r15 r8  r9  r10 20;
+  sha_scalar_rnd r10 r11 r12 r13 r14 r15 r8  r9  24;
+  sha_scalar_rnd r9  r10 r11 r12 r13 r14 r15 r8  28;
+  [
+  x_add_ri rbp 32;
+  x_add_ri rsi 32;
+  x_sub_ri rcx 1;
+  x_jnz "_sh_rnd";
 
-  -- S0 = ror(a,2) ^ ror(a,13) ^ ror(a,22) -> r8
-  x_load32_disp rax r14 0;           -- a
-  x_mov32_rr r8 rax; x_ror32_ri r8 2;
-  x_mov32_rr r9 rax; x_ror32_ri r9 13;
-  x_xor32_rr r8 r9;
-  x_mov32_rr r9 rax; x_ror32_ri r9 22;
-  x_xor32_rr r8 r9;
-  -- maj = (a & b) ^ (a & c) ^ (b & c) -> r9
-  x_load32_disp r10 r14 4;           -- b
-  x_load32_disp r11 r14 8;           -- c
-  x_mov32_rr r9 rax; x_and32_rr r9 r10;      -- a & b
-  x_mov32_rr rdx rax; x_and32_rr rdx r11;    -- a & c
-  x_xor32_rr r9 rdx;
-  x_mov32_rr rdx r10; x_and32_rr rdx r11;    -- b & c
-  x_xor32_rr r9 rdx;
-  -- temp2 = S0 + maj -> rbp
-  x_mov32_rr rbp r8;
-  x_add32_rr rbp r9;
-
-  -- Rotate state: h=g, g=f, f=e, e=d+temp1, d=c, c=b, b=a, a=temp1+temp2
-  x_load32_disp rax r14 24; x_store32_disp r14 28 rax;  -- h = g
-  x_load32_disp rax r14 20; x_store32_disp r14 24 rax;  -- g = f
-  x_load32_disp rax r14 16; x_store32_disp r14 20 rax;  -- f = e
-  x_load32_disp rax r14 12; x_add32_rr rax rbx; x_store32_disp r14 16 rax; -- e = d + temp1
-  x_load32_disp rax r14 8;  x_store32_disp r14 12 rax;  -- d = c
-  x_load32_disp rax r14 4;  x_store32_disp r14 8 rax;   -- c = b
-  x_load32_disp rax r14 0;  x_store32_disp r14 4 rax;   -- b = a
-  x_mov32_rr rax rbx; x_add32_rr rax rbp; x_store32_disp r14 0 rax; -- a = temp1 + temp2
-
-  x_add_ri rcx 1;
-  x_jmp "_sh_rnd";
-  x_label "_sh_rnd_done";
-
-  -- 5. H[i] += V[i]
-  x_mov_imm64 rcx 0;
-  x_label "_sh_addh";
-  x_mov_imm64 rax 8;
-  x_cmp_rr rcx rax;
-  x_jge "_sh_addh_done";
-  x_load32_sib4 rax r13 rcx;
-  x_load32_sib4 rdx r14 rcx;
-  x_add32_rr rax rdx;
-  x_store32_sib4 r13 rcx rax;
-  x_add_ri rcx 1;
-  x_jmp "_sh_addh";
-  x_label "_sh_addh_done";
+  -- 5. H[0..7] += (r8..r15)
+  x_pop rbx;                         -- saved H ptr
+  x_load32_disp rax rbx 0;  x_add32_rr rax r8;  x_store32_disp rbx 0  rax;
+  x_load32_disp rax rbx 4;  x_add32_rr rax r9;  x_store32_disp rbx 4  rax;
+  x_load32_disp rax rbx 8;  x_add32_rr rax r10; x_store32_disp rbx 8  rax;
+  x_load32_disp rax rbx 12; x_add32_rr rax r11; x_store32_disp rbx 12 rax;
+  x_load32_disp rax rbx 16; x_add32_rr rax r12; x_store32_disp rbx 16 rax;
+  x_load32_disp rax rbx 20; x_add32_rr rax r13; x_store32_disp rbx 20 rax;
+  x_load32_disp rax rbx 24; x_add32_rr rax r14; x_store32_disp rbx 24 rax;
+  x_load32_disp rax rbx 28; x_add32_rr rax r15; x_store32_disp rbx 28 rax;
 
   x_pop r15; x_pop r14; x_pop r13; x_pop r12; x_pop rbp; x_pop rbx;
   x_ret;
@@ -311,7 +400,7 @@ export def rt_sha256_code = [
 
   x_pop r13; x_pop r12; x_pop rbp; x_pop rbx;
   x_ret
-]
+]])
 
 export def rt_sha256_reentrant_code = [
   -- Reentrant, non-destructive SHA-256 into 32-byte raw big-endian output buffer.
@@ -387,8 +476,9 @@ export def rt_sha256_reentrant_code = [
   x_call "_rt_sha256_compress_frame";
   x_cmp_ri r15 64;
   x_jbe "_sb_write_out";
-  -- Compress tail block 1
-  x_mov_rr rdi r8; x_add_ri rdi 64;
+  -- Compress tail block 1.  The compressor clobbers r8 (caller-saved),
+  -- so re-derive the second block pointer from the callee-saved frame base.
+  x_mov_rr rdi rbx; x_add_ri rdi 384; -- frame + 320 (tail) + 64
   x_mov_rr rsi rbx;
   x_call "_rt_sha256_compress_frame";
 
