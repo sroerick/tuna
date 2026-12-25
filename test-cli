@@ -58,6 +58,7 @@ export def main _ =
            in
            let _ = cli_eprintln ("failing:" ++ int_to_bytes code) in
            cli_exit code
+       | <"some" | "silent", _> -> <>
        | _ ->
            let _ = cli_println "empty" in
            <>)
@@ -69,6 +70,8 @@ EOF
 
 # Zero args
 [[ $("$tmp/probe") == "empty" ]]
+# Silent <> return after cli.args produces empty stdout (no spurious <>)
+[[ -z $("$tmp/probe" silent) ]]
 # Multi-arg + flags
 [[ $("$tmp/probe" -v echo alpha beta gamma) == "V:alpha|beta|gamma" ]]
 # Runtime -- separator forwards runtime-looking flags to user program

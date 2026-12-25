@@ -3679,6 +3679,7 @@ def host_gpu_code = asm_pack_items [
 def host_cli_code = asm_pack_items [
   -- cli.args(_) -> List(String) of user CLI arguments
   x_label "_rh_cli_args";
+  x_mov_imm64 rax 1; x_store_disp r14 rim_off_cli_io_used rax;
   x_load_disp rbx r14 rim_off_cli_argc;
   x_load_disp r12 r14 rim_off_cli_argv;
   x_mov_imm64 r13 0;                   -- acc list (Leaf = [])
