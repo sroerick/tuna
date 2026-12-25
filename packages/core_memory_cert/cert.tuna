@@ -908,6 +908,41 @@ def mc_chain_branch_arm_region_ok helpers fname params pat guard body =
               go arms
         | _ -> false
 
+def mc_chain_seq_arm_region_ok helpers fname params pat guard body =
+  match params with
+  | [] -> false
+  | _param :: extras ->
+      let pvars = mc_pat_var_names pat in
+      let allowed = list_concat [pvars; extras] in
+      let base_ok =
+        mc_callee_guard_ok_params fname params pat guard
+        && not (mc_helper_pat_binds_any params pat)
+        && not (mc_pat_binds_name fname pat)
+        && not (mc_helper_binds_any params body)
+        && not (mc_expr_binds_name fname body)
+        && not (mc_expr_refs_name fname body)
+      in
+      if not base_ok then false
+      else
+        let rec go expr allow calls =
+          match expr with
+          | <"e_let" | bname, false, [], rhs, rest> ->
+              let call_t =
+                mc_chain_call_target_allowed helpers fname params pat allow rhs
+              in
+              (match call_t with
+               | <"ok" | _, _, _> ->
+                   if calls >= 2 then false
+                   else if bname == fname || mc_name_in bname params || mc_name_in bname allow then false
+                   else go rest (bname :: allow) (calls + 1)
+               | _ ->
+                   if calls > 0 then mc_callee_expr_pure allow expr
+                   else false)
+          | _ ->
+              if calls > 0 then mc_callee_expr_pure allow expr else false
+        in
+        go body allowed 0
+
 export def mc_callee_body_ok_helpers helpers fname params body =
   if not (mc_helper_params_ok fname params) then false
   else
@@ -926,6 +961,8 @@ export def mc_callee_body_ok_helpers helpers fname params body =
                       if mc_callee_arm_ok_params fname params pat guard abody then
                         true
                       else if mc_chain_branch_arm_region_ok helpers fname params pat guard abody then
+                        true
+                      else if mc_chain_seq_arm_region_ok helpers fname params pat guard abody then
                         true
                       else
                         (match mc_chain_arm_target helpers fname params pat guard abody with
@@ -1013,6 +1050,26 @@ def mc_chain_branch_matches_val helpers fname val params pat body =
           go arms
       | _ -> false
 
+def mc_chain_seq_matches_val helpers fname val params pat body =
+  match params with
+  | [] -> false
+  | _param :: extras ->
+      let allowed = list_concat [mc_pat_var_names pat; extras] in
+      let rec go expr allow =
+        match expr with
+        | <"e_let" | bname, false, [], rhs, rest> ->
+            (match mc_chain_call_target_allowed helpers fname params pat allow rhs with
+             | <"ok" | _, iparams, ibody> ->
+                 (match iparams with
+                  | ip0 :: _ ->
+                      mc_callee_matches_val val ip0 ibody
+                      && go rest (bname :: allow)
+                  | [] -> false)
+             | _ -> true)
+        | _ -> true
+      in
+      go body allowed
+
 def mc_callee_matches_val_helpers helpers fname val params body =
   match params with
   | [] -> false
@@ -1031,6 +1088,8 @@ def mc_callee_matches_val_helpers helpers fname val params body =
                       true
                     else if mc_chain_branch_arm_region_ok helpers fname params pat guard abody then
                       mc_chain_branch_matches_val helpers fname val params pat abody
+                    else if mc_chain_seq_arm_region_ok helpers fname params pat guard abody then
+                      mc_chain_seq_matches_val helpers fname val params pat abody
                     else
                       (match mc_chain_arm_target helpers fname params pat guard abody with
                        | <"ok" | inner, iparams, ibody> ->
@@ -1539,6 +1598,44 @@ def rec mc_plan_scalar_ok helpers name val shadows plan =
                 go arms
           | _ -> false
   in
+  let seq_call_scalar_ok fname params pextras pat abody =
+    match params with
+    | [] -> false
+    | _param :: _ ->
+        let pvars = mc_pat_var_names pat in
+        let allowed = list_concat [pvars; pextras] in
+        let base_ok =
+          not (mc_helper_pat_binds_any params pat)
+          && not (mc_pat_binds_name fname pat)
+          && not (mc_helper_binds_any params abody)
+          && not (mc_expr_binds_name fname abody)
+          && not (mc_expr_refs_name fname abody)
+        in
+        if not base_ok then false
+        else
+          let rec go expr pvs allow budget calls =
+            match expr with
+            | <"e_let" | bname, false, [], rhs, rest> ->
+                (match mc_chain_call_target_allowed helpers fname params pat allow rhs with
+                 | <"ok" | _, iparams, ibody> ->
+                     if calls >= 2 || budget <= 0 then false
+                     else if mc_name_in bname allow || mc_name_in bname forbidden then false
+                     else if not (inner_body_scalar_ok iparams ibody) then false
+                     else
+                       go rest (bname :: pvs) (bname :: allow) (budget - 1) (calls + 1)
+                 | _ ->
+                     if calls > 0 then
+                       mc_callee_expr_scalar_inline_ok
+                         pvs pextras forbidden budget expr
+                     else false)
+            | _ ->
+                if calls > 0 then
+                  mc_callee_expr_scalar_inline_ok
+                    pvs pextras forbidden budget expr
+                else false
+          in
+          go abody pvars allowed 4 0
+  in
   let arm_scalar_ok fname params pextras pat guard abody =
     let gok =
       match guard with
@@ -1558,7 +1655,9 @@ def rec mc_plan_scalar_ok helpers name val shadows plan =
       (match mc_chain_arm_target helpers fname params pat guard abody with
        | <"ok" | _inner, iparams, ibody> ->
            inner_body_scalar_ok iparams ibody
-       | _ -> branch_scalar_ok fname params pextras pat abody)
+       | _ ->
+           branch_scalar_ok fname params pextras pat abody
+           || seq_call_scalar_ok fname params pextras pat abody)
   in
   let rec call_ok fname extras =
     if fname == name || not (mc_scalar_val_expr val) then false
@@ -2407,6 +2506,31 @@ def mc_chain_branch_arm_keys helpers fname params pat allowed body =
       go arms
   | _ -> []
 
+def mc_chain_call_key helpers fname params pat allowed rhs =
+  match mc_chain_call_target_allowed helpers fname params pat allowed rhs with
+  | <"ok" | inner, iparams, ibody> ->
+      <"chain-call" | inner, iparams,
+        mc_callee_summary_params inner iparams ibody,
+        mc_expr_key rhs>
+  | _ -> <"pure-tail" | mc_expr_key rhs>
+
+def mc_chain_seq_call_keys helpers fname params pat allowed body =
+  match body with
+  | <"e_let" | b1, false, [], rhs1, rest1> ->
+      let k1 = mc_chain_call_key helpers fname params pat allowed rhs1 in
+      let allowed1 = b1 :: allowed in
+      (match rest1 with
+       | <"e_let" | b2, false, [], rhs2, _> ->
+           (match mc_chain_call_target_allowed helpers fname params pat allowed1 rhs2 with
+            | <"ok" | inner, iparams, ibody> ->
+                [k1;
+                 <"chain-call" | inner, iparams,
+                   mc_callee_summary_params inner iparams ibody,
+                   mc_expr_key rhs2>]
+            | _ -> [k1])
+       | _ -> [k1])
+  | _ -> []
+
 def mc_chain_arm_key helpers fname params pat guard body =
   match mc_chain_arm_target helpers fname params pat guard body with
   | <"ok" | inner, iparams, ibody> ->
@@ -2423,6 +2547,14 @@ def mc_chain_arm_key helpers fname params pat guard body =
            in
            <"branch-chain" | mc_expr_key body,
              mc_chain_branch_arm_keys helpers fname params pat allowed body>
+       | <"e_let" | _, false, [], _, _> ->
+           let allowed =
+             match params with
+             | _ :: extras -> list_concat [mc_pat_var_names pat; extras]
+             | [] -> []
+           in
+           <"call-chain" | mc_expr_key body,
+             mc_chain_seq_call_keys helpers fname params pat allowed body>
        | _ -> <"flat" |>)
 
 def mc_chain_keys helpers fname params body =
@@ -3835,7 +3967,7 @@ spec mc_verify_named_scalar
     let c3 = mc_emit_named_cert_helpers helpers3 "tmp" val call3 in
     mc_verify_named_helpers helpers2 "tmp" val call2 c2 == #region
     && mc_verify_named_helpers helpers3 "tmp" val call3 c3 == #region
-  accept "2-hop pure helper chain call region certificate is valid" =
+  accept "2-hop pure helper chain region certificate is valid" =
     let val = <"e_fork" | <"e_var" | "root">, <"e_var" | "root">> in
     let hp = <"p_fork" | <"p_var" | "a">, <"p_var" | "b">> in
     let g = <"e_binop" | "==", <"e_var" | "a">, <"e_var" | "k">> in
@@ -3855,7 +3987,26 @@ spec mc_verify_named_scalar
       <"e_var" | "k">> in
     let c = mc_emit_named_cert_helpers helpers "tmp" val call in
     mc_verify_named_helpers helpers "tmp" val call c == #region
-    && mc_verify_callee_summary_helpers helpers "outer2" ["p"; "k"]
+  accept "2-hop pure helper chain summary self-verifies" =
+    let val = <"e_fork" | <"e_var" | "root">, <"e_var" | "root">> in
+    let hp = <"p_fork" | <"p_var" | "a">, <"p_var" | "b">> in
+    let g = <"e_binop" | "==", <"e_var" | "a">, <"e_var" | "k">> in
+    let bx = <"e_binop" | "+", <"e_var" | "a">, <"e_var" | "b">> in
+    let inner_body = <"e_match" | <"e_var" | "p">,
+      [<"arm" | hp, <g>, bx>; <"arm" | hp, <>, <"e_var" | "b">>]> in
+    let call_inner = <"e_app" |
+      <"e_app" | <"e_var" | "inner2">, <"e_var" | "p">>,
+      <"e_var" | "k">> in
+    let outer_body = <"e_match" | <"e_var" | "p">,
+      [<"arm" | hp, <>, call_inner>]> in
+    let h_inner = <"helper2" | "inner2", "p", "k", inner_body> in
+    let h_outer = <"helper2" | "outer2", "p", "k", outer_body> in
+    let helpers = [h_inner; h_outer] in
+    let call = <"e_app" |
+      <"e_app" | <"e_var" | "outer2">, <"e_var" | "tmp">>,
+      <"e_var" | "k">> in
+    let c = mc_emit_named_cert_helpers helpers "tmp" val call in
+    mc_verify_callee_summary_helpers helpers "outer2" ["p"; "k"]
          outer_body
          (mc_callee_summary_helpers helpers "outer2" ["p"; "k"]
            outer_body) == true

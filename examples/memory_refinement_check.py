@@ -749,6 +749,49 @@ absent("aot-scalar-branch-no-call-region-alloc", aot_scalar_branch, [
     "vm_off_top", "_aot_call_depth", "x_call", "x_push", "x_pop",
 ])
 
+aot_scalar_calllet = region(
+    aot_src,
+    'def emit_scalar_chain_call_at emit_e ctx env lfns leaf_base types slot fb_lbl val outer_param inner call_args acc lid target_ty =',
+    'def emit_scalar_chain_arm emit_e args =',
+    "aot-scalar-calllet")
+ordered("aot-scalar-calllet", aot_scalar_calllet, [
+    'def emit_scalar_chain_call_at emit_e ctx env lfns leaf_base types slot fb_lbl val outer_param inner call_args acc lid target_ty =',
+    'if v != outer_param then',
+    'emit_scalar_chain_target emit_e ctx env lfns leaf_base types slot fb_lbl val inner iargs acc lid target_ty',
+    'def emit_scalar_chain_after_first emit_e ctx env1 lfns leaf_base types base fb_lbl val outer_param rest1 acc lid target_ty =',
+    '| <"e_let" | b2, false, [], rhs2, rest2> ->',
+    'match collect_app rhs2 with',
+    '| <"call" | inner2, args2> ->',
+    'emit_scalar_chain_call_at emit_e ctx env1 lfns leaf_base types (base + 1) fb_lbl val outer_param inner2 args2 acc lid target_ty',
+    'let a_store2 = x_store_disp rbp (slot_disp (base + 1)) rax :: a2 in',
+    'let env2 = map_put b2 (<base + 1, t2>) env1 in',
+    'emit_e ctx env2 lfns (base + 2) false rest2 a_store2 l2',
+    'emit_e ctx env1 lfns (base + 1) false rest1 acc lid',
+    'def emit_scalar_chain_callseq emit_e args =',
+    '| <"e_let" | b1, false, [], rhs1, rest1> ->',
+    'match collect_app rhs1 with',
+    '| <"call" | inner1, args1> ->',
+    'emit_scalar_chain_call_at emit_e ctx env2 lfns leaf_base types next_slot fb_lbl val outer_param inner1 args1 acc lid target_ty',
+    'let a_store1 = x_store_disp rbp (slot_disp next_slot) rax :: a1 in',
+    'let env1 = map_put b1 (<next_slot, t1>) env2 in',
+    'emit_scalar_chain_after_first emit_e ctx env1 lfns leaf_base types next_slot fb_lbl val outer_param rest1 a_store1 l1 target_ty',
+])
+ordered("aot-scalar-calllet-dispatch", region(
+    aot_src,
+    'def emit_scalar_chain_arm emit_e args =',
+    'def emit_scalar_outer_helper_body',
+    "aot-scalar-calllet-dispatch"), [
+    '| <"e_match" | _, _> ->',
+    'emit_scalar_chain_branch emit_e args',
+    '| <"e_let" | _, false, [], _, _> ->',
+    'emit_scalar_chain_callseq emit_e args',
+])
+absent("aot-scalar-calllet-no-call-region-alloc", aot_scalar_calllet, [
+    "_vm_alloc", "_aot_alloc", "emit_region_ctor", "emit_region_alloc",
+    "emit_region_build", "emit_region_call", "region_rollback_code",
+    "vm_off_top", "_aot_call_depth", "x_call", "x_push", "x_pop",
+])
+
 aot_quick_ty = region(
     aot_src,
     'def quick_merge_ty cur tb =',
@@ -823,6 +866,116 @@ ordered("cert-helper-body-branch-region", region(
     'else if mc_chain_branch_arm_region_ok helpers fname params pat guard abody then',
     'true',
     'mc_chain_arm_target helpers fname params pat guard abody with',
+])
+
+cert_chain_seq_region = region(
+    cert_src,
+    'def mc_chain_seq_arm_region_ok helpers fname params pat guard body =',
+    'export def mc_callee_body_ok_helpers helpers fname params body =',
+    "cert-chain-seq-region")
+ordered("cert-chain-seq-region", cert_chain_seq_region, [
+    'def mc_chain_seq_arm_region_ok helpers fname params pat guard body =',
+    'mc_callee_guard_ok_params fname params pat guard',
+    'not (mc_helper_binds_any params body)',
+    'not (mc_expr_refs_name fname body)',
+    'let rec go expr allow calls =',
+    'mc_chain_call_target_allowed helpers fname params pat allow rhs',
+    '| <"ok" | _, _, _> ->',
+    'if calls >= 2 then false',
+    'else if bname == fname || mc_name_in bname params || mc_name_in bname allow then false',
+    'else go rest (bname :: allow) (calls + 1)',
+    'if calls > 0 then mc_callee_expr_pure allow expr',
+    'go body allowed 0',
+])
+ordered("cert-helper-body-seq-region", region(
+    cert_src,
+    'export def mc_callee_body_ok_helpers helpers fname params body =',
+    'def rec mc_call_pat_val_ok val pat =',
+    "cert-helper-body-seq-region"), [
+    'else if mc_chain_branch_arm_region_ok helpers fname params pat guard abody then',
+    'true',
+    'else if mc_chain_seq_arm_region_ok helpers fname params pat guard abody then',
+    'true',
+])
+cert_chain_seq_matches = region(
+    cert_src,
+    'def mc_chain_seq_matches_val helpers fname val params pat body =',
+    'def mc_callee_matches_val_helpers helpers fname val params body =',
+    "cert-chain-seq-match-val")
+ordered("cert-chain-seq-match-val", cert_chain_seq_matches, [
+    'def mc_chain_seq_matches_val helpers fname val params pat body =',
+    '| <"e_let" | bname, false, [], rhs, rest> ->',
+    'mc_chain_call_target_allowed helpers fname params pat allow rhs with',
+    '| <"ok" | _, iparams, ibody> ->',
+    '| ip0 :: _ ->',
+    'mc_callee_matches_val val ip0 ibody',
+    '&& go rest (bname :: allow)',
+])
+ordered("cert-matches-val-seq", region(
+    cert_src,
+    'def mc_callee_matches_val_helpers helpers fname val params body =',
+    'export def mc_plan_call_region_ok helpers name val fname extras =',
+    "cert-matches-val-seq"), [
+    'else if mc_chain_branch_arm_region_ok helpers fname params pat guard abody then',
+    'mc_chain_branch_matches_val helpers fname val params pat abody',
+    'else if mc_chain_seq_arm_region_ok helpers fname params pat guard abody then',
+    'mc_chain_seq_matches_val helpers fname val params pat abody',
+])
+cert_seq_scalar = region(
+    cert_src,
+    '  let seq_call_scalar_ok fname params pextras pat abody =',
+    '  let arm_scalar_ok fname params pextras pat guard abody =',
+    "cert-scalar-seq-calllet")
+ordered("cert-scalar-seq-calllet", cert_seq_scalar, [
+    'let seq_call_scalar_ok fname params pextras pat abody =',
+    'not (mc_helper_binds_any params abody)',
+    'not (mc_expr_refs_name fname abody)',
+    'let rec go expr pvs allow budget calls =',
+    'mc_chain_call_target_allowed helpers fname params pat allow rhs with',
+    '| <"ok" | _, iparams, ibody> ->',
+    'if calls >= 2 || budget <= 0 then false',
+    'else if mc_name_in bname allow || mc_name_in bname forbidden then false',
+    'else if not (inner_body_scalar_ok iparams ibody) then false',
+    'else',
+    'go rest (bname :: pvs) (bname :: allow) (budget - 1) (calls + 1)',
+    'mc_callee_expr_scalar_inline_ok',
+    'pvs pextras forbidden budget expr',
+    'go abody pvars allowed 4 0',
+])
+ordered("cert-arm-seq-fallback", region(
+    cert_src,
+    '  let arm_scalar_ok fname params pextras pat guard abody =',
+    '  let rec call_ok fname extras =',
+    "cert-arm-seq-fallback"), [
+    '| _ ->',
+    'branch_scalar_ok fname params pextras pat abody',
+    '|| seq_call_scalar_ok fname params pextras pat abody',
+])
+cert_seq_keys = region(
+    cert_src,
+    'def mc_chain_call_key helpers fname params pat allowed rhs =',
+    'def mc_chain_arm_key helpers fname params pat guard body =',
+    "cert-chain-seq-keys")
+ordered("cert-chain-seq-keys", cert_seq_keys, [
+    'def mc_chain_call_key helpers fname params pat allowed rhs =',
+    'mc_chain_call_target_allowed helpers fname params pat allowed rhs with',
+    '| <"ok" | inner, iparams, ibody> ->',
+    'mc_callee_summary_params inner iparams ibody',
+    '| _ -> <"pure-tail" | mc_expr_key rhs>',
+    'def mc_chain_seq_call_keys helpers fname params pat allowed body =',
+    'let k1 = mc_chain_call_key helpers fname params pat allowed rhs1 in',
+    'let allowed1 = b1 :: allowed in',
+    'mc_chain_call_target_allowed helpers fname params pat allowed1 rhs2 with',
+    '[k1;',
+])
+ordered("cert-chain-arm-key-calllet", region(
+    cert_src,
+    'def mc_chain_arm_key helpers fname params pat guard body =',
+    'def mc_chain_keys helpers fname params body =',
+    "cert-chain-arm-key-calllet"), [
+    '| <"e_let" | _, false, [], _, _> ->',
+    '<"call-chain" | mc_expr_key body,',
+    'mc_chain_seq_call_keys helpers fname params pat allowed body>',
 ])
 
 cert_branch_scalar = region(
