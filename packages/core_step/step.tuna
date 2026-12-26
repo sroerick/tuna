@@ -1,0 +1,221 @@
+-- core/step: Pure-Tuna Continuation, Checkpointing, Time-Travel & Multiverse Forking
+-- Ported from NeoOS `step_core.tuna` onto tuna-native's native `tree.step` VM protocol.
+--
+-- Native VM state rose-tree shape:
+--   <"vm" | "run",      fn_tree, arg,    stack, dirty>
+--   <"vm" | "deliver",  val,     <>,     stack, dirty>
+--   <"vm" | "normal",   val,     <>,     stack, dirty>
+--   <"vm" | "pending",  op_name, op_arg, stack, dirty>
+--   <"vm" | "trapped",  err_msg, <>,     stack, dirty>
+--   <"vm" | "overflow", fn_tree, arg,    stack, dirty>
+--
+-- Because paused VM states are first-class immutable binary trees, they support
+-- deterministic step checkpointing, O(1) rewinding, CAS serialization (`store.put`),
+-- multiverse speculative branching, pure offline algebraic effect handlers,
+-- mid-flight continuation patching, and deterministic step-budget measurement.
+
+import "core/std" [list_rev, list_len, list_map, list_nth]
+
+-- --- 1. VM State Constructors & Accessors ---
+
+export def step_init fn_tree arg =
+  <"vm" | "run", fn_tree, arg, <>, <>>
+
+export def step_deliver answer state =
+  match state with
+  | <"vm" | "pending", _, _, stack, dirty> ->
+      <"vm" | "deliver", answer, <>, stack, dirty>
+  | _ -> state
+
+export def step_once fuel state =
+  prim("tree.step", fuel, state)
+
+export def step_mode state =
+  match state with
+  | <"vm" | mode, _, _, _, _> -> mode
+  | _ -> "invalid"
+
+export def step_is_normal state =
+  match state with
+  | <"vm" | "normal", _, _, _, _> -> true
+  | _ -> false
+
+export def step_is_pending state =
+  match state with
+  | <"vm" | "pending", _, _, _, _> -> true
+  | _ -> false
+
+export def step_value state =
+  match state with
+  | <"vm" | "normal", v, _, _, _> -> <"some" | v>
+  | _ -> <"none" |>
+
+export def step_pending_op state =
+  match state with
+  | <"vm" | "pending", op, arg, _, _> -> <"some" | <op, arg>>
+  | _ -> <"none" |>
+
+-- Replace the active function/argument in a paused "run" or "pending" continuation
+-- while preserving the exact continuation stack (mid-flight code patching).
+export def step_patch_run new_fn new_arg state =
+  match state with
+  | <"vm" | _, _, _, stack, dirty> ->
+      <"vm" | "run", new_fn, new_arg, stack, dirty>
+  | _ -> state
+
+-- --- 2. Step-by-Step Checkpoint Trace & Time-Travel Rewind ---
+-- Runs [state] in slices of [slice_fuel] for at most [max_slices] slices.
+-- Returns <"trace" | checkpoints, final_state, slices_used>
+-- where each checkpoint is <"ckpt" | idx, fuel_so_far, state_hash, state>.
+
+def rec trace_loop slice_fuel rem idx fuel_acc acc state =
+  let ckpt = <"ckpt" | idx, fuel_acc, prim("tree.hash", state), state> in
+  let acc1 = ckpt :: acc in
+  match rem <= 0 with
+  | true -> <"trace" | list_rev acc1, state, idx>
+  | false ->
+      let next_st = step_once slice_fuel state in
+      let next_fuel = fuel_acc + slice_fuel in
+      match next_st with
+      | <"vm" | "run", _, _, _, _> ->
+          trace_loop slice_fuel (rem - 1) (idx + 1) next_fuel acc1 next_st
+      | <"vm" | "deliver", _, _, _, _> ->
+          trace_loop slice_fuel (rem - 1) (idx + 1) next_fuel acc1 next_st
+      | _ ->
+          let last = <"ckpt" | idx + 1, next_fuel, prim("tree.hash", next_st), next_st> in
+          <"trace" | list_rev (last :: acc1), next_st, idx + 1>
+
+export def trace_checkpoints slice_fuel max_slices state =
+  trace_loop slice_fuel max_slices 0 0 [] state
+
+export def rewind_checkpoint checkpoints idx =
+  match list_nth idx checkpoints with
+  | <"some" | <"ckpt" | _, _, _, st>> -> <"some" | st>
+  | _ -> <"none" |>
+
+-- --- 3. Multiverse Speculative Forking (Branched Execution) ---
+-- Given a paused <"vm" | "pending", ...> continuation and candidate [answers],
+-- forks the exact mid-flight stack once per answer and steps each universe.
+-- Returns list of <"universe" | answer, final_state>.
+
+def run_universe fuel paused_state ans =
+  let outcome = step_once fuel (step_deliver ans paused_state) in
+  <"universe" | ans, outcome>
+
+export def multiverse_fork fuel paused_state answers =
+  list_map (run_universe fuel paused_state) answers
+
+-- --- 4. Pure Algebraic Effect Handler (Offline Mocking / Sandboxed Replay) ---
+-- Intercepts every <"vm" | "pending", op, arg, stack, dirty>, computes
+-- (handler_fn op arg) purely, delivers the result, and resumes.
+-- Returns <"handled" | final_state, effects_handled, slices_used>.
+
+def rec handle_loop fuel rem_eff eff_cnt slices handler_fn state =
+  let next_st = step_once fuel state in
+  let s1 = slices + 1 in
+  match next_st with
+  | <"vm" | "normal", _, _, _, _> ->
+      <"handled" | next_st, eff_cnt, s1>
+  | <"vm" | "trapped", _, _, _, _> ->
+      <"handled" | next_st, eff_cnt, s1>
+  | <"vm" | "overflow", _, _, _, _> ->
+      <"handled" | next_st, eff_cnt, s1>
+  | <"vm" | "pending", op, arg, _, _> ->
+      (match rem_eff <= 0 with
+       | true -> <"handled" | next_st, eff_cnt, s1>
+       | false ->
+           let ans = handler_fn op arg in
+           handle_loop fuel (rem_eff - 1) (eff_cnt + 1) s1 handler_fn (step_deliver ans next_st))
+  | _ ->
+      (match rem_eff <= 0 with
+       | true -> <"handled" | next_st, eff_cnt, s1>
+       | false ->
+           handle_loop fuel (rem_eff - 1) eff_cnt s1 handler_fn next_st)
+
+export def with_handler fuel max_effects handler_fn state =
+  handle_loop fuel max_effects 0 0 handler_fn state
+
+-- --- 5. Deterministic Fuel-Bracket Step Measurement ---
+-- Counts how many fuel slices of [granularity] are needed to reach normal form
+-- (useful for empirical Big-O cross-checking via `tree.step`).
+-- Returns <"measured" | status, fuel_bound, val_opt>.
+
+def rec measure_loop gran rem used state =
+  let next_st = step_once gran state in
+  let used1 = used + gran in
+  match next_st with
+  | <"vm" | "normal", v, _, _, _> ->
+      <"measured" | "normal", used1, <"some" | v>>
+  | <"vm" | "run", _, _, _, _> ->
+      (match rem <= 1 with
+       | true -> <"measured" | "exhausted", used1, <"none" |>>
+       | false -> measure_loop gran (rem - 1) used1 next_st)
+  | <"vm" | "deliver", _, _, _, _> ->
+      (match rem <= 1 with
+       | true -> <"measured" | "exhausted", used1, <"none" |>>
+       | false -> measure_loop gran (rem - 1) used1 next_st)
+  | <"vm" | mode, _, _, _, _> ->
+      <"measured" | mode, used1, <"none" |>>
+  | _ ->
+      <"measured" | "invalid", used1, <"none" |>>
+
+export def measure_steps gran max_slices fn_tree arg =
+  measure_loop gran max_slices 0 (step_init fn_tree arg)
+
+-- --- 6. Specs & Self-Tests ---
+
+def sample_guest _ =
+  let t1 = prim("host.now_ns", <>) in
+  let t2 = prim("host.now_ns", <>) in
+  t1 + t2
+
+def rec sample_sum n =
+  match n <= 0 with
+  | true -> 0
+  | false -> n + sample_sum (n - 1)
+
+def sample_handler op _ =
+  match op with
+  | "host.now_ns" -> 21
+  | _ -> 0
+
+def extract_universe_val u =
+  match u with
+  | <"universe" | _, <"vm" | "normal", v, _, _, _>> -> v
+  | _ -> -1
+
+spec multiverse_fork
+  "Pure-Tuna portable continuations, time-travel checkpoints, multiverse branching, and offline effect handlers."
+  status implemented
+  caps []
+  accept "multiverse_fork branches a paused host effect into multiple independent universes" =
+    let guest = fn _ -> prim("host.now_ns", <>) + 1 in
+    let paused = step_once 200 (step_init guest <>) in
+    let univs = multiverse_fork 1000 paused [10; 41; 99] in
+    let vals = list_map extract_universe_val univs in
+    step_is_pending paused && vals == [11; 42; 100]
+  accept "with_handler mocks multiple host effects purely offline" =
+    match with_handler 500 10 sample_handler (step_init sample_guest <>) with
+    | <"handled" | <"vm" | "normal", 42, _, _, _>, 2, _> -> true
+    | _ -> false
+  accept "trace_checkpoints records history and rewinds to any prior state" =
+    match trace_checkpoints 150 60 (step_init sample_sum 6) with
+    | <"trace" | ckpts, <"vm" | "normal", 21, _, _, _>, slices> ->
+        let n_ckpts = list_len ckpts in
+        (match rewind_checkpoint ckpts 1 with
+         | <"some" | st1> ->
+             let resumed = step_once 20000 st1 in
+             slices >= 2 && n_ckpts >= 3 && step_value resumed == <"some" | 21>
+         | _ -> false)
+    | _ -> false
+  accept "step_patch_run swaps active computation while preserving stack" =
+    let guest = fn _ -> prim("host.now_ns", <>) + 100 in
+    let paused = step_once 200 (step_init guest <>) in
+    let patched = step_patch_run (fn x -> x * 2) 21 paused in
+    let out = step_once 2000 patched in
+    step_value out == <"some" | 142>
+  accept "measure_steps scales monotonically with input size" =
+    match <measure_steps 20 200 sample_sum 4, measure_steps 20 200 sample_sum 20> with
+    | << "measured" | "normal", f1, <"some" | 10> >, < "measured" | "normal", f2, <"some" | 210> >> ->
+        f2 > f1
+    | _ -> false

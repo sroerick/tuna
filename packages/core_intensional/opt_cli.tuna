@@ -1,0 +1,388 @@
+-- core/opt_cli: Pure-Tuna CLI for `tuna opt [--evolve] FILE.tpack [OUT.tpack]` (caps []).
+-- Decodes a TPK3 bundle into live Tree Calculus values, runs `core/superopt`
+-- (or `core/egraph_opt.evolve_tree` with `--evolve`) on every definition,
+-- reports per-def node savings & rewrite rules, and optionally emits a new
+-- canonical TPK3 bundle (base64-encoded for `bin/tuna` to write).
+
+import "core/std" [
+  list_rev, list_len, bytes_starts_with, bytes_slice_from, bytes_cmp,
+  bytes_join, bytes_to_int, int_to_bytes, int_band, int_shr, int_shl, int_bor
+]
+import "core/bytes" [byte_of, u32_be, hex_encode, hex_decode, base64_encode, base64_decode]
+import "core/superopt" [superopt_with_cert]
+import "core/egraph_opt" [evolve_tree]
+
+-- --- 1. Radix Trie & TPK3 Hydrator ---
+
+def trie_empty = <>
+
+def rec trie_get t k =
+  match t with
+  | <> -> <"none" |>
+  | <"t" | v, l, r> ->
+      (match k == 0 with
+       | true -> v
+       | false ->
+           (match int_band k 1 == 0 with
+            | true -> trie_get l (int_shr k 1)
+            | false -> trie_get r (int_shr k 1)))
+  | _ -> <"none" |>
+
+def rec trie_set t k val =
+  match k == 0 with
+  | true ->
+      (match t with
+       | <"t" | _, l, r> -> <"t" | <"some" | val>, l, r>
+       | _ -> <"t" | <"some" | val>, <>, <>>)
+  | false ->
+      let bit = int_band k 1 in
+      let k2 = int_shr k 1 in
+      (match t with
+       | <"t" | v, l, r> ->
+           (match bit == 0 with
+            | true -> <"t" | v, trie_set l k2 val, r>
+            | false -> <"t" | v, l, trie_set r k2 val>)
+       | _ ->
+           (match bit == 0 with
+            | true -> <"t" | <"none" |>, trie_set <> k2 val, <>>
+            | false -> <"t" | <"none" |>, <>, trie_set <> k2 val>))
+
+def read_varint bs pos limit =
+  let rec go p shift acc =
+    match p >= limit || shift > 28 with
+    | true -> <"err" | "bad_varint">
+    | false ->
+        let b = prim("bytes.at", bs, p) in
+        let acc2 = acc + int_shl (int_band b 127) shift in
+        (match int_band b 128 == 0 with
+         | true -> <"ok" | acc2, p + 1>
+         | false -> go (p + 1) (shift + 7) acc2)
+  in
+  go pos 0 0
+
+def write_varint n =
+  let rec go v acc =
+    let lo = int_band v 127 in
+    let rest = int_shr v 7 in
+    match rest == 0 with
+    | true -> bytes_join "" (list_rev (byte_of lo :: acc))
+    | false -> go rest (byte_of (int_bor lo 128) :: acc)
+  in
+  go n []
+
+def node_of tbl id =
+  match id == 0 with
+  | true -> <"l" |>
+  | false ->
+      (match trie_get tbl id with
+       | <"some" | nd> -> nd
+       | _ -> <"l" |>)
+
+def parse_tpk3_nodes bs ncount =
+  let limit = prim("bytes.len", bs) in
+  let rec go id pos tbl =
+    match id > ncount with
+    | true -> <"ok" | tbl>
+    | false ->
+        (match pos >= limit with
+         | true -> <"err" | "truncated_tpk3">
+         | false ->
+             let tag = prim("bytes.at", bs, pos) in
+             (match tag with
+              | 1 ->
+                  (match read_varint bs (pos + 1) limit with
+                   | <"ok" | a, p2> -> go (id + 1) p2 (trie_set tbl id (<"s" | a>))
+                   | err -> err)
+              | 2 ->
+                  (match read_varint bs (pos + 1) limit with
+                   | <"ok" | a, p2> ->
+                       (match read_varint bs p2 limit with
+                        | <"ok" | b, p3> -> go (id + 1) p3 (trie_set tbl id (<"f" | a, b>))
+                        | err -> err)
+                   | err -> err)
+              | _ -> <"err" | "invalid_tpk3_tag">))
+  in
+  go 1 44 trie_empty
+
+def hydrate_root tbl root_id =
+  let rec loop stk memo =
+    match stk with
+    | [] ->
+        (match trie_get memo root_id with
+         | <"some" | tr> -> tr
+         | _ -> <>)
+    | <"v" | id> :: rest ->
+        (match id == 0 with
+         | true -> loop rest (trie_set memo 0 <>)
+         | false ->
+             (match trie_get memo id with
+              | <"some" | _> -> loop rest memo
+              | _ ->
+                  (match node_of tbl id with
+                   | <"l" |> -> loop rest (trie_set memo id <>)
+                   | <"s" | a> -> loop (<"v" | a> :: <"ps" | id, a> :: rest) memo
+                   | <"f" | a, b> -> loop (<"v" | a> :: <"v" | b> :: <"pf" | id, a, b> :: rest) memo)))
+    | <"ps" | id, a> :: rest ->
+        let va = match trie_get memo a with | <"some" | x> -> x | _ -> <> in
+        loop rest (trie_set memo id (<va>))
+    | <"pf" | id, a, b> :: rest ->
+        let va = match trie_get memo a with | <"some" | x> -> x | _ -> <> in
+        let vb = match trie_get memo b with | <"some" | x> -> x | _ -> <> in
+        loop rest (trie_set memo id (<va, vb>))
+    | _ :: rest -> loop rest memo
+  in
+  loop [<"v" | root_id>] trie_empty
+
+-- --- 2. Canonical TPK3 Encoder (Strictly Merkle-Hash Sorted, Byte-Identical to tcvm) ---
+
+def rec hbst_mem h tbl =
+  match tbl with
+  | <> -> false
+  | <"b" | k, _, l, r> ->
+      let c = bytes_cmp h k in
+      (match c == 0 with
+       | true -> true
+       | false ->
+           (match c < 0 with
+            | true -> hbst_mem h l
+            | false -> hbst_mem h r))
+  | _ -> false
+
+def rec hbst_get h tbl =
+  match tbl with
+  | <> -> 0
+  | <"b" | k, v, l, r> ->
+      let c = bytes_cmp h k in
+      (match c == 0 with
+       | true -> v
+       | false ->
+           (match c < 0 with
+            | true -> hbst_get h l
+            | false -> hbst_get h r))
+  | _ -> 0
+
+def rec hbst_set h val tbl =
+  match tbl with
+  | <> -> <"b" | h, val, <>, <>>
+  | <"b" | k, v, l, r> ->
+      let c = bytes_cmp h k in
+      (match c == 0 with
+       | true -> <"b" | k, val, l, r>
+       | false ->
+           (match c < 0 with
+            | true -> <"b" | k, v, hbst_set h val l, r>
+            | false -> <"b" | k, v, l, hbst_set h val r>))
+  | _ -> <"b" | h, val, <>, <>>
+
+def hash_or_empty t =
+  match t == <> with
+  | true -> ""
+  | false -> prim("tree.hash", t)
+
+def collect_step t rest seen =
+  match t with
+  | <> -> <rest, seen>
+  | <a> ->
+      let h = prim("tree.hash", t) in
+      (match hbst_mem h seen with
+       | true -> <rest, seen>
+       | false -> <a :: rest, hbst_set h (<"s" | hash_or_empty a>) seen>)
+  | <a, b> ->
+      let h = prim("tree.hash", t) in
+      (match hbst_mem h seen with
+       | true -> <rest, seen>
+       | false -> <a :: b :: rest, hbst_set h (<"f" | hash_or_empty a, hash_or_empty b>) seen>)
+
+def collect_nodes root_tree =
+  let rec go stk seen =
+    match stk with
+    | [] -> seen
+    | t :: rest ->
+        let <s1, seen1> = collect_step t rest seen in
+        go s1 seen1
+  in
+  go [root_tree] <>
+
+-- Assign canonical 1..N IDs in-order while preserving the balanced SHA-256 BST shape!
+def rec number_bst tbl next_id =
+  match tbl with
+  | <> -> <<>, next_id>
+  | <"b" | k, desc, l, r> ->
+      let <l1, id1> = number_bst l next_id in
+      let <r1, id2> = number_bst r (id1 + 1) in
+      << "b" | k, <id1, desc>, l1, r1 >, id2>
+  | _ -> <<>, next_id>
+
+def rec hbst_get_id h tbl =
+  match tbl with
+  | <> -> 0
+  | <"b" | k, <id, _>, l, r> ->
+      let c = bytes_cmp h k in
+      (match c == 0 with
+       | true -> id
+       | false ->
+           (match c < 0 with
+            | true -> hbst_get_id h l
+            | false -> hbst_get_id h r))
+  | _ -> 0
+
+def id_of_hash idmap h =
+  match h == "" with
+  | true -> 0
+  | false -> hbst_get_id h idmap
+
+def encode_one_node idmap desc =
+  match desc with
+  | <"s" | ha> ->
+      bytes_join "" [byte_of 1; write_varint (id_of_hash idmap ha)]
+  | <"f" | ha, hb> ->
+      bytes_join "" [byte_of 2; write_varint (id_of_hash idmap ha); write_varint (id_of_hash idmap hb)]
+  | _ -> ""
+
+def rec emit_bst_inorder idmap tbl acc =
+  match tbl with
+  | <> -> acc
+  | <"b" | _, <_, desc>, l, r> ->
+      let acc1 = emit_bst_inorder idmap r acc in
+      let chunk = encode_one_node idmap desc in
+      emit_bst_inorder idmap l (chunk :: acc1)
+  | _ -> acc
+
+def encode_tpk3 root_tree =
+  let seen = collect_nodes root_tree in
+  let <numbered, next_id> = number_bst seen 1 in
+  let ncount = next_id - 1 in
+  let rh = prim("tree.hash", root_tree) in
+  let rid = id_of_hash numbered (hash_or_empty root_tree) in
+  let raw_hash = match hex_decode rh with | <"ok" | bs> -> bs | _ -> "" in
+  let hdr = bytes_join "" ["TPK3"; u32_be ncount; u32_be rid; raw_hash] in
+  let body = bytes_join "" (emit_bst_inorder numbered numbered []) in
+  hdr ++ body
+
+-- --- 3. Package Optimizer ---
+
+def opt_one_def use_evolve fn_val =
+  match use_evolve with
+  | true ->
+      (match evolve_tree 3 fn_val with
+       | <"evolved" | opt_t, <"evolve_stats" | b, a, s, _, _>, rules, _, _> ->
+           <opt_t, <b, <a, <s, rules>>>>
+       | _ -> <fn_val, <0, <0, <0, []>>>>)
+  | false ->
+      (match superopt_with_cert fn_val with
+       | <"opt" | opt_t, <"stats" | b, a, s, _>, <"cert" | _, _, rules>> ->
+           <opt_t, <b, <a, <s, rules>>>>
+       | _ -> <fn_val, <0, <0, <0, []>>>>)
+
+def rec rev_pair_list xs acc =
+  match xs with
+  | <> -> acc
+  | <h, t> -> rev_pair_list t (<h, acc>)
+  | _ -> acc
+
+def rec opt_defs use_evolve defs out_defs tot_b tot_a tot_rw lines =
+  match defs with
+  | <> -> <rev_pair_list out_defs <>, <tot_b, <tot_a, <tot_rw, list_rev lines>>>>
+  | <<dname, fn_val>, rest> ->
+      let <opt_t, <b, <a, <s, rules>>>> = opt_one_def use_evolve fn_val in
+      let nrw = list_len rules in
+      let tag = match s > 0 || nrw > 0 with | true -> " [OPT -" ++ int_to_bytes s ++ "]" | false -> "" in
+      let ln =
+        "  def " ++ dname
+        ++ " before=" ++ int_to_bytes b
+        ++ " after=" ++ int_to_bytes a
+        ++ " rewrites=" ++ int_to_bytes nrw
+        ++ tag ++ "\n"
+      in
+      opt_defs use_evolve rest (<<dname, opt_t>, out_defs>) (tot_b + b) (tot_a + a) (tot_rw + nrw) (ln :: lines)
+  | _ -> <rev_pair_list out_defs <>, <tot_b, <tot_a, <tot_rw, list_rev lines>>>>
+
+def get_u32_be bs off =
+  int_shl (prim("bytes.at", bs, off)) 24
+  + int_shl (prim("bytes.at", bs, off + 1)) 16
+  + int_shl (prim("bytes.at", bs, off + 2)) 8
+  + prim("bytes.at", bs, off + 3)
+
+export def opt_tpk3_bytes use_evolve emit_b64 bs =
+  let n = prim("bytes.len", bs) in
+  match n < 44 || not (bytes_starts_with "TPK3" bs) with
+  | true -> "error\ninvalid TPK3 header"
+  | false ->
+      let ncount = get_u32_be bs 4 in
+      let root_id = get_u32_be bs 8 in
+      (match parse_tpk3_nodes bs ncount with
+       | <"err" | msg> -> "error\n" ++ msg
+       | <"ok" | tbl> ->
+           let pkg = hydrate_root tbl root_id in
+           (match pkg with
+            | <"pkg", <pname, <pver, <deps, <specs, defs>>>>> ->
+                let <new_defs, <tb, <ta, <trw, lines>>>> = opt_defs use_evolve defs <> 0 0 0 [] in
+                let new_pkg = <"pkg", <pname, <pver, <deps, <specs, new_defs>>>>> in
+                let mode = match use_evolve with | true -> "evolve" | false -> "superopt" in
+                let hdr =
+                  "opt(" ++ mode ++ ") " ++ pname ++ " " ++ pver
+                  ++ " nodes=" ++ int_to_bytes tb ++ "->" ++ int_to_bytes ta
+                  ++ " saved=" ++ int_to_bytes (tb - ta)
+                  ++ " rewrites=" ++ int_to_bytes trw
+                  ++ " root=" ++ prim("bytes.slice", prim("tree.hash", new_pkg), 0, 16) ++ "\n"
+                in
+                let report = hdr ++ bytes_join "" lines in
+                (match emit_b64 with
+                 | true ->
+                     let out_bs = encode_tpk3 new_pkg in
+                     "ok_b64\n" ++ base64_encode out_bs ++ "\n" ++ report
+                 | false -> "ok\n" ++ report)
+            | _ -> "error\nroot tree is not a TPK3 package"))
+
+def read_chunks count =
+  let rec go i acc =
+    match i >= count with
+    | true -> bytes_join "" (list_rev acc)
+    | false ->
+        let key = "TUNA_C_" ++ int_to_bytes i in
+        (match prim("host.env_get", key) with
+         | <true, chunk> -> go (i + 1) (chunk :: acc)
+         | _ -> bytes_join "" (list_rev acc))
+  in
+  go 0 []
+
+def load_input arg =
+  match bytes_starts_with "@chunks:" arg with
+  | true ->
+      (match bytes_to_int (bytes_slice_from arg 8) with
+       | <"some" | n> -> read_chunks n
+       | _ -> "")
+  | false -> arg
+
+export def main arg =
+  let payload = load_input arg in
+  let <use_evolve, rest1> =
+    match bytes_starts_with "@evolve\n" payload with
+    | true -> <true, bytes_slice_from payload 8>
+    | false -> <false, payload>
+  in
+  let <emit_b64, b64> =
+    match bytes_starts_with "@write\n" rest1 with
+    | true -> <true, bytes_slice_from rest1 7>
+    | false -> <false, rest1>
+  in
+  match base64_decode b64 with
+  | <"ok" | bs> -> opt_tpk3_bytes use_evolve emit_b64 bs
+  | _ -> "error\ninvalid base64 payload"
+
+spec opt_tpk3_bytes
+  "Pure-Tuna TPK3 superoptimizer & evolve CLI (`tuna opt`, caps [])."
+  status implemented
+  caps []
+  accept "round-trips a synthetic tree through encode_tpk3 and hydrate_root" =
+    let id_t = << <<>> >, <>> in
+    let defs = [<"id", id_t>] in
+    let sample = <"pkg", <"app/demo", <"0.1.0", <<>, <<>, defs>>>>> in
+    let bs = encode_tpk3 sample in
+    let ncount = get_u32_be bs 4 in
+    let root_id = get_u32_be bs 8 in
+    match parse_tpk3_nodes bs ncount with
+    | <"ok" | tbl> -> hydrate_root tbl root_id == sample
+    | _ -> false
+  accept "rejects invalid TPK3 header" =
+    opt_tpk3_bytes false false "nope" == "error\ninvalid TPK3 header"

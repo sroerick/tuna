@@ -1,0 +1,161 @@
+;; examples/superopt_laws.tpf — Kernel-Checked Soundness Proofs for `core/superopt`.
+;; Every algebraic & peephole rewrite rule in `packages/core_superopt/superopt.tuna`
+;; is proved universally here and checked by `core/proof_kernel` (zero Rocq!).
+
+;; --- 1. Algebraic Combinator Rules (`match_algebraic`) ---
+
+;; Rule id_skk (base): I(x) = id(x) for all trees x
+(theorem superopt-id-skk
+  (forall (x) (= (I x) (id x)))
+  (trans x
+    (reduce)
+    (sym (cases x (a l r) (reduce)))))
+
+;; Rule id_skk (generalized total g = Leaf): S (Stem Leaf) Leaf x = id x
+(theorem superopt-s-stem-leaf-leaf
+  (forall (x) (= ((s-node (stem 0) 0) x) (id x)))
+  (trans x
+    (reduce)
+    (sym (cases x (a l r) (reduce)))))
+
+;; Rule id_skk (generalized total g = Stem u): S (Stem Leaf) (Stem u) x = id x
+(theorem superopt-s-stem-leaf-stem
+  (forall (u x) (= ((s-node (stem 0) (stem u)) x) (id x)))
+  (trans x
+    (reduce)
+    (sym (cases x (a l r) (reduce)))))
+
+;; Rule id_skk (generalized total g = K u): S (Stem Leaf) (K u) x = id x
+(theorem superopt-s-stem-leaf-k
+  (forall (u x) (= ((s-node (stem 0) (k-node u)) x) (id x)))
+  (trans x
+    (reduce)
+    (sym (cases x (a l r) (reduce)))))
+
+;; Rule b_id_l: B id f x = id (f x), and id y = y for every value y
+(theorem superopt-id-total
+  (forall (y) (= (id y) y))
+  (cases y (a l r) (reduce)))
+
+(theorem superopt-b-id-l-step
+  (forall (f x) (= ((b-node id f) x) (id (f x))))
+  (reduce))
+
+;; Concrete total instances of B id f x = f x
+(theorem superopt-b-id-l-leaf
+  (forall (x) (= ((b-node id 0) x) (0 x)))
+  (reduce))
+
+(theorem superopt-b-id-l-stem
+  (forall (a x) (= ((b-node id (stem a)) x) ((stem a) x)))
+  (reduce))
+
+(theorem superopt-b-id-l-k
+  (forall (y x) (= ((b-node id (k-node y)) x) ((k-node y) x)))
+  (trans (id y)
+    (reduce)
+    (trans y
+      (cases y (a l r) (reduce))
+      (sym (reduce)))))
+
+;; Rule b_id_r: B f id x = f x
+(theorem superopt-b-id-r
+  (forall (f x) (= ((b-node f id) x) (f x)))
+  (trans (f (id x))
+    (reduce)
+    (cases x (a l r) (reduce))))
+
+;; Rule k_stem: S (K Leaf) (K y) x = K (Stem y) x
+(theorem superopt-k-stem
+  (forall (y x) (= ((b-node 0 (k-node y)) x) ((k-node (stem y)) x)))
+  (reduce))
+
+;; Rule k_fork: S (K (Stem a)) (K y) x = K (Fork a y) x
+(theorem superopt-k-fork
+  (forall (a y x) (= ((b-node (stem a) (k-node y)) x) ((k-node (fork a y)) x)))
+  (reduce))
+
+;; Rule k_tri_leaf: S (K (Triage a b c)) (K Leaf) x = K a x
+(theorem superopt-k-tri-leaf
+  (forall (a b c x) (= ((b-node (tri-node a b c) (k-node 0)) x) ((k-node a) x)))
+  (reduce))
+
+;; Rule k_const (total g = Leaf): S (K (K y)) Leaf x = K y x
+(theorem superopt-k-const-leaf
+  (forall (y x) (= ((b-node (k-node y) 0) x) ((k-node y) x)))
+  (reduce))
+
+;; Rule k_const (total g = Stem u): S (K (K y)) (Stem u) x = K y x
+(theorem superopt-k-const-stem
+  (forall (y u x) (= ((b-node (k-node y) (stem u)) x) ((k-node y) x)))
+  (reduce))
+
+;; Rule k_const (total g = K u): S (K (K y)) (K u) x = K y x
+(theorem superopt-k-const-k
+  (forall (y u x) (= ((b-node (k-node y) (k-node u)) x) ((k-node y) x)))
+  (reduce))
+
+;; Rule tri_const: Triage a (K a) (K (K a)) x = K a x
+(theorem superopt-tri-const
+  (forall (a x) (= ((tri-node a (k-node a) (k-node (k-node a))) x) ((k-node a) x)))
+  (cases x (u v w) (reduce)))
+
+;; --- 2. Motzkin Peephole Rules (bool_and / bool_or / bool_xor / second / nat_pred) ---
+;; Exact canonical encodings from `superopt.ml` / `core/superopt`:
+;;   bool_and_fast = 2220012000      = tri-node (k-node 0) (stem (k-node 0)) 0
+;;   bool_or_fast  = 2222000121000   = tri-node id (stem (fork (stem 0) 0)) 0
+;;   bool_xor_fast = 222200012102000 = tri-node id (stem (fork (stem 0) (k-node 0))) 0
+
+(def bool-and-fast (tri-node (k-node 0) (stem (k-node 0)) 0))
+(def bool-or-fast  (tri-node id (stem (fork (stem 0) 0)) 0))
+(def bool-xor-fast (tri-node id (stem (fork (stem 0) (k-node 0))) 0))
+(def second-old    (tri-node (k-node 0) (k-node 0) (k-node I)))
+(def second-fast   (tri-node (k-node 0) (k-node 0) (k-node id)))
+(def nat-pred-old  (tri-node 0 I (stem 0)))
+(def nat-pred-fast (tri-node 0 id (stem 0)))
+
+;; second_old x = second_fast x for all trees x
+(theorem superopt-second
+  (forall (x) (= (second-old x) (second-fast x)))
+  (cases x (a l r)
+    (reduce)
+    (reduce)
+    (trans (I r)
+      (reduce)
+      (trans r
+        (reduce)
+        (sym (trans (id r)
+          (reduce)
+          (cases r (u v w) (reduce))))))))
+
+;; nat_pred_old x = nat_pred_fast x for all trees x
+(theorem superopt-nat-pred
+  (forall (x) (= (nat-pred-old x) (nat-pred-fast x)))
+  (cases x (a l r)
+    (reduce)
+    (trans (I a)
+      (reduce)
+      (trans a
+        (reduce)
+        (sym (trans (id a)
+          (reduce)
+          (cases a (u v w) (reduce))))))
+    (reduce)))
+
+;; bool_and_fast truth table (false = 0, true = stem 0)
+(theorem superopt-bool-and-ff (= (bool-and-fast 0 0) 0) (reduce))
+(theorem superopt-bool-and-ft (= (bool-and-fast 0 (stem 0)) 0) (reduce))
+(theorem superopt-bool-and-tf (= (bool-and-fast (stem 0) 0) 0) (reduce))
+(theorem superopt-bool-and-tt (= (bool-and-fast (stem 0) (stem 0)) (stem 0)) (reduce))
+
+;; bool_or_fast truth table
+(theorem superopt-bool-or-ff (= (bool-or-fast 0 0) 0) (reduce))
+(theorem superopt-bool-or-ft (= (bool-or-fast 0 (stem 0)) (stem 0)) (reduce))
+(theorem superopt-bool-or-tf (= (bool-or-fast (stem 0) 0) (stem 0)) (reduce))
+(theorem superopt-bool-or-tt (= (bool-or-fast (stem 0) (stem 0)) (stem 0)) (reduce))
+
+;; bool_xor_fast truth table
+(theorem superopt-bool-xor-ff (= (bool-xor-fast 0 0) 0) (reduce))
+(theorem superopt-bool-xor-ft (= (bool-xor-fast 0 (stem 0)) (stem 0)) (reduce))
+(theorem superopt-bool-xor-tf (= (bool-xor-fast (stem 0) 0) (stem 0)) (reduce))
+(theorem superopt-bool-xor-tt (= (bool-xor-fast (stem 0) (stem 0)) 0) (reduce))

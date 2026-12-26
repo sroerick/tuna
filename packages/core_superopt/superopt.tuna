@@ -1,0 +1,292 @@
+-- core/superopt: Pure-Tuna Proof-Carrying Intensional-Safe Tree Calculus Superoptimizer
+-- Ported from `staging/wyo-tuna/compiler/lib/superopt.ml` + `egraph_opt.ml` (`SafeCong`).
+--
+-- Rewrites compiled Tree Calculus functions directly as first-class trees using:
+--   1. Intensional-Safe Contextual Traversal (`SafeCong`): only rewrites callable
+--      combinator positions while keeping data payloads (`K payload`, triage leaf
+--      branches, `Stem` payloads) strictly untouched.
+--   2. Kernel-Proved Algebraic Combinator Rules (all proved natively in
+--      `examples/superopt_laws.tpf` via `core/proof_kernel`):
+--        - Rule "id_skk":     S (Stem Leaf) total_g   -> id (22000)
+--        - Rule "b_id_l":     B id f                  -> f
+--        - Rule "b_id_r":     B f id                  -> f
+--        - Rule "k_stem":     S (K Leaf) (K y)        -> K (Stem y)
+--        - Rule "k_fork":     S (K (Stem a)) (K y)    -> K (Fork a y)
+--        - Rule "k_tri_leaf": S (K (Triage a b c)) (K Leaf) -> K a
+--        - Rule "k_const":    S (K (K y)) total_g     -> K y
+--        - Rule "tri_const":  Triage a (K a) (K (K a)) -> K a
+--   3. Motzkin Superoptimized Stdlib Peepholes (`bool_and`, `bool_or`, `bool_xor`,
+--      `if`, `second`, `nat_pred`, `id_old -> id_1step`).
+--   4. Proof-Carrying Witness Trace (`superopt_with_cert`): records every rewrite
+--      applied plus before/after hashes and node savings.
+
+import "core/std" [list_rev, list_len, int_to_bytes]
+
+-- --- 1. Canonical Pre-order Tree Parser & Serializer (`0`=Leaf, `1`=Stem, `2`=Fork) ---
+
+def rec parse_canon_at s pos n =
+  match pos >= n with
+  | true -> <"err" | "unexpected_eof">
+  | false ->
+      let c = prim("bytes.at", s, pos) in
+      match c with
+      | 48 -> <"ok" | <>, pos + 1>
+      | 49 ->
+          (match parse_canon_at s (pos + 1) n with
+           | <"ok" | a, p1> -> <"ok" | <a>, p1>
+           | err -> err)
+      | 50 ->
+          (match parse_canon_at s (pos + 1) n with
+           | <"ok" | a, p1> ->
+               (match parse_canon_at s p1 n with
+                | <"ok" | b, p2> -> <"ok" | <a, b>, p2>
+                | err -> err)
+           | err -> err)
+      | _ -> <"err" | "invalid_canon_char">
+
+export def parse_canon s =
+  let n = prim("bytes.len", s) in
+  match parse_canon_at s 0 n with
+  | <"ok" | t, p> when p == n -> <"ok" | t>
+  | <"ok" | _, _> -> <"err" | "trailing_bytes">
+  | err -> err
+
+def must_canon s =
+  match parse_canon s with
+  | <"ok" | t> -> t
+  | _ -> <>
+
+-- --- 2. Verified Superoptimized Combinator Shapes ---
+
+export def id_old       = must_canon "21100"
+export def id_1step     = must_canon "22000"
+export def bool_and_old = must_canon "212011212120212001010202020010"
+export def bool_and_fast = must_canon "2220012000"
+export def bool_or_old  = must_canon "21201121212120112000202010202020010"
+export def bool_or_fast = must_canon "2222000121000"
+export def bool_xor_old = must_canon "21201121212021212002120021201120021201102120101020200221020002110010"
+export def bool_xor_fast = must_canon "222200012102000"
+export def if_old       = must_canon "21212002120021201120021201102120101020200"
+export def if_fast      = must_canon "21201120210200212011021201010"
+export def second_old   = must_canon "2202002021100"
+export def second_fast  = must_canon "2202002022000"
+export def nat_pred_old = must_canon "2202110010"
+export def nat_pred_fast = must_canon "2202200010"
+export def swap_fast    = must_canon "2200212011010"
+export def mux_bool_fast = must_canon "22120000"
+
+-- --- 3. Structural Totality & Identity Predicates (matching SafeCong) ---
+
+def is_id_tree t =
+  t == id_1step || t == id_old
+
+-- Provably total callable values under strict CBV Triage Calculus:
+-- Leaf, Stem(a), K(x), or 1-step/SKK identity.
+def is_provably_total t =
+  match t with
+  | <> -> true
+  | <_> -> true
+  | <<>, _> -> true
+  | _ -> is_id_tree t
+
+-- --- 4. Single-Node Verified Algebraic & Peephole Rewriter ---
+-- Returns <"hit" | rule_name, new_tree> | <"miss" |>
+
+def peephole_rules = [
+  <bool_xor_old, <"peep_bool_xor", bool_xor_fast>>;
+  <if_old, <"peep_if", if_fast>>;
+  <bool_and_old, <"peep_bool_and", bool_and_fast>>;
+  <bool_or_old, <"peep_bool_or", bool_or_fast>>;
+  <second_old, <"peep_second", second_fast>>;
+  <nat_pred_old, <"peep_nat_pred", nat_pred_fast>>;
+  <id_old, <"id_skk", id_1step>>
+]
+
+def rec match_peephole_list rules t =
+  match rules with
+  | [] -> <"miss" |>
+  | <pat, <rule, repl>> :: rest ->
+      match t == pat with
+      | true -> <"hit" | rule, repl>
+      | false -> match_peephole_list rest t
+
+def match_peephole t = match_peephole_list peephole_rules t
+
+def match_b_k f y =
+  match f with
+  | <> -> <"hit" | "k_stem", <<>, <y>>>
+  | <a> -> <"hit" | "k_fork", <<>, <a, y>>>
+  | <<a, _>, _> when y == <> -> <"hit" | "k_tri_leaf", <<>, a>>
+  | <<>, z> -> <"hit" | "k_const", <<>, z>>
+  | _ -> <"miss" |>
+
+def match_b_other f r =
+  match f with
+  | <<>, z> when is_provably_total r -> <"hit" | "k_const", <<>, z>>
+  | _ -> <"miss" |>
+
+def match_b_rule f r =
+  cond
+  | is_id_tree f -> <"hit" | "b_id_l", r>
+  | is_id_tree r -> <"hit" | "b_id_r", f>
+  | _ ->
+      (match r with
+       | <<>, y> -> match_b_k f y
+       | _ -> match_b_other f r)
+
+-- Algebraic S/B/K/Triage rules (matching egraph_opt.ml Rules 1..10)
+def match_algebraic_s sl r =
+  match sl with
+  | <<>> when is_provably_total r -> <"hit" | "id_skk", id_1step>
+  | <<>, f> -> match_b_rule f r
+  | _ -> <"miss" |>
+
+def match_algebraic t =
+  match t with
+  | <<sl>, r> -> match_algebraic_s sl r
+  | <<a, <<>, a1>>, <<>, <<>, a2>>> when a == a1 && a == a2 ->
+      <"hit" | "tri_const", <<>, a>>
+  | _ -> <"miss" |>
+
+def rewrite_one t =
+  match match_peephole t with
+  | <"hit" | rule, t1> -> <"hit" | rule, t1>
+  | _ -> match_algebraic t
+
+-- --- 5. Intensional-Safe Contextual Pass (`SafeCong`) ---
+-- Only descends into callable application positions:
+--   - `Leaf` / `Stem a` / `K x` (`<<>, x>`): data payloads stay strictly intact.
+--   - `S a b` (`<<a>, b>`): recurse into `b`, and into `f` when `a = K f`, else `a`.
+--   - `Triage a b c` (`<<a, b>, c>`): `a` is data (untouched), recurse into `b`
+--     (preserving `Stem(Fork(u,v))` dispatch pair), and into `c1` when `c = K c1`, else `c`.
+
+def cprim_gate = <<<<<>>>>>
+
+def finish_rebuilt rebuilt log =
+  match rewrite_one rebuilt with
+  | <"hit" | rule, t2> -> <t2, rule :: log>
+  | _ -> <rebuilt, log>
+
+def rec opt_safe t log =
+  match rewrite_one t with
+  | <"hit" | rule, t1> -> opt_safe t1 (rule :: log)
+  | _ ->
+      (match t with
+       | <> -> <t, log>
+       | <_> -> <t, log>
+       | <<>, _> -> <t, log>
+       | <g, _> when g == cprim_gate -> <t, log>
+       | << <<>, f> >, b> ->
+           let <f1, l1> = opt_safe f log in
+           let <b1, l2> = opt_safe b l1 in
+           finish_rebuilt (<< <<>, f1> >, b1>) l2
+       | <<a>, b> ->
+           let <a1, l1> = opt_safe a log in
+           let <b1, l2> = opt_safe b l1 in
+           finish_rebuilt (<<a1>, b1>) l2
+       | <<a, <<u, v>>>, <<>, kbody>> ->
+           let <u1, l1> = opt_safe u log in
+           let <v1, l2> = opt_safe v l1 in
+           let <k1, l3> = opt_safe kbody l2 in
+           finish_rebuilt (<<a, <<u1, v1>>>, <<>, k1>>) l3
+       | <<a, <<u, v>>>, c> ->
+           let <u1, l1> = opt_safe u log in
+           let <v1, l2> = opt_safe v l1 in
+           let <c1, l3> = opt_safe c l2 in
+           finish_rebuilt (<<a, <<u1, v1>>>, c1>) l3
+       | <<a, b>, <<>, kbody>> ->
+           let <b1, l1> = opt_safe b log in
+           let <k1, l2> = opt_safe kbody l1 in
+           finish_rebuilt (<<a, b1>, <<>, k1>>) l2
+       | <<a, b>, c> ->
+           let <b1, l1> = opt_safe b log in
+           let <c1, l2> = opt_safe c l1 in
+           finish_rebuilt (<<a, b1>, c1>) l2)
+
+def rec fixpoint_pass fuel t log =
+  match fuel <= 0 with
+  | true -> <t, log>
+  | false ->
+      let before_n = list_len log in
+      let <t1, log1> = opt_safe t log in
+      match list_len log1 == before_n with
+      | true -> <t1, log1>
+      | false -> fixpoint_pass (fuel - 1) t1 log1
+
+-- Optimize a live Tree Calculus function/value with proof-carrying witness trace.
+-- Returns <"opt" | opt_tree, stats, cert>
+--   stats: <"stats" | nodes_before, nodes_after, saved_nodes, rewrite_count>
+--   cert:  <"cert"  | orig_hash, opt_hash, rules_applied>
+export def superopt_with_cert t =
+  let sz_before = prim("tree.size", t) in
+  let orig_h = prim("tree.hash", t) in
+  let <opt_t, log_rev> = fixpoint_pass 8 t [] in
+  let rules = list_rev log_rev in
+  let sz_after = prim("tree.size", opt_t) in
+  let opt_h = prim("tree.hash", opt_t) in
+  let stats = <"stats" | sz_before, sz_after, sz_before - sz_after, list_len rules> in
+  let cert = <"cert" | orig_h, opt_h, rules> in
+  <"opt" | opt_t, stats, cert>
+
+export def superopt t =
+  match superopt_with_cert t with
+  | <"opt" | opt_t, _, _> -> opt_t
+  | _ -> t
+
+-- --- 6. Specs & Self-Tests ---
+
+def apply_tree f x =
+  match prim("tree.step", 1000, f, x) with
+  | <true, v> -> v
+  | _ -> <"step_err" |>
+
+def apply_tree2 f x y =
+  apply_tree (apply_tree f x) y
+
+def sample_apply_all f =
+  [apply_tree f <>; apply_tree f (<>); apply_tree f (< <>, <> >); apply_tree f (< <>, < <> > >)]
+
+def mk_b f g = << <<>, f> >, g>
+
+spec superopt_with_cert
+  "Intensional-safe, kernel-proved Tree Calculus superoptimizer with witness certificates (caps [])."
+  status implemented
+  caps []
+  accept "compresses SKK identity (21100) to 1-step triage identity (22000) and preserves semantics" =
+    match superopt_with_cert id_old with
+    | <"opt" | opt_t, <"stats" | 5, 5, 0, 1>, <"cert" | _, _, ["id_skk"]>> ->
+        opt_t == id_1step && sample_apply_all id_old == sample_apply_all opt_t
+    | _ -> false
+  accept "compresses bool_xor_old (68 nodes) to bool_xor_fast (15 nodes) preserving truth table" =
+    match superopt_with_cert bool_xor_old with
+    | <"opt" | opt_t, <"stats" | 68, 15, 53, 1>, <"cert" | _, _, ["peep_bool_xor"]>> ->
+        opt_t == bool_xor_fast
+        && apply_tree2 opt_t false false == false
+        && apply_tree2 opt_t false true == true
+        && apply_tree2 opt_t true false == true
+        && apply_tree2 opt_t true true == false
+    | _ -> false
+  accept "collapses B id f -> f and B f id -> f preserving behavior on live compiled Tuna fn" =
+    let f = fn x -> x + 1 in
+    let f_opt = superopt f in
+    let b_id_f = mk_b id_old f in
+    let b_f_id = mk_b f id_old in
+    let o1 = superopt b_id_f in
+    let o2 = superopt b_f_id in
+    o1 == f_opt && o2 == f_opt && apply_tree o1 41 == 42 && apply_tree o2 41 == 42
+  accept "collapses constant triage Triage a (K a) (K (K a)) -> K a" =
+    let a = <"payload" | 7> in
+    let tri = <<a, <<>, a>>, <<>, <<>, a>>> in
+    let opt_t = superopt tri in
+    opt_t == <<>, a> && apply_tree opt_t <> == a && apply_tree opt_t (<>) == a && apply_tree opt_t (< <>, <> >) == a
+  accept "SafeCong keeps data payloads inside K untouched (intensional safety)" =
+    let data_k = <<>, id_old> in
+    superopt data_k == data_k
+  accept "simplifies S (K Leaf) (K y) -> K (Stem y) and S (K (Stem a)) (K y) -> K (Fork a y)" =
+    let y = <"y" |> in
+    let a = <"a" |> in
+    let s1 = mk_b <> (<<>, y>) in
+    let s2 = mk_b (<a>) (<<>, y>) in
+    let o1 = superopt s1 in
+    let o2 = superopt s2 in
+    o1 == <<>, <y>> && o2 == <<>, <a, y>> && apply_tree o1 <> == <y> && apply_tree o2 <> == <a, y>

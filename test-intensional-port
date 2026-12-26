@@ -1,0 +1,152 @@
+#!/bin/bash
+set -euo pipefail
+cd "$(dirname "$0")"
+
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+
+# 1. Verify all 4 packed stdlib bundles (runs all pure accept specs inside each package)
+./bin/tuna verify libraries/core_step.tpack >/dev/null
+./bin/tuna verify libraries/core_audit.tpack >/dev/null
+./bin/tuna verify libraries/core_superopt.tpack >/dev/null
+./bin/tuna verify libraries/core_egraph_opt.tpack >/dev/null
+
+# 2. Verify all 31 superoptimizer soundness theorems in core/proof_kernel
+./bin/tuna prove examples/superopt_laws.tpf >/dev/null
+
+# 3. Verify 0 HIGH on tuna perf --strict across all ported packages and CLIs
+./bin/tuna perf --strict packages/core_step/step.tuna >/dev/null
+./bin/tuna perf --strict packages/core_audit/audit.tuna >/dev/null
+./bin/tuna perf --strict packages/core_superopt/superopt.tuna >/dev/null
+./bin/tuna perf --strict packages/core_egraph_opt/egraph_opt.tuna >/dev/null
+./bin/tuna perf --strict packages/core_intensional/audit_cli.tuna >/dev/null
+./bin/tuna perf --strict packages/core_intensional/opt_cli.tuna >/dev/null
+
+# 4. Test `tuna audit [--pure]` on a pure package and an effectful package
+./bin/tuna pack app/hello examples/hello.tuna "$tmp/hello.tpack" >/dev/null
+audit_pure=$(./bin/tuna audit --pure "$tmp/hello.tpack")
+[[ "$audit_pure" == *"pure=true"* ]]
+[[ "$audit_pure" == *"DENY_ALL_FS"* ]]
+
+cat > "$tmp/io_app.tuna" <<'EOF'
+export def read_meta p = prim("fs.stat", p)
+EOF
+./bin/tuna pack app/io "$tmp/io_app.tuna" "$tmp/io.tpack" >/dev/null
+audit_io=$(./bin/tuna audit "$tmp/io.tpack")
+[[ "$audit_io" == *"fs.stat"* ]]
+[[ "$audit_io" == *"rpath"* ]]
+if ./bin/tuna audit --pure "$tmp/io.tpack" >/dev/null 2>&1; then
+  echo "FAIL: tuna audit --pure should have rejected fs.stat package" >&2
+  exit 1
+fi
+
+# 5. Test `tuna opt` dry-run + emitting a new verified `.tpack`
+cat > "$tmp/opt_app.tuna" <<'EOF'
+export def id_fn x = x
+export def add1 x = x + 1
+spec add1 "simple pure fn"
+  status implemented
+  caps []
+  accept "adds one" = add1 41 == 42
+EOF
+./bin/tuna pack app/opt "$tmp/opt_app.tuna" "$tmp/opt_in.tpack" >/dev/null
+opt_rep=$(./bin/tuna opt "$tmp/opt_in.tpack" "$tmp/opt_out.tpack")
+[[ "$opt_rep" == *"opt(superopt) app/opt"* ]]
+./bin/tuna verify "$tmp/opt_out.tpack" >/dev/null
+
+# 6. Build and run a standalone Linux x86-64 binary composing all 4 ported packages
+cat > "$tmp/app.tuna" <<'EOF'
+import "core/std" [int_to_bytes, list_len, list_map]
+import "core/step" [
+  step_init, step_once, step_value, step_patch_run,
+  trace_checkpoints, rewind_checkpoint, multiverse_fork, with_handler
+]
+import "core/audit" [audit_tree, is_total_tree, is_pure_tree, admit_tree]
+import "core/superopt" [superopt_with_cert, superopt, bool_xor_old, id_old]
+import "core/egraph_opt" [evolve_tree]
+
+def guest _ = prim("host.now_ns", <>) + 10
+
+def rec sum_to n =
+  match n <= 0 with
+  | true -> 0
+  | false -> n + sum_to (n - 1)
+
+def handler op _ =
+  match op with
+  | "host.now_ns" -> 32
+  | _ -> 0
+
+def get_u u =
+  match u with
+  | <"universe" | _, <"vm" | "normal", v, _, _, _>> -> v
+  | _ -> -1
+
+def mk_b f g = << <<>, f> >, g>
+
+export def main _ =
+  let paused = step_once 200 (step_init guest <>) in
+  let univs = list_map get_u (multiverse_fork 2000 paused [1; 32; 90]) in
+  let handled_v =
+    match with_handler 500 5 handler (step_init guest <>) with
+    | <"handled" | <"vm" | "normal", v, _, _, _>, 1, _> -> v
+    | _ -> -1
+  in
+  let patched_v =
+    match step_value (step_once 2000 (step_patch_run (fn x -> x + 1) 41 paused)) with
+    | <"some" | v> -> v
+    | _ -> -1
+  in
+  let pure_ok =
+    match admit_tree true 5000 [] (fn x -> x + 1) with
+    | <"ok" | _, true> -> "ok"
+    | _ -> "fail"
+  in
+  let rec_rej =
+    match admit_tree true 5000 [] sum_to with
+    | <"err" | "not_total", _> -> "rej_rec"
+    | _ -> "fail"
+  in
+  let io_rej =
+    match admit_tree false 5000 [] guest with
+    | <"err" | "forbidden_caps", _> -> "rej_io"
+    | _ -> "fail"
+  in
+  let saved =
+    match superopt_with_cert bool_xor_old with
+    | <"opt" | opt_xor, <"stats" | 68, 15, s, 1>, <"cert" | _, _, ["peep_bool_xor"]>> ->
+        if is_total_tree opt_xor && is_pure_tree opt_xor then s else -1
+    | _ -> -1
+  in
+  let ev_saved =
+    let y = <"v" |> in
+    let expr = mk_b (<<>, y>) (mk_b id_old (< <>, <> >)) in
+    match evolve_tree 3 expr with
+    | <"evolved" | opt_t, <"evolve_stats" | _, _, sv, _, true>, _, _, _> ->
+        if opt_t == <<>, y> then sv else -1
+    | _ -> -1
+  in
+  let f_opt = superopt (fn x -> x * 2) in
+  let f_res =
+    match prim("tree.step", 1000, f_opt, 21) with
+    | <true, v> -> v
+    | _ -> -1
+  in
+  "univ=" ++ int_to_bytes (list_len univs)
+  ++ " handled=" ++ int_to_bytes handled_v
+  ++ " patched=" ++ int_to_bytes patched_v
+  ++ " audit=" ++ pure_ok ++ "/" ++ rec_rej ++ "/" ++ io_rej
+  ++ " xor_saved=" ++ int_to_bytes saved
+  ++ " ev_saved=" ++ int_to_bytes ev_saved
+  ++ " f_opt=" ++ int_to_bytes f_res
+EOF
+
+./bin/tuna build "$tmp/app.tuna" "$tmp/app" >/dev/null
+out=$("$tmp/app" "")
+expected="univ=3 handled=42 patched=52 audit=ok/rej_rec/rej_io xor_saved=53 ev_saved=16 f_opt=42"
+if [[ "$out" != "$expected" ]]; then
+  echo "FAIL: got '$out', expected '$expected'" >&2
+  exit 1
+fi
+echo "PASS test-intensional-port: $out"
+echo "PASS tuna audit + tuna opt verified end-to-end"

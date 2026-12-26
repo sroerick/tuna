@@ -1,0 +1,706 @@
+-- core/egraph_opt: Pure-Tuna Intensional-Safe Equality Saturation (E-Graph) & Evolve Loop
+-- Ported from `staging/wyo-tuna/compiler/lib/egraph_opt.ml` + `evolve.ml` (caps []).
+--
+-- Features:
+--   - Pure functional Union-Find + e-class table backed by O(log N) binary radix tries.
+--   - `SafeCong` intensional-safe insertion: keeps data payloads (`K payload`, triage
+--     leaf branch, `Stem` payloads) and `cprim_gate` primitives strictly opaque (`EData`).
+--   - Equality saturation over kernel-proved combinator laws including B-associativity
+--     `B (B f g) h <-> B f (B g h)`, identity elimination (`B id f = f`, `B f id = f`),
+--     K-folding (`S (K Leaf) (K y) = K (Stem y)`, `S (K (Stem a)) (K y) = K (Fork a y)`,
+--     `S (K (K y)) total = K y`, `S (K (Triage a b c)) (K Leaf) = K a`), and constant
+--     triage collapse (`Triage a (K a) (K (K a)) = K a`).
+--   - Bottom-up minimum-node-size extraction.
+--   - `evolve_tree`: closed-loop multi-round improvement connecting `core/superopt`,
+--     `core/egraph_opt`, and `core/audit` purity/totality preservation checks.
+
+import "core/std" [list_rev, list_len, list_mem, int_band, int_shr, min_int]
+import "core/superopt" [superopt_with_cert, id_1step, id_old]
+import "core/audit" [is_pure_tree, is_total_tree]
+
+-- --- 1. O(log N) Binary Radix Trie (int -> val) ---
+
+def trie_empty = <>
+
+def rec trie_get t k =
+  match t with
+  | <> -> <"none" |>
+  | <"t" | v, l, r> ->
+      (match k == 0 with
+       | true -> v
+       | false ->
+           (match int_band k 1 == 0 with
+            | true -> trie_get l (int_shr k 1)
+            | false -> trie_get r (int_shr k 1)))
+  | _ -> <"none" |>
+
+def rec trie_set t k val =
+  match k == 0 with
+  | true ->
+      (match t with
+       | <"t" | _, l, r> -> <"t" | <"some" | val>, l, r>
+       | _ -> <"t" | <"some" | val>, <>, <>>)
+  | false ->
+      let bit = int_band k 1 in
+      let k2 = int_shr k 1 in
+      (match t with
+       | <"t" | v, l, r> ->
+           (match bit == 0 with
+            | true -> <"t" | v, trie_set l k2 val, r>
+            | false -> <"t" | v, l, trie_set r k2 val>)
+       | _ ->
+           (match bit == 0 with
+            | true -> <"t" | <"none" |>, trie_set <> k2 val, <>>
+            | false -> <"t" | <"none" |>, <>, trie_set <> k2 val>))
+
+-- --- 1b. Hash-Keyed BST Map (O(log N) lookup/insert by `tree.hash` prefix) ---
+
+def hex_dval c =
+  match c >= 97 with
+  | true -> c - 87
+  | false -> c - 48
+
+def h_pfx key =
+  let rec go i acc =
+    match i >= 12 with
+    | true -> acc
+    | false -> go (i + 1) (acc * 16 + hex_dval (prim("bytes.at", key, i)))
+  in
+  go 0 0
+
+def rec bkt_get key bkt =
+  match bkt with
+  | [] -> <"none" |>
+  | <k, v> :: rest ->
+      match k == key with
+      | true -> <"some" | v>
+      | false -> bkt_get key rest
+
+def rec hmap_get key ki tbl =
+  match tbl with
+  | <> -> <"none" |>
+  | <<k, bkt>, <l, r>> ->
+      (match ki == k with
+       | true -> bkt_get key bkt
+       | false ->
+           (match ki < k with
+            | true -> hmap_get key ki l
+            | false -> hmap_get key ki r))
+  | _ -> <"none" |>
+
+def rec hmap_set key ki val tbl =
+  match tbl with
+  | <> -> <<ki, [<key, val>]>, <<>, <>>>
+  | <<k, bkt>, <l, r>> ->
+      (match ki == k with
+       | true -> <<k, <key, val> :: bkt>, <l, r>>
+       | false ->
+           (match ki < k with
+            | true -> <<k, bkt>, <hmap_set key ki val l, r>>
+            | false -> <<k, bkt>, <l, hmap_set key ki val r>>))
+  | _ -> <<ki, [<key, val>]>, <<>, <>>>
+
+-- --- 2. Pure E-Graph Representation ---
+-- E-node shapes:
+--   <"l" |>         ELeaf
+--   <"s" | cid>     EStem(cid)
+--   <"f" | c1, c2>  EFork(c1, c2)
+--   <"d" | did>     EData(did)  (opaque data / cprim payload)
+--
+-- E-graph state:
+--   <"eg" | parent_trie, nodes_trie, hashcons_map, next_id, data_trie, data_map, next_data, roots>
+--   roots = <leaf_id, <id22_id, stem_leaf_id>>
+
+def cprim_gate = <<<<<>>>>>
+
+def rec uf_find pt id =
+  match trie_get pt id with
+  | <"some" | p> when p != id -> uf_find pt p
+  | _ -> id
+
+def eg_find eg id =
+  let <"eg" | pt, _, _, _, _, _, _, _> = eg in
+  uf_find pt id
+
+def canon_enode pt n =
+  match n with
+  | <"l" |> -> n
+  | <"s" | a> -> <"s" | uf_find pt a>
+  | <"f" | a, b> -> <"f" | uf_find pt a, uf_find pt b>
+  | _ -> n
+
+def enode_list_add n xs =
+  match list_mem n xs with
+  | true -> xs
+  | false -> n :: xs
+
+def rec merge_enode_lists src dst =
+  match src with
+  | [] -> dst
+  | h :: t -> merge_enode_lists t (enode_list_add h dst)
+
+def eg_add_enode eg n =
+  let <"eg" | pt, nt, hc, nid, dt, dm, nd, rts> = eg in
+  let nc = canon_enode pt n in
+  let h = prim("tree.hash", nc) in
+  let ki = h_pfx h in
+  match hmap_get h ki hc with
+  | <"some" | cid> -> <uf_find pt cid, eg>
+  | _ ->
+      let pt1 = trie_set pt nid nid in
+      let nt1 = trie_set nt nid [nc] in
+      let hc1 = hmap_set h ki nid hc in
+      <nid, <"eg" | pt1, nt1, hc1, nid + 1, dt, dm, nd, rts>>
+
+def eg_add_data eg tree =
+  let <"eg" | pt, nt, hc, nid, dt, dm, nd, rts> = eg in
+  let <lf, _> = rts in
+  match tree == <> with
+  | true -> <lf, eg>
+  | false ->
+      let h = prim("tree.hash", tree) in
+      let ki = h_pfx h in
+      match hmap_get h ki dm with
+      | <"some" | did> -> eg_add_enode eg (<"d" | did>)
+      | _ ->
+          let sz = prim("tree.size", tree) in
+          let dt1 = trie_set dt nd (<tree, sz>) in
+          let dm1 = hmap_set h ki nd dm in
+          let eg1 = <"eg" | pt, nt, hc, nid, dt1, dm1, nd + 1, rts> in
+          eg_add_enode eg1 (<"d" | nd>)
+
+def eg_union eg a b =
+  let <"eg" | pt, nt, hc, nid, dt, dm, nd, rts> = eg in
+  let ra = uf_find pt a in
+  let rb = uf_find pt b in
+  match ra == rb with
+  | true -> <false, eg>
+  | false ->
+      let keep = min_int ra rb in
+      let drop = match keep == ra with | true -> rb | false -> ra in
+      let ns_keep = match trie_get nt keep with | <"some" | xs> -> xs | _ -> [] in
+      let ns_drop = match trie_get nt drop with | <"some" | xs> -> xs | _ -> [] in
+      let pt1 = trie_set pt drop keep in
+      let nt1 = trie_set nt keep (merge_enode_lists ns_drop ns_keep) in
+      <true, <"eg" | pt1, nt1, hc, nid, dt, dm, nd, rts>>
+
+def rec canon_list pt cid xs acc hc =
+  match xs with
+  | [] -> <list_rev acc, hc>
+  | h :: t ->
+      let nc = canon_enode pt h in
+      let kh = prim("tree.hash", nc) in
+      let hc1 = hmap_set kh (h_pfx kh) cid hc in
+      canon_list pt cid t (enode_list_add nc acc) hc1
+
+def rec rebuild_classes pt nt cid n_cls acc_nt hc =
+  match cid >= n_cls with
+  | true -> <acc_nt, hc>
+  | false ->
+      match uf_find pt cid == cid with
+      | false -> rebuild_classes pt nt (cid + 1) n_cls acc_nt hc
+      | true ->
+          let ns = match trie_get nt cid with | <"some" | xs> -> xs | _ -> [] in
+          let <ns1, hc1> = canon_list pt cid ns [] hc in
+          rebuild_classes pt nt (cid + 1) n_cls (trie_set acc_nt cid ns1) hc1
+
+def eg_rebuild eg =
+  let <"eg" | pt, nt, _, nid, dt, dm, nd, rts> = eg in
+  let <nt1, hc1> = rebuild_classes pt nt 0 nid nt <> in
+  <"eg" | pt, nt1, hc1, nid, dt, dm, nd, rts>
+
+def eg_new =
+  let eg0 = <"eg" | trie_empty, trie_empty, <>, 0, trie_empty, <>, 0, <0, <0, 0>>> in
+  let <lf, eg1> = eg_add_enode eg0 (<"l" |>) in
+  let <sl, eg2> = eg_add_enode eg1 (<"s" | lf>) in
+  let <k0, eg3> = eg_add_enode eg2 (<"f" | lf, lf>) in
+  let <i22, eg4> = eg_add_enode eg3 (<"f" | k0, lf>) in
+  let <"eg" | pt, nt, hc, nid, dt, dm, nd, _> = eg4 in
+  <"eg" | pt, nt, hc, nid, dt, dm, nd, <lf, <i22, sl>>>
+
+-- --- 3. Intensional-Safe Insertion (`SafeCong`) ---
+
+def rec eg_insert_safe eg t =
+  match t with
+  | <> -> <0, eg>
+  | <a> ->
+      let <da, eg1> = eg_add_data eg a in
+      eg_add_enode eg1 (<"s" | da>)
+  | <<>, x> ->
+      let <dx, eg1> = eg_add_data eg x in
+      eg_add_enode eg1 (<"f" | 0, dx>)
+  | <g, _> when g == cprim_gate ->
+      eg_add_data eg t
+  | << <<>, f> >, b> ->
+      let <cf, eg1> = eg_insert_safe eg f in
+      let <ckf, eg2> = eg_add_enode eg1 (<"f" | 0, cf>) in
+      let <cskf, eg3> = eg_add_enode eg2 (<"s" | ckf>) in
+      let <cb, eg4> = eg_insert_safe eg3 b in
+      eg_add_enode eg4 (<"f" | cskf, cb>)
+  | <<a>, b> ->
+      let <ca, eg1> = eg_insert_safe eg a in
+      let <csa, eg2> = eg_add_enode eg1 (<"s" | ca>) in
+      let <cb, eg3> = eg_insert_safe eg2 b in
+      eg_add_enode eg3 (<"f" | csa, cb>)
+  | <<a, b>, <<>, c1>> ->
+      let <da, eg1> = eg_add_data eg a in
+      let <cb, eg2> = eg_insert_safe eg1 b in
+      let <cab, eg3> = eg_add_enode eg2 (<"f" | da, cb>) in
+      let <cc1, eg4> = eg_insert_safe eg3 c1 in
+      let <ckc1, eg5> = eg_add_enode eg4 (<"f" | 0, cc1>) in
+      eg_add_enode eg5 (<"f" | cab, ckc1>)
+  | <<a, b>, c> ->
+      let <da, eg1> = eg_add_data eg a in
+      let <cb, eg2> = eg_insert_safe eg1 b in
+      let <cab, eg3> = eg_add_enode eg2 (<"f" | da, cb>) in
+      let <cc, eg4> = eg_insert_safe eg3 c in
+      eg_add_enode eg4 (<"f" | cab, cc>)
+
+-- --- 4. E-Class Predicates & Matchers ---
+
+def is_leaf_cls cid = cid == 0
+
+def is_total_data dt did =
+  match trie_get dt did with
+  | <"some" | <t, _>> ->
+      (match t with
+       | <> -> true
+       | <_> -> true
+       | <<>, _> -> true
+       | _ -> t == id_1step || t == id_old)
+  | _ -> false
+
+def rec nodes_have_total dt ns =
+  match ns with
+  | [] -> false
+  | <"l" |> :: _ -> true
+  | <"s" | _> :: _ -> true
+  | <"f" | a, _> :: rest ->
+      (match a == 0 with
+       | true -> true
+       | false -> nodes_have_total dt rest)
+  | <"d" | did> :: rest ->
+      (match is_total_data dt did with
+       | true -> true
+       | false -> nodes_have_total dt rest)
+  | _ :: rest -> nodes_have_total dt rest
+
+def is_total_cls nt dt id_root cid =
+  cid == 0 || cid == id_root ||
+  (match trie_get nt cid with
+   | <"some" | ns> -> nodes_have_total dt ns
+   | _ -> false)
+
+def nodes_of_canon nt cid =
+  match trie_get nt cid with
+  | <"some" | ns> -> ns
+  | _ -> []
+
+def rec k_payloads_go ns acc =
+  match ns with
+  | [] -> acc
+  | <"f" | 0, r> :: rest -> k_payloads_go rest (r :: acc)
+  | _ :: rest -> k_payloads_go rest acc
+
+def k_payloads nt cid = k_payloads_go (nodes_of_canon nt cid) []
+
+def rec stem_payloads_go ns acc =
+  match ns with
+  | [] -> acc
+  | <"s" | x> :: rest -> stem_payloads_go rest (x :: acc)
+  | _ :: rest -> stem_payloads_go rest acc
+
+def stem_payloads nt cid = stem_payloads_go (nodes_of_canon nt cid) []
+
+-- Single-loop worklist extractor for B-pairs `<f, g>` in class `cid` (flat O(N))
+def rec b_pairs_wl nt todo acc =
+  match todo with
+  | [] -> acc
+  | <"n" | <"f" | l, g>> :: rest ->
+      b_pairs_wl nt (<"sl" | g, nodes_of_canon nt l> :: rest) acc
+  | <"n" | _> :: rest -> b_pairs_wl nt rest acc
+  | <"sl" | _, []> :: rest -> b_pairs_wl nt rest acc
+  | <"sl" | g, <"s" | sl> :: srest> :: rest ->
+      b_pairs_wl nt (<"kf" | g, nodes_of_canon nt sl> :: <"sl" | g, srest> :: rest) acc
+  | <"sl" | g, _ :: srest> :: rest ->
+      b_pairs_wl nt (<"sl" | g, srest> :: rest) acc
+  | <"kf" | _, []> :: rest -> b_pairs_wl nt rest acc
+  | <"kf" | g, <"f" | 0, f> :: krest> :: rest ->
+      b_pairs_wl nt (<"kf" | g, krest> :: rest) (<f, g> :: acc)
+  | <"kf" | g, _ :: krest> :: rest ->
+      b_pairs_wl nt (<"kf" | g, krest> :: rest) acc
+  | _ :: rest -> b_pairs_wl nt rest acc
+
+def rec tag_nodes ns acc =
+  match ns with
+  | [] -> acc
+  | n :: rest -> tag_nodes rest (<"n" | n> :: acc)
+
+def b_pairs nt cid = b_pairs_wl nt (tag_nodes (nodes_of_canon nt cid) []) []
+
+-- --- 5. Saturation Rules (matching egraph_opt.ml Rules 1..11) ---
+-- Actions:
+--   <"u" | c1, c2>            union(c1, c2)
+--   <"k" | c, a>              union(c, K a)
+--   <"ks" | c, a>             union(c, K (Stem a))
+--   <"kf" | c, a, b>          union(c, K (Fork a b))
+--   <"bbr" | c, f, g, h>      union(c, B f (B g h))
+--   <"bbl" | c, f, g, h>      union(c, B (B f g) h)
+
+def rec scan_ab_nodes cid ab_ns acc =
+  match ab_ns with
+  | [] -> acc
+  | <"f" | x, _> :: rest -> scan_ab_nodes cid rest (<"k" | cid, x> :: acc)
+  | _ :: rest -> scan_ab_nodes cid rest acc
+
+def rec collect_k_tri_leaf nt cid ns acc =
+  match ns with
+  | [] -> acc
+  | <"f" | ab, _> :: rest ->
+      collect_k_tri_leaf nt cid rest (scan_ab_nodes cid (nodes_of_canon nt ab) acc)
+  | _ :: rest -> collect_k_tri_leaf nt cid rest acc
+
+def rec add_k_forks cid y ss acc =
+  match ss with
+  | [] -> acc
+  | sv :: rest -> add_k_forks cid y rest (<"kf" | cid, sv, y> :: acc)
+
+def rec collect_b_ky nt cid f ys acc =
+  match ys with
+  | [] -> acc
+  | y :: rest ->
+      let a1 = match f == 0 with | true -> <"ks" | cid, y> :: acc | false -> acc in
+      let a2 = add_k_forks cid y (stem_payloads nt f) a1 in
+      let a3 =
+        match y == 0 with
+        | true -> collect_k_tri_leaf nt cid (nodes_of_canon nt f) a2
+        | false -> a2
+      in
+      collect_b_ky nt cid f rest a3
+
+def rec collect_b_assoc_l cid f pairs acc =
+  match pairs with
+  | [] -> acc
+  | <g2, h2> :: rest -> collect_b_assoc_l cid f rest (<"bbl" | cid, f, g2, h2> :: acc)
+
+def rec collect_b_assoc_r cid r pairs acc =
+  match pairs with
+  | [] -> acc
+  | <f1, g1> :: rest -> collect_b_assoc_r cid r rest (<"bbr" | cid, f1, g1, r> :: acc)
+
+def rec push_k_acts cid ks acc =
+  match ks with
+  | [] -> acc
+  | y :: rest -> push_k_acts cid rest (<"k" | cid, y> :: acc)
+
+def collect_one_f ctx cid r f acc =
+  let <nt, <dt, <id_root, assoc>>> = ctx in
+  let a1 = match f == id_root with | true -> <"u" | cid, r> :: acc | false -> acc in
+  let a2 = match r == id_root with | true -> <"u" | cid, f> :: a1 | false -> a1 in
+  let a3 = collect_b_ky nt cid f (k_payloads nt r) a2 in
+  let a4 =
+    match is_total_cls nt dt id_root r with
+    | true -> push_k_acts cid (k_payloads nt f) a3
+    | false -> a3
+  in
+  match assoc with
+  | true ->
+      let ar = collect_b_assoc_r cid r (b_pairs nt f) a4 in
+      collect_b_assoc_l cid f (b_pairs nt r) ar
+  | false -> a4
+
+def rec collect_for_f ctx cid r fs acc =
+  match fs with
+  | [] -> acc
+  | f :: rest ->
+      let a1 = collect_one_f ctx cid r f acc in
+      collect_for_f ctx cid r rest a1
+
+def rec collect_for_stems ctx sl_root cid r stems acc =
+  let <nt, <dt, <id_root, _>>> = ctx in
+  match stems with
+  | [] -> acc
+  | sl :: rest ->
+      let a1 =
+        match sl == sl_root && is_total_cls nt dt id_root r with
+        | true -> <"u" | cid, id_root> :: acc
+        | false -> acc
+      in
+      let a2 = collect_for_f ctx cid r (k_payloads nt sl) a1 in
+      collect_for_stems ctx sl_root cid r rest a2
+
+def rec collect_tri_const nt cid l_ns kk_targets acc =
+  match l_ns with
+  | [] -> acc
+  | <"f" | a, b> :: rest ->
+      let ok = list_mem a (k_payloads nt b) && list_mem a kk_targets in
+      let acc1 = match ok with | true -> <"k" | cid, a> :: acc | false -> acc in
+      collect_tri_const nt cid rest kk_targets acc1
+  | _ :: rest -> collect_tri_const nt cid rest kk_targets acc
+
+def rec push_all_ids xs acc =
+  match xs with
+  | [] -> acc
+  | x :: rest -> push_all_ids rest (x :: acc)
+
+def rec collect_kk_targets nt r_ks acc =
+  match r_ks with
+  | [] -> acc
+  | k1 :: rest ->
+      collect_kk_targets nt rest (push_all_ids (k_payloads nt k1) acc)
+
+def rec collect_node_acts ctx sl_root cid ns acc =
+  let <nt, _> = ctx in
+  match ns with
+  | [] -> acc
+  | <"f" | l, r> :: rest ->
+      let a1 = collect_for_stems ctx sl_root cid r (stem_payloads nt l) acc in
+      let kk = collect_kk_targets nt (k_payloads nt r) [] in
+      let a2 =
+        match kk with
+        | [] -> a1
+        | _ -> collect_tri_const nt cid (nodes_of_canon nt l) kk a1
+      in
+      collect_node_acts ctx sl_root cid rest a2
+  | _ :: rest -> collect_node_acts ctx sl_root cid rest acc
+
+def rec collect_all_acts pt ctx sl_root cid n_cls acc =
+  let <nt, _> = ctx in
+  match cid >= n_cls with
+  | true -> acc
+  | false ->
+      match uf_find pt cid == cid with
+      | false -> collect_all_acts pt ctx sl_root (cid + 1) n_cls acc
+      | true ->
+          let acc1 = collect_node_acts ctx sl_root cid (nodes_of_canon nt cid) acc in
+          collect_all_acts pt ctx sl_root (cid + 1) n_cls acc1
+
+def mk_k_cls eg a =
+  eg_add_enode eg (<"f" | 0, a>)
+
+def mk_b_cls eg f g =
+  let <kf, eg1> = mk_k_cls eg f in
+  let <skf, eg2> = eg_add_enode eg1 (<"s" | kf>) in
+  eg_add_enode eg2 (<"f" | skf, g>)
+
+def apply_one_act eg act =
+  match act with
+  | <"u" | c1, c2> -> eg_union eg c1 c2
+  | <"k" | c, a> ->
+      let <ka, eg1> = mk_k_cls eg a in
+      eg_union eg1 c ka
+  | <"ks" | c, a> ->
+      let <sa, eg1> = eg_add_enode eg (<"s" | a>) in
+      let <ksa, eg2> = mk_k_cls eg1 sa in
+      eg_union eg2 c ksa
+  | <"kf" | c, a, b> ->
+      let <fab, eg1> = eg_add_enode eg (<"f" | a, b>) in
+      let <kfab, eg2> = mk_k_cls eg1 fab in
+      eg_union eg2 c kfab
+  | <"bbr" | c, f, g, h> ->
+      let <bgh, eg1> = mk_b_cls eg g h in
+      let <bfgh, eg2> = mk_b_cls eg1 f bgh in
+      eg_union eg2 c bfgh
+  | <"bbl" | c, f, g, h> ->
+      let <bfg, eg1> = mk_b_cls eg f g in
+      let <bfgh, eg2> = mk_b_cls eg1 bfg h in
+      eg_union eg2 c bfgh
+  | _ -> <false, eg>
+
+def rec apply_acts eg acts merged max_cls =
+  let <"eg" | _, _, _, nid, _, _, _, _> = eg in
+  match acts with
+  | [] -> <merged, eg>
+  | act :: rest ->
+      (match nid > max_cls with
+       | true -> <merged, eg>
+       | false ->
+           let <did, eg1> = apply_one_act eg act in
+           let m1 = match did with | true -> merged + 1 | false -> merged in
+           apply_acts eg1 rest m1 max_cls)
+
+def rec saturate_loop eg rem iters tot_merged assoc max_cls =
+  match rem <= 0 with
+  | true -> <eg, <iters, tot_merged>>
+  | false ->
+      let <"eg" | pt, nt, _, nid, dt, _, _, <_, <i22, sl_id>>> = eg in
+      let id_root = uf_find pt i22 in
+      let sl_root = uf_find pt sl_id in
+      let do_assoc = assoc && iters < 2 && nid < 48 in
+      let ctx = <nt, <dt, <id_root, do_assoc>>> in
+      let acts = collect_all_acts pt ctx sl_root 0 nid [] in
+      let <m, eg1> = apply_acts eg acts 0 max_cls in
+      let eg2 = eg_rebuild eg1 in
+      match m == 0 with
+      | true -> <eg2, <iters + 1, tot_merged>>
+      | false -> saturate_loop eg2 (rem - 1) (iters + 1) (tot_merged + m) assoc max_cls
+
+-- --- 6. Bottom-Up Minimum-Cost Extraction ---
+
+def node_cost cost_tbl dt n =
+  match n with
+  | <"l" |> -> 1
+  | <"d" | did> ->
+      (match trie_get dt did with
+       | <"some" | <_, sz>> -> sz
+       | _ -> 1000000)
+  | <"s" | a> ->
+      (match trie_get cost_tbl a with
+       | <"some" | <c, _>> -> c + 1
+       | _ -> 1000000)
+  | <"f" | a, b> ->
+      (match <trie_get cost_tbl a, trie_get cost_tbl b> with
+       | << "some" | <ca, _> >, < "some" | <cb, _> >> -> ca + cb + 1
+       | _ -> 1000000)
+  | _ -> 1000000
+
+def rec best_node_in_class cost_tbl dt ns best_c best_n =
+  match ns with
+  | [] -> <best_c, best_n>
+  | n :: rest ->
+      let c = node_cost cost_tbl dt n in
+      match c < best_c with
+      | true -> best_node_in_class cost_tbl dt rest c n
+      | false -> best_node_in_class cost_tbl dt rest best_c best_n
+
+def rec relax_classes eg cid n_cls cost_tbl changed =
+  match cid >= n_cls with
+  | true -> <changed, cost_tbl>
+  | false ->
+      match eg_find eg cid == cid with
+      | false -> relax_classes eg (cid + 1) n_cls cost_tbl changed
+      | true ->
+          let <"eg" | _, nt, _, _, dt, _, _, _> = eg in
+          let cur_c =
+            match trie_get cost_tbl cid with
+            | <"some" | <c, _>> -> c
+            | _ -> 1000000
+          in
+          let <bc, bn> = best_node_in_class cost_tbl dt (nodes_of_canon nt cid) cur_c (<"l" |>) in
+          match bc < cur_c with
+          | true ->
+              relax_classes eg (cid + 1) n_cls (trie_set cost_tbl cid (<bc, bn>)) true
+          | false ->
+              relax_classes eg (cid + 1) n_cls cost_tbl changed
+
+def rec compute_costs eg rem cost_tbl =
+  match rem <= 0 with
+  | true -> cost_tbl
+  | false ->
+      let <"eg" | _, _, _, nid, _, _, _, _> = eg in
+      let <changed, ct1> = relax_classes eg 0 nid cost_tbl false in
+      match changed with
+      | true -> compute_costs eg (rem - 1) ct1
+      | false -> ct1
+
+def rec extract_cid eg cost_tbl depth cid =
+  match depth <= 0 with
+  | true -> <>
+  | false ->
+      let r = eg_find eg cid in
+      let <"eg" | _, _, _, _, dt, _, _, _> = eg in
+      match trie_get cost_tbl r with
+      | <"some" | <_, <"l" |>>> -> <>
+      | <"some" | <_, <"d" | did>>> ->
+          (match trie_get dt did with
+           | <"some" | <t, _>> -> t
+           | _ -> <>)
+      | <"some" | <_, <"s" | a>>> ->
+          <extract_cid eg cost_tbl (depth - 1) a>
+      | <"some" | <_, <"f" | a, b>>> ->
+          <extract_cid eg cost_tbl (depth - 1) a, extract_cid eg cost_tbl (depth - 1) b>
+      | _ -> <>
+
+-- --- 7. Public API: E-Graph Optimization & Closed-Loop `evolve_tree` ---
+
+export def egraph_optimize_with_stats max_iters assoc tree =
+  let sz_before = prim("tree.size", tree) in
+  let <root_id, eg1> = eg_insert_safe eg_new tree in
+  let <eg2, <iters, merges>> = saturate_loop eg1 max_iters 0 0 assoc 96 in
+  let ct = compute_costs eg2 12 trie_empty in
+  let out = extract_cid eg2 ct 128 root_id in
+  let sz_after = prim("tree.size", out) in
+  let <"eg" | _, _, _, n_cls, _, _, _, _> = eg2 in
+  <"eg_opt" | out, <"eg_stats" | sz_before, sz_after, sz_before - sz_after, n_cls, iters, merges>>
+
+export def egraph_optimize tree =
+  match egraph_optimize_with_stats 4 true tree with
+  | <"eg_opt" | out, _> -> out
+  | _ -> tree
+
+-- Closed-loop multi-round self-improvement (`tuna evolve`):
+-- Alternates `core/superopt` (peephole + algebraic) and `core/egraph_opt`
+-- (equality saturation with B-associativity), verifying purity & totality preservation.
+def rec evolve_loop rem rounds cur rules_acc =
+  match rem <= 0 with
+  | true -> <cur, <rounds, rules_acc>>
+  | false ->
+      let <"opt" | t1, <"stats" | _, _, s1, _>, <"cert" | _, _, rs1>> = superopt_with_cert cur in
+      let <"eg_opt" | t2, <"eg_stats" | _, _, s2, _, _, _>> = egraph_optimize_with_stats 6 true t1 in
+      let r1 =
+        match s2 > 0 with
+        | true -> "egraph_sat" :: rs1
+        | false -> rs1
+      in
+      let rec push_rs xs acc =
+        match xs with
+        | [] -> acc
+        | x :: xr -> push_rs xr (x :: acc)
+      in
+      let acc1 = push_rs r1 rules_acc in
+      match s1 == 0 && s2 == 0 && t2 == cur with
+      | true -> <t2, <rounds + 1, acc1>>
+      | false -> evolve_loop (rem - 1) (rounds + 1) t2 acc1
+
+export def evolve_tree max_rounds tree =
+  let sz0 = prim("tree.size", tree) in
+  let h0 = prim("tree.hash", tree) in
+  let pure0 = is_pure_tree tree in
+  let tot0 = is_total_tree tree in
+  let <opt_t, <rounds, rules_rev>> = evolve_loop max_rounds 0 tree [] in
+  let sz1 = prim("tree.size", opt_t) in
+  let h1 = prim("tree.hash", opt_t) in
+  let safe = (not pure0 || is_pure_tree opt_t) && (not tot0 || is_total_tree opt_t) in
+  let final_t = match safe with | true -> opt_t | false -> tree in
+  let final_sz = match safe with | true -> sz1 | false -> sz0 in
+  let final_h = match safe with | true -> h1 | false -> h0 in
+  <"evolved" | final_t, <"evolve_stats" | sz0, final_sz, sz0 - final_sz, rounds, safe>, list_rev rules_rev, h0, final_h>
+
+-- --- 8. Specs & Self-Tests ---
+
+def mk_b f g = << <<>, f> >, g>
+
+def apply_t f x =
+  match prim("tree.step", 1000, f, x) with
+  | <true, v> -> v
+  | _ -> <"err" |>
+
+spec evolve_tree
+  "Intensional-safe E-Graph equality saturation (with B-associativity) and closed-loop evolve engine (caps [])."
+  status implemented
+  caps []
+  accept "B-associativity saturates B <> (B (K y) g) -> B (K (Stem y)) g and shrinks tree" =
+    let y = <"y" |> in
+    let g = < <"g" |> > in
+    let expr = mk_b (mk_b <> (<<>, y>)) g in
+    let expr_alt = mk_b <> (mk_b (<<>, y>) g) in
+    let opt = egraph_optimize expr_alt in
+    prim("tree.size", opt) < prim("tree.size", expr_alt)
+    && apply_t expr_alt 5 == apply_t opt 5
+    && apply_t expr 5 == apply_t opt 5
+  accept "B-associativity collapses B f (B id g) -> B f g" =
+    let f = <"f" |> in
+    let g = <"g" |> in
+    let target = mk_b (<<>, f>) (mk_b id_1step (<<>, g>)) in
+    let opt = egraph_optimize target in
+    opt == <<>, f> && apply_t target <> == f && apply_t opt <> == f
+  accept "SafeCong preserves opaque data payloads inside K" =
+    let k_data = <<>, id_old> in
+    egraph_optimize k_data == k_data
+  accept "evolve_tree combines superopt + egraph_opt and preserves purity and totality" =
+    let y = <"v" |> in
+    let expr = mk_b (<<>, y>) (mk_b id_old (< <>, <> >)) in
+    match evolve_tree 4 expr with
+    | <"evolved" | opt_t, <"evolve_stats" | sz0, sz1, saved, _, true>, _, _, _> ->
+        saved > 0 && sz1 < sz0 && opt_t == <<>, y> && apply_t expr <> == y
+    | _ -> false

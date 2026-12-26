@@ -341,6 +341,94 @@ case ${1:-} in
       *) printf '%s: invalid native inspector response\n' "$src" >&2; exit 1 ;;
     esac
     ;;
+  audit)
+    shift
+    pure_only=0
+    while [[ ${1:-} == --* ]]; do
+      case $1 in
+        --pure) pure_only=1; shift ;;
+        *) echo 'Usage: tuna audit [--pure] FILE.tpack' >&2; exit 2 ;;
+      esac
+    done
+    if [[ $# -ne 1 || ! -f $1 ]]; then
+      echo 'Usage: tuna audit [--pure] FILE.tpack' >&2
+      exit 2
+    fi
+    src=$1
+    tool=$(ensure_tool tuna-audit "$root/packages/core_intensional/audit_cli.tuna")
+    b64_tmp=$(mktemp -d)
+    cleanup_audit() { rm -rf "$b64_tmp"; }
+    trap cleanup_audit EXIT
+    if (( pure_only )); then
+      printf '@pure\n' > "$b64_tmp/payload.b64"
+    else
+      : > "$b64_tmp/payload.b64"
+    fi
+    base64 -w0 "$src" >> "$b64_tmp/payload.b64"
+    set +e
+    result=$(run_tool_with_payload "$tool" "$b64_tmp/payload.b64")
+    rc=$?
+    set -e
+    if (( rc != 0 )); then
+      printf '%s: native auditor exited with %d\n' "$src" "$rc" >&2
+      exit 1
+    fi
+    case $result in
+      ok$'\n'*) printf '%s\n' "${result#*$'\n'}" ;;
+      impure$'\n'*) printf '%s\n' "${result#*$'\n'}" >&2; exit 1 ;;
+      error$'\n'*) printf '%s: %s\n' "$src" "${result#*$'\n'}" >&2; exit 1 ;;
+      *) printf '%s: invalid native auditor response\n' "$src" >&2; exit 1 ;;
+    esac
+    ;;
+  opt)
+    shift
+    use_evolve=0
+    while [[ ${1:-} == --* ]]; do
+      case $1 in
+        --evolve) use_evolve=1; shift ;;
+        *) echo 'Usage: tuna opt [--evolve] FILE.tpack [OUT.tpack]' >&2; exit 2 ;;
+      esac
+    done
+    if [[ ($# -ne 1 && $# -ne 2) || ! -f $1 ]]; then
+      echo 'Usage: tuna opt [--evolve] FILE.tpack [OUT.tpack]' >&2
+      exit 2
+    fi
+    src=$1
+    out=${2:-}
+    tool=$(ensure_tool tuna-opt "$root/packages/core_intensional/opt_cli.tuna")
+    b64_tmp=$(mktemp -d)
+    cleanup_opt() { rm -rf "$b64_tmp"; }
+    trap cleanup_opt EXIT
+    : > "$b64_tmp/payload.b64"
+    if (( use_evolve )); then
+      printf '@evolve\n' >> "$b64_tmp/payload.b64"
+    fi
+    if [[ -n $out ]]; then
+      printf '@write\n' >> "$b64_tmp/payload.b64"
+    fi
+    base64 -w0 "$src" >> "$b64_tmp/payload.b64"
+    set +e
+    result=$(run_tool_with_payload "$tool" "$b64_tmp/payload.b64")
+    rc=$?
+    set -e
+    if (( rc != 0 )); then
+      printf '%s: native optimizer exited with %d\n' "$src" "$rc" >&2
+      exit 1
+    fi
+    case $result in
+      ok$'\n'*) printf '%s\n' "${result#*$'\n'}" ;;
+      ok_b64$'\n'*)
+        rest=${result#*$'\n'}
+        b64_out=${rest%%$'\n'*}
+        report=${rest#*$'\n'}
+        printf '%s' "$b64_out" | base64 -d > "$b64_tmp/out.tpack"
+        mv -f "$b64_tmp/out.tpack" "$out"
+        printf '%s\n' "$report"
+        ;;
+      error$'\n'*) printf '%s: %s\n' "$src" "${result#*$'\n'}" >&2; exit 1 ;;
+      *) printf '%s: invalid native optimizer response\n' "$src" >&2; exit 1 ;;
+    esac
+    ;;
   perf)
     shift
     strict=0
@@ -504,6 +592,8 @@ case ${1:-} in
        tuna prove FILE.tpf
        tuna check FILE.tuna | tuna.manifest | DIR
        tuna inspect FILE.tpack
+       tuna audit [--pure] FILE.tpack
+       tuna opt [--evolve] FILE.tpack [OUT.tpack]
        tuna perf [--strict] [--big-o] [--memory] FILE.tuna | FILE.tpack | tuna.manifest | DIR
        tuna build [--aot] SOURCE OUTPUT [DEP.tpack ...]' >&2; exit 2 ;;
 esac

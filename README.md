@@ -202,6 +202,8 @@ invoke the bundled launcher, which requires Bash and GNU coreutils.
 ./bin/tuna prove examples/core_laws.tpf
 ./bin/tuna check examples/hello.tuna
 ./bin/tuna inspect hello.tpack
+./bin/tuna audit --pure hello.tpack
+./bin/tuna opt hello.tpack hello.opt.tpack
 ./bin/tuna perf examples/hello.tuna
 ./test
 ```
@@ -331,6 +333,38 @@ temporary variables. Untracked operations can still allocate. Use
 ordinary source analyzer and includes its high findings in strict mode.
 Memory analysis skips bundled artifacts in directories and requires
 source when invoked on a single input.
+
+## Intensional auditing, continuations, and superoptimization
+
+```bash
+./bin/tuna audit hello.tpack
+./bin/tuna audit --pure hello.tpack
+./bin/tuna opt hello.tpack
+./bin/tuna opt hello.tpack hello.opt.tpack
+./bin/tuna opt --evolve hello.tpack hello.evolved.tpack
+./bin/tuna prove examples/superopt_laws.tpf
+./test-intensional-port
+```
+
+Four pure-Tuna (`caps []`) stdlib packages expose Tree Calculus intensionality
+both programmatically and via `bin/tuna`:
+
+- **`core/step`** (`packages/core_step/step.tuna`): portable continuations over
+  `tree.step` (`step_init`, `step_once`, `step_deliver`, `step_patch_run`,
+  `trace_checkpoints`, `rewind_checkpoint`, `multiverse_fork`, `with_handler`,
+  `measure_steps`).
+- **`core/audit`** (`packages/core_audit/audit.tuna`, CLI `tuna audit`): live
+  DAG-deduplicated auditing of any compiled Tuna function value for `[TOTAL]` vs
+  `[REC]`, pure vs. host capabilities, runtime admission gating (`admit_tree`),
+  and derived OS sandbox manifests (`pledge`/`unveil`/`seccomp`/`landlock`).
+- **`core/superopt`** (`packages/core_superopt/superopt.tuna`, CLI `tuna opt`):
+  intensional-safe (`SafeCong`) combinator rewriter and Motzkin peepholes with
+  per-rewrite witness certificates (`superopt_with_cert`) and 31 kernel-checked
+  soundness theorems in `examples/superopt_laws.tpf`.
+- **`core/egraph_opt`** (`packages/core_egraph_opt/egraph_opt.tuna`, CLI
+  `tuna opt --evolve`): pure-Tuna equality saturation (with B-associativity)
+  and closed-loop `evolve_tree` combining `core/superopt`, `core/egraph_opt`,
+  and `core/audit` purity/totality preservation.
 
 ## Rebuild
 

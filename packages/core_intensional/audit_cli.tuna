@@ -1,0 +1,243 @@
+-- core/audit_cli: Pure-Tuna CLI for `tuna audit [--pure] FILE.tpack` (caps []).
+-- Decodes a TPK3 bundle into live Tree Calculus values in O(N log N),
+-- runs `core/audit` on every definition and on the whole package, and prints
+-- per-def totality/capabilities plus the derived OS sandbox manifest.
+
+import "core/std" [
+  list_rev, list_len, list_mem, bytes_starts_with, bytes_slice_from,
+  bytes_join, bytes_to_int, int_to_bytes, int_band, int_shr, int_shl
+]
+import "core/bytes" [byte_of, hex_encode, base64_decode]
+import "core/audit" [audit_tree, derive_sandbox_manifest]
+
+-- --- 1. O(log N) Radix Trie + TPK3 Hydrator ---
+
+def trie_empty = <>
+
+def rec trie_get t k =
+  match t with
+  | <> -> <"none" |>
+  | <"t" | v, l, r> ->
+      (match k == 0 with
+       | true -> v
+       | false ->
+           (match int_band k 1 == 0 with
+            | true -> trie_get l (int_shr k 1)
+            | false -> trie_get r (int_shr k 1)))
+  | _ -> <"none" |>
+
+def rec trie_set t k val =
+  match k == 0 with
+  | true ->
+      (match t with
+       | <"t" | _, l, r> -> <"t" | <"some" | val>, l, r>
+       | _ -> <"t" | <"some" | val>, <>, <>>)
+  | false ->
+      let bit = int_band k 1 in
+      let k2 = int_shr k 1 in
+      (match t with
+       | <"t" | v, l, r> ->
+           (match bit == 0 with
+            | true -> <"t" | v, trie_set l k2 val, r>
+            | false -> <"t" | v, l, trie_set r k2 val>)
+       | _ ->
+           (match bit == 0 with
+            | true -> <"t" | <"none" |>, trie_set <> k2 val, <>>
+            | false -> <"t" | <"none" |>, <>, trie_set <> k2 val>))
+
+def read_varint bs pos limit =
+  let rec go p shift acc =
+    match p >= limit || shift > 28 with
+    | true -> <"err" | "bad_varint">
+    | false ->
+        let b = prim("bytes.at", bs, p) in
+        let acc2 = acc + int_shl (int_band b 127) shift in
+        (match int_band b 128 == 0 with
+         | true -> <"ok" | acc2, p + 1>
+         | false -> go (p + 1) (shift + 7) acc2)
+  in
+  go pos 0 0
+
+def node_of tbl id =
+  match id == 0 with
+  | true -> <"l" |>
+  | false ->
+      (match trie_get tbl id with
+       | <"some" | nd> -> nd
+       | _ -> <"l" |>)
+
+def parse_tpk3_nodes bs ncount =
+  let limit = prim("bytes.len", bs) in
+  let rec go id pos tbl =
+    match id > ncount with
+    | true -> <"ok" | tbl>
+    | false ->
+        (match pos >= limit with
+         | true -> <"err" | "truncated_tpk3">
+         | false ->
+             let tag = prim("bytes.at", bs, pos) in
+             (match tag with
+              | 1 ->
+                  (match read_varint bs (pos + 1) limit with
+                   | <"ok" | a, p2> -> go (id + 1) p2 (trie_set tbl id (<"s" | a>))
+                   | err -> err)
+              | 2 ->
+                  (match read_varint bs (pos + 1) limit with
+                   | <"ok" | a, p2> ->
+                       (match read_varint bs p2 limit with
+                        | <"ok" | b, p3> -> go (id + 1) p3 (trie_set tbl id (<"f" | a, b>))
+                        | err -> err)
+                   | err -> err)
+              | _ -> <"err" | "invalid_tpk3_tag">))
+  in
+  go 1 44 trie_empty
+
+-- Iterative post-order hydration: TPK3 node table -> live Tree Calculus value
+def hydrate_root tbl root_id =
+  let rec loop stk memo =
+    match stk with
+    | [] ->
+        (match trie_get memo root_id with
+         | <"some" | tr> -> tr
+         | _ -> <>)
+    | <"v" | id> :: rest ->
+        (match id == 0 with
+         | true -> loop rest (trie_set memo 0 <>)
+         | false ->
+             (match trie_get memo id with
+              | <"some" | _> -> loop rest memo
+              | _ ->
+                  (match node_of tbl id with
+                   | <"l" |> -> loop rest (trie_set memo id <>)
+                   | <"s" | a> -> loop (<"v" | a> :: <"ps" | id, a> :: rest) memo
+                   | <"f" | a, b> -> loop (<"v" | a> :: <"v" | b> :: <"pf" | id, a, b> :: rest) memo)))
+    | <"ps" | id, a> :: rest ->
+        let va = match trie_get memo a with | <"some" | x> -> x | _ -> <> in
+        loop rest (trie_set memo id (<va>))
+    | <"pf" | id, a, b> :: rest ->
+        let va = match trie_get memo a with | <"some" | x> -> x | _ -> <> in
+        let vb = match trie_get memo b with | <"some" | x> -> x | _ -> <> in
+        loop rest (trie_set memo id (<va, vb>))
+    | _ :: rest -> loop rest memo
+  in
+  loop [<"v" | root_id>] trie_empty
+
+-- --- 2. Audit Formatter ---
+
+def rec merge_caps xs acc =
+  match xs with
+  | [] -> acc
+  | c :: rest ->
+      match list_mem c acc with
+      | true -> merge_caps rest acc
+      | false -> merge_caps rest (c :: acc)
+
+def rec audit_defs defs tot_cnt all_caps lines =
+  match defs with
+  | <> -> <tot_cnt, <list_rev all_caps, list_rev lines>>
+  | <<dname, fn_val>, rest> ->
+      (match audit_tree fn_val with
+       | <"audit" | _, sz, uniq, dp, is_tot, is_pure, hcaps, _> ->
+           let tot_tag = match is_tot with | true -> "[TOTAL]" | false -> "[REC]" in
+           let cap_tag = match is_pure with | true -> "pure" | false -> "caps=[" ++ bytes_join "," hcaps ++ "]" in
+           let ln =
+             "  def " ++ dname
+             ++ " tree=" ++ int_to_bytes sz
+             ++ " dag=" ++ int_to_bytes uniq
+             ++ " depth=" ++ int_to_bytes dp
+             ++ " " ++ tot_tag ++ " " ++ cap_tag ++ "\n"
+           in
+           let tc1 = match is_tot with | true -> tot_cnt + 1 | false -> tot_cnt in
+           audit_defs rest tc1 (merge_caps hcaps all_caps) (ln :: lines)
+       | _ -> audit_defs rest tot_cnt all_caps lines)
+  | _ -> <tot_cnt, <list_rev all_caps, list_rev lines>>
+
+def rec count_pairs xs acc =
+  match xs with
+  | <> -> acc
+  | <_, rest> -> count_pairs rest (acc + 1)
+  | _ -> acc
+
+def get_u32_be bs off =
+  int_shl (prim("bytes.at", bs, off)) 24
+  + int_shl (prim("bytes.at", bs, off + 1)) 16
+  + int_shl (prim("bytes.at", bs, off + 2)) 8
+  + prim("bytes.at", bs, off + 3)
+
+export def audit_tpk3_bytes strict_pure bs =
+  let n = prim("bytes.len", bs) in
+  match n < 44 || not (bytes_starts_with "TPK3" bs) with
+  | true -> "error\ninvalid TPK3 header"
+  | false ->
+      let ncount = get_u32_be bs 4 in
+      let root_id = get_u32_be bs 8 in
+      let root_hex = hex_encode (prim("bytes.slice", bs, 12, 32)) in
+      (match parse_tpk3_nodes bs ncount with
+       | <"err" | msg> -> "error\n" ++ msg
+       | <"ok" | tbl> ->
+           let pkg = hydrate_root tbl root_id in
+           (match pkg with
+            | <"pkg", <pname, <pver, <_, <_, defs>>>>> ->
+                let ndefs = count_pairs defs 0 in
+                let <tot_cnt, <all_caps, def_lines>> = audit_defs defs 0 [] [] in
+                let is_pure = list_len all_caps == 0 in
+                let <"manifest" | pledge, unveil, seccomp, landlock> = derive_sandbox_manifest all_caps in
+                let cap_s = match is_pure with | true -> "NONE (100% PURE)" | false -> bytes_join ", " all_caps in
+                let hdr =
+                  "audit " ++ pname ++ " " ++ pver
+                  ++ " root=" ++ prim("bytes.slice", root_hex, 0, 16)
+                  ++ " defs=" ++ int_to_bytes ndefs
+                  ++ " total=" ++ int_to_bytes tot_cnt ++ "/" ++ int_to_bytes ndefs
+                  ++ " pure=" ++ (match is_pure with | true -> "true" | false -> "false") ++ "\n"
+                  ++ "caps     : " ++ cap_s ++ "\n"
+                  ++ "pledge   : " ++ bytes_join " " pledge ++ "\n"
+                  ++ "unveil   : " ++ unveil ++ "\n"
+                  ++ "seccomp  : [" ++ bytes_join ", " seccomp ++ "]\n"
+                  ++ "landlock : " ++ landlock ++ "\n"
+                in
+                let body = bytes_join "" def_lines in
+                let status =
+                  match strict_pure && not is_pure with
+                  | true -> "impure"
+                  | false -> "ok"
+                in
+                status ++ "\n" ++ hdr ++ body
+            | _ -> "error\nroot tree is not a TPK3 package"))
+
+def read_chunks count =
+  let rec go i acc =
+    match i >= count with
+    | true -> bytes_join "" (list_rev acc)
+    | false ->
+        let key = "TUNA_C_" ++ int_to_bytes i in
+        (match prim("host.env_get", key) with
+         | <true, chunk> -> go (i + 1) (chunk :: acc)
+         | _ -> bytes_join "" (list_rev acc))
+  in
+  go 0 []
+
+def load_input arg =
+  match bytes_starts_with "@chunks:" arg with
+  | true ->
+      (match bytes_to_int (bytes_slice_from arg 8) with
+       | <"some" | n> -> read_chunks n
+       | _ -> "")
+  | false -> arg
+
+export def main arg =
+  let payload = load_input arg in
+  let <strict, b64> =
+    match bytes_starts_with "@pure\n" payload with
+    | true -> <true, bytes_slice_from payload 6>
+    | false -> <false, payload>
+  in
+  match base64_decode b64 with
+  | <"ok" | bs> -> audit_tpk3_bytes strict bs
+  | _ -> "error\ninvalid base64 payload"
+
+spec audit_tpk3_bytes
+  "Pure-Tuna TPK3 intensional capability & sandbox auditor (`tuna audit`, caps [])."
+  status implemented
+  caps []
+  accept "rejects invalid TPK3 header" =
+    audit_tpk3_bytes false "not-tpk3" == "error\ninvalid TPK3 header"

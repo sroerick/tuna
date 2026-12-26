@@ -1,0 +1,291 @@
+-- core/audit: Pure-Tuna Live Intensional Tree Auditor & Sandbox Manifest Generator
+-- Ported from NeoOS `tree_audit` + `analyze_core.tuna` (100% pure Tuna, caps []).
+--
+-- Inspects ANY live Tuna value or compiled function `f` directly as a binary tree:
+--   - Extracts every referenced primitive (`cprim_gate` nodes), separating pure vs
+--     host-effect capabilities with zero source code required.
+--   - Decides structural totality (`is_total`): detects whether the compiled tree
+--     contains the compiler's `fixpoint` combinator (size=53, left-stem size=45).
+--   - Uses O(N log N) hash-BST deduplication over `tree.hash` so shared DAGs are
+--     traversed once per unique subtree.
+--   - Derives OpenBSD `pledge`/`unveil` and Linux `seccomp`/`landlock` lockdown
+--     manifests directly from extracted capabilities.
+
+import "core/std" [
+  list_rev, list_len, list_mem, bytes_join, bytes_starts_with,
+  int_to_bytes, max_int
+]
+
+-- --- 1. Canonical Compiler Shapes ---
+
+def cprim_gate = <<<<<>>>>>
+
+def is_pure_prim name =
+  let tbl =
+    " tree.eq tree.hash tree.size tree.step"
+    ++ " bytes.len bytes.slice bytes.at bytes.find bytes.concat bytes.eq bytes.sha256 bytes.to_int"
+    ++ " int.add int.sub int.mul int.div int.mod int.cmp int.to_bytes"
+    ++ " int.band int.bor int.bxor int.bnot int.shl int.shr int.ashr "
+  in
+  prim("bytes.find", tbl, " " ++ name ++ " ") >= 0
+
+-- Compiler `fixpoint` combinator uniquely matches Fork(Stem(sz=45), Fork(sz=7)) (sz=53).
+def is_fixpoint_tree t =
+  match t with
+  | <<a>, <_, _>> ->
+      prim("tree.size", t) == 53 && prim("tree.size", <a>) == 45
+  | _ -> false
+
+-- --- 2. Pure Hash-BST Set (O(log N) lookup/insert on 32-byte tree hashes) ---
+-- Node shape: <> | <"n" | key, left, right>
+
+def bytes_lt a b =
+  let n = prim("bytes.len", a) in
+  let rec go i =
+    match i >= n with
+    | true -> false
+    | false ->
+        let ca = prim("bytes.at", a, i) in
+        let cb = prim("bytes.at", b, i) in
+        match ca == cb with
+        | true -> go (i + 1)
+        | false -> ca < cb
+  in
+  go 0
+
+def rec hset_mem s k =
+  match s with
+  | <> -> false
+  | <"n" | key, l, r> ->
+      match k == key with
+      | true -> true
+      | false ->
+          (match bytes_lt k key with
+           | true -> hset_mem l k
+           | false -> hset_mem r k)
+  | _ -> false
+
+def rec hset_add s k =
+  match s with
+  | <> -> <"n" | k, <>, <>>
+  | <"n" | key, l, r> ->
+      match k == key with
+      | true -> s
+      | false ->
+          (match bytes_lt k key with
+           | true -> <"n" | key, hset_add l k, r>
+           | false -> <"n" | key, l, hset_add r k>)
+  | _ -> <"n" | k, <>, <>>
+
+def add_uniq name xs =
+  match list_mem name xs with
+  | true -> xs
+  | false -> name :: xs
+
+-- --- 3. Iterative DAG-Deduplicated Live Tree Walker ---
+-- Accumulator shape: <uniq, <maxd, <has_fix, <pprims, hcaps>>>>
+
+def record_prim nm st =
+  let <uniq, <maxd, <has_fix, <pprims, hcaps>>>> = st in
+  match is_pure_prim nm with
+  | true -> <uniq, <maxd, <has_fix, <add_uniq nm pprims, hcaps>>>>
+  | false -> <uniq, <maxd, <has_fix, <pprims, add_uniq nm hcaps>>>>
+
+def rec walk_stack stk seen st =
+  let <uniq, <maxd, <has_fix, <pprims, hcaps>>>> = st in
+  match stk with
+  | [] -> <uniq, <maxd, <has_fix, <list_rev pprims, list_rev hcaps>>>>
+  | <d, node> :: rest ->
+      let maxd1 = max_int maxd d in
+      let h = prim("tree.hash", node) in
+      match hset_mem seen h with
+      | true -> walk_stack rest seen (<uniq, <maxd1, <has_fix, <pprims, hcaps>>>>)
+      | false ->
+          let seen1 = hset_add seen h in
+          let st1 = <uniq + 1, <maxd1, <has_fix, <pprims, hcaps>>>> in
+          match node with
+          | <> -> walk_stack rest seen1 st1
+          | <g, <nm, _>> when g == cprim_gate ->
+              walk_stack rest seen1 (record_prim nm st1)
+          | <a> ->
+              walk_stack (<d + 1, a> :: rest) seen1 st1
+          | <a, b> ->
+              let fix1 = has_fix || is_fixpoint_tree node in
+              let st2 = <uniq + 1, <maxd1, <fix1, <pprims, hcaps>>>> in
+              walk_stack (<d + 1, a> :: <d + 1, b> :: rest) seen1 st2
+
+-- Returns:
+--   <"audit" | hash_hex, tree_size, unique_nodes, max_depth, is_total, is_pure, host_caps, pure_prims>
+export def audit_tree t =
+  let hash = prim("tree.hash", t) in
+  let sz = prim("tree.size", t) in
+  let <uniq, <maxd, <has_fix, <pprims, hcaps>>>> =
+    walk_stack [<0, t>] <> (<0, <0, <false, <[], []>>>>)
+  in
+  let is_total = not has_fix in
+  let is_pure = list_len hcaps == 0 in
+  <"audit" | hash, sz, uniq, maxd, is_total, is_pure, hcaps, pprims>
+
+export def is_total_tree t =
+  match audit_tree t with
+  | <"audit" | _, _, _, _, tot, _, _, _> -> tot
+  | _ -> false
+
+export def is_pure_tree t =
+  match audit_tree t with
+  | <"audit" | _, _, _, _, _, pure, _, _> -> pure
+  | _ -> false
+
+export def tree_caps t =
+  match audit_tree t with
+  | <"audit" | _, _, _, _, _, _, hcaps, _> -> hcaps
+  | _ -> []
+
+-- --- 4. Capability Whitelist & Runtime Admission Gate ---
+
+def rec filter_forbidden allowed caps acc =
+  match caps with
+  | [] -> list_rev acc
+  | c :: t ->
+      match list_mem c allowed with
+      | true -> filter_forbidden allowed t acc
+      | false -> filter_forbidden allowed t (c :: acc)
+
+export def check_allowed_caps allowed caps =
+  let bad = filter_forbidden allowed caps [] in
+  match bad with
+  | [] -> <"ok" |>
+  | _ -> <"err" | bad>
+
+-- Runtime admission gate for untrusted functions/plugins/UDFs:
+-- Verifies totality (if require_total), max tree size, and allowed capability whitelist.
+export def admit_tree require_total max_size allowed_caps t =
+  match audit_tree t with
+  | <"audit" | _, sz, _, _, tot, _, hcaps, _> ->
+      (match max_size > 0 && sz > max_size with
+       | true -> <"err" | "size_exceeded", sz>
+       | false ->
+           (match require_total && not tot with
+            | true -> <"err" | "not_total", sz>
+            | false ->
+                (match check_allowed_caps allowed_caps hcaps with
+                 | <"ok" |> -> <"ok" | sz, tot>
+                 | <"err" | bad> -> <"err" | "forbidden_caps", bad>
+                 | _ -> <"err" | "audit_error", []>)))
+  | _ -> <"err" | "audit_error", []>
+
+-- --- 5. OS Sandbox Manifest Derivation ---
+
+def rec has_cap_prefix pfx caps =
+  match caps with
+  | [] -> false
+  | c :: t ->
+      match bytes_starts_with pfx c with
+      | true -> true
+      | false -> has_cap_prefix pfx t
+
+def rec push_if cond items acc =
+  match cond with
+  | false -> acc
+  | true ->
+      (match items with
+       | [] -> acc
+       | h :: t -> push_if true t (h :: acc))
+
+export def derive_sandbox_manifest caps =
+  let needs_net = has_cap_prefix "tcp." caps || has_cap_prefix "http." caps in
+  let needs_fs_r =
+    has_cap_prefix "fs.open" caps
+    || has_cap_prefix "fs.read" caps
+    || has_cap_prefix "fs.stat" caps
+    || has_cap_prefix "fs.list" caps
+  in
+  let needs_fs_w =
+    has_cap_prefix "fs.write" caps
+    || has_cap_prefix "fs.mkdir" caps
+    || has_cap_prefix "fs.unlink" caps
+    || has_cap_prefix "fs.rename" caps
+  in
+  let p0 = ["stdio"] in
+  let p1 = push_if needs_net ["inet"; "dns"] p0 in
+  let p2 = push_if needs_fs_r ["rpath"] p1 in
+  let p3 = push_if needs_fs_w ["wpath"; "cpath"] p2 in
+  let pledge = list_rev p3 in
+  let unveil =
+    match needs_fs_r || needs_fs_w with
+    | true -> "scoped_grant_paths_only"
+    | false -> "LOCKED (unveil(NULL, NULL) - zero filesystem access)"
+  in
+  let s0 = ["exit_group"; "brk"; "mmap"; "write"; "read"] in
+  let s1 = push_if needs_net ["close"; "epoll_wait"; "accept4"; "listen"; "bind"; "connect"; "socket"] s0 in
+  let s2 = push_if (needs_fs_r || needs_fs_w) ["close"; "fstat"; "openat2"] s1 in
+  let seccomp = list_rev s2 in
+  let landlock =
+    match needs_fs_r || needs_fs_w with
+    | true -> "ALLOW_GRANTED_PATHS_ONLY"
+    | false -> "DENY_ALL_FS (execve + openat2 permanently blocked)"
+  in
+  <"manifest" | pledge, unveil, seccomp, landlock>
+
+export def format_audit_report label rep =
+  match rep with
+  | <"audit" | hash, sz, uniq, maxd, is_total, is_pure, hcaps, _> ->
+      (match derive_sandbox_manifest hcaps with
+       | <"manifest" | pledge, unveil, seccomp, landlock> ->
+           let cap_s =
+             match is_pure with
+             | true -> "NONE (100% PURE)"
+             | false -> bytes_join ", " hcaps
+           in
+           let tot_s = match is_total with | true -> "TOTAL" | false -> "REC" in
+           "=== Intensional Audit: " ++ label ++ " ===\n"
+           ++ "hash     : " ++ prim("bytes.slice", hash, 0, 16) ++ "\n"
+           ++ "size     : tree=" ++ int_to_bytes sz ++ " dag=" ++ int_to_bytes uniq ++ " depth=" ++ int_to_bytes maxd ++ "\n"
+           ++ "totality : " ++ tot_s ++ "\n"
+           ++ "caps     : " ++ cap_s ++ "\n"
+           ++ "pledge   : " ++ bytes_join " " pledge ++ "\n"
+           ++ "unveil   : " ++ unveil ++ "\n"
+           ++ "seccomp  : [" ++ bytes_join ", " seccomp ++ "]\n"
+           ++ "landlock : " ++ landlock
+       | _ -> "audit format error")
+  | _ -> "audit format error"
+
+-- --- 5. Specs & Self-Tests ---
+
+def sample_pure x = x + 1
+
+def rec sample_rec n =
+  match n <= 0 with
+  | true -> 0
+  | false -> sample_rec (n - 1)
+
+def sample_fs_read p = prim("fs.stat", p)
+
+def sample_net_fn u = prim("http.fetch", u)
+
+spec audit_tree
+  "Live intensional auditor for compiled Tuna functions and trees (purity, totality, capabilities, sandbox manifest)."
+  status implemented
+  caps []
+  accept "classifies pure total function as PURE + TOTAL with zero host caps" =
+    match audit_tree sample_pure with
+    | <"audit" | _, sz, uniq, _, true, true, [], pprims> ->
+        sz > 0 && uniq > 0 && list_mem "int.add" pprims
+    | _ -> false
+  accept "classifies recursive function as non-TOTAL ([REC]) and still PURE" =
+    not (is_total_tree sample_rec) && is_pure_tree sample_rec
+  accept "detects fs.stat capability inside a live compiled function value" =
+    let caps = tree_caps sample_fs_read in
+    not (is_pure_tree sample_fs_read) && list_mem "fs.stat" caps
+  accept "admit_tree accepts pure total fn and rejects recursive or forbidden-cap fns" =
+    let ok1 = match admit_tree true 5000 [] sample_pure with | <"ok" | _, true> -> true | _ -> false in
+    let rej_rec = match admit_tree true 5000 [] sample_rec with | <"err" | "not_total", _> -> true | _ -> false in
+    let rej_cap = match admit_tree false 5000 [] sample_fs_read with | <"err" | "forbidden_caps", _> -> true | _ -> false in
+    let ok_cap = match admit_tree true 5000 ["fs.stat"] sample_fs_read with | <"ok" | _, true> -> true | _ -> false in
+    ok1 && rej_rec && rej_cap && ok_cap
+  accept "derives locked sandbox manifest for pure fn and inet/rpath for effectful fns" =
+    let r_pure = format_audit_report "pure" (audit_tree sample_pure) in
+    let r_net = format_audit_report "net" (audit_tree sample_net_fn) in
+    prim("bytes.find", r_pure, "100% PURE") >= 0
+    && prim("bytes.find", r_pure, "DENY_ALL_FS") >= 0
+    && prim("bytes.find", r_net, "inet") >= 0
