@@ -65,4 +65,37 @@ if env -i TCVM_SELFHOST_FUEL=1 "$vm" pack --no-stdlib --toolchain "$PWD/seed" \
   exit 1
 fi
 grep -Fx 'pack evaluation failed: fuel exhausted' "$work/stderr"
+
+cat > "$work/false_accept.tuna" <<'TUNA'
+export def bad _ = 1
+
+spec bad "A package with a pure accept returning false."
+  status implemented
+  caps []
+  accept "returns false" = bad <> == 2
+TUNA
+if env -i "$vm" pack --no-stdlib --toolchain "$PWD/seed" \
+  test/false-accept 0.1.0 "$work/false_accept.tuna" "$work/false_accept.tpack" > "$work/stdout" 2> "$work/stderr"; then
+  echo 'Expected false pure accept to fail pack' >&2
+  exit 1
+fi
+grep -Fx 'pack error: spec bad: pure accept "returns false" FAILED (returned false)' "$work/stderr"
+
+cat > "$work/timeout_accept.tuna" <<'TUNA'
+def rec spin n =
+  if n <= 0 then 0 else spin (n - 1)
+
+export def slow _ = spin 10000000
+
+spec slow "A package with a pure accept exceeding 25M steps."
+  status implemented
+  caps []
+  accept "times out" = slow <> == 0
+TUNA
+if env -i "$vm" pack --no-stdlib --toolchain "$PWD/seed" \
+  test/timeout-accept 0.1.0 "$work/timeout_accept.tuna" "$work/timeout_accept.tpack" > "$work/stdout" 2> "$work/stderr"; then
+  echo 'Expected timed-out pure accept to fail pack' >&2
+  exit 1
+fi
+grep -Fx 'pack error: spec slow: pure accept "times out" TIMED OUT (exceeded 25000000 steps)' "$work/stderr"
 echo 'Verifier diagnostics passed'

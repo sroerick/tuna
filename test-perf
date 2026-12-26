@@ -91,6 +91,14 @@ def rec cautious n xs = if n <= 0 then xs else cautious (n - 1) (append [n] xs)
 def rec costly n xs = if n <= 0 then xs else costly (n - 1) (append xs [n])
 spec visible "cut s 0 1" status implemented caps [] accept "skip" = cut "abc" 0 1 == "a"
 TUNA
+bin/tuna perf "$work/project" > "$work/dir_default.perf"
+grep -E '^summary defs=[0-9]+ ' "$work/dir_default.perf"
+if grep -E '^tpack ' "$work/dir_default.perf"; then
+  echo 'expected directory scan to skip bundles/*.tpack without --tpack' >&2
+  exit 1
+fi
+bin/tuna perf --tpack "$work/project" > "$work/dir_tpack.perf"
+grep -E '^tpack app/hello ' "$work/dir_tpack.perf"
 bin/tuna perf --memory "$work/project" > "$work/memory"
 grep -F 'memory visible candidate=2 slice=0' "$work/memory"
 grep -F 'memory broader candidate=0 slice=3' "$work/memory"

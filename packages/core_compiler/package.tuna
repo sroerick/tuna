@@ -694,9 +694,9 @@ def run_pure_accept thunk =
   match prim("tree.step", 25000000, thunk, <>) with
   | <true, result> ->
       (match result with
-       | <<>> -> true
-       | _ -> false)
-  | _ -> false
+       | <<>> -> "ok"
+       | _ -> "false")
+  | _ -> "timeout"
 
 def rec verify_accepts target accepts =
   match accepts with
@@ -705,9 +705,11 @@ def rec verify_accepts target accepts =
       (match caps with
        | <> ->
            (match run_pure_accept thunk with
-            | true -> verify_accepts target rest
-            | false ->
-                <"spec " ++ target ++ ": pure accept \"" ++ label ++ "\" FAILED">)
+            | "ok" -> verify_accepts target rest
+            | "false" ->
+                <"spec " ++ target ++ ": pure accept \"" ++ label ++ "\" FAILED (returned false)">
+            | _ ->
+                <"spec " ++ target ++ ": pure accept \"" ++ label ++ "\" TIMED OUT (exceeded 25000000 steps)">)
        | _ -> verify_accepts target rest)
   | _ -> <"malformed compiled accept">
 

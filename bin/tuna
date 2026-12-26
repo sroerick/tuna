@@ -1030,16 +1030,18 @@ case ${1:-} in
     strict=0
     show_bigo=0
     memory=0
+    include_tpack=0
     while [[ ${1:-} == --* ]]; do
       case $1 in
         --strict) strict=1; shift ;;
         --big-o) show_bigo=1; shift ;;
         --memory) memory=1; shift ;;
-        *) echo 'Usage: tuna perf [--strict] [--big-o] [--memory] FILE.tuna | FILE.tpack | tuna.manifest | DIR' >&2; exit 2 ;;
+        --tpack) include_tpack=1; shift ;;
+        *) echo 'Usage: tuna perf [--strict] [--big-o] [--memory] [--tpack] FILE.tuna | FILE.tpack | tuna.manifest | DIR' >&2; exit 2 ;;
       esac
     done
     if [[ $# -ne 1 ]]; then
-      echo 'Usage: tuna perf [--strict] [--big-o] [--memory] FILE.tuna | FILE.tpack | tuna.manifest | DIR' >&2
+      echo 'Usage: tuna perf [--strict] [--big-o] [--memory] [--tpack] FILE.tuna | FILE.tpack | tuna.manifest | DIR' >&2
       exit 2
     fi
     target=$1
@@ -1124,7 +1126,7 @@ case ${1:-} in
         printf '%s: no tuna.manifest or packages/*/*.tuna found\n' "$target" >&2
         exit 2
       fi
-      if (( !memory )) && [[ -d $target/bundles ]]; then
+      if (( !memory && include_tpack )) && [[ -d $target/bundles ]]; then
         while IFS= read -r tp; do
           [[ -n $tp ]] || continue
           printf '@tpack\n' > "$perf_tmp/tpack.payload"
@@ -1169,5 +1171,5 @@ case ${1:-} in
        tuna inspect FILE.tpack
        tuna audit [--pure] FILE.tpack
        tuna opt [--evolve] FILE.tpack [OUT.tpack]
-       tuna perf [--strict] [--big-o] [--memory] FILE.tuna | FILE.tpack | tuna.manifest | DIR' >&2; exit 2 ;;
+       tuna perf [--strict] [--big-o] [--memory] [--tpack] FILE.tuna | FILE.tpack | tuna.manifest | DIR' >&2; exit 2 ;;
 esac
