@@ -63,6 +63,10 @@ export def rim_off_gpu_wlen      = 6440  -- buffered bytes queued in rim_off_gpu
 export def rim_off_gpu_wbuf      = 6448  -- 65536B mmap write buffer for pipelined WT1 RPCs
 export def rim_off_cur_pid       = 6456  -- pid of actor currently running a host effect (0 = none)
 export def rim_off_fd_owner      = 6464  -- 256 * 8 = 2048B actor pid owning each TCP fd
+export def rim_off_cli_argc      = 8528  -- count of user CLI arguments
+export def rim_off_cli_argv      = 8536  -- char** pointer to first user CLI argument
+export def rim_off_cli_io_used   = 8544  -- 1 if cli.stdout_write or cli.stderr_write was called
+export def rim_off_cli_prog      = 8552  -- char* pointer to argv[0]
 
 export def rim_fd_cap            = 256
 export def rim_file_cap          = 256
@@ -79,12 +83,13 @@ export def cap_mask_compile      = 131072   -- bit 17
 export def cap_mask_jit          = 262144   -- bit 18
 export def cap_mask_fs           = 4294443008 -- bits 19..31 (all fs.* primitives)
 export def cap_mask_gpu          = 1095216660480 -- bits 32..39 (0xff << 32)
+export def cap_mask_cli          = 34084860461056 -- bits 40..44 (0x1f << 40)
 
 export def cap_mask_public       = 1008     -- tcp
 export def cap_mask_data         = 140287   -- tcp | store | host.random_bytes | compile
 export def cap_mask_admin        = 4294701071 -- store | compile | host | fs
 export def cap_mask_worker       = 134159   -- store | http | compile
-export def cap_mask_all          = 1099511627775 -- all 40 host prims (bits 0..39)
+export def cap_mask_all          = 35184372088831 -- all 45 host prims (bits 0..44)
 
 export def rim_out_ok            = 0
 export def rim_out_wait_read     = 1
@@ -225,8 +230,15 @@ def host_rodata = asm_pack_items [
   x_label "_op_gpu_launch";    x_bytes "gpu.launch";
   x_label "_op_gpu_gemm";      x_bytes "gpu.gemm";
   x_label "_op_gpu_pfx";       x_bytes "gpu.";
+  x_label "_op_cli_pfx";       x_bytes "cli.";
+  x_label "_op_cli_args";      x_bytes "cli.args";
+  x_label "_op_cli_stdin";     x_bytes "cli.stdin_read";
+  x_label "_op_cli_stdout";    x_bytes "cli.stdout_write";
+  x_label "_op_cli_stderr";    x_bytes "cli.stderr_write";
+  x_label "_op_cli_exit";      x_bytes "cli.exit";
   x_label "_cap_kw_fs";        x_bytes "fs";
   x_label "_cap_kw_gpu";       x_bytes "gpu";
+  x_label "_cap_kw_cli";       x_bytes "cli";
   x_label "_s_ok";             x_bytes "ok";
   x_label "_s_err";            x_bytes "err";
   x_label "_s_file";           x_bytes "file";
@@ -474,8 +486,12 @@ def host_init_code = asm_pack_items [
   x_mov_imm64 rax cap_mask_jit; x_pop r12; x_pop rbx; x_ret;
   x_label "_rcm_t3d";
   x_mov_rr rdi rbx; x_mov_abs64 rsi "_cap_kw_gpu"; x_mov_imm64 rdx 3; x_call "_memeq_bytes";
-  x_test_rr rax rax; x_jz "_rcm_exact";
+  x_test_rr rax rax; x_jz "_rcm_t3e";
   x_mov_imm64 rax cap_mask_gpu; x_pop r12; x_pop rbx; x_ret;
+  x_label "_rcm_t3e";
+  x_mov_rr rdi rbx; x_mov_abs64 rsi "_cap_kw_cli"; x_mov_imm64 rdx 3; x_call "_memeq_bytes";
+  x_test_rr rax rax; x_jz "_rcm_exact";
+  x_mov_imm64 rax cap_mask_cli; x_pop r12; x_pop rbx; x_ret;
   x_label "_rcm_n3";
   x_cmp_ri r12 4; x_jnz "_rcm_n4";
   x_mov_rr rdi rbx; x_mov_abs64 rsi "_cap_kw_http"; x_mov_imm64 rdx 4; x_call "_memeq_bytes";
@@ -573,6 +589,29 @@ def host_op_id_code = asm_pack_items [
   x_mov_rr rdi rbx; x_mov_abs64 rsi "_op_gpu_upfile"; x_mov_imm64 rdx 15; x_call "_memeq_bytes";
   x_test_rr rax rax; x_jz "_ro_miss"; x_mov_imm64 rax 35; x_pop r12; x_pop rbx; x_ret;
   x_label "_ro_not_gpu";
+
+  -- cli.* operation ids (40..44)
+  x_cmp_ri r12 8; x_jl "_ro_not_cli";
+  x_mov_rr rdi rbx; x_mov_abs64 rsi "_op_cli_pfx"; x_mov_imm64 rdx 4; x_call "_memeq_bytes";
+  x_test_rr rax rax; x_jz "_ro_not_cli";
+  x_cmp_ri r12 8; x_jnz "_ro_cli_14";
+  x_mov_rr rdi rbx; x_mov_abs64 rsi "_op_cli_args"; x_mov_imm64 rdx 8; x_call "_memeq_bytes";
+  x_test_rr rax rax; x_jz "_ro_cli_8b"; x_mov_imm64 rax 40; x_pop r12; x_pop rbx; x_ret;
+  x_label "_ro_cli_8b";
+  x_mov_rr rdi rbx; x_mov_abs64 rsi "_op_cli_exit"; x_mov_imm64 rdx 8; x_call "_memeq_bytes";
+  x_test_rr rax rax; x_jz "_ro_miss"; x_mov_imm64 rax 44; x_pop r12; x_pop rbx; x_ret;
+  x_label "_ro_cli_14";
+  x_cmp_ri r12 14; x_jnz "_ro_cli_16";
+  x_mov_rr rdi rbx; x_mov_abs64 rsi "_op_cli_stdin"; x_mov_imm64 rdx 14; x_call "_memeq_bytes";
+  x_test_rr rax rax; x_jz "_ro_miss"; x_mov_imm64 rax 41; x_pop r12; x_pop rbx; x_ret;
+  x_label "_ro_cli_16";
+  x_cmp_ri r12 16; x_jnz "_ro_miss";
+  x_mov_rr rdi rbx; x_mov_abs64 rsi "_op_cli_stdout"; x_mov_imm64 rdx 16; x_call "_memeq_bytes";
+  x_test_rr rax rax; x_jz "_ro_cli_16b"; x_mov_imm64 rax 42; x_pop r12; x_pop rbx; x_ret;
+  x_label "_ro_cli_16b";
+  x_mov_rr rdi rbx; x_mov_abs64 rsi "_op_cli_stderr"; x_mov_imm64 rdx 16; x_call "_memeq_bytes";
+  x_test_rr rax rax; x_jz "_ro_miss"; x_mov_imm64 rax 43; x_pop r12; x_pop rbx; x_ret;
+  x_label "_ro_not_cli";
 
   -- length 7: fs.open (19), fs.read (21), fs.stat (23), fs.list (25), fs.sync (31)
   x_cmp_ri r12 7; x_jnz "_ro_n7";
@@ -3211,8 +3250,18 @@ def host_compile_dispatch_code = asm_pack_items [
   x_cmp_ri rax 31; x_jnz "_rd_gpu"; x_call "_rh_fs_sync";   x_jmp "_rd_ret";
   x_label "_rd_gpu";
   x_cmp_ri rax 32; x_jl "_rd_unknown";
-  x_cmp_ri rax 39; x_jg "_rd_unknown";
-  x_call "_rh_gpu_rpc";
+  x_cmp_ri rax 39; x_jg "_rd_cli";
+  x_call "_rh_gpu_rpc"; x_jmp "_rd_ret";
+  x_label "_rd_cli";
+  x_cmp_ri rax 40; x_jnz "_rd_n40"; x_call "_rh_cli_args"; x_jmp "_rd_ret";
+  x_label "_rd_n40";
+  x_cmp_ri rax 41; x_jnz "_rd_n41"; x_call "_rh_cli_stdin_read"; x_jmp "_rd_ret";
+  x_label "_rd_n41";
+  x_cmp_ri rax 42; x_jnz "_rd_n42"; x_mov_imm64 rsi 1; x_call "_rh_cli_write_fd"; x_jmp "_rd_ret";
+  x_label "_rd_n42";
+  x_cmp_ri rax 43; x_jnz "_rd_n43"; x_mov_imm64 rsi 2; x_call "_rh_cli_write_fd"; x_jmp "_rd_ret";
+  x_label "_rd_n43";
+  x_cmp_ri rax 44; x_jnz "_rd_unknown"; x_call "_rh_cli_exit";
   x_label "_rd_ret";
   x_pop r14; x_pop r13; x_pop r12; x_pop rbx; x_ret;
 
@@ -3627,6 +3676,118 @@ def host_gpu_code = asm_pack_items [
   x_mov_abs64 rdi "_err_gpu_proto"; x_mov_imm64 rsi 30; x_jmp "_rim_set_err_static"
 ]
 
+def host_cli_code = asm_pack_items [
+  -- cli.args(_) -> List(String) of user CLI arguments
+  x_label "_rh_cli_args";
+  x_mov_imm64 rax 1; x_store_disp r14 rim_off_cli_io_used rax;
+  x_load_disp rbx r14 rim_off_cli_argc;
+  x_load_disp r12 r14 rim_off_cli_argv;
+  x_mov_imm64 r13 0;                   -- acc list (Leaf = [])
+  x_test_rr rbx rbx; x_jz "_rca_done";
+  x_test_rr r12 r12; x_jz "_rca_done";
+  x_label "_rca_l";
+  x_sub_ri rbx 1;
+  x_load_sib8 rdi r12 rbx;
+  x_push rdi; x_call "_cstr_len"; x_pop rdi;
+  x_mov_rr rsi rax;
+  x_call "_vm_alloc_bytes_copy";
+  x_mov_rr rdi rax; x_mov_rr rsi r13;
+  x_call "_vm_alloc_fork";
+  x_mov_rr r13 rax;
+  x_test_rr rbx rbx; x_jnz "_rca_l";
+  x_label "_rca_done";
+  x_mov_rr rdx r13; x_mov_imm64 rax rim_out_ok; x_ret;
+
+  -- cli.stdin_read(max_bytes) -> <"ok" | bytes> | <"err" | code>
+  x_label "_rh_cli_stdin_read";
+  x_sub_ri rsp 32;                     -- [0]=max_bytes, [8]=buf_ptr
+  x_mov_rr rdi r12; x_call "_vm_coerce_int64";
+  x_test_rr rdx rdx; x_jz "_csr_badarg";
+  x_cmp_ri rax 0; x_jl "_csr_einval";
+  x_mov_imm64 rcx 67108864; x_cmp_rr rax rcx; x_jg "_csr_einval";
+  x_test_rr rax rax; x_jz "_csr_empty";
+  x_store_disp rsp 0 rax;
+  x_mov_rr rdi rax; x_call "_mmap_anon";
+  x_store_disp rsp 8 rax; x_mov_rr rbx rax;
+  x_label "_csr_loop";
+  x_mov_imm64 rax nr_read;
+  x_mov_imm64 rdi 0;
+  x_mov_rr rsi rbx;
+  x_load_disp rdx rsp 0;
+  x_syscall;
+  x_cmp_ri rax (-4); x_jz "_csr_loop"; -- EINTR
+  x_cmp_ri rax 0; x_jge "_csr_got";
+  x_mov_rr r13 rax;
+  x_load_disp rdi rsp 8; x_load_disp rsi rsp 0; x_call "_munmap_anon";
+  x_neg_r r13; x_mov_rr rdi r13; x_jmp "_csr_err";
+  x_label "_csr_got";
+  x_mov_rr r13 rax;
+  x_load_disp rdi rsp 8; x_mov_rr rsi r13; x_call "_vm_alloc_bytes_copy";
+  x_mov_rr r12 rax;
+  x_load_disp rdi rsp 8; x_load_disp rsi rsp 0; x_call "_munmap_anon";
+  x_mov_rr rdi r12; x_jmp "_csr_ok";
+  x_label "_csr_empty";
+  x_mov_abs64 rdi "_s_ok"; x_mov_imm64 rsi 0; x_call "_vm_alloc_bytes_copy";
+  x_mov_rr rdi rax; x_jmp "_csr_ok";
+  x_label "_csr_einval";
+  x_mov_imm64 rdi 22;
+  x_label "_csr_err";
+  x_call "_rim_err_rose";
+  x_mov_rr rdx rax; x_mov_imm64 rax rim_out_ok;
+  x_add_ri rsp 32; x_ret;
+  x_label "_csr_ok";
+  x_call "_rim_ok_rose";
+  x_mov_rr rdx rax; x_mov_imm64 rax rim_out_ok;
+  x_add_ri rsp 32; x_ret;
+  x_label "_csr_badarg";
+  x_add_ri rsp 32; x_jmp "_rh_bad_arg";
+
+  -- _rh_cli_write_fd(rsi = fd, r12 = data_h) -> <"ok" | written> | <"err" | code>
+  x_label "_rh_cli_write_fd";
+  x_sub_ri rsp 32;                     -- [0]=fd, [8]=ptr, [16]=rem, [24]=total
+  x_store_disp rsp 0 rsi;
+  x_mov_rr rdi r12; x_call "_rim_bytes_ptr_len";
+  x_test_rr rcx rcx; x_jz "_cwf_badarg";
+  x_store_disp rsp 8 rax;
+  x_store_disp rsp 16 rdx;
+  x_mov_imm64 rcx 0; x_store_disp rsp 24 rcx;
+  x_mov_imm64 rax 1; x_store_disp r14 rim_off_cli_io_used rax;
+  x_label "_cwf_loop";
+  x_load_disp rdx rsp 16;
+  x_test_rr rdx rdx; x_jz "_cwf_done";
+  x_mov_imm64 rax nr_write;
+  x_load_disp rdi rsp 0;
+  x_load_disp rsi rsp 8;
+  x_syscall;
+  x_cmp_ri rax (-4); x_jz "_cwf_loop"; -- EINTR
+  x_cmp_ri rax 0; x_jl "_cwf_sys_err";
+  x_load_disp rcx rsp 8; x_add_rr rcx rax; x_store_disp rsp 8 rcx;
+  x_load_disp rcx rsp 16; x_sub_rr rcx rax; x_store_disp rsp 16 rcx;
+  x_load_disp rcx rsp 24; x_add_rr rcx rax; x_store_disp rsp 24 rcx;
+  x_jmp "_cwf_loop";
+  x_label "_cwf_done";
+  x_load_disp rdi rsp 24; x_call "_vm_alloc_int";
+  x_mov_rr rdi rax; x_call "_rim_ok_rose";
+  x_mov_rr rdx rax; x_mov_imm64 rax rim_out_ok;
+  x_add_ri rsp 32; x_ret;
+  x_label "_cwf_sys_err";
+  x_neg_r rax; x_mov_rr rdi rax;
+  x_call "_rim_err_rose";
+  x_mov_rr rdx rax; x_mov_imm64 rax rim_out_ok;
+  x_add_ri rsp 32; x_ret;
+  x_label "_cwf_badarg";
+  x_add_ri rsp 32; x_jmp "_rh_bad_arg";
+
+  -- cli.exit(code) -> terminates process with exit code (code & 255)
+  x_label "_rh_cli_exit";
+  x_mov_rr rdi r12; x_call "_vm_coerce_int64";
+  x_test_rr rdx rdx; x_jz "_rh_bad_arg";
+  x_and_ri rax 255;
+  x_mov_rr rdi rax;
+  x_mov_imm64 rax nr_exit;
+  x_syscall
+]
+
 export def tcvm_host_code =
   list_concat [
     host_init_code;
@@ -3635,7 +3796,8 @@ export def tcvm_host_code =
     host_fs_code;
     host_http_code;
     host_compile_dispatch_code;
-    host_gpu_code
+    host_gpu_code;
+    host_cli_code
   ]
 
 export def tcvm_host_rodata = host_rodata

@@ -26,3 +26,4 @@ core/step         0.1.0 packages/core_step/step.tuna      core/std
 core/audit        0.1.0 packages/core_audit/audit.tuna    core/std
 core/superopt     0.1.0 packages/core_superopt/superopt.tuna core/std
 core/egraph_opt   0.1.0 packages/core_egraph_opt/egraph_opt.tuna core/std,core/superopt,core/audit
+core/cli          0.1.0 packages/core_cli/cli.tuna        core/std

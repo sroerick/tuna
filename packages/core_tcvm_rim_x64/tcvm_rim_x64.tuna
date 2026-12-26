@@ -56,7 +56,8 @@ import "core/tcvm_host_x64" [
   tcvm_host_code, tcvm_host_rodata,
   rim_off_cap_mask, rim_off_env_allow, rim_off_env_allow_len,
   rim_off_compiler_vm, rim_off_compile_fn_h, rim_off_compile_expr_fn_h,
-  rim_off_cur_pid,
+  rim_off_cur_pid, rim_off_cli_argc, rim_off_cli_argv,
+  rim_off_cli_io_used, rim_off_cli_prog,
   cap_mask_public, cap_mask_data, cap_mask_all,
   rim_out_ok, rim_out_wait_read, rim_out_wait_write
 ]
@@ -211,6 +212,7 @@ def rim_rodata = asm_pack_items [
   x_label "_flg_stats";    x_bytes "--stats\x00";
   x_label "_flg_compiler"; x_bytes "--compiler\x00";
   x_label "_flg_self";     x_bytes "--self\x00";
+  x_label "_flg_dashdash"; x_bytes "--\x00";
   x_label "_be_seed";      x_bytes "seed\x00";
   x_label "_be_ocaml";     x_bytes "ocaml\x00";
   x_label "_be_self";      x_bytes "selfhosted\x00";
@@ -2002,20 +2004,22 @@ def rim_cli_code = asm_pack_items [
   x_load_disp rax rsp 56; x_add_ri rax 1; x_store_disp rsp 56 rax; x_jmp "_emb_opts";
   x_label "_emb_o_env";
   x_load_disp rdi rsp 152; x_mov_abs64 rsi "_flg_env"; x_call "_cstr_eq";
-  x_test_rr rax rax; x_jz "_emb_after_opts";
+  x_test_rr rax rax; x_jz "_emb_o_dd";
   x_load_disp rax rsp 56; x_add_ri rax 1; x_store_disp rsp 56 rax;
   x_load_disp rcx rsp 0; x_cmp_rr rax rcx; x_jge "_cli_bad_usage";
   x_load_disp r8 rsp 8; x_load_sib8 rdi r8 rax;
   x_store_disp rsp 40 rdi; x_call "_cstr_len"; x_store_disp rsp 48 rax;
   x_load_disp rax rsp 56; x_add_ri rax 1; x_store_disp rsp 56 rax; x_jmp "_emb_opts";
+  x_label "_emb_o_dd";
+  x_load_disp rdi rsp 152; x_mov_abs64 rsi "_flg_dashdash"; x_call "_cstr_eq";
+  x_test_rr rax rax; x_jz "_emb_after_opts";
+  x_load_disp rax rsp 56; x_add_ri rax 1; x_store_disp rsp 56 rax;
 
   x_label "_emb_after_opts";
   x_load_disp rax rsp 56; x_load_disp rcx rsp 0;
   x_cmp_rr rax rcx; x_jge "_emb_no_arg";
   x_load_disp r8 rsp 8; x_load_sib8 rdi r8 rax;
   x_store_disp rsp 128 rdi; x_call "_cstr_len"; x_store_disp rsp 136 rax;
-  x_load_disp rax rsp 56; x_add_ri rax 1; x_store_disp rsp 56 rax;
-  x_load_disp rcx rsp 0; x_cmp_rr rax rcx; x_jl "_cli_bad_usage";
   x_label "_emb_no_arg";
 
   x_load_disp rdi rsp 32; x_mov_imm64 rax 0;
@@ -2029,6 +2033,18 @@ def rim_cli_code = asm_pack_items [
   x_call "_rim_create"; x_store_disp rsp 72 rax;
   x_load_disp rcx rsp 40; x_store_disp rax rim_off_env_allow rcx;
   x_load_disp rcx rsp 48; x_store_disp rax rim_off_env_allow_len rcx;
+  -- Populate user CLI arguments on rim for cli.args: [argv[idx] .. argv[argc-1]]
+  x_load_disp r8 rsp 0; x_load_disp r9 rsp 56;
+  x_sub_rr r8 r9;
+  x_cmp_ri r8 0; x_jge "_emb_cli_cnt_ok";
+  x_mov_imm64 r8 0;
+  x_label "_emb_cli_cnt_ok";
+  x_store_disp rax rim_off_cli_argc r8;
+  x_load_disp r10 rsp 8;
+  x_load_disp r11 r10 0;
+  x_store_disp rax rim_off_cli_prog r11;
+  x_shl_ri r9 3; x_add_rr r10 r9;
+  x_store_disp rax rim_off_cli_argv r10;
   x_mov_rr rdi rax; x_call "_beam_create"; x_store_disp rsp 80 rax;
 
   x_call "_vm_create"; x_mov_rr r15 rax;
@@ -2092,7 +2108,13 @@ def rim_cli_code = asm_pack_items [
   x_cmp_ri rcx act_done; x_jnz "_emb_crashed";
   x_load_disp r15 r12 act_off_vm;
   x_load_disp rdi r12 act_off_res;
+  x_test_rr rdi rdi; x_jnz "_emb_print_res";
+  x_load_disp rax rsp 72;
+  x_load_disp rax rax rim_off_cli_io_used;
+  x_test_rr rax rax; x_jnz "_emb_exit_ok";
+  x_label "_emb_print_res";
   x_call "_print_tree_res";
+  x_label "_emb_exit_ok";
   x_mov_imm64 rdi 0; x_jmp "_exit_code";
   x_label "_emb_crashed";
   x_mov_imm64 rdi 2; x_mov_abs64 rsi "_err_crashed"; x_mov_imm64 rdx 15; x_call "_write_fd_str";

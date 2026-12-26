@@ -42,6 +42,7 @@ suites=(
   test-dual-syntax
   test-inspect
   test-fs
+  test-cli
   test-aot-proofs
   test-numeric-proofs
   test-typing-proofs

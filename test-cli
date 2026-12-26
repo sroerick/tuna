@@ -1,0 +1,154 @@
+#!/bin/bash
+set -euo pipefail
+cd "$(dirname "$0")"
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+
+# 1. core/cli typecheck, perf, and verify
+./bin/tuna check packages/core_cli/cli.tuna >/dev/null
+./bin/tuna perf --strict --big-o packages/core_cli/cli.tuna >/dev/null
+./bin/tcvm verify libraries/core_cli.tpack >/dev/null
+
+# 2. Standalone CLI binary: multi-arg, -- separator, streaming stdin (>128KB),
+#    stdout/stderr separation, exit codes, and capability gating.
+cat > "$tmp/probe.tuna" <<'EOF'
+import "core/std" [bytes_len, bytes_sha256, bytes_join, int_to_bytes, bytes_to_int]
+import "core/cli" [
+  cli_args, cli_stdin_read_all, cli_println, cli_eprintln, cli_exit,
+  cli_flag_bool, cli_flag_val, cli_parse_args, cli_has_flag, cli_get_flag,
+  cli_subcommand
+]
+
+def specs = [
+  cli_flag_bool "verbose" "v";
+  cli_flag_val "code" "c"
+]
+
+export def main _ =
+  let args = cli_args <> in
+  match cli_parse_args specs args with
+  | <"err" | kind, tok> ->
+      let _ = cli_eprintln ("parse_err:" ++ kind ++ ":" ++ tok) in
+      cli_exit 2
+  | <"ok" | parsed> ->
+      (match cli_subcommand parsed with
+       | <"some" | "echo", rest> ->
+           let pfx =
+             match cli_has_flag parsed "verbose" with
+             | true -> "V:"
+             | false -> ""
+           in
+           let _ = cli_println (pfx ++ bytes_join "|" rest) in
+           <>
+       | <"some" | "hash-stdin", _> ->
+           (match cli_stdin_read_all 2097152 with
+            | <"ok" | data> ->
+                let _ = cli_println (int_to_bytes (bytes_len data) ++ ":" ++ bytes_sha256 data) in
+                <>
+            | <"err" | code> ->
+                let _ = cli_eprintln ("stdin_err:" ++ code) in
+                cli_exit 3
+            | _ -> cli_exit 4)
+       | <"some" | "fail", _> ->
+           let code_s = cli_get_flag parsed "code" "42" in
+           let code =
+             match bytes_to_int code_s with
+             | <"some" | n> -> n
+             | _ -> 42
+           in
+           let _ = cli_eprintln ("failing:" ++ int_to_bytes code) in
+           cli_exit code
+       | <"some" | "silent", _> -> <>
+       | _ ->
+           let _ = cli_println "empty" in
+           <>)
+  | _ -> cli_exit 9
+EOF
+
+./bin/tuna check "$tmp/probe.tuna" >/dev/null
+./bin/tuna build "$tmp/probe.tuna" -o "$tmp/probe"
+
+# Zero args
+[[ $("$tmp/probe") == "empty" ]]
+# Silent <> return after cli.args produces empty stdout (no spurious <>)
+[[ -z $("$tmp/probe" silent) ]]
+# Multi-arg + flags
+[[ $("$tmp/probe" -v echo alpha beta gamma) == "V:alpha|beta|gamma" ]]
+# Runtime -- separator forwards runtime-looking flags to user program
+[[ $("$tmp/probe" -- echo -- --caps bogus --store /nope) == "--caps|bogus|--store|/nope" ]]
+
+# Streaming >140KB stdin (crosses 64KB pipe + cli_chunk_size + old 96KB env limit)
+python3 -c 'import sys; sys.stdout.buffer.write(b"0123456789abcdef" * 9000)' > "$tmp/big.bin"
+expected_sha=$(sha256sum "$tmp/big.bin" | awk '{print $1}')
+got_hash=$("$tmp/probe" hash-stdin < "$tmp/big.bin")
+[[ $got_hash == "144000:$expected_sha" ]]
+
+# Stderr + exit code separation
+set +e
+out_fail=$("$tmp/probe" fail -c 37 2>"$tmp/fail.err")
+rc_fail=$?
+set -e
+[[ $rc_fail -eq 37 ]]
+[[ -z $out_fail ]]
+[[ $(cat "$tmp/fail.err") == "failing:37" ]]
+
+# Capability gating: --authority public must deny cli.args, --caps cli grants it
+set +e
+"$tmp/probe" --authority public echo hi >/dev/null 2>"$tmp/deny.err"
+rc_deny=$?
+set -e
+[[ $rc_deny -ne 0 ]]
+grep -q "capability denied: cli.args" "$tmp/deny.err"
+[[ $("$tmp/probe" --caps cli echo ok) == "ok" ]]
+
+# 3. Go-style workflow: tuna new + tuna check + tuna test + tuna build + tuna run
+./bin/tuna new "$tmp/demo-cli" >/dev/null
+./bin/tuna check "$tmp/demo-cli" >/dev/null
+./bin/tuna test "$tmp/demo-cli" >/dev/null
+(cd "$tmp/demo-cli" && "$OLDPWD/bin/tuna" build)
+[[ -x "$tmp/demo-cli/demo_cli" ]]
+[[ $("$tmp/demo-cli/demo_cli" --help) == "Usage: demo_cli [-h|--help] [NAME...]" ]]
+[[ $("$tmp/demo-cli/demo_cli" Ada Lovelace) == "hello, Ada Lovelace" ]]
+[[ $(./bin/tuna run "$tmp/demo-cli" -- Tuna) == "hello, Tuna" ]]
+# Second build uses incremental cache cleanly
+(cd "$tmp/demo-cli" && "$OLDPWD/bin/tuna" build)
+[[ $("$tmp/demo-cli/demo_cli" World) == "hello, World" ]]
+
+# 4. Multi-package transitive manifest (pkg/a -> pkg/b -> app/c)
+mkdir -p "$tmp/multi/packages/a" "$tmp/multi/packages/b" "$tmp/multi/src"
+cat > "$tmp/multi/tuna.manifest" <<'EOF'
+pkg/a 0.1.0 packages/a/a.tuna core/std
+pkg/b 0.1.0 packages/b/b.tuna core/std,pkg/a
+app/multi_tool 0.1.0 src/main.tuna core/cli,pkg/b
+EOF
+cat > "$tmp/multi/packages/a/a.tuna" <<'EOF'
+import "core/std" [bytes_trim]
+export def a_clean s = bytes_trim s
+spec a_clean "trims input"
+  status implemented
+  caps []
+  accept "trims" = a_clean "  hi  " == "hi"
+EOF
+cat > "$tmp/multi/packages/b/b.tuna" <<'EOF'
+import "pkg/a" [a_clean]
+export def b_shout s = a_clean s ++ "!"
+spec b_shout "shouts cleaned input"
+  status implemented
+  caps []
+  accept "shouts" = b_shout " yo " == "yo!"
+EOF
+cat > "$tmp/multi/src/main.tuna" <<'EOF'
+import "core/cli" [cli_args, cli_println]
+import "pkg/b" [b_shout]
+export def main _ =
+  match cli_args <> with
+  | h :: _ -> let _ = cli_println (b_shout h) in <>
+  | [] -> let _ = cli_println (b_shout "default") in <>
+EOF
+
+./bin/tuna test "$tmp/multi" >/dev/null
+./bin/tuna build "$tmp/multi" -o "$tmp/multi_bin"
+[[ $("$tmp/multi_bin" "  works  ") == "works!" ]]
+[[ $("$tmp/multi_bin") == "default!" ]]
+
+echo "CLI and tuna build tests passed"
