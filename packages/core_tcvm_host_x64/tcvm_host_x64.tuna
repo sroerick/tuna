@@ -1191,7 +1191,11 @@ def host_sys_handlers_code = asm_pack_items [
   x_mov_rr rdi rbx; x_mov_rr rsi r13; x_call "_munmap_anon";
   x_pop rax;
   x_cmp_ri rax (-11); x_jz "_rh_tr_wait";
-  x_mov_abs64 rdi "_err_tcp_fail"; x_mov_imm64 rsi 26; x_jmp "_rim_set_err_static";
+  -- Peer reset/timeout (ECONNRESET/EPIPE/ETIMEDOUT): return empty bytes (EOF)
+  -- instead of trapping the actor so network clients can fail over cleanly.
+  x_mov_rr rdi rsp; x_mov_imm64 rsi 0; x_call "_vm_alloc_bytes_copy";
+  x_mov_rr rdx rax;
+  x_mov_imm64 rax rim_out_ok; x_ret;
   x_label "_rh_tr_wait";
   x_mov_rr rdx r12; x_mov_imm64 rax rim_out_wait_read; x_ret;
   x_label "_rh_tr_got";
@@ -1230,8 +1234,12 @@ def host_sys_handlers_code = asm_pack_items [
   x_mov_imm64 rax nr_write; x_mov_rr rdi r13; x_syscall;
   x_cmp_ri rax 0; x_jg "_rh_tw_adv";
   x_cmp_ri rax (-11); x_jz "_rh_tw_wait"; -- EAGAIN
+  -- Peer closed/reset (EPIPE/ECONNRESET): clear write cursor and return -1.
+  x_mov_rr r8 r14; x_add_ri r8 rim_off_fd_write_off;
+  x_mov_imm64 rcx 0; x_store_sib8 r8 r12 rcx;
   x_add_ri rsp 32;
-  x_mov_abs64 rdi "_err_tcp_fail"; x_mov_imm64 rsi 26; x_jmp "_rim_set_err_static";
+  x_mov_imm64 rdi (-1); x_call "_vm_alloc_int";
+  x_mov_rr rdx rax; x_mov_imm64 rax rim_out_ok; x_ret;
   x_label "_rh_tw_adv";
   x_load_disp rcx rsp 16; x_add_rr rcx rax; x_store_disp rsp 16 rcx;
   x_jmp "_rh_tw_loop";
