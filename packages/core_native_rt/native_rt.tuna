@@ -537,6 +537,219 @@ export def rt_sha256_reentrant_code = asm_pack_items (list_concat [[
   x_ret
   ];
   [
+  -- Reentrant, non-destructive FIPS 180-4 SHA-1 into 20-byte raw big-endian output.
+  -- _rt_sha1_buf(rdi = src_ptr, rsi = src_len, rdx = out20_ptr)
+  -- Stack frame (512 bytes): [0..319]=W[0..79], [320..339]=H[0..4], [352..479]=tail[0..127]
+  x_label "_rt_sha1_buf";
+  x_push rbx; x_push rbp; x_push r12; x_push r13; x_push r14; x_push r15;
+  x_sub_ri rsp 512;
+  x_mov_rr r12 rdi;                  -- src_ptr
+  x_mov_rr r13 rsi;                  -- src_len
+  x_mov_rr r14 rdx;                  -- out20_ptr
+  x_mov_rr rbx rsp;                  -- stack frame base
+
+  -- Init H[0..4] at [rbx + 320..336] with FIPS 180-4 SHA-1 IVs
+  x_mov32_imm rax 1732584193; x_store32_disp rbx 320 rax;
+  x_mov32_imm rax 4023233417; x_store32_disp rbx 324 rax;
+  x_mov32_imm rax 2562383102; x_store32_disp rbx 328 rax;
+  x_mov32_imm rax 271733878;  x_store32_disp rbx 332 rax;
+  x_mov32_imm rax 3285377520; x_store32_disp rbx 336 rax;
+
+  -- Compress full 64-byte blocks directly from src_ptr (r12)
+  x_mov_imm64 rbp 0;
+  x_label "_s1_blk";
+  x_mov_rr rax r13; x_sub_rr rax rbp;
+  x_cmp_ri rax 64; x_jb "_s1_blk_done";
+  x_mov_rr rdi r12; x_add_rr rdi rbp;
+  x_mov_rr rsi rbx;
+  x_call "_rt_sha1_compress_frame";
+  x_add_ri rbp 64;
+  x_jmp "_s1_blk";
+  x_label "_s1_blk_done";
+
+  -- Copy remaining bytes [rbp .. r13) to tail at rbx + 352
+  x_mov_rr r8 rbx; x_add_ri r8 352;
+  x_mov_imm64 rcx 0;
+  x_label "_s1_cp";
+  x_mov_rr rax rbp; x_add_rr rax rcx;
+  x_cmp_rr rax r13;
+  x_jae "_s1_cp_done";
+  x_load_u8_sib1 rdx r12 rax;
+  x_store_u8_sib1 r8 rcx rdx;
+  x_add_ri rcx 1;
+  x_jmp "_s1_cp";
+  x_label "_s1_cp_done";
+
+  -- Append 0x80 and zero-pad until (rcx & 63) == 56
+  x_mov_imm64 rdx 128;
+  x_store_u8_sib1 r8 rcx rdx;
+  x_add_ri rcx 1;
+  x_label "_s1_pad0";
+  x_mov_rr rax rcx; x_and_ri rax 63;
+  x_cmp_ri rax 56; x_jz "_s1_pad_len";
+  x_mov_imm64 rdx 0;
+  x_store_u8_sib1 r8 rcx rdx;
+  x_add_ri rcx 1;
+  x_jmp "_s1_pad0";
+  x_label "_s1_pad_len";
+
+  -- Store 64-bit big-endian bit length (r13 * 8) at tail[rcx]
+  x_mov_rr rax r13;
+  x_shl_ri rax 3;
+  x_bswap64_r rax;
+  x_store_sib1 r8 rcx rax;
+  x_add_ri rcx 8;                    -- 64 or 128
+  x_mov_rr r15 rcx;
+
+  -- Compress tail block 0 (rbx + 352)
+  x_mov_rr rdi r8;
+  x_mov_rr rsi rbx;
+  x_call "_rt_sha1_compress_frame";
+  x_cmp_ri r15 64;
+  x_jbe "_s1_write_out";
+  -- Compress tail block 1 (rbx + 416)
+  x_mov_rr rdi rbx; x_add_ri rdi 416;
+  x_mov_rr rsi rbx;
+  x_call "_rt_sha1_compress_frame";
+
+  x_label "_s1_write_out";
+  -- Write H[0..4] as big-endian 32-bit words into out20_ptr (r14)
+  x_mov_rr r9 rbx; x_add_ri r9 320;
+  x_mov_imm64 rcx 0;
+  x_label "_s1_out_loop";
+  x_cmp_ri rcx 5; x_jge "_s1_out_done";
+  x_load32_sib4 rax r9 rcx;
+  x_bswap32_r rax;
+  x_store32_sib4 r14 rcx rax;
+  x_add_ri rcx 1;
+  x_jmp "_s1_out_loop";
+  x_label "_s1_out_done";
+
+  x_add_ri rsp 512;
+  x_pop r15; x_pop r14; x_pop r13; x_pop r12; x_pop rbp; x_pop rbx;
+  x_ret;
+
+  -- Helper: _rt_sha1_compress_frame(rdi = blk64, rsi = frame)
+  x_label "_rt_sha1_compress_frame";
+  x_push rbx; x_push rbp; x_push r12; x_push r13; x_push r14; x_push r15;
+  x_mov_rr r12 rsi;                  -- W[0..79]
+  x_mov_rr r13 rsi; x_add_ri r13 320; -- H[0..4]
+
+  -- Load W[0..15] from big-endian 64-byte block
+  x_mov_imm64 rcx 0;
+  x_label "_s1_load_w";
+  x_cmp_ri rcx 16; x_jge "_s1_exp_w";
+  x_load32_sib4 rax rdi rcx;
+  x_bswap32_r rax;
+  x_store32_sib4 r12 rcx rax;
+  x_add_ri rcx 1;
+  x_jmp "_s1_load_w";
+
+  -- Expand W[16..79]: rol32(W[i-3] ^ W[i-8] ^ W[i-14] ^ W[i-16], 1)
+  x_label "_s1_exp_w";
+  x_cmp_ri rcx 80; x_jge "_s1_rounds_init";
+  x_mov_rr rdx rcx; x_sub_ri rdx 3;  x_load32_sib4 rax r12 rdx;
+  x_mov_rr rdx rcx; x_sub_ri rdx 8;  x_load32_sib4 r8  r12 rdx; x_xor32_rr rax r8;
+  x_mov_rr rdx rcx; x_sub_ri rdx 14; x_load32_sib4 r8  r12 rdx; x_xor32_rr rax r8;
+  x_mov_rr rdx rcx; x_sub_ri rdx 16; x_load32_sib4 r8  r12 rdx; x_xor32_rr rax r8;
+  x_ror32_ri rax 31;                 -- rol32(rax, 1)
+  x_store32_sib4 r12 rcx rax;
+  x_add_ri rcx 1;
+  x_jmp "_s1_exp_w";
+
+  -- Load working state a=r8, b=r9, c=r10, d=r11, e=r14
+  x_label "_s1_rounds_init";
+  x_load32_disp r8  r13 0;
+  x_load32_disp r9  r13 4;
+  x_load32_disp r10 r13 8;
+  x_load32_disp r11 r13 12;
+  x_load32_disp r14 r13 16;
+
+  x_mov_imm64 rcx 0;
+  x_label "_s1_round";
+  x_cmp_ri rcx 80; x_jge "_s1_add_h";
+  x_cmp_ri rcx 20; x_jge "_s1_r20";
+  -- Rounds 0..19: f = (b & c) | ((~b) & d), k = 0x5A827999
+  x_mov32_rr rax r9; x_and32_rr rax r10;
+  x_mov32_rr rbx r9; x_not32_r rbx; x_and32_rr rbx r11;
+  x_or32_rr rax rbx;
+  x_mov32_imm rdx 1518500249;
+  x_jmp "_s1_step";
+
+  x_label "_s1_r20";
+  x_cmp_ri rcx 40; x_jge "_s1_r40";
+  -- Rounds 20..39: f = b ^ c ^ d, k = 0x6ED9EBA1
+  x_mov32_rr rax r9; x_xor32_rr rax r10; x_xor32_rr rax r11;
+  x_mov32_imm rdx 1859775393;
+  x_jmp "_s1_step";
+
+  x_label "_s1_r40";
+  x_cmp_ri rcx 60; x_jge "_s1_r60";
+  -- Rounds 40..59: f = (b & c) | ((b | c) & d), k = 0x8F1BBCDC
+  x_mov32_rr rax r9; x_and32_rr rax r10;
+  x_mov32_rr rbx r9; x_or32_rr rbx r10; x_and32_rr rbx r11;
+  x_or32_rr rax rbx;
+  x_mov32_imm rdx 2400959708;
+  x_jmp "_s1_step";
+
+  x_label "_s1_r60";
+  -- Rounds 60..79: f = b ^ c ^ d, k = 0xCA62C1D6
+  x_mov32_rr rax r9; x_xor32_rr rax r10; x_xor32_rr rax r11;
+  x_mov32_imm rdx 3395469782;
+
+  x_label "_s1_step";
+  -- temp (rbx) = rol32(a, 5) + f + e + k + W[t]
+  x_mov32_rr rbx r8;
+  x_ror32_ri rbx 27;                 -- rol32(a, 5)
+  x_add32_rr rbx rax;
+  x_add32_rr rbx r14;
+  x_add32_rr rbx rdx;
+  x_load32_sib4 rax r12 rcx;
+  x_add32_rr rbx rax;
+
+  -- e = d; d = c; c = rol32(b, 30); b = a; a = temp
+  x_mov32_rr r14 r11;
+  x_mov32_rr r11 r10;
+  x_mov32_rr r10 r9;
+  x_ror32_ri r10 2;                  -- rol32(b, 30)
+  x_mov32_rr r9  r8;
+  x_mov32_rr r8  rbx;
+
+  x_add_ri rcx 1;
+  x_jmp "_s1_round";
+
+  x_label "_s1_add_h";
+  x_load32_disp rax r13 0;  x_add32_rr rax r8;  x_store32_disp r13 0  rax;
+  x_load32_disp rax r13 4;  x_add32_rr rax r9;  x_store32_disp r13 4  rax;
+  x_load32_disp rax r13 8;  x_add32_rr rax r10; x_store32_disp r13 8  rax;
+  x_load32_disp rax r13 12; x_add32_rr rax r11; x_store32_disp r13 12 rax;
+  x_load32_disp rax r13 16; x_add32_rr rax r14; x_store32_disp r13 16 rax;
+  x_pop r15; x_pop r14; x_pop r13; x_pop r12; x_pop rbp; x_pop rbx;
+  x_ret;
+
+  -- Format 20 raw digest bytes into 40 lowercase hex ASCII bytes.
+  -- _rt_sha1_to_hex(rdi = in20_ptr, rsi = out40_ptr)
+  x_label "_rt_sha1_to_hex";
+  x_mov_abs64 r8 "_hex_tab";
+  x_mov_imm64 rcx 0;
+  x_mov_imm64 r9 0;
+  x_label "_s1th_loop";
+  x_cmp_ri rcx 20; x_jge "_s1th_done";
+  x_load_u8_sib1 rax rdi rcx;
+  x_mov_rr rdx rax; x_shr_ri rdx 4;
+  x_load_u8_sib1 rdx r8 rdx;
+  x_store_u8_sib1 rsi r9 rdx;
+  x_add_ri r9 1;
+  x_and_ri rax 15;
+  x_load_u8_sib1 rax r8 rax;
+  x_store_u8_sib1 rsi r9 rax;
+  x_add_ri r9 1;
+  x_add_ri rcx 1;
+  x_jmp "_s1th_loop";
+  x_label "_s1th_done";
+  x_ret
+  ];
+  [
   -- Fast 1-block SHA-NI Merkle stem hash: _rt_sha256_hash_stem_ni(rdi = ha32, rsi = out32)
   -- Precondition: _sha_ni_state == 2. Preserves r15 and all callee-saved regs.
   x_label "_rt_sha256_hash_stem_ni";

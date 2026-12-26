@@ -1134,15 +1134,32 @@ def host_sys_handlers_code = asm_pack_items [
   x_store32_disp rsp 0 rcx;
   x_mov_imm64 rax nr_socket; x_mov_imm64 rdi af_inet; x_mov_imm64 rsi sock_stream; x_mov_imm64 rdx 0;
   x_syscall;
-  x_cmp_ri rax 0; x_jl "_rh_tc_sys";
+  x_cmp_ri rax 0; x_jl "_rh_tc_fail";
   x_mov_rr rbx rax;
+  -- Cap blocking connect() wait at 5s via SO_SNDTIMEO (SOL_SOCKET=1, SO_SNDTIMEO=21)
+  x_mov_imm64 rax 5; x_store_disp rsp 112 rax;
+  x_mov_imm64 rax 0; x_store_disp rsp 120 rax;
+  x_mov_imm64 rax nr_setsockopt; x_mov_rr rdi rbx; x_mov_imm64 rsi 1; x_mov_imm64 rdx 21;
+  x_mov_rr r10 rsp; x_add_ri r10 112; x_mov_imm64 r8 16;
+  x_syscall;
   x_mov_imm64 rax nr_connect; x_mov_rr rdi rbx; x_mov_rr rsi rsp; x_mov_imm64 rdx 16;
   x_syscall;
-  x_cmp_ri rax 0; x_jl "_rh_tc_cl";
+  x_cmp_ri rax 0; x_jl "_rh_tc_fail_cl";
+  -- Clear SO_SNDTIMEO after connect succeeds so established sockets behave normally
+  x_mov_imm64 rax 0; x_store_disp rsp 112 rax;
+  x_mov_imm64 rax nr_setsockopt; x_mov_rr rdi rbx; x_mov_imm64 rsi 1; x_mov_imm64 rdx 21;
+  x_mov_rr r10 rsp; x_add_ri r10 112; x_mov_imm64 r8 16;
+  x_syscall;
   x_label "_rh_tc_ok";
   x_mov_rr rdi rbx; x_call "_rim_alloc_fd";
-  x_cmp_ri rax 0; x_jl "_rh_tc_cl";
+  x_cmp_ri rax 0; x_jl "_rh_tc_fail_cl";
   x_mov_rr rdi rax; x_call "_vm_alloc_int";
+  x_mov_rr rdx rax; x_mov_imm64 rax rim_out_ok;
+  x_add_ri rsp 128; x_ret;
+  x_label "_rh_tc_fail_cl";
+  x_mov_imm64 rax nr_close; x_mov_rr rdi rbx; x_syscall;
+  x_label "_rh_tc_fail";
+  x_mov_imm64 rdi (-1); x_call "_vm_alloc_int";
   x_mov_rr rdx rax; x_mov_imm64 rax rim_out_ok;
   x_add_ri rsp 128; x_ret;
   x_label "_rh_tc_cl";
@@ -3007,10 +3024,10 @@ def host_compile_dispatch_code = asm_pack_items [
   x_label "_build_prims_list";
   x_push rbx; x_push r12;
   x_mov_imm64 rbx 0;                   -- acc list (Leaf)
-  -- Helper pushes (name_ptr, name_len, pid) in reverse order; let's iterate all 26 pure prims
+  -- Helper pushes (name_ptr, name_len, pid) in reverse order; let's iterate all 27 pure prims
   x_mov_imm64 r12 0;
   x_label "_bpl_pure";
-  x_cmp_ri r12 26; x_jge "_bpl_host";
+  x_cmp_ri r12 27; x_jge "_bpl_host";
   x_mov_rr rdi r12; x_call "_vm_prim_name";
   x_mov_rr rdi rax; x_mov_rr rsi rdx; x_call "_vm_alloc_bytes_copy";
   x_push rax;

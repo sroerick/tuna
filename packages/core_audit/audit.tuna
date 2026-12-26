@@ -23,7 +23,7 @@ def cprim_gate = <<<<<>>>>>
 def is_pure_prim name =
   let tbl =
     " tree.eq tree.hash tree.size tree.step"
-    ++ " bytes.len bytes.slice bytes.at bytes.find bytes.concat bytes.eq bytes.sha256 bytes.to_int"
+    ++ " bytes.len bytes.slice bytes.at bytes.find bytes.concat bytes.eq bytes.sha256 bytes.sha1 bytes.to_int"
     ++ " int.add int.sub int.mul int.div int.mod int.cmp int.to_bytes"
     ++ " int.band int.bor int.bxor int.bnot int.shl int.shr int.ashr "
   in

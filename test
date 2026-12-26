@@ -51,6 +51,7 @@ suites=(
   test-bytes-to-int
   test-verify
   test-sha256
+  test-sha1
 )
 
 pids=()

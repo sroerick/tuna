@@ -81,6 +81,7 @@ def std_bytes_int_sigs = [
   <"bytes_at", mono (fn2 ty_string ty_nat ty_nat)>;
   <"bytes_find", mono (fn2 ty_string ty_string ty_nat)>;
   <"bytes_sha256", mono (fn1 ty_string ty_string)>;
+  <"bytes_sha1", mono (fn1 ty_string ty_string)>;
   <"int_to_bytes", mono (fn1 ty_nat ty_string)>;
   <"bytes_to_int", mono (fn1 ty_string ty_tree)>;
   <"bytes_starts_with", mono (fn2 ty_string ty_string ty_bool)>;
@@ -1004,6 +1005,7 @@ export def prim_sig name =
   | "bytes.eq" -> <"some" | 2, "__prim_2_str_str_bool", ty_bool>
   | "bytes.find" -> <"some" | 2, "__prim_2_str_str_nat", ty_nat>
   | "bytes.sha256" -> <"some" | 1, "__prim_1_str_str", ty_string>
+  | "bytes.sha1" -> <"some" | 1, "__prim_1_str_str", ty_string>
   | "bytes.to_int" -> <"some" | 1, "__prim_1_str_tree", ty_tree>
   | "tree.eq" -> <"some" | 2, "__prim_2_eq", ty_bool>
   | "tree.size" -> <"some" | 1, "__prim_1_any_nat", ty_nat>

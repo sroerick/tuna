@@ -472,7 +472,7 @@ def vm_pure_prims_bytes = asm_pack_items [
   x_jmp "_pbo_ret";
 
   x_label "_pbo_sha";
-  -- bytes.sha256 (pid == 10)
+  x_cmp_ri r12 10; x_jnz "_pbo_sha1";  -- bytes.sha256 (pid == 10)
   x_mov_rr rdi r13; x_call "_vm_coerce_bytes";
   x_test_rr rdx rdx; x_jz "_pbo_err_bytes";
   x_sub_ri rsp 96;                     -- [0..31]=raw32, [32..95]=hex64
@@ -491,6 +491,28 @@ def vm_pure_prims_bytes = asm_pack_items [
   x_mov_imm64 rsi 64;
   x_call "_vm_alloc_bytes_copy";
   x_add_ri rsp 96;
+  x_jmp "_pbo_ret";
+
+  x_label "_pbo_sha1";
+  -- bytes.sha1 (pid == 26)
+  x_mov_rr rdi r13; x_call "_vm_coerce_bytes";
+  x_test_rr rdx rdx; x_jz "_pbo_err_bytes";
+  x_sub_ri rsp 64;                     -- [0..19]=raw20, [20..59]=hex40
+  x_load_disp r8 r15 vm_off_b_off;
+  x_load_disp r9 r15 vm_off_b_len;
+  x_load_sib8 rdi r8 rax;
+  x_load_sib8 rsi r9 rax;
+  x_load_disp r10 r15 vm_off_b_buf;
+  x_add_rr rdi r10;
+  x_mov_rr rdx rsp;
+  x_call "_rt_sha1_buf";
+  x_mov_rr rdi rsp;
+  x_mov_rr rsi rsp; x_add_ri rsi 20;
+  x_call "_rt_sha1_to_hex";
+  x_mov_rr rdi rsp; x_add_ri rdi 20;
+  x_mov_imm64 rsi 40;
+  x_call "_vm_alloc_bytes_copy";
+  x_add_ri rsp 64;
   x_jmp "_pbo_ret";
 
   x_label "_pbo_err_pair";
@@ -1393,8 +1415,11 @@ def vm_engine_core = asm_pack_items [
   x_cmp_ri rdi 18; x_jnz "_vep_22";
   x_mov_rr rdi rsi; x_jmp "_prim_bytes_to_int";
   x_label "_vep_22";
-  x_cmp_ri rdi 22; x_jnz "_vep_bitwise";
+  x_cmp_ri rdi 22; x_jnz "_vep_26";
   x_mov_rr rdi rsi; x_jmp "_prim_int_bnot";
+  x_label "_vep_26";
+  x_cmp_ri rdi 26; x_jnz "_vep_bitwise";
+  x_jmp "_prim_bytes_op";
   x_label "_vep_bitwise";
   x_jmp "_prim_int_arith";
 

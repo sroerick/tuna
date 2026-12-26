@@ -365,6 +365,8 @@ def bytes_find hay needle = prim("bytes.find", hay, needle)
 
 def bytes_sha256 s = prim("bytes.sha256", s)
 
+def bytes_sha1 s = prim("bytes.sha1", s)
+
 def int_to_bytes n = prim("int.to_bytes", n)
 
 def bytes_to_int s =

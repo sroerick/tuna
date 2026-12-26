@@ -742,7 +742,8 @@ def pure_prim_names = [
   "int.add"; "int.sub"; "int.mul"; "int.div"; "int.mod";
   "int.cmp"; "int.to_bytes"; "bytes.to_int";
   "int.band"; "int.bor"; "int.bxor"; "int.bnot";
-  "int.shl"; "int.shr"; "int.ashr"
+  "int.shl"; "int.shr"; "int.ashr";
+  "bytes.sha1"
 ]
 
 def emit_prim_rodata =
@@ -768,7 +769,7 @@ def emit_prim_rodata =
   list_concat [
     list_concat (go 0 pure_prim_names);
     [x_align 8; x_label "_pure_prim_ptrs"];
-    ptrs 0 26;
+    ptrs 0 27;
     [x_label "_pure_prim_lens"];
     lens pure_prim_names;
     [x_label "_cprim_gate_str"; x_bytes "\x00"]
@@ -784,7 +785,7 @@ def heap_prim_code = asm_pack_items [
   x_mov_abs64 rbp "_pure_prim_ptrs";
   x_mov_abs64 r14 "_pure_prim_lens";
   x_label "_ip_pure";
-  x_cmp_ri rbx 26;
+  x_cmp_ri rbx 27;
   x_jge "_ip_host";
   x_load_sib8 rax r14 rbx;
   x_cmp_rr rax r13;
@@ -882,7 +883,7 @@ def heap_prim_code = asm_pack_items [
   -- _vm_prim_name(rdi = pid) -> rax = ptr, rdx = len
   x_label "_vm_prim_name";
   x_cmp_ri rdi 0; x_jl "_pn_none";
-  x_cmp_ri rdi 26; x_jge "_pn_host";
+  x_cmp_ri rdi 27; x_jge "_pn_host";
   x_mov_abs64 r8 "_pure_prim_ptrs";
   x_mov_abs64 r9 "_pure_prim_lens";
   x_load_sib8 rax r8 rdi;
@@ -2458,7 +2459,7 @@ def heap_copy_code = asm_pack_items [
   x_cmp_ri r10 ext_prim; x_jnz "_cps_leaf";
   -- ext_prim: intern name in dst_vm if pid >= 32
   x_push rdi; x_push rsi; x_push rdx;
-  x_cmp_ri r9 26; x_jl "_cps_pure_p";
+  x_cmp_ri r9 27; x_jl "_cps_pure_p";
   x_push r15; x_mov_rr r15 rdi;        -- switch r15=src_vm briefly to call _vm_prim_name
   x_mov_rr rdi r9;
   x_call "_vm_prim_name";              -- rax = ptr, rdx = len

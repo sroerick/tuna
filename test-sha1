@@ -1,0 +1,83 @@
+#!/bin/bash
+set -euo pipefail
+cd "$(dirname "$0")"
+vm=${1:-"$PWD/bin/tcvm"}
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+
+cat > "$work/sha1_edge.tuna" <<'TUNA'
+export def hash s = prim("bytes.sha1", s)
+
+spec hash "SHA-1 across single-block and two-block padding boundaries."
+  status implemented
+  caps []
+  accept "empty input" =
+    hash "" == "da39a3ee5e6b4b0d3255bfef95601890afd80709"
+  accept "abc vector" =
+    hash "abc" == "a9993e364706816aba3e25717850c26c9cd0d89d"
+  accept "55 bytes (1 tail block)" =
+    hash "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      == "c1c8bbdc22796e28c0e15163d20899b65621d65a"
+  accept "56 bytes (2 tail blocks)" =
+    hash "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      == "c2db330f6083854c99d4b5bfb6e8f29f201be699"
+  accept "63 bytes (2 tail blocks)" =
+    hash "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      == "03f09f5b158a7a8cdad920bddc29b81c18a551f5"
+  accept "64 bytes (full block + 1 tail block)" =
+    hash "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      == "0098ba824b5c16427bd7a1122a5a442a25ec644d"
+TUNA
+
+cat > "$work/tcp_err.tuna" <<'TUNA'
+export def main port_s =
+  let port = match prim("bytes.to_int", port_s) with
+    | <1, n> -> n
+    | _ -> 1
+  in
+  let fd = prim("tcp.connect", "127.0.0.1", port) in
+  if fd < 0 then "ERR_NEG1" else (
+    let _ = prim("tcp.close", fd) in
+    "CONNECTED"
+  )
+TUNA
+
+env -i "$vm" pack --no-stdlib --toolchain "$PWD/seed" test/sha1_edge 0.1.0 \
+  "$work/sha1_edge.tuna" "$work/sha1_edge.tpack" >/dev/null
+
+env -i "$vm" verify "$work/sha1_edge.tpack" >/dev/null
+
+env -i "$vm" pack --no-stdlib --toolchain "$PWD/seed" test/tcp_err 0.1.0 \
+  "$work/tcp_err.tuna" "$work/tcp_err.tpack" >/dev/null
+env -i "$vm" boot "$work/tcp_err.img" "$work/tcp_err.tpack" >/dev/null
+
+python3 - "$vm" "$work/sha1_edge.tpack" "$work/tcp_err.img" <<'PY'
+import hashlib, socket, subprocess, sys
+
+vm, sha1_tpack, tcp_img = sys.argv[1], sys.argv[2], sys.argv[3]
+lengths = list(range(0, 131)) + [191, 192, 248, 255, 256, 511, 512, 32768]
+for n in lengths:
+    payload = ''.join(chr(97 + (i % 26)) for i in range(n))
+    expected = hashlib.sha1(payload.encode('ascii')).hexdigest()
+    res = subprocess.run([vm, 'eval', sha1_tpack, 'hash', payload], capture_output=True, text=True)
+    if res.returncode != 0:
+        raise SystemExit(f'sha1 crashed for len={n}: rc={res.returncode} stderr={res.stderr!r}')
+    got = res.stdout.strip()
+    if got != expected:
+        raise SystemExit(f'sha1 mismatch for len={n}: got={got!r} expected={expected!r}')
+
+# Bind an ephemeral localhost port and close it so connect gets ECONNREFUSED
+s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+s.bind(('127.0.0.1', 0))
+closed_port = s.getsockname()[1]
+s.close()
+
+res = subprocess.run(
+    [vm, 'call', tcp_img, '--caps', 'all', 'main', str(closed_port)],
+    capture_output=True, text=True, timeout=10,
+)
+if res.returncode != 0 or res.stdout.strip() != 'ERR_NEG1':
+    raise SystemExit(f'tcp.connect non-trapping error failed: rc={res.returncode} out={res.stdout!r} err={res.stderr!r}')
+
+print(f'Native bytes.sha1 ({len(lengths)} lengths up to 32KiB) + non-trapping tcp.connect checks passed')
+PY

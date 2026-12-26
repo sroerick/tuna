@@ -365,7 +365,7 @@ def rec string_member name items =
 def pure_prim_names = [
   "tree.eq"; "tree.hash"; "tree.size"; "tree.step";
   "bytes.len"; "bytes.slice"; "bytes.at"; "bytes.find"; "bytes.concat";
-  "bytes.eq"; "bytes.sha256"; "bytes.to_int";
+  "bytes.eq"; "bytes.sha256"; "bytes.sha1"; "bytes.to_int";
   "int.add"; "int.sub"; "int.mul"; "int.div"; "int.mod"; "int.cmp";
   "int.to_bytes"; "int.band"; "int.bor"; "int.bxor"; "int.bnot";
   "int.shl"; "int.shr"; "int.ashr"
@@ -411,6 +411,7 @@ def pack_prims = [
   <"bytes.concat", fn x -> prim("bytes.concat", x)>;
   <"bytes.eq", fn x -> prim("bytes.eq", x)>;
   <"bytes.sha256", fn x -> prim("bytes.sha256", x)>;
+  <"bytes.sha1", prim_gate "bytes.sha1">;
   <"bytes.to_int", fn x -> prim("bytes.to_int", x)>;
   <"int.add", fn x -> prim("int.add", x)>;
   <"int.sub", fn x -> prim("int.sub", x)>;
