@@ -187,4 +187,31 @@ grep -F 'app/main: main: type mismatch: expected Nat, got String' "$work/stderr"
 bin/tuna check "$work/large.tuna" > "$work/large.types"
 grep -Fx 'large_ok : Nat -> Nat' "$work/large.types"
 
+# PAPERCUTS #13: 2-arg and 3-arg prim("tree.step", ...), import "core/ui", and image.* prims.
+cat > "$work/ui_and_step.tuna" <<'TUNA'
+import "core/ui" [ui_text, ui_box, ui_validate, ui_value_text]
+
+def step2 st = prim("tree.step", 100, st)
+def step3 f x = prim("tree.step", 100, f, x)
+def img_res nm = prim("image.resolve", nm)
+def img_all _ = prim("image.defs", <>)
+def render s =
+  let label = ui_value_text (<"s" | s>) in
+  ui_validate (ui_box "col" { gap = 1 } [ui_text label "default"])
+TUNA
+bin/tuna check "$work/ui_and_step.tuna" > "$work/ui_and_step.types"
+grep -Fx 'img_res : String -> Tree' "$work/ui_and_step.types"
+grep -Fx "img_all : 'a -> List(String)" "$work/ui_and_step.types"
+grep -Fx "render : 'a -> Tree" "$work/ui_and_step.types"
+grep -Fx "step2 : 'a -> Tree" "$work/ui_and_step.types"
+grep -Fx "step3 : 'a -> 'b -> Tree" "$work/ui_and_step.types"
+
+# Also verify unqualified import "core/ui".
+cat > "$work/ui_unqual.tuna" <<'TUNA'
+import "core/ui"
+def ok_view s = ui_validate (ui_status "ok" s)
+TUNA
+bin/tuna check "$work/ui_unqual.tuna" > "$work/ui_unqual.types"
+grep -Fx "ok_view : 'a -> Tree" "$work/ui_unqual.types"
+
 echo 'Native checker tests passed'

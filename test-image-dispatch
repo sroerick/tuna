@@ -1,0 +1,70 @@
+#!/bin/bash
+set -euo pipefail
+cd "$(dirname "$0")"
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+
+cat > "$work/plugin_a.tuna" <<'TUNA'
+export def plugin_a_greet name = "hello, " ++ name
+TUNA
+
+cat > "$work/shell_host.tuna" <<'TUNA'
+import "core/std" [list_mem]
+
+export def host_test arg =
+  let greeting =
+    match prim("image.resolve", "plugin_a_greet") with
+    | <true, f> -> f arg
+    | _ -> "missing_plugin"
+  in
+  let none_ok =
+    match prim("image.resolve", "nonexistent_def_xyz") with
+    | <> -> "none_ok"
+    | _ -> "unexpected_some"
+  in
+  let defs = prim("image.defs", <>) in
+  let listed_ok =
+    match list_mem "plugin_a_greet" defs && list_mem "host_test" defs with
+    | true -> "listed_ok"
+    | false -> "not_listed"
+  in
+  greeting ++ "|" ++ none_ok ++ "|" ++ listed_ok
+
+spec host_test "Resolves and invokes an independent package export from the booted image."
+  status implemented
+  caps [image]
+TUNA
+
+# 1. Verify tuna check typechecks image.resolve and image.defs cleanly.
+bin/tuna check "$work/shell_host.tuna" > "$work/check.out"
+grep -Fx "host_test : 'a -> String" "$work/check.out"
+
+# 2. Pack two independent packages (shell_host does NOT import plugin_a).
+bin/tuna pack pkg/plugin_a "$work/plugin_a.tuna" "$work/plugin_a.tpack" >/dev/null
+bin/tuna pack pkg/shell_host "$work/shell_host.tuna" "$work/shell_host.tpack" >/dev/null
+
+# 3. Boot a store with core/std + both independent packages.
+bin/tcvm boot "$work/store" libraries/core_std.tpack "$work/plugin_a.tpack" "$work/shell_host.tpack" >/dev/null
+
+# 4. Dynamic dispatch works under --caps all, --caps image, and --authority data.
+out_all=$(bin/tcvm call "$work/store" --caps all host_test "world")
+[[ $out_all == "hello, world|none_ok|listed_ok" ]] || { echo "unexpected --caps all output: $out_all" >&2; exit 1; }
+
+out_img=$(bin/tcvm call "$work/store" --caps image host_test "world")
+[[ $out_img == "hello, world|none_ok|listed_ok" ]] || { echo "unexpected --caps image output: $out_img" >&2; exit 1; }
+
+out_data=$(bin/tcvm call "$work/store" --authority data host_test "world")
+[[ $out_data == "hello, world|none_ok|listed_ok" ]] || { echo "unexpected --authority data output: $out_data" >&2; exit 1; }
+
+# 5. Capability enforcement: --authority public must deny image.resolve.
+if bin/tcvm call "$work/store" --authority public host_test "world" > "$work/pub.out" 2> "$work/pub.err"; then
+  echo "Expected --authority public to deny image.resolve" >&2
+  exit 1
+fi
+grep -F 'capability denied: image.resolve' "$work/pub.err" >/dev/null
+
+# 6. Without a booted image (tcvm eval), image.resolve returns <> and image.defs returns [].
+out_eval=$(bin/tcvm eval --caps all "$work/shell_host.tpack" host_test "world")
+[[ $out_eval == "missing_plugin|none_ok|not_listed" ]] || { echo "unexpected eval output: $out_eval" >&2; exit 1; }
+
+echo 'Dynamic in-image dispatch tests passed'

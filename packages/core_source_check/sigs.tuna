@@ -917,6 +917,31 @@ def cli_sigs = [
   <"cli_subcommand", poly1 (fn1 ta ty_tree)>
 ]
 
+def ui_sigs = [
+  <"ui_node", poly3 (fn3 ta tb tc ty_tree)>;
+  <"ui_text", poly2 (fn2 ta tb ty_tree)>;
+  <"ui_heading", poly2 (fn2 ta tb ty_tree)>;
+  <"ui_box", poly3 (fn3 ta tb tc ty_tree)>;
+  <"ui_table", poly2 (fn2 ta tb ty_tree)>;
+  <"ui_tree", poly2 (fn2 ta tb ty_tree)>;
+  <"ui_keyvalue", poly1 (fn1 ta ty_tree)>;
+  <"ui_list", poly2 (fn2 ta tb ty_tree)>;
+  <"ui_tabs", poly2 (fn2 ta tb ty_tree)>;
+  <"ui_act", poly3 (fn3 ta tb tc ty_tree)>;
+  <"ui_make_act", poly3 (fn3 ta tb tc ty_tree)>;
+  <"ui_button", poly2 (fn2 ta tb ty_tree)>;
+  <"ui_input", poly4 (fn4 ta tb tc td ty_tree)>;
+  <"ui_textarea", poly3 (fn3 ta tb tc ty_tree)>;
+  <"ui_status", poly2 (fn2 ta tb ty_tree)>;
+  <"ui_lineedit", poly4 (fn4 ta tb tc td ty_tree)>;
+  <"ui_spacer", poly1 (fn1 ta ty_tree)>;
+  <"ui_is_view", mono (fn1 ty_tree ty_bool)>;
+  <"ui_value_text", mono (fn1 ty_tree ty_string)>;
+  <"ui_from_value", mono (fn1 ty_tree ty_tree)>;
+  <"ui_from_value_bounded", poly1 (fn2 ty_tree ta ty_tree)>;
+  <"ui_validate", mono (fn1 ty_tree ty_tree)>
+]
+
 export def core_pkg_sigs pkg =
   match pkg with
   | "core/std" ->
@@ -934,6 +959,7 @@ export def core_pkg_sigs pkg =
   | "core/tpf" -> <"some" | proof_sigs>
   | "core/typing" -> <"some" | typing_pkg_sigs>
   | "core/cli" -> <"some" | cli_sigs>
+  | "core/ui" -> <"some" | ui_sigs>
   | "pkg/tcvm_pp_onetree" -> <"some" | onetree_sigs>
   | "pkg/tcvm_pp_notes" -> <"some" | notes_sigs>
   | "pkg/tcvm_pp_pads" -> <"some" | pads_sigs>
@@ -1021,6 +1047,8 @@ export def prim_sig name =
   | "cli.stdout_write" -> <"some" | 1, "__prim_1_str_tree", ty_tree>
   | "cli.stderr_write" -> <"some" | 1, "__prim_1_str_tree", ty_tree>
   | "cli.exit" -> <"some" | 1, "__prim_1_nat_any", ty_tree>
+  | "image.resolve" -> <"some" | 1, "__prim_1_str_tree", ty_tree>
+  | "image.defs" -> <"some" | 0, "__prim_1_any_list_str", ty_list ty_string>
   | _ -> <"none" |>
 
 -- Internal polymorphic combinators used by the checker to lower cons, patterns, and primitives.
@@ -1045,6 +1073,7 @@ export def checker_internal_env = [
   <"__prim_2_eq", poly1 (fn2 ta ta ty_bool)>;
   <"__prim_1_any_nat", poly1 (fn1 ta ty_nat)>;
   <"__prim_1_any_str", poly1 (fn1 ta ty_string)>;
+  <"__prim_2_step", poly1 (fn2 ty_nat ta ty_tree)>;
   <"__prim_3_step", poly2 (fn3 ty_nat ta tb ty_tree)>;
   <"__prim_1_any_tree", poly1 (fn1 ta ty_tree)>;
   <"__prim_2_any_any_tree", poly2 (fn2 ta tb ty_tree)>;
@@ -1064,11 +1093,14 @@ export def checker_internal_env = [
 spec core_pkg_sigs "Provides typed stdlib and primitive signatures for the native checker."
   status implemented
   caps []
-  accept "resolves core/std and core/json" =
+  accept "resolves core/std, core/json, and core/ui" =
     (match core_pkg_sigs "core/std" with | <"some" | _> -> true | _ -> false)
     && (match core_pkg_sigs "core/json" with | <"some" | _> -> true | _ -> false)
-  accept "resolves bitwise and bytes primitives" =
+    && (match core_pkg_sigs "core/ui" with | <"some" | _> -> true | _ -> false)
+  accept "resolves bitwise, bytes, and image primitives" =
     (match prim_sig "int.band" with | <"some" | 2, _, _> -> true | _ -> false)
     && (match prim_sig "bytes.slice" with | <"some" | 3, _, _> -> true | _ -> false)
     && (match prim_sig "cli.args" with | <"some" | 0, _, _> -> true | _ -> false)
     && (match prim_sig "cli.exit" with | <"some" | 1, _, _> -> true | _ -> false)
+    && (match prim_sig "image.resolve" with | <"some" | 1, _, _> -> true | _ -> false)
+    && (match prim_sig "image.defs" with | <"some" | 0, _, _> -> true | _ -> false)

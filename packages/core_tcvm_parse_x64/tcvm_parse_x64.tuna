@@ -2413,22 +2413,23 @@ def parse_source_items_expr_code = asm_pack_items [
 def parse_source_items_top_code = asm_pack_items [
   -- _sc_skip_cap_list(rdi = tokens) -> rax = rest | -1
   x_label "_sc_skip_caps";
+  x_push rbx;
   x_mov_imm64 rsi 91; x_call "_sc_expect_ch"; -- '['
   x_cmp_ri rax 0; x_jl "_scsc_err";
-  x_mov_rr r10 rax;
+  x_mov_rr rbx rax;
   x_label "_scsc_lp";
-  x_mov_rr rdi r10; x_mov_imm64 rsi 93; x_call "_sc_expect_ch"; -- ']'
+  x_mov_rr rdi rbx; x_mov_imm64 rsi 93; x_call "_sc_expect_ch"; -- ']'
   x_cmp_ri rax 0; x_jge "_scsc_ok";
-  x_mov_rr rdi r10; x_call "_sc_tok";
+  x_mov_rr rdi rbx; x_call "_sc_tok";
   x_cmp_ri rax 2; x_jnz "_scsc_err";
-  x_mov_rr r10 rcx;
-  x_mov_rr rdi r10; x_mov_imm64 rsi 44; x_call "_sc_expect_ch"; -- ','
+  x_mov_rr rbx rcx;
+  x_mov_rr rdi rbx; x_mov_imm64 rsi 44; x_call "_sc_expect_ch"; -- ','
   x_cmp_ri rax 0; x_jl "_scsc_cl";
-  x_mov_rr r10 rax; x_jmp "_scsc_lp";
+  x_mov_rr rbx rax; x_jmp "_scsc_lp";
   x_label "_scsc_cl";
-  x_mov_rr rdi r10; x_mov_imm64 rsi 93; x_call "_sc_expect_ch";
-  x_label "_scsc_ok"; x_ret;
-  x_label "_scsc_err"; x_mov_imm64 rax (-1); x_ret;
+  x_mov_rr rdi rbx; x_mov_imm64 rsi 93; x_call "_sc_expect_ch";
+  x_label "_scsc_ok"; x_pop rbx; x_ret;
+  x_label "_scsc_err"; x_mov_imm64 rax (-1); x_pop rbx; x_ret;
 
   -- _jet_parse_source_items(rsi = source_h) -> rax = <"ok" | items> | -2
   x_label "_jet_parse_source_items";

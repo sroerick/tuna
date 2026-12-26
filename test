@@ -4,7 +4,6 @@ cd "$(dirname "$0")"
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 cmp seed/tcvm bin/tcvm
-
 # Run smoke checks in parallel with the full test suite.
 smoke_run() {
   bin/tuna pack app/hello examples/hello.tuna "$tmp/hello.tpack" >/dev/null
@@ -43,6 +42,8 @@ suites=(
   test-inspect
   test-fs
   test-cli
+  test-image-dispatch
+  test-intensional-port
   test-aot-proofs
   test-numeric-proofs
   test-typing-proofs

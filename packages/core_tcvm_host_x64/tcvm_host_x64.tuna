@@ -63,6 +63,7 @@ export def rim_off_gpu_wlen      = 6440  -- buffered bytes queued in rim_off_gpu
 export def rim_off_gpu_wbuf      = 6448  -- 65536B mmap write buffer for pipelined WT1 RPCs
 export def rim_off_cur_pid       = 6456  -- pid of actor currently running a host effect (0 = none)
 export def rim_off_fd_owner      = 6464  -- 256 * 8 = 2048B actor pid owning each TCP fd
+export def rim_off_img           = 8512  -- booted img* (0 if no image loaded)
 export def rim_off_cli_argc      = 8528  -- count of user CLI arguments
 export def rim_off_cli_argv      = 8536  -- char** pointer to first user CLI argument
 export def rim_off_cli_io_used   = 8544  -- 1 if cli.stdout_write or cli.stderr_write was called
@@ -84,12 +85,13 @@ export def cap_mask_jit          = 262144   -- bit 18
 export def cap_mask_fs           = 4294443008 -- bits 19..31 (all fs.* primitives)
 export def cap_mask_gpu          = 1095216660480 -- bits 32..39 (0xff << 32)
 export def cap_mask_cli          = 34084860461056 -- bits 40..44 (0x1f << 40)
+export def cap_mask_image        = 105553116266496 -- bits 45..46 (image.resolve | image.defs)
 
 export def cap_mask_public       = 1008     -- tcp
-export def cap_mask_data         = 140287   -- tcp | store | host.random_bytes | compile
-export def cap_mask_admin        = 4294701071 -- store | compile | host | fs
-export def cap_mask_worker       = 134159   -- store | http | compile
-export def cap_mask_all          = 35184372088831 -- all 45 host prims (bits 0..44)
+export def cap_mask_data         = 105553116406783 -- tcp | store | host.random_bytes | compile | image
+export def cap_mask_admin        = 105557410967567 -- store | compile | host | fs | image
+export def cap_mask_worker       = 105553116400655 -- store | http | compile | image
+export def cap_mask_all          = 140737488355327 -- all 47 host prims (bits 0..46)
 
 export def rim_out_ok            = 0
 export def rim_out_wait_read     = 1
@@ -118,8 +120,11 @@ def host_rodata = asm_pack_items [
   x_label "_op_host_vkeys";    x_bytes "host.vault_keys";
   x_label "_op_tuna_compile";  x_bytes "tuna.compile";
   x_label "_op_jit_exec";      x_bytes "jit.exec";
+  x_label "_op_image_resolve"; x_bytes "image.resolve";
+  x_label "_op_image_defs";    x_bytes "image.defs";
 
   x_label "_cap_kw_store";     x_bytes "store";
+  x_label "_cap_kw_image";     x_bytes "image";
   x_label "_cap_kw_tcp";       x_bytes "tcp";
   x_label "_cap_kw_http";      x_bytes "http";
   x_label "_cap_kw_host";      x_bytes "host";
@@ -504,8 +509,12 @@ def host_init_code = asm_pack_items [
   x_label "_rcm_n4";
   x_cmp_ri r12 5; x_jnz "_rcm_n5";
   x_mov_rr rdi rbx; x_mov_abs64 rsi "_cap_kw_store"; x_mov_imm64 rdx 5; x_call "_memeq_bytes";
-  x_test_rr rax rax; x_jz "_rcm_exact";
+  x_test_rr rax rax; x_jz "_rcm_t5b";
   x_mov_imm64 rax cap_mask_store; x_pop r12; x_pop rbx; x_ret;
+  x_label "_rcm_t5b";
+  x_mov_rr rdi rbx; x_mov_abs64 rsi "_cap_kw_image"; x_mov_imm64 rdx 5; x_call "_memeq_bytes";
+  x_test_rr rax rax; x_jz "_rcm_exact";
+  x_mov_imm64 rax cap_mask_image; x_pop r12; x_pop rbx; x_ret;
   x_label "_rcm_n5";
   x_cmp_ri r12 7; x_jnz "_rcm_exact";
   x_mov_rr rdi rbx; x_mov_abs64 rsi "_cap_kw_compile"; x_mov_imm64 rdx 7; x_call "_memeq_bytes";
@@ -676,7 +685,7 @@ def host_op_id_code = asm_pack_items [
   x_mov_rr rdi rbx; x_mov_abs64 rsi "_op_fs_rename"; x_mov_imm64 rdx 9; x_call "_memeq_bytes";
   x_test_rr rax rax; x_jz "_ro_miss"; x_mov_imm64 rax 29; x_pop r12; x_pop rbx; x_ret;
 
-  -- length 10: tcp.listen (4), tcp.accept (5), http.fetch (10)
+  -- length 10: tcp.listen (4), tcp.accept (5), http.fetch (10), image.defs (46)
   x_label "_ro_n9";
   x_cmp_ri r12 10; x_jnz "_ro_n10";
   x_mov_rr rdi rbx; x_mov_abs64 rsi "_op_tcp_listen"; x_mov_imm64 rdx 10; x_call "_memeq_bytes";
@@ -686,7 +695,10 @@ def host_op_id_code = asm_pack_items [
   x_test_rr rax rax; x_jz "_ro_t10c"; x_mov_imm64 rax 5; x_pop r12; x_pop rbx; x_ret;
   x_label "_ro_t10c";
   x_mov_rr rdi rbx; x_mov_abs64 rsi "_op_http_fetch"; x_mov_imm64 rdx 10; x_call "_memeq_bytes";
-  x_test_rr rax rax; x_jz "_ro_miss"; x_mov_imm64 rax 10; x_pop r12; x_pop rbx; x_ret;
+  x_test_rr rax rax; x_jz "_ro_t10d"; x_mov_imm64 rax 10; x_pop r12; x_pop rbx; x_ret;
+  x_label "_ro_t10d";
+  x_mov_rr rdi rbx; x_mov_abs64 rsi "_op_image_defs"; x_mov_imm64 rdx 10; x_call "_memeq_bytes";
+  x_test_rr rax rax; x_jz "_ro_miss"; x_mov_imm64 rax 46; x_pop r12; x_pop rbx; x_ret;
 
   -- length 11: tcp.connect (6), host.now_ns (12)
   x_label "_ro_n10";
@@ -709,8 +721,14 @@ def host_op_id_code = asm_pack_items [
   x_mov_rr rdi rbx; x_mov_abs64 rsi "_op_tuna_compile"; x_mov_imm64 rdx 12; x_call "_memeq_bytes";
   x_test_rr rax rax; x_jz "_ro_miss"; x_mov_imm64 rax 17; x_pop r12; x_pop rbx; x_ret;
 
-  -- length 14: store.get_root (2), store.cas_root (3), host.rss_bytes (14)
+  -- length 13: image.resolve (45)
   x_label "_ro_n12";
+  x_cmp_ri r12 13; x_jnz "_ro_n13";
+  x_mov_rr rdi rbx; x_mov_abs64 rsi "_op_image_resolve"; x_mov_imm64 rdx 13; x_call "_memeq_bytes";
+  x_test_rr rax rax; x_jz "_ro_miss"; x_mov_imm64 rax 45; x_pop r12; x_pop rbx; x_ret;
+
+  -- length 14: store.get_root (2), store.cas_root (3), host.rss_bytes (14)
+  x_label "_ro_n13";
   x_cmp_ri r12 14; x_jnz "_ro_n14";
   x_mov_rr rdi rbx; x_mov_abs64 rsi "_op_store_gr"; x_mov_imm64 rdx 14; x_call "_memeq_bytes";
   x_test_rr rax rax; x_jz "_ro_t14b"; x_mov_imm64 rax 2; x_pop r12; x_pop rbx; x_ret;
@@ -3036,6 +3054,8 @@ def host_compile_dispatch_code = asm_pack_items [
   x_mov_abs64 rdi "_op_gpu_load_ptx"; x_mov_imm64 rsi 12; x_call "_bpl_add_named";
   x_mov_abs64 rdi "_op_gpu_launch";   x_mov_imm64 rsi 10; x_call "_bpl_add_named";
   x_mov_abs64 rdi "_op_gpu_gemm";     x_mov_imm64 rsi 8;  x_call "_bpl_add_named";
+  x_mov_abs64 rdi "_op_image_resolve"; x_mov_imm64 rsi 13; x_call "_bpl_add_named";
+  x_mov_abs64 rdi "_op_image_defs";    x_mov_imm64 rsi 10; x_call "_bpl_add_named";
   x_mov_rr rax rbx;
   x_pop r12; x_pop rbx; x_ret;
 
@@ -3161,6 +3181,82 @@ def host_compile_dispatch_code = asm_pack_items [
   x_label "_rh_tc_nocomp";
   x_mov_abs64 rdi "_err_no_comp"; x_mov_imm64 rsi 38; x_jmp "_rim_set_err_static";
 
+  -- image.resolve(name_bytes) -> <true, copied_fn> | <> (Leaf)
+  x_label "_rh_image_resolve";
+  x_mov_rr rdi r12; x_call "_rim_bytes_ptr_len";
+  x_test_rr rcx rcx; x_jz "_rh_bad_arg";
+  x_load_disp r8 r14 rim_off_img;
+  x_test_rr r8 r8; x_jz "_rh_ret_leaf";
+  x_push r8;
+  x_mov_rr rdi r8; x_mov_rr rsi rax;
+  x_call "_boot_resolve_def";
+  x_pop r8;
+  x_cmp_ri rax 0; x_jl "_rh_ret_leaf";
+  x_load_disp rdi r8 0;                -- img_vm*
+  x_mov_rr rsi r15;                    -- actor_vm*
+  x_mov_rr rdx rax;                    -- def_h in img_vm
+  x_call "_vm_copy_tree";
+  x_mov_rr rdi rax; x_call "_rim_ok_tree";
+  x_mov_rr rdx rax; x_mov_imm64 rax rim_out_ok; x_ret;
+
+  -- _rh_id_walk_kv(r12 = img_vm*, r13 = actor_vm*, rdi = kv_h, rsi = acc_h) -> rax = new_acc_h
+  x_label "_rh_id_walk_kv";
+  x_push rbx; x_push rbp;
+  x_mov_rr rbx rdi;
+  x_mov_rr rbp rsi;
+  x_label "_ridw_loop";
+  x_test_rr rbx rbx; x_jz "_ridw_done";
+  x_mov_rr r15 r12;
+  x_mov_rr rdi rbx; x_call "_vm_unpack_pair";
+  x_test_rr rcx rcx; x_jz "_ridw_done";
+  x_mov_rr rbx rdx;
+  x_mov_rr rdi rax; x_call "_vm_unpack_pair";
+  x_test_rr rcx rcx; x_jz "_ridw_done";
+  x_mov_rr rdi rax; x_call "_rim_bytes_ptr_len";
+  x_test_rr rcx rcx; x_jz "_ridw_loop";
+  x_mov_rr r15 r13;
+  x_mov_rr rdi rax; x_mov_rr rsi rdx;
+  x_call "_vm_alloc_bytes_copy";
+  x_mov_rr rdi rax; x_mov_rr rsi rbp;
+  x_call "_vm_alloc_fork";
+  x_mov_rr rbp rax;
+  x_jmp "_ridw_loop";
+  x_label "_ridw_done";
+  x_mov_rr r15 r13;
+  x_mov_rr rax rbp;
+  x_pop rbp; x_pop rbx; x_ret;
+
+  -- image.defs(_) -> List(String) of def names in booted image (or [] if none)
+  x_label "_rh_image_defs";
+  x_load_disp rax r14 rim_off_img;
+  x_test_rr rax rax; x_jz "_rh_ret_leaf";
+  x_push rbx; x_push rbp; x_push r12; x_push r13;
+  x_mov_rr rbx rax;                    -- img*
+  x_load_disp r12 rbx 0;               -- img_vm*
+  x_mov_rr r13 r15;                    -- actor_vm*
+  x_mov_imm64 rbp 0;                   -- acc_h = []
+  x_mov_imm64 r8 0;                    -- pkg index
+  x_label "_rh_id_pkgs";
+  x_load_disp rcx rbx 16;              -- npkgs
+  x_cmp_rr r8 rcx; x_jge "_rh_id_overlay";
+  x_push r8;
+  x_mov_rr r9 rbx; x_add_ri r9 128;
+  x_load_sib8 rdi r9 r8;               -- defs_kv[i]
+  x_mov_rr rsi rbp;
+  x_call "_rh_id_walk_kv";
+  x_mov_rr rbp rax;
+  x_pop r8;
+  x_add_ri r8 1;
+  x_jmp "_rh_id_pkgs";
+  x_label "_rh_id_overlay";
+  x_load_disp rdi rbx 8;               -- overlay_defs_h
+  x_mov_rr rsi rbp;
+  x_call "_rh_id_walk_kv";
+  x_mov_rr r15 r13;
+  x_mov_rr rdi rax; x_call "_rim_list_rev";
+  x_mov_rr rdx rax; x_mov_imm64 rax rim_out_ok;
+  x_pop r13; x_pop r12; x_pop rbp; x_pop rbx; x_ret;
+
   -- _rim_dispatch(rdi = rim*, r15 = vm*, rsi = op_ptr, rdx = op_len, rcx = arg_h)
   -- -> rax = outcome (0=ok, 1=wait_read, 2=wait_write, -1=err), rdx = res_h|fd|err_ptr, r8 = err_len
   x_label "_rim_dispatch";
@@ -3261,7 +3357,11 @@ def host_compile_dispatch_code = asm_pack_items [
   x_label "_rd_n42";
   x_cmp_ri rax 43; x_jnz "_rd_n43"; x_mov_imm64 rsi 2; x_call "_rh_cli_write_fd"; x_jmp "_rd_ret";
   x_label "_rd_n43";
-  x_cmp_ri rax 44; x_jnz "_rd_unknown"; x_call "_rh_cli_exit";
+  x_cmp_ri rax 44; x_jnz "_rd_img"; x_call "_rh_cli_exit"; x_jmp "_rd_ret";
+  x_label "_rd_img";
+  x_cmp_ri rax 45; x_jnz "_rd_n45"; x_call "_rh_image_resolve"; x_jmp "_rd_ret";
+  x_label "_rd_n45";
+  x_cmp_ri rax 46; x_jnz "_rd_unknown"; x_call "_rh_image_defs";
   x_label "_rd_ret";
   x_pop r14; x_pop r13; x_pop r12; x_pop rbx; x_ret;
 

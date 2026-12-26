@@ -56,7 +56,7 @@ import "core/tcvm_host_x64" [
   tcvm_host_code, tcvm_host_rodata,
   rim_off_cap_mask, rim_off_env_allow, rim_off_env_allow_len,
   rim_off_compiler_vm, rim_off_compile_fn_h, rim_off_compile_expr_fn_h,
-  rim_off_cur_pid, rim_off_cli_argc, rim_off_cli_argv,
+  rim_off_cur_pid, rim_off_img, rim_off_cli_argc, rim_off_cli_argv,
   rim_off_cli_io_used, rim_off_cli_prog,
   cap_mask_public, cap_mask_data, cap_mask_all,
   rim_out_ok, rim_out_wait_read, rim_out_wait_write
@@ -665,6 +665,10 @@ def rim_boot_pkg_code = asm_pack_items [
 
   x_label "_bli_done";
   x_store_disp rbx 16 r14;
+  x_load_disp r8 rsp 328;
+  x_test_rr r8 r8; x_jz "_bli_no_rim_img";
+  x_store_disp r8 rim_off_img rbx;
+  x_label "_bli_no_rim_img";
   x_mov_rr rax rbx;
   x_add_ri rsp 512; x_pop r15; x_pop r14; x_pop r13; x_pop r12; x_pop rbp; x_pop rbx; x_ret;
 
@@ -1757,7 +1761,7 @@ def rim_cli_code = asm_pack_items [
   x_push rdi; x_call "_cstr_len"; x_pop rdi; x_mov_rr rsi rax;
   x_call "_rim_authority_mask"; x_cmp_ri rax 0; x_jl "_cli_bad_usage";
   x_store_disp rsp 32 rax;
-  x_cmp_ri rax cap_mask_data; x_jnz "_cs_opts";
+  x_mov_imm64 rcx cap_mask_data; x_cmp_rr rax rcx; x_jnz "_cs_opts";
   x_mov_imm64 rcx 1; x_store_disp rsp 72 rcx; x_jmp "_cs_opts";
   x_label "_cs_o2";
   x_push rdi; x_mov_abs64 rsi "_flg_port"; x_call "_cstr_eq"; x_pop rdi;

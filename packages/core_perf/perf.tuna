@@ -811,11 +811,7 @@ def count_tok_metrics toks =
   in
   go toks 0 0 0
 
-def analyze_source_unit fname src show_bigo =
-  let <loc_tot, loc_code> = count_loc src in
-  let toks = lex_source src in
-  let <ast_n, <exp_n, acc_n>> = count_tok_metrics toks in
-  let defs = split_defs toks in
+def analyze_defs_unit fname defs loc_tot loc_code ast_n exp_n acc_n show_bigo =
   let small_file = list_len defs <= 40 in
   let hist0 = <0, <0, <0, <0, <0, <0, <0, 0>>>>>>> in
   let rec go ds acc cenv hist blines =
@@ -846,6 +842,161 @@ def analyze_source_unit fname src show_bigo =
         count_sev rest hi2 wn2 (format_finding fname f :: lines)
   in
   count_sev findings 0 0 []
+
+def analyze_source_unit fname src show_bigo =
+  let <loc_tot, loc_code> = count_loc src in
+  let toks = lex_source src in
+  let <ast_n, <exp_n, acc_n>> = count_tok_metrics toks in
+  let defs = split_defs toks in
+  analyze_defs_unit fname defs loc_tot loc_code ast_n exp_n acc_n show_bigo
+
+def rec push_sep_toks emit sep xs acc =
+  match xs with
+  | [] -> acc
+  | [x] -> emit x acc
+  | x :: rest -> push_sep_toks emit sep rest (<0, <"op", sep>> :: emit x acc)
+
+def rec push_id_list ps acc =
+  match ps with
+  | [] -> acc
+  | p :: rest -> push_id_list rest (<0, <"id", p>> :: acc)
+
+def rec ast_pat_to_toks pat acc =
+  match pat with
+  | <"p_wild" |> -> <0, <"id", "_">> :: acc
+  | <"p_var" | v> -> <0, <"id", v>> :: acc
+  | <"p_bool" | true> -> <0, <"kw", "true">> :: acc
+  | <"p_bool" | false> -> <0, <"kw", "false">> :: acc
+  | <"p_num" | n> ->
+      (match n < 0 with
+       | true -> <0, <"num", int_to_bytes (0 - n)>> :: <0, <"op", "-">> :: acc
+       | false -> <0, <"num", int_to_bytes n>> :: acc)
+  | <"p_str" | s> -> <0, <"str", prim("bytes.len", s)>> :: acc
+  | <"p_kw" | _> -> <0, <"kwlit", "">> :: acc
+  | <"p_leaf" |> -> <0, <"op", ">">> :: <0, <"op", "<">> :: acc
+  | <"p_stem" | a> -> <0, <"op", ">">> :: ast_pat_to_toks a (<0, <"op", "<">> :: acc)
+  | <"p_fork" | a, b> ->
+      <0, <"op", ">">> :: ast_pat_to_toks b (<0, <"op", ",">> :: ast_pat_to_toks a (<0, <"op", "<">> :: acc))
+  | <"p_cons" | h, t> ->
+      ast_pat_to_toks t (<0, <"op", "::">> :: ast_pat_to_toks h acc)
+  | <"p_list" | ps> ->
+      <0, <"op", "]">> :: push_sep_toks ast_pat_to_toks ";" ps (<0, <"op", "[">> :: acc)
+  | <"p_rose" | tag, ps> ->
+      let a1 = <0, <"op", "|">> :: <0, <"str", prim("bytes.len", tag)>> :: <0, <"op", "<">> :: acc in
+      <0, <"op", ">">> :: push_sep_toks ast_pat_to_toks "," ps a1
+  | _ -> acc
+
+def rec ast_expr_to_toks e acc =
+  let rec push_fields fs a =
+    match fs with
+    | [] -> a
+    | <k, v> :: rest ->
+        let a1 = ast_expr_to_toks v (<0, <"op", "=">> :: <0, <"id", k>> :: a) in
+        push_fields rest (<0, <"op", ";">> :: a1)
+    | _ :: rest -> push_fields rest a
+  in
+  let rec push_arms arms a =
+    match arms with
+    | [] -> a
+    | <"arm" | pat, guard_opt, body> :: rest ->
+        let a1 = ast_pat_to_toks pat (<0, <"op", "|">> :: a) in
+        let a2 =
+          match guard_opt with
+          | <g> -> ast_expr_to_toks g (<0, <"kw", "when">> :: a1)
+          | _ -> a1
+        in
+        push_arms rest (ast_expr_to_toks body (<0, <"op", "->">> :: a2))
+    | _ :: rest -> push_arms rest a
+  in
+  match e with
+  | <"e_num" | n> ->
+      (match n < 0 with
+       | true -> <0, <"num", int_to_bytes (0 - n)>> :: <0, <"op", "-">> :: acc
+       | false -> <0, <"num", int_to_bytes n>> :: acc)
+  | <"e_str" | s> -> <0, <"str", prim("bytes.len", s)>> :: acc
+  | <"e_kw" | _> -> <0, <"kwlit", "">> :: acc
+  | <"e_bool" | true> -> <0, <"kw", "true">> :: acc
+  | <"e_bool" | false> -> <0, <"kw", "false">> :: acc
+  | <"e_leaf" |> -> <0, <"op", ">">> :: <0, <"op", "<">> :: acc
+  | <"e_var" | nm> -> <0, <"id", nm>> :: acc
+  | <"e_stem" | a> -> <0, <"op", ">">> :: ast_expr_to_toks a (<0, <"op", "<">> :: acc)
+  | <"e_fork" | a, b> ->
+      <0, <"op", ">">> :: ast_expr_to_toks b (<0, <"op", ",">> :: ast_expr_to_toks a (<0, <"op", "<">> :: acc))
+  | <"e_rose" | tag, xs> ->
+      let a1 = <0, <"str", prim("bytes.len", tag)>> :: <0, <"op", "<">> :: acc in
+      <0, <"op", ">">> :: push_sep_toks ast_expr_to_toks "," xs a1
+  | <"e_list" | xs> ->
+      <0, <"op", "]">> :: push_sep_toks ast_expr_to_toks ";" xs (<0, <"op", "[">> :: acc)
+  | <"e_cons" | h, t> ->
+      ast_expr_to_toks t (<0, <"op", "::">> :: ast_expr_to_toks h acc)
+  | <"e_record" | fields> ->
+      <0, <"op", "}">> :: push_fields fields (<0, <"op", "{">> :: acc)
+  | <"e_field" | lhs, field> ->
+      <0, <"id", "." ++ field>> :: ast_expr_to_toks lhs acc
+  | <"e_fn" | params, body> ->
+      let a1 = <0, <"op", "->">> :: push_id_list params (<0, <"kw", "fn">> :: acc) in
+      ast_expr_to_toks body a1
+  | <"e_app" | f, x> ->
+      ast_expr_to_toks x (ast_expr_to_toks f acc)
+  | <"e_binop" | op, a, b> ->
+      ast_expr_to_toks b (<0, <"op", op>> :: ast_expr_to_toks a acc)
+  | <"e_not" | a> -> ast_expr_to_toks a (<0, <"kw", "not">> :: acc)
+  | <"e_neg" | a> -> ast_expr_to_toks a (<0, <"op", "-">> :: acc)
+  | <"e_prim" | nm, args> ->
+      let a1 = <0, <"str", prim("bytes.len", nm)>> :: <0, <"op", "(">> :: <0, <"kw", "prim">> :: acc in
+      <0, <"op", ")">> :: push_sep_toks ast_expr_to_toks "," args a1
+  | <"e_let" | nm, is_rec, params, val, body> ->
+      let a1 = match is_rec with | true -> <0, <"kw", "rec">> :: <0, <"kw", "let">> :: acc | false -> <0, <"kw", "let">> :: acc in
+      let a2 = <0, <"op", "=">> :: push_id_list params (<0, <"id", nm>> :: a1) in
+      ast_expr_to_toks body (<0, <"kw", "in">> :: ast_expr_to_toks val a2)
+  | <"e_let_pat" | pat, val, body> ->
+      let a1 = <0, <"op", "=">> :: ast_pat_to_toks pat (<0, <"kw", "let">> :: acc) in
+      ast_expr_to_toks body (<0, <"kw", "in">> :: ast_expr_to_toks val a1)
+  | <"e_let_try" | pat, val, body> ->
+      let a1 = <0, <"op", "=">> :: ast_pat_to_toks pat (<0, <"kw", "let">> :: acc) in
+      ast_expr_to_toks body (<0, <"kw", "in">> :: ast_expr_to_toks val a1)
+  | <"e_match" | scrut, arms> ->
+      let a1 = <0, <"kw", "match">> :: <0, <"op", "(">> :: acc in
+      let a2 = <0, <"kw", "with">> :: ast_expr_to_toks scrut a1 in
+      <0, <"op", ")">> :: push_arms arms a2
+  | _ -> acc
+
+def ast_items_to_defs items =
+  let rec go rem defs ast_n exp_n acc_n =
+    match rem with
+    | [] -> <list_rev defs, <ast_n, <exp_n, acc_n>>>
+    | <"def" | name, exported, is_rec, params, body> :: rest ->
+        let body_toks = list_rev (ast_expr_to_toks body []) in
+        let <ba, _> = count_tok_metrics body_toks in
+        let exp2 = match exported with | true -> exp_n + 1 | false -> exp_n in
+        let item = <name, <0, <is_rec, <params, body_toks>>>> in
+        go rest (item :: defs) (ast_n + ba + 1) exp2 acc_n
+    | <"spec" | _, accepts> :: rest ->
+        go rest defs (ast_n + 1) exp_n (acc_n + list_len accepts)
+    | _ :: rest ->
+        go rest defs ast_n exp_n acc_n
+  in
+  go items [] 0 0 0
+
+def format_perf_report unit_res =
+  let <dc, <hi, <wn, <text, <hist, <bigo_txt, <loc_t, <loc_c, <ast_n, <exp_n, acc_n>>>>>>>>>> = unit_res in
+  let hdr =
+    "summary defs=" ++ int_to_bytes dc
+    ++ " loc=" ++ int_to_bytes loc_t ++ "/" ++ int_to_bytes loc_c
+    ++ " ast=" ++ int_to_bytes ast_n
+    ++ " exports=" ++ int_to_bytes exp_n
+    ++ " accepts=" ++ int_to_bytes acc_n
+    ++ " findings=" ++ int_to_bytes (hi + wn)
+    ++ " high=" ++ int_to_bytes hi
+    ++ " warn=" ++ int_to_bytes wn
+    ++ " " ++ format_hist hist ++ "\n"
+  in
+  let st = match hi > 0 with | true -> "high" | false -> "ok" in
+  st ++ "\n" ++ text ++ bigo_txt ++ hdr
+
+export def perf_ast fname items show_bigo =
+  let <defs, <ast_n, <exp_n, acc_n>>> = ast_items_to_defs items in
+  format_perf_report (analyze_defs_unit fname defs 0 0 ast_n exp_n acc_n show_bigo)
 
 -- Parse @bundle format (same framing as `tuna check`: header "@bundle\n", then "label\tsize\n<bytes>\n"...)
 def find_nl s i n =
@@ -1194,20 +1345,7 @@ export def perf_tpk3_bytes bs =
             | _ -> "error\nroot tree is not a TPK3 package"))
 
 export def perf_source_file_opts fname src show_bigo =
-  let <dc, <hi, <wn, <text, <hist, <bigo_txt, <loc_t, <loc_c, <ast_n, <exp_n, acc_n>>>>>>>>>> = analyze_source_unit fname src show_bigo in
-  let hdr =
-    "summary defs=" ++ int_to_bytes dc
-    ++ " loc=" ++ int_to_bytes loc_t ++ "/" ++ int_to_bytes loc_c
-    ++ " ast=" ++ int_to_bytes ast_n
-    ++ " exports=" ++ int_to_bytes exp_n
-    ++ " accepts=" ++ int_to_bytes acc_n
-    ++ " findings=" ++ int_to_bytes (hi + wn)
-    ++ " high=" ++ int_to_bytes hi
-    ++ " warn=" ++ int_to_bytes wn
-    ++ " " ++ format_hist hist ++ "\n"
-  in
-  let st = match hi > 0 with | true -> "high" | false -> "ok" in
-  st ++ "\n" ++ text ++ bigo_txt ++ hdr
+  format_perf_report (analyze_source_unit fname src show_bigo)
 
 export def perf_source_file fname src = perf_source_file_opts fname src false
 
@@ -1278,3 +1416,22 @@ spec perf_source_file "Pure-Tuna static intensional performance analyzer (`tuna 
     prim("bytes.find", perf_source_file "t.tuna" s, "findings=0") >= 0
   accept "rejects invalid TPK3" =
     perf_tpk3_bytes "nope" == "error\ninvalid TPK3 header"
+  accept "perf_ast infers Big-O and findings over pre-parsed AST items" =
+    let fib_body =
+      <"e_match" | <"e_binop" | "<=", <"e_var" | "n">, <"e_num" | 1>>,
+        [<"arm" | <"p_bool" | true>, <>, <"e_var" | "n">>;
+         <"arm" | <"p_bool" | false>, <>,
+           <"e_binop" | "+",
+             <"e_app" | <"e_var" | "fib">, <"e_binop" | "-", <"e_var" | "n">, <"e_num" | 1>>>,
+             <"e_app" | <"e_var" | "fib">, <"e_binop" | "-", <"e_var" | "n">, <"e_num" | 2>>>>>]
+      >
+    in
+    let items = [
+      <"def" | "add", true, false, ["a"; "b"], <"e_binop" | "+", <"e_var" | "a">, <"e_var" | "b">>>;
+      <"def" | "fib", true, true, ["n"], fib_body>
+    ] in
+    let out = perf_ast "ast.tuna" items true in
+    prim("bytes.find", out, "big-o add : O(1)") >= 0
+    && prim("bytes.find", out, "big-o fib : O(2^N)") >= 0
+    && prim("bytes.find", out, "[HIGH BIG-O] fib") >= 0
+    && prim("bytes.find", out, "exports=2") >= 0
