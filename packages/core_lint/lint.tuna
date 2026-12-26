@@ -1,0 +1,714 @@
+-- core/lint: Pure-Tuna Source Linter & Native AST Indexer (`tuna lint`, caps []).
+--
+-- Checks:
+--   1. BOOL-MATCH          [WARN]: `match p with | true -> a | false -> b` -> use `if p then a else b`
+--   2. BOOL-MATCH-CHAIN    [HIGH]: nested boolean match chain -> flatten with `cond | p1 -> ... | _ -> ...`
+--   3. EQ-MATCH-CHAIN      [HIGH]: nested `match x == k with | true -> ... | false -> ...` -> `match x with | k1 -> ...`
+--   4. UNPAREN-NESTED-MATCH[HIGH]: unparenthesized nested `match` stealing outer `|` arm
+--   5. DUP-DEF             [HIGH]: duplicate top-level definition name
+--   6. placeholder-marker [WARN]: unfinished stub/todo markers outside string literals
+--
+-- Also exposes `@index:<file>\n<source>` for `ship_gate.py` using the canonical
+-- `core/source_check_parse` parser (supporting `if/then/else`, `cond`, and Lisp syntax).
+
+import "core/source_check_parse" [parse_source_items]
+import "core/std" [
+  bytes_join, bytes_slice, bytes_slice_from, bytes_starts_with, bytes_to_int,
+  dedup, int_to_bytes, list_fold, list_len, list_mem, list_rev
+]
+
+-- ── Character helpers ────────────────────────────────────────────────────────
+
+def is_space c = c == 32 || c == 9 || c == 10 || c == 13
+
+def is_alpha c =
+  (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95
+
+def is_digit c = c >= 48 && c <= 57
+
+def is_ident_cont c = is_alpha c || is_digit c || c == 39
+
+def is_kw s =
+  match s with
+  | "def" | "rec" | "export" | "import" | "let" | "in" | "fn"
+  | "match" | "with" | "when" | "not" | "prim" | "spec" | "accept"
+  | "status" | "caps" | "true" | "false" | "if" | "then" | "else" -> true
+  | _ -> false
+
+def is_placeholder_word s =
+  match s with
+  | "TODO" | "FIXME" | "UNIMPLEMENTED" | "PLACEHOLDER" -> true
+  | _ -> false
+
+def is_ml_surface src =
+  let n = prim("bytes.len", src) in
+  let rec skip i in_cm =
+    if i >= n then true
+    else
+      let c = prim("bytes.at", src, i) in
+      if in_cm then
+        if c == 10 then skip (i + 1) false else skip (i + 1) true
+      else
+        cond
+        | is_space c -> skip (i + 1) false
+        | c == 59 -> skip (i + 1) true
+        | c == 45 && i + 1 < n && prim("bytes.at", src, i + 1) == 45 -> skip (i + 2) true
+        | _ -> c != 40
+  in
+  skip 0 false
+
+-- ── Line/column-aware lexer (also harvests comment placeholders) ─────────────
+
+def scan_comment_placeholders src start stop ln acc =
+  let rec go i out =
+    if i >= stop then out
+    else
+      let c = prim("bytes.at", src, i) in
+      if is_alpha c then
+        let rec end_w j =
+          if j < stop && is_ident_cont (prim("bytes.at", src, j)) then end_w (j + 1)
+          else j
+        in
+        let j = end_w (i + 1) in
+        let w = bytes_slice src i (j - i) in
+        let out2 = if is_placeholder_word w then <ln, w> :: out else out in
+        go j out2
+      else go (i + 1) out
+  in
+  go start acc
+
+def two_char_op c1 c2 =
+  cond
+  | c1 == 45 && c2 == 62 -> "->"
+  | c1 == 124 && c2 == 62 -> "|>"
+  | c1 == 124 && c2 == 124 -> "||"
+  | c1 == 38 && c2 == 38 -> "&&"
+  | c1 == 61 && c2 == 61 -> "=="
+  | c1 == 33 && c2 == 61 -> "!="
+  | c1 == 60 && c2 == 61 -> "<="
+  | c1 == 62 && c2 == 61 -> ">="
+  | c1 == 58 && c2 == 58 -> "::"
+  | c1 == 43 && c2 == 43 -> "++"
+  | c1 == 60 && c2 == 62 -> "<>"
+  | _ -> ""
+
+def lex_source src =
+  let n = prim("bytes.len", src) in
+  let rec scan_str i ln col =
+    if i >= n then <i, ln, col>
+    else
+      let c = prim("bytes.at", src, i) in
+      cond
+      | c == 34 -> <i + 1, ln, col + 1>
+      | c == 92 && i + 1 < n ->
+          let c2 = prim("bytes.at", src, i + 1) in
+          if c2 == 10 then scan_str (i + 2) (ln + 1) 1
+          else scan_str (i + 2) ln (col + 2)
+      | c == 10 -> scan_str (i + 1) (ln + 1) 1
+      | _ -> scan_str (i + 1) ln (col + 1)
+  in
+  let rec scan_line_end i =
+    if i >= n || prim("bytes.at", src, i) == 10 then i
+    else scan_line_end (i + 1)
+  in
+  let rec scan_ident i =
+    if i < n && is_ident_cont (prim("bytes.at", src, i)) then scan_ident (i + 1)
+    else i
+  in
+  let rec scan_sym i =
+    if i < n then
+      let c = prim("bytes.at", src, i) in
+      if is_ident_cont c || c == 46 || c == 45 then scan_sym (i + 1)
+      else i
+    else i
+  in
+  let rec scan_num i =
+    if i < n && is_digit (prim("bytes.at", src, i)) then scan_num (i + 1)
+    else i
+  in
+  let rec go i ln col toks phs =
+    if i >= n then <list_rev toks, list_rev phs>
+    else
+      let c = prim("bytes.at", src, i) in
+      cond
+      | c == 10 -> go (i + 1) (ln + 1) 1 toks phs
+      | c == 32 || c == 9 || c == 13 -> go (i + 1) ln (col + 1) toks phs
+      | c == 45 && i + 1 < n && prim("bytes.at", src, i + 1) == 45 ->
+          let j = scan_line_end (i + 2) in
+          let phs2 = scan_comment_placeholders src (i + 2) j ln phs in
+          go j ln (col + (j - i)) toks phs2
+      | c == 34 ->
+          let <j, ln2, col2> = scan_str (i + 1) ln (col + 1) in
+          let s = bytes_slice src i (j - i) in
+          go j ln2 col2 (<ln, col, #str, s> :: toks) phs
+      | c == 35 && i + 1 < n && is_alpha (prim("bytes.at", src, i + 1)) ->
+          let j = scan_sym (i + 2) in
+          let s = bytes_slice src i (j - i) in
+          go j ln (col + (j - i)) (<ln, col, #sym, s> :: toks) phs
+      | is_alpha c ->
+          let j = scan_ident (i + 1) in
+          let s = bytes_slice src i (j - i) in
+          let is_letq = s == "let" && j < n && prim("bytes.at", src, j) == 63 in
+          if is_letq then
+            go (j + 1) ln (col + 4) (<ln, col, #kw, "let?"> :: toks) phs
+          else
+            let kind = if is_kw s then #kw else #id in
+            let phs2 = if is_placeholder_word s then <ln, s> :: phs else phs in
+            go j ln (col + (j - i)) (<ln, col, kind, s> :: toks) phs2
+      | is_digit c ->
+          let j = scan_num (i + 1) in
+          let s = bytes_slice src i (j - i) in
+          go j ln (col + (j - i)) (<ln, col, #num, s> :: toks) phs
+      | _ ->
+          let op2 = if i + 1 < n then two_char_op c (prim("bytes.at", src, i + 1)) else "" in
+          if op2 != "" then
+            go (i + 2) ln (col + 2) (<ln, col, #op, op2> :: toks) phs
+          else
+            let s = bytes_slice src i 1 in
+            go (i + 1) ln (col + 1) (<ln, col, #op, s> :: toks) phs
+  in
+  go 0 1 1 [] []
+
+-- ── Finding constructors ─────────────────────────────────────────────────────
+
+def mk_finding sev rule ln def_name msg =
+  <sev, rule, ln, def_name, msg>
+
+def fmt_finding fname f =
+  let <sev, rule, ln, dname, msg> = f in
+  let where = if dname == "" then "" else " (" ++ dname ++ ")" in
+  let prefix = if fname == "" then "L" else fname ++ ":" in
+  prefix ++ int_to_bytes ln ++ ": [" ++ sev ++ "] " ++ rule ++ where ++ ": " ++ msg
+
+-- ── Structural match & chain analysis ────────────────────────────────────────
+
+def is_open_delim tok =
+  match tok with
+  | <_, _, #op, "("> | <_, _, #op, "["> | <_, _, #op, "{"> -> true
+  | _ -> false
+
+def is_close_delim tok =
+  match tok with
+  | <_, _, #op, ")"> | <_, _, #op, "]"> | <_, _, #op, "}"> -> true
+  | _ -> false
+
+def is_top_decl tok =
+  match tok with
+  | <_, _, #kw, "def"> | <_, _, #kw, "export"> | <_, _, #kw, "spec"> | <_, _, #kw, "import"> -> true
+  | _ -> false
+
+def is_simple_lit tok =
+  match tok with
+  | <_, _, #num, _> | <_, _, #str, _> | <_, _, #sym, _> -> true
+  | <_, _, #kw, "true"> | <_, _, #kw, "false"> -> true
+  | <_, _, #op, "<>"> -> true
+  | _ -> false
+
+-- Check whether scrutinee tokens represent `<id> == <lit>` or `<lit> == <id>`.
+def scrut_eq_var scrut_rev =
+  match list_rev scrut_rev with
+  | [<_, _, #id, v>; <_, _, #op, "==">; lit] when is_simple_lit lit -> v
+  | [lit; <_, _, #op, "==">; <_, _, #id, v>] when is_simple_lit lit -> v
+  | _ -> ""
+
+-- Find the `with` matching a `match` keyword (respecting parens and nested match..with).
+def find_with toks =
+  let rec go ts pdepth mdepth scrut =
+    match ts with
+    | [] -> <"none" |>
+    | t :: rest ->
+        cond
+        | is_open_delim t -> go rest (pdepth + 1) mdepth (t :: scrut)
+        | is_close_delim t ->
+            if pdepth == 0 then <"none" |>
+            else go rest (pdepth - 1) mdepth (t :: scrut)
+        | pdepth == 0 ->
+            (match t with
+             | <_, _, #kw, "match"> -> go rest 0 (mdepth + 1) (t :: scrut)
+             | <_, _, #kw, "with"> ->
+                 if mdepth == 0 then <"some" | scrut, rest>
+                 else go rest 0 (mdepth - 1) (t :: scrut)
+             | _ -> go rest 0 mdepth (t :: scrut))
+        | _ -> go rest pdepth mdepth (t :: scrut)
+  in
+  go toks 0 0 []
+
+-- Inspect a single arm pattern starting after `|` up to `->`.
+-- Returns `<"bool" | true|false, after_arrow>` or `<"wild" | after_arrow>` or `<"other" |>`.
+def inspect_bool_pat toks =
+  match toks with
+  | <_, _, #kw, "true"> :: <_, _, #op, "->"> :: rest -> <"bool" | true, rest>
+  | <_, _, #kw, "false"> :: <_, _, #op, "->"> :: rest -> <"bool" | false, rest>
+  | <_, _, #id, "_"> :: <_, _, #op, "->"> :: rest -> <"wild" | rest>
+  | _ -> <"other" |>
+
+-- Find the next sibling `|` arm for a `match` whose first arm bar is at `arm_col`.
+-- Stops on closing delim at pdepth 0 or top-level declaration.
+def find_sibling_bar toks arm_col =
+  let rec go ts pdepth =
+    match ts with
+    | [] -> <"none" |>
+    | t :: rest ->
+        cond
+        | is_open_delim t -> go rest (pdepth + 1)
+        | is_close_delim t ->
+            if pdepth == 0 then <"none" |>
+            else go rest (pdepth - 1)
+        | pdepth > 0 -> go rest pdepth
+        | is_top_decl t -> <"none" |>
+        | _ ->
+            (match t with
+             | <_, col, #op, "|"> when col <= arm_col -> <"some" | col, rest>
+             | _ -> go rest 0)
+  in
+  go toks 0
+
+-- Skip optional opening parens at the start of an arm body to see if a nested match starts there.
+def rec skip_leading_lparen toks =
+  match toks with
+  | <_, _, #op, "("> :: rest -> skip_leading_lparen rest
+  | _ -> toks
+
+-- Inspect whether `toks` (positioned RIGHT AFTER `#kw "match"`) is a boolean match.
+-- Returns `<"some" | eq_var, arm1_body, arm2_body>` or `<"none" |>`.
+def inspect_bool_match after_match =
+  match find_with after_match with
+  | <"some" | scrut, after_with> ->
+      (match after_with with
+       | <_, bar1_col, #op, "|"> :: pat1_toks ->
+           (match inspect_bool_pat pat1_toks with
+            | <"bool" | b1, arm1_body> ->
+                (match find_sibling_bar arm1_body bar1_col with
+                 | <"some" | _, pat2_toks> ->
+                     (match inspect_bool_pat pat2_toks with
+                      | <"bool" | b2, arm2_body> when b1 != b2 ->
+                          <"some" | scrut_eq_var scrut, arm1_body, arm2_body>
+                      | <"wild" | arm2_body> ->
+                          <"some" | scrut_eq_var scrut, arm1_body, arm2_body>
+                      | _ -> <"none" |>)
+                 | _ -> <"none" |>)
+            | _ -> <"none" |>)
+       | _ -> <"none" |>)
+  | _ -> <"none" |>
+
+-- Follow a boolean-match chain starting from arm body tokens.
+-- Returns `<depth, same_eq_var, inner_lines>`.
+def follow_bool_chain init_eq arm1_body arm2_body =
+  let rec step body depth eq_var lines =
+    match skip_leading_lparen body with
+    | <ln, _, #kw, "match"> :: rest ->
+        (match inspect_bool_match rest with
+         | <"some" | eq2, b1, b2> ->
+             let eq_next = if eq_var != "" && eq_var == eq2 then eq_var else "" in
+             step b2 (depth + 1) eq_next (ln :: lines)
+         | _ -> <depth, eq_var, lines>)
+    | _ -> <depth, eq_var, lines>
+  in
+  let <d2, eq2, l2> = step arm2_body 1 init_eq [] in
+  if d2 > 1 then <d2, eq2, l2>
+  else step arm1_body 1 init_eq []
+
+-- Track enclosing def name and scan for boolean matches + unparenthesized nested matches.
+def lint_tokens toks =
+  let rec pop_mstack st pdepth ldepth =
+    match st with
+    | <p, l, _, _> :: rest when p > pdepth || (p == pdepth && l > ldepth) ->
+        pop_mstack rest pdepth ldepth
+    | _ -> st
+  in
+  let rec check_steal st pdepth ldepth bar_col bar_ln def_name findings =
+    match st with
+    | <p1, l1, c1, ln1> :: <p2, l2, c2, ln2> :: rest
+      when p1 == pdepth && p2 == pdepth && l1 == ldepth && l2 == ldepth && c2 < c1 && bar_col <= c2 ->
+        let msg =
+          "unparenthesized nested match steals outer '|' arm at line "
+          ++ int_to_bytes bar_ln ++ " (outer match at line " ++ int_to_bytes ln2
+          ++ ") — wrap inner match in '(...)'"
+        in
+        let f = mk_finding "HIGH" "UNPAREN-NESTED-MATCH" ln1 def_name msg in
+        check_steal (<p2, l2, c2, ln2> :: rest) pdepth ldepth bar_col bar_ln def_name (f :: findings)
+    | _ -> <st, findings>
+  in
+  let rec go ts pdepth ldepth mstack def_name suppressed findings =
+    match ts with
+    | [] -> list_rev findings
+    | t :: rest ->
+        cond
+        | is_open_delim t ->
+            go rest (pdepth + 1) ldepth mstack def_name suppressed findings
+        | is_close_delim t ->
+            let pd2 = if pdepth > 0 then pdepth - 1 else 0 in
+            go rest pd2 ldepth (pop_mstack mstack pd2 ldepth) def_name suppressed findings
+        | _ ->
+            (match t with
+             | <_, 1, #kw, "export"> ->
+                 (match rest with
+                  | <_, _, #kw, "def"> :: <_, _, #kw, "rec"> :: <_, _, #id, nm> :: r2 ->
+                      go r2 0 0 [] nm suppressed findings
+                  | <_, _, #kw, "def"> :: <_, _, #id, nm> :: r2 ->
+                      go r2 0 0 [] nm suppressed findings
+                  | _ -> go rest 0 0 [] def_name suppressed findings)
+             | <_, 1, #kw, "def"> ->
+                 (match rest with
+                  | <_, _, #kw, "rec"> :: <_, _, #id, nm> :: r2 ->
+                      go r2 0 0 [] nm suppressed findings
+                  | <_, _, #id, nm> :: r2 ->
+                      go r2 0 0 [] nm suppressed findings
+                  | _ -> go rest 0 0 [] def_name suppressed findings)
+             | <_, 1, #kw, "spec"> ->
+                 (match rest with
+                  | <_, _, #id, nm> :: r2 -> go r2 0 0 [] ("spec:" ++ nm) suppressed findings
+                  | _ -> go rest 0 0 [] "spec" suppressed findings)
+             | <_, _, #kw, "let"> | <_, _, #kw, "let?"> ->
+                 go rest pdepth (ldepth + 1) mstack def_name suppressed findings
+             | <_, _, #kw, "in"> ->
+                 let ld2 = if ldepth > 0 then ldepth - 1 else 0 in
+                 go rest pdepth ld2 (pop_mstack mstack pdepth ld2) def_name suppressed findings
+             | <mln, _, #kw, "match"> ->
+                 let mstack2 =
+                   match find_with rest with
+                   | <"some" | _, <_, bcol, #op, "|"> :: _> ->
+                       <pdepth, ldepth, bcol, mln> :: mstack
+                   | _ -> mstack
+                 in
+                 if list_mem mln suppressed then
+                   go rest pdepth ldepth mstack2 def_name suppressed findings
+                 else
+                   (match inspect_bool_match rest with
+                    | <"some" | eq_var, arm1, arm2> ->
+                        let <depth, chain_eq, inner_lns> = follow_bool_chain eq_var arm1 arm2 in
+                        let sup2 = list_fold (fn acc x -> x :: acc) suppressed inner_lns in
+                        let f =
+                          cond
+                          | depth >= 2 && chain_eq != "" ->
+                              mk_finding "HIGH" "EQ-MATCH-CHAIN" mln def_name
+                                ("nested equality match chain on '" ++ chain_eq
+                                 ++ "' (depth " ++ int_to_bytes depth
+                                 ++ ") — flatten to `match " ++ chain_eq ++ " with | k1 -> ...`")
+                          | depth >= 2 ->
+                              mk_finding "HIGH" "BOOL-MATCH-CHAIN" mln def_name
+                                ("nested boolean match chain (depth " ++ int_to_bytes depth
+                                 ++ ") — flatten with `cond | p1 -> ... | p2 -> ... | _ -> ...`")
+                          | _ ->
+                              mk_finding "WARN" "BOOL-MATCH" mln def_name
+                                "boolean match — use `if <cond> then ... else ...` instead"
+                        in
+                        go rest pdepth ldepth mstack2 def_name sup2 (f :: findings)
+                    | _ ->
+                        go rest pdepth ldepth mstack2 def_name suppressed findings)
+             | <bln, bcol, #op, "|"> ->
+                 let <ms2, f2> = check_steal mstack pdepth ldepth bcol bln def_name findings in
+                 go rest pdepth ldepth ms2 def_name suppressed f2
+             | _ ->
+                 go rest pdepth ldepth mstack def_name suppressed findings)
+  in
+  go toks 0 0 [] "" [] []
+
+-- ── AST-based duplicate def check ────────────────────────────────────────────
+
+def check_dup_defs items =
+  let rec go xs seen acc =
+    match xs with
+    | [] -> list_rev acc
+    | <"def" | name, _, _, _, _> :: rest ->
+        if list_mem name seen then
+          let f = mk_finding "HIGH" "DUP-DEF" 1 name ("duplicate top-level definition '" ++ name ++ "'") in
+          go rest seen (f :: acc)
+        else go rest (name :: seen) acc
+    | _ :: rest -> go rest seen acc
+  in
+  go items [] []
+
+-- ── Main lint entrypoint ─────────────────────────────────────────────────────
+
+export def lint_source fname src =
+  match parse_source_items src with
+  | <"err" | msg> -> "error\n" ++ msg
+  | <"ok" | items> ->
+      let dup_fs = check_dup_defs items in
+      let <toks, phs> = lex_source src in
+      let ml_fs = if is_ml_surface src then lint_tokens toks else [] in
+      let ph_fs =
+        list_fold
+          (fn acc p ->
+            let <ln, w> = p in
+            mk_finding "WARN" "PLACEHOLDER" ln "" ("placeholder marker '" ++ w ++ "'") :: acc)
+          [] phs
+      in
+      let all =
+        list_fold (fn a x -> x :: a)
+          (list_fold (fn a x -> x :: a) (list_rev dup_fs) ml_fs)
+          (list_rev ph_fs)
+      in
+      let ordered = list_rev all in
+      let rec tally xs hi wn lines =
+        match xs with
+        | [] -> <hi, wn, list_rev lines>
+        | f :: rest ->
+            let <sev, _, _, _, _> = f in
+            let hi2 = if sev == "HIGH" then hi + 1 else hi in
+            let wn2 = if sev == "WARN" then wn + 1 else wn in
+            tally rest hi2 wn2 (fmt_finding fname f :: lines)
+      in
+      let <hi, wn, lines> = tally ordered 0 0 [] in
+      let total = hi + wn in
+      let status = if total > 0 then "findings\n" else "ok\n" in
+      let body = if lines == [] then "" else bytes_join "\n" lines ++ "\n" in
+      let tag = if fname == "" then "" else " file=" ++ fname in
+      status ++ body
+        ++ "summary" ++ tag
+        ++ " findings=" ++ int_to_bytes total
+        ++ " high=" ++ int_to_bytes hi
+        ++ " warn=" ++ int_to_bytes wn
+  | _ -> "error\ninvalid source"
+
+-- ── Native AST Indexer (`@index:` mode for ship_gate.py) ─────────────────────
+
+def rec bind_pat_names pat scope =
+  match pat with
+  | <"p_var" | name> -> name :: scope
+  | <"p_fork" | a, b> -> bind_pat_names b (bind_pat_names a scope)
+  | <"p_cons" | a, b> -> bind_pat_names b (bind_pat_names a scope)
+  | <"p_stem" | x> -> bind_pat_names x scope
+  | <"p_list" | xs> -> list_fold (fn s p -> bind_pat_names p s) scope xs
+  | <"p_rose" | _, xs> -> list_fold (fn s p -> bind_pat_names p s) scope xs
+  | _ -> scope
+
+def bind_names xs scope = list_fold (fn s x -> x :: s) scope xs
+
+-- Returns `<node_count, free_refs>` for an expression under bound `scope`.
+def rec walk_expr scope e count refs =
+  let one x st =
+    let <c, r> = st in
+    walk_expr scope x c r
+  in
+  let many xs st = list_fold (fn s x -> one x s) st xs in
+  let c1 = count + 1 in
+  let st0 = <c1, refs> in
+  match e with
+  | <"e_var" | name> ->
+      if list_mem name scope then st0
+      else <c1, name :: refs>
+  | <"e_binop" | _, lhs, rhs> -> one rhs (one lhs st0)
+  | <"e_app" | f, a> -> one a (one f st0)
+  | <"e_prim" | _, args> -> many args st0
+  | <"e_let" | name, is_rec, params, value, body> ->
+      let inner = name :: scope in
+      let rhs_scope =
+        if is_rec then bind_names params inner
+        else bind_names params scope
+      in
+      let <c2, r2> = walk_expr rhs_scope value c1 refs in
+      walk_expr inner body c2 r2
+  | <"e_let_pat" | pat, v, body> ->
+      let <c2, r2> = walk_expr scope v c1 refs in
+      walk_expr (bind_pat_names pat scope) body c2 r2
+  | <"e_let_try" | pat, v, body> ->
+      let <c2, r2> = walk_expr scope v c1 refs in
+      walk_expr (bind_pat_names pat scope) body c2 r2
+  | <"e_fn" | params, body> ->
+      walk_expr (bind_names params scope) body c1 refs
+  | <"e_match" | scrut, arms> ->
+      let st1 = walk_expr scope scrut c1 refs in
+      list_fold
+        (fn st arm ->
+          let <"arm" | pat, guard, body> = arm in
+          let ascope = bind_pat_names pat scope in
+          let <cg, rg> =
+            match guard with
+            | <g> -> let <ca, ra> = st in walk_expr ascope g ca ra
+            | _ -> st
+          in
+          walk_expr ascope body cg rg)
+        st1 arms
+  | <"e_record" | fields> ->
+      list_fold (fn st fld -> let <_, v> = fld in one v st) st0 fields
+  | <"e_cons" | h, t> -> one t (one h st0)
+  | <"e_list" | xs> -> many xs st0
+  | <"e_rose" | _, xs> -> many xs st0
+  | <"e_fork" | a, b> -> one b (one a st0)
+  | <"e_stem" | x> -> one x st0
+  | <"e_field" | x, _> -> one x st0
+  | <"e_neg" | x> -> one x st0
+  | <"e_not" | x> -> one x st0
+  | _ -> st0
+
+def esc_tsv s =
+  let n = prim("bytes.len", s) in
+  let rec go i acc =
+    if i >= n then bytes_join "" (list_rev acc)
+    else
+      let c = prim("bytes.at", s, i) in
+      cond
+      | c == 9 -> go (i + 1) ("\\t" :: acc)
+      | c == 10 -> go (i + 1) ("\\n" :: acc)
+      | c == 13 -> go (i + 1) ("\\r" :: acc)
+      | _ -> go (i + 1) (bytes_slice s i 1 :: acc)
+  in
+  go 0 []
+
+export def index_source src =
+  match parse_source_items src with
+  | <"err" | msg> -> "error\n" ++ msg
+  | <"ok" | items> ->
+      let rec go xs acc =
+        match xs with
+        | [] -> "ok\n" ++ bytes_join "\n" (list_rev acc)
+        | <"import" | pkg, syms> :: rest ->
+            let aliases =
+              list_fold
+                (fn a sym -> let <_, al> = sym in al :: a)
+                [] syms
+            in
+            let line = "import\t" ++ pkg ++ "\t" ++ bytes_join "," (list_rev aliases) in
+            go rest (line :: acc)
+        | <"def" | name, exported, _, params, body> :: rest ->
+            let <nodes, refs> = walk_expr params body 0 [] in
+            let uniq = dedup refs in
+            let exp_s = if exported then "true" else "false" in
+            let line =
+              "def\t" ++ name ++ "\t" ++ exp_s ++ "\t" ++ int_to_bytes nodes
+              ++ "\t" ++ bytes_join "," uniq
+            in
+            go rest (line :: acc)
+        | <"spec" | target, accepts> :: rest ->
+            let acc2 =
+              list_fold
+                (fn lines a ->
+                  let <label, expr> = a in
+                  let <nodes, refs> = walk_expr [] expr 0 [] in
+                  let uniq = dedup refs in
+                  let is_true_lit =
+                    match expr with | <"e_bool" | true> -> "true" | _ -> "false"
+                  in
+                  let line =
+                    "accept\t" ++ target ++ "\t" ++ esc_tsv label ++ "\t"
+                    ++ int_to_bytes nodes ++ "\t" ++ is_true_lit ++ "\t"
+                    ++ bytes_join "," uniq
+                  in
+                  line :: lines)
+                acc accepts
+            in
+            go rest acc2
+        | _ :: rest -> go rest acc
+      in
+      go items []
+  | _ -> "error\ninvalid source"
+
+-- ── CLI payload framing (@file:<name>\n<src>, @index:\n<src>, @chunks:<N>) ──
+
+def dispatch_payload payload =
+  cond
+  | bytes_starts_with "@file:" payload ->
+      let rest = bytes_slice_from payload 6 in
+      let nl = prim("bytes.find", rest, "\n") in
+      if nl < 0 then lint_source "" rest
+      else lint_source (bytes_slice rest 0 nl) (bytes_slice_from rest (nl + 1))
+  | bytes_starts_with "@index:\n" payload ->
+      index_source (bytes_slice_from payload 8)
+  | _ -> lint_source "" payload
+
+def read_chunks n =
+  let rec go i acc =
+    if i >= n then dispatch_payload (bytes_join "" (list_rev acc))
+    else
+      match prim("host.env_get", "TUNA_C_" ++ int_to_bytes i) with
+      | <true, chunk> -> go (i + 1) (chunk :: acc)
+      | _ -> "error\nmissing input chunk"
+  in
+  go 0 []
+
+export def main arg =
+  if bytes_starts_with "@chunks:" arg then
+    match bytes_to_int (bytes_slice_from arg 8) with
+    | <"some" | n> -> read_chunks n
+    | _ -> "error\ninvalid input chunks"
+  else dispatch_payload arg
+
+spec lint_source "Pure-Tuna linter catching boolean match pyramids, arm-stealing nested matches, duplicate defs, and placeholders."
+  status implemented
+  caps []
+  accept "flags single boolean match as BOOL-MATCH" =
+    let src = "def f x =\n  match x > 0 with\n  | true -> 1\n  | false -> 0\n" in
+    let out = lint_source "t.tuna" src in
+    bytes_starts_with "findings\n" out
+    && prim("bytes.find", out, "[WARN] BOOL-MATCH (f)") >= 0
+    && prim("bytes.find", out, "findings=1 high=0 warn=1") >= 0
+  accept "collapses chained boolean match into one BOOL-MATCH-CHAIN" =
+    let src =
+      "def clamp lo hi x =\n"
+      ++ "  match x < lo with\n"
+      ++ "  | true -> lo\n"
+      ++ "  | false ->\n"
+      ++ "      (match x > hi with\n"
+      ++ "       | true -> hi\n"
+      ++ "       | false -> x)\n"
+    in
+    let out = lint_source "t.tuna" src in
+    bytes_starts_with "findings\n" out
+    && prim("bytes.find", out, "[HIGH] BOOL-MATCH-CHAIN (clamp)") >= 0
+    && prim("bytes.find", out, "depth 2") >= 0
+    && prim("bytes.find", out, "findings=1 high=1 warn=0") >= 0
+  accept "flags equality chain as EQ-MATCH-CHAIN" =
+    let src =
+      "def tag c =\n"
+      ++ "  match c == 1 with\n"
+      ++ "  | true -> \"a\"\n"
+      ++ "  | false ->\n"
+      ++ "      match c == 2 with\n"
+      ++ "      | true -> \"b\"\n"
+      ++ "      | false -> \"c\"\n"
+    in
+    let out = lint_source "t.tuna" src in
+    bytes_starts_with "findings\n" out
+    && prim("bytes.find", out, "[HIGH] EQ-MATCH-CHAIN (tag)") >= 0
+    && prim("bytes.find", out, "on 'c'") >= 0
+    && prim("bytes.find", out, "findings=1 high=1 warn=0") >= 0
+  accept "flags unparenthesized nested match stealing outer bar" =
+    let src =
+      "def g a b =\n"
+      ++ "  match a with\n"
+      ++ "  | 1 ->\n"
+      ++ "      match b with\n"
+      ++ "      | 2 -> 10\n"
+      ++ "      | _ -> 20\n"
+      ++ "  | _ -> 30\n"
+    in
+    let out = lint_source "t.tuna" src in
+    bytes_starts_with "findings\n" out
+    && prim("bytes.find", out, "[HIGH] UNPAREN-NESTED-MATCH (g)") >= 0
+  accept "accepts clean if/then/else, cond, and ADT match with zero findings" =
+    let src =
+      "def clean x y =\n"
+      ++ "  let a = if x > 0 then x else 0 in\n"
+      ++ "  let b =\n"
+      ++ "    cond\n"
+      ++ "    | y < 0 -> -1\n"
+      ++ "    | y == 0 -> 0\n"
+      ++ "    | _ -> 1\n"
+      ++ "  in\n"
+      ++ "  match a with\n"
+      ++ "  | 0 -> b\n"
+      ++ "  | _ -> a + b\n"
+    in
+    let out = lint_source "t.tuna" src in
+    bytes_starts_with "ok\n" out
+    && prim("bytes.find", out, "findings=0 high=0 warn=0") >= 0
+  accept "ignores TODO inside string literals but catches TODO in comments" =
+    let ok_src = "def msg = \"TODO: user message\"\n" in
+    let bad_src = "-- TODO fix this\ndef x = 1\n" in
+    bytes_starts_with "ok\n" (lint_source "a.tuna" ok_src)
+    && prim("bytes.find", lint_source "b.tuna" bad_src, "[WARN] PLACEHOLDER") >= 0
+  accept "indexes if/then/else and cond cleanly for ship_gate" =
+    let src =
+      "export def classify x =\n"
+      ++ "  cond\n"
+      ++ "  | x < 0 -> -1\n"
+      ++ "  | _ -> if x == 0 then 0 else 1\n"
+      ++ "spec classify \"doc\" status implemented caps []\n"
+      ++ "  accept \"works\" = classify (-2) == (-1)\n"
+    in
+    let out = index_source src in
+    bytes_starts_with "ok\n" out
+    && prim("bytes.find", out, "def\tclassify\ttrue\t") >= 0
+    && prim("bytes.find", out, "accept\tclassify\tworks\t") >= 0

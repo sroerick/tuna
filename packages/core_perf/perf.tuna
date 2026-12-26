@@ -630,6 +630,16 @@ def analyze_rec_body rec_names body cost_env =
           finish_seg seen dup pf seg_c seg_w has_dup has_log st_c st_w bs_c bs_w
         in
         go rest false false [] false 0 "" dup2 has_log has_lin st2 sw2 bs2 bw2
+    | <_, <"kw", "then">> :: rest ->
+        let <dup2, <<st2, sw2>, <bs2, bw2>>> =
+          finish_seg seen dup pf seg_c seg_w has_dup has_log st_c st_w bs_c bs_w
+        in
+        go rest false false [] false 0 "" dup2 has_log has_lin st2 sw2 bs2 bw2
+    | <_, <"kw", "else">> :: rest ->
+        let <dup2, <<st2, sw2>, <bs2, bw2>>> =
+          finish_seg seen dup pf seg_c seg_w has_dup has_log st_c st_w bs_c bs_w
+        in
+        go rest false false [] false 0 "" dup2 has_log has_lin st2 sw2 bs2 bw2
     | <_, <"op", "->">> :: rest ->
         go rest false pf [] false 0 "" has_dup has_log has_lin st_c st_w bs_c bs_w
     | <_, <"op", ",">> :: rest ->

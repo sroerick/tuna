@@ -942,6 +942,10 @@ def ui_sigs = [
   <"ui_validate", mono (fn1 ty_tree ty_tree)>
 ]
 
+def source_check_parse_sigs = [
+  <"parse_source_items", mono (fn1 ty_string ty_tree)>
+]
+
 export def core_pkg_sigs pkg =
   match pkg with
   | "core/std" ->
@@ -960,6 +964,7 @@ export def core_pkg_sigs pkg =
   | "core/typing" -> <"some" | typing_pkg_sigs>
   | "core/cli" -> <"some" | cli_sigs>
   | "core/ui" -> <"some" | ui_sigs>
+  | "core/source_check_parse" -> <"some" | source_check_parse_sigs>
   | "pkg/tcvm_pp_onetree" -> <"some" | onetree_sigs>
   | "pkg/tcvm_pp_notes" -> <"some" | notes_sigs>
   | "pkg/tcvm_pp_pads" -> <"some" | pads_sigs>

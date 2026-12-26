@@ -1,0 +1,100 @@
+#!/bin/bash
+set -euo pipefail
+cd "$(dirname "$0")"
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+
+# 1. Self-dogfood: core/lint itself must pass tuna check, tuna perf --strict --big-o, and tuna lint --strict!
+bin/tuna check packages/core_lint/lint.tuna >/dev/null
+bin/tuna perf --strict --big-o packages/core_lint/lint.tuna >/dev/null
+bin/tuna lint --strict packages/core_lint/lint.tuna > "$tmp/self.out"
+grep -F "findings=0 high=0 warn=0" "$tmp/self.out" >/dev/null
+
+# 2. Verify perf.tuna no longer misclassifies if/then/else tail-recursion as O(2^N).
+cat > "$tmp/if_rec.tuna" <<'TUNA'
+export def rec countdown n acc =
+  if n <= 0 then acc
+  else countdown (n - 1) (acc + n)
+TUNA
+bin/tuna perf --strict --big-o "$tmp/if_rec.tuna" > "$tmp/if_perf.out"
+grep -F "big-o countdown : O(N)" "$tmp/if_perf.out" >/dev/null
+bin/tuna lint --strict "$tmp/if_rec.tuna" >/dev/null
+
+# 3. Single boolean match -> BOOL-MATCH [WARN], fails --strict.
+cat > "$tmp/bool_match.tuna" <<'TUNA'
+export def abs_val x =
+  match x < 0 with
+  | true -> 0 - x
+  | false -> x
+TUNA
+out=$(bin/tuna lint "$tmp/bool_match.tuna")
+grep -F "[WARN] BOOL-MATCH (abs_val)" <<< "$out" >/dev/null
+if bin/tuna lint --strict "$tmp/bool_match.tuna" >/dev/null 2>&1; then
+  echo "Expected --strict to fail on BOOL-MATCH" >&2
+  exit 1
+fi
+
+# 4. Chained boolean match -> collapsed into one BOOL-MATCH-CHAIN [HIGH].
+cat > "$tmp/chain.tuna" <<'TUNA'
+export def clamp lo hi x =
+  match x < lo with
+  | true -> lo
+  | false ->
+      (match x > hi with
+       | true -> hi
+       | false ->
+           (match x == 0 with
+            | true -> 1
+            | false -> x))
+TUNA
+out=$(bin/tuna lint "$tmp/chain.tuna")
+grep -F "[HIGH] BOOL-MATCH-CHAIN (clamp)" <<< "$out" >/dev/null
+grep -F "depth 3" <<< "$out" >/dev/null
+grep -F "findings=1 high=1 warn=0" <<< "$out" >/dev/null
+
+# 5. Equality match chain -> EQ-MATCH-CHAIN [HIGH].
+cat > "$tmp/eq_chain.tuna" <<'TUNA'
+export def kind c =
+  match c == 1 with
+  | true -> "one"
+  | false ->
+      match c == 2 with
+      | true -> "two"
+      | false -> "other"
+TUNA
+out=$(bin/tuna lint "$tmp/eq_chain.tuna")
+grep -F "[HIGH] EQ-MATCH-CHAIN (kind)" <<< "$out" >/dev/null
+grep -F "on 'c'" <<< "$out" >/dev/null
+
+# 6. Unparenthesized nested match stealing outer bar -> UNPAREN-NESTED-MATCH [HIGH].
+cat > "$tmp/steal.tuna" <<'TUNA'
+export def bad a b =
+  match a with
+  | 1 ->
+      match b with
+      | 2 -> 10
+      | _ -> 20
+  | _ -> 30
+TUNA
+out=$(bin/tuna lint "$tmp/steal.tuna")
+grep -F "[HIGH] UNPAREN-NESTED-MATCH (bad)" <<< "$out" >/dev/null
+
+# 7. Clean cond + if/then/else + ADT match + --index mode.
+cat > "$tmp/clean.tuna" <<'TUNA'
+export def classify x =
+  cond
+  | x < 0 -> -1
+  | x == 0 -> 0
+  | _ -> if x > 10 then 2 else 1
+
+spec classify "Clean modern Tuna."
+  status implemented
+  caps []
+  accept "works" = classify (-5) == (-1) && classify 12 == 2
+TUNA
+bin/tuna lint --strict "$tmp/clean.tuna" >/dev/null
+idx=$(bin/tuna lint --index "$tmp/clean.tuna")
+grep -F $'def\tclassify\ttrue\t' <<< "$idx" >/dev/null
+grep -F $'accept\tclassify\tworks\t' <<< "$idx" >/dev/null
+
+echo 'Native linter tests passed'

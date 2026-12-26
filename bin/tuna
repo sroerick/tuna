@@ -816,6 +816,101 @@ case ${1:-} in
       *) printf '%s: invalid native checker response\n' "$target" >&2; exit 1 ;;
     esac
     ;;
+  lint)
+    shift
+    strict=0
+    index_mode=0
+    while [[ ${1:-} == --* ]]; do
+      case $1 in
+        --strict) strict=1; shift ;;
+        --index) index_mode=1; shift ;;
+        *) echo 'Usage: tuna lint [--strict] [--index] FILE.tuna | tuna.manifest | DIR' >&2; exit 2 ;;
+      esac
+    done
+    if [[ $# -ne 1 ]]; then
+      echo 'Usage: tuna lint [--strict] [--index] FILE.tuna | tuna.manifest | DIR' >&2
+      exit 2
+    fi
+    target=$1
+    parse_dep=$(ensure_cached_dep core/source_check_parse core_source_check_parse.tpack "$root/packages/core_source_check/parse.tuna")
+    tool=$(ensure_tool tuna-lint "$root/packages/core_lint/lint.tuna" "$parse_dep")
+    lint_tmp=$(mktemp -d)
+    cleanup_lint() { rm -rf "$lint_tmp"; }
+    trap cleanup_lint EXIT
+    had_findings=0
+    run_lint_file() {
+      local srcf=$1
+      local res rrc
+      if (( index_mode )); then
+        printf '@index:\n' > "$lint_tmp/src.payload"
+      else
+        printf '@file:%s\n' "$srcf" > "$lint_tmp/src.payload"
+      fi
+      cat "$srcf" >> "$lint_tmp/src.payload"
+      set +e
+      res=$(run_tool_with_payload "$tool" "$lint_tmp/src.payload")
+      rrc=$?
+      set -e
+      if (( rrc == 65 )); then
+        printf '%s: input contains a NUL byte\n' "$srcf" >&2
+        exit 2
+      elif (( rrc != 0 )); then
+        printf '%s: native linter exited with %d\n' "$srcf" "$rrc" >&2
+        exit 1
+      fi
+      case $res in
+        ok) ;;
+        ok$'\n'*) printf '%s\n' "${res#*$'\n'}" ;;
+        findings$'\n'*)
+          had_findings=1
+          printf '%s\n' "${res#*$'\n'}" ;;
+        error$'\n'*) printf '%s: %s\n' "$srcf" "${res#*$'\n'}" >&2; exit 1 ;;
+        *) printf '%s: invalid native linter response\n' "$srcf" >&2; exit 1 ;;
+      esac
+    }
+    if (( index_mode )); then
+      [[ -f $target ]] || { printf '%s: not found\n' "$target" >&2; exit 2; }
+      run_lint_file "$target"
+    elif [[ -d $target ]]; then
+      found_src=0
+      if [[ -f $target/tuna.manifest ]]; then
+        base_dir=$target
+        while read -r _name _ver src _deps || [[ -n ${_name:-} ]]; do
+          [[ -z ${_name:-} || $_name == \#* ]] && continue
+          [[ $src == /* ]] && full_src=$src || full_src=$base_dir/$src
+          [[ -f $full_src ]] || { printf '%s: source not found: %s\n' "$target" "$full_src" >&2; exit 2; }
+          found_src=1
+          run_lint_file "$full_src"
+        done < "$target/tuna.manifest"
+      else
+        while IFS= read -r f; do
+          [[ -n $f ]] || continue
+          found_src=1
+          run_lint_file "$f"
+        done < <(find "$target/packages" -maxdepth 2 -name '*.tuna' 2>/dev/null | sort)
+      fi
+      if (( ! found_src )); then
+        printf '%s: no tuna.manifest or packages/*/*.tuna found\n' "$target" >&2
+        exit 2
+      fi
+    elif [[ -f $target && $(basename "$target") == *manifest* ]]; then
+      base_dir=$(dirname "$target")
+      while read -r _name _ver src _deps || [[ -n ${_name:-} ]]; do
+        [[ -z ${_name:-} || $_name == \#* ]] && continue
+        [[ $src == /* ]] && full_src=$src || full_src=$base_dir/$src
+        [[ -f $full_src ]] || { printf '%s: source not found: %s\n' "$target" "$full_src" >&2; exit 2; }
+        run_lint_file "$full_src"
+      done < "$target"
+    elif [[ -f $target ]]; then
+      run_lint_file "$target"
+    else
+      printf '%s: not found\n' "$target" >&2
+      exit 2
+    fi
+    if (( strict && had_findings )); then
+      exit 1
+    fi
+    ;;
   inspect)
     shift
     if [[ $# -ne 1 || ! -f $1 ]]; then
@@ -1070,6 +1165,7 @@ case ${1:-} in
        tuna verify FILE.tpack
        tuna prove FILE.tpf
        tuna check FILE.tuna | tuna.manifest | DIR
+       tuna lint [--strict] FILE.tuna | tuna.manifest | DIR
        tuna inspect FILE.tpack
        tuna audit [--pure] FILE.tpack
        tuna opt [--evolve] FILE.tpack [OUT.tpack]
