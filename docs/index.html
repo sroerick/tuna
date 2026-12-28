@@ -4,7 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Tuna &amp; Pricklypear — Tree Calculus Language &amp; Agentic Web OS</title>
-  <meta name="description" content="Tuna is a self-hosted Tree Calculus functional language compiling to static x86-64 binaries with built-in proofs and intensional analysis. Pricklypear is the self-hosted agentic web OS built on Tuna." />
+  <meta name="description" content="Tuna is a self-hosted Tree Calculus functional language compiling to static x86-64 binaries with built-in proofs. Pricklypear is a self-hosted Pi + Roam workspace that can edit itself, built on Tuna." />
   <style>
     :root {
       --bg: #0b0f14;
@@ -100,7 +100,7 @@
       <h1>Pure functional computing where code, proofs, and continuations are all trees.</h1>
       <p class="sub">
         <strong>Tuna</strong> is a self-hosted Tree Calculus language with built-in proofs, intensional performance analysis, and BEAM-style actors.
-        <strong>Pricklypear OS</strong> is the minimal self-hosted agentic web OS built on top of it.
+        <strong>Pricklypear</strong> is a self-hosted <strong>Pi + Roam</strong> workspace built on top of it — an OS that can edit itself.
       </p>
       <div class="cta-row">
         <a class="btn primary" href="#tuna">Install Tuna</a>
@@ -127,12 +127,12 @@
         <p><code>tcvm</code> is a 293 KB static Linux x86-64 ELF. Compile apps with <code>tuna build</code> into standalone executables.</p>
       </div>
       <div class="card">
-        <h3>Filmstrip Shell &amp; Live CAS</h3>
-        <p>Pricklypear runs a Miller-column HTMX workspace, per-user CAS code branches, and live <code>/live/&lt;user&gt;/&lt;def&gt;</code> web handlers.</p>
+        <h3>Self-Hosted Pi + Roam</h3>
+        <p>Pricklypear pairs a rose-tree outliner (<code>/notes</code>) with Erde — an agent that compiles, self-tests, and mounts new live apps at <code>/live/&lt;you&gt;/&lt;app&gt;</code>.</p>
       </div>
       <div class="card">
-        <h3>Capability-Separated Agents</h3>
-        <p>Erde splits the web container (<code>caps [store]</code>) from the isolated worker container holding the X25519 vault key and LLM secrets.</p>
+        <h3>Multi-User &amp; Sealed Vault</h3>
+        <p>One-click invite links give every user an isolated notes graph, code branch, and X25519 sealed key vault separated into an isolated worker container.</p>
       </div>
     </div>
 
@@ -168,8 +168,8 @@ export def main _ =
     </section>
 
     <section id="pricklypear">
-      <div class="tag">Self-Hosted Deployment</div>
-      <h2>Deploy Pricklypear OS with Docker</h2>
+      <div class="tag">Self-Hosted Pi + Roam</div>
+      <h2>Deploy Pricklypear on Your Own Hardware</h2>
       <div class="two-col">
         <div>
           <p style="color:var(--muted);margin-top:0">Start the minimal capability-separated stack (Web + isolated Erde worker) on <code>http://localhost:8080</code>:</p>
