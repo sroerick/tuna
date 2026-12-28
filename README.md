@@ -1,8 +1,41 @@
 # Tuna
 
-Tuna is a functional language inspired by OCaml and Haskell, built on top of
-Barry Jay’s Tree Calculus. It features intensional programming, which allows
-for new language features, and it is designed to work well with AI.
+[![Platform: Linux x86-64](https://img.shields.io/badge/platform-linux%20x86__64-0ea5e9?style=flat-square)](#install)
+[![Self-Hosted](https://img.shields.io/badge/compiler-self--hosted-10b981?style=flat-square)](#compiler)
+[![License: Source-Available](https://img.shields.io/badge/license-Source--Available%20(No%20AI%20Training)-f59e0b?style=flat-square)](LICENSE)
+
+Tuna is a pure functional programming language built on **Barry Jay’s Tree Calculus** rather than Lambda Calculus — an ML that is also secretly a Lisp, compiling through Trees to standalone static Linux x86-64 executables with BEAM-style actors, built-in formal proofs, intensional performance analysis, and first-class continuations.
+
+> Looking for the live web OS & agent habitat built on Tuna? See **[Pricklypear OS](https://github.com/sroerick/pricklypear)**.
+
+## Install
+
+Currently targets **Linux x86-64** (zero runtime dependencies — `tcvm` is a ~293 KB static ELF).
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/sroerick/tuna/main/install.sh | sh
+```
+
+Or download a release tarball directly from [GitHub Releases](https://github.com/sroerick/tuna/releases):
+
+```sh
+tar -xzf tuna-v0.3.0-linux-x86_64.tar.gz
+cd tuna
+./bin/tuna build examples/hello.tuna ./hello && ./hello world
+./bin/tuna prove examples/core_laws.tpf
+./bin/tuna perf examples/hello.tuna
+```
+
+## Architecture
+
+```mermaid
+flowchart LR
+  SRC[".tuna source<br/>(ML or Lisp syntax)"] --> COMP["Self-hosted Compiler<br/>(core/compiler)"]
+  COMP --> TPACK[".tpack bundle<br/>(content-addressed Tree Calculus DAG)"]
+  TPACK --> VM["tcvm (293 KB static ELF)<br/>BEAM actors · tree.step · CAS store"]
+  TPACK --> AOT["tuna build [--aot]<br/>Standalone static x86-64 binary"]
+  TPACK --> TOOLS["Intensional Tools<br/>tuna prove · tuna check · tuna perf · tuna audit · tuna opt"]
+```
 
 ## Tree Calculus
 

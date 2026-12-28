@@ -1,0 +1,205 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Tuna &amp; Pricklypear — Tree Calculus Language &amp; Agentic Web OS</title>
+  <meta name="description" content="Tuna is a self-hosted Tree Calculus functional language compiling to static x86-64 binaries with built-in proofs and intensional analysis. Pricklypear is the self-hosted agentic web OS built on Tuna." />
+  <style>
+    :root {
+      --bg: #0b0f14;
+      --bg-elev: #111822;
+      --border: #1f2b3a;
+      --text: #e6edf3;
+      --muted: #93a4b8;
+      --accent: #38bdf8;
+      --accent-2: #34d399;
+      --warn: #fbbf24;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, sans-serif;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      background: radial-gradient(1200px 600px at 50% -120px, rgba(56,189,248,.14), transparent 70%), var(--bg);
+      color: var(--text);
+      font-family: var(--sans);
+      line-height: 1.6;
+    }
+    a { color: var(--accent); text-decoration: none; }
+    a:hover { text-decoration: underline; }
+    .wrap { max-width: 1020px; margin: 0 auto; padding: 0 24px; }
+    header {
+      display: flex; align-items: center; justify-content: space-between;
+      padding: 20px 0; border-bottom: 1px solid var(--border);
+    }
+    .brand { font-weight: 700; font-size: 18px; letter-spacing: -.01em; color: var(--text); }
+    .brand span { color: var(--accent-2); }
+    nav { display: flex; gap: 20px; font-size: 14px; }
+    nav a { color: var(--muted); }
+    nav a:hover { color: var(--text); text-decoration: none; }
+    .hero { padding: 72px 0 48px; text-align: center; }
+    .pill {
+      display: inline-block; padding: 4px 12px; border-radius: 999px;
+      background: rgba(56,189,248,.12); border: 1px solid rgba(56,189,248,.3);
+      color: var(--accent); font-size: 12px; font-family: var(--mono); margin-bottom: 18px;
+    }
+    h1 {
+      margin: 0 auto 16px; max-width: 780px;
+      font-size: clamp(32px, 5vw, 52px); line-height: 1.1; letter-spacing: -.025em;
+    }
+    .sub {
+      margin: 0 auto 30px; max-width: 660px; color: var(--muted); font-size: 18px;
+    }
+    .cta-row { display: flex; gap: 12px; justify-content: center; flex-wrap: wrap; }
+    .btn {
+      display: inline-block; padding: 11px 20px; border-radius: 8px; font-weight: 600; font-size: 14px;
+      border: 1px solid var(--border); background: var(--bg-elev); color: var(--text);
+    }
+    .btn.primary { background: var(--accent); color: #06131f; border-color: var(--accent); }
+    .btn.secondary { background: rgba(52,211,153,.14); color: var(--accent-2); border-color: rgba(52,211,153,.4); }
+    .btn:hover { text-decoration: none; filter: brightness(1.08); }
+    .grid {
+      display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+      gap: 18px; margin: 36px 0;
+    }
+    .card {
+      background: var(--bg-elev); border: 1px solid var(--border); border-radius: 12px; padding: 22px;
+    }
+    .card h3 { margin: 0 0 8px; font-size: 17px; }
+    .card p { margin: 0; color: var(--muted); font-size: 14px; }
+    section { padding: 36px 0; border-top: 1px solid var(--border); }
+    section h2 { margin: 0 0 12px; font-size: 26px; letter-spacing: -.015em; }
+    pre {
+      background: #070b10; border: 1px solid var(--border); border-radius: 10px;
+      padding: 16px 18px; overflow-x: auto; font-family: var(--mono); font-size: 13px;
+      color: #d6e4f0; line-height: 1.55;
+    }
+    .two-col { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 24px; align-items: start; }
+    .tag { font-family: var(--mono); font-size: 12px; color: var(--accent-2); text-transform: uppercase; letter-spacing: .06em; }
+    footer {
+      padding: 36px 0 48px; border-top: 1px solid var(--border); color: var(--muted); font-size: 13px;
+      display: flex; justify-content: space-between; flex-wrap: wrap; gap: 12px;
+    }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <div class="brand">tuna <span>/ pricklypear</span></div>
+      <nav>
+        <a href="#tuna">Tuna</a>
+        <a href="#pricklypear">Pricklypear OS</a>
+        <a href="https://github.com/sroerick/tuna">GitHub: Tuna</a>
+        <a href="https://github.com/sroerick/pricklypear">GitHub: Pricklypear</a>
+      </nav>
+    </header>
+
+    <div class="hero">
+      <div class="pill">Tree Calculus · Self-Hosted x86-64 · 293 KB Static VM</div>
+      <h1>Pure functional computing where code, proofs, and continuations are all trees.</h1>
+      <p class="sub">
+        <strong>Tuna</strong> is a self-hosted Tree Calculus language with built-in proofs, intensional performance analysis, and BEAM-style actors.
+        <strong>Pricklypear OS</strong> is the minimal self-hosted agentic web OS built on top of it.
+      </p>
+      <div class="cta-row">
+        <a class="btn primary" href="#tuna">Install Tuna</a>
+        <a class="btn secondary" href="#pricklypear">Deploy Pricklypear (Docker)</a>
+        <a class="btn" href="https://github.com/sroerick/tuna">Browse Source</a>
+      </div>
+    </div>
+
+    <div class="grid">
+      <div class="card">
+        <h3>ML + Lisp Dual Surface</h3>
+        <p>Write ergonomic ML or S-expression Lisp per file. Both lower into the same content-addressed Tree Calculus DAG.</p>
+      </div>
+      <div class="card">
+        <h3>Built-in Proof Kernel</h3>
+        <p>Prove laws about programs, memory, and AOT lowering natively with <code>tuna prove</code> — zero external theorem provers.</p>
+      </div>
+      <div class="card">
+        <h3>Intensional Tooling</h3>
+        <p>Inspect compiled code as trees: Big-O complexity (<code>tuna perf</code>), capability auditing (<code>tuna audit</code>), e-graph superoptimization, and pause/branch via <code>tree.step</code>.</p>
+      </div>
+      <div class="card">
+        <h3>Zero-Dependency Binaries</h3>
+        <p><code>tcvm</code> is a 293 KB static Linux x86-64 ELF. Compile apps with <code>tuna build</code> into standalone executables.</p>
+      </div>
+      <div class="card">
+        <h3>Filmstrip Shell &amp; Live CAS</h3>
+        <p>Pricklypear runs a Miller-column HTMX workspace, per-user CAS code branches, and live <code>/live/&lt;user&gt;/&lt;def&gt;</code> web handlers.</p>
+      </div>
+      <div class="card">
+        <h3>Capability-Separated Agents</h3>
+        <p>Erde splits the web container (<code>caps [store]</code>) from the isolated worker container holding the X25519 vault key and LLM secrets.</p>
+      </div>
+    </div>
+
+    <section id="tuna">
+      <div class="tag">Language &amp; SDK</div>
+      <h2>Get Started with Tuna</h2>
+      <div class="two-col">
+        <div>
+          <p style="color:var(--muted);margin-top:0">Install the native Linux x86-64 SDK in one command and compile your first standalone binary or verify formal proofs:</p>
+          <pre>curl -fsSL https://raw.githubusercontent.com/sroerick/tuna/main/install.sh | sh
+
+tuna build ~/.local/share/tuna/examples/hello.tuna ./hello
+./hello world
+
+tuna prove ~/.local/share/tuna/examples/core_laws.tpf
+tuna perf  ~/.local/share/tuna/examples/hello.tuna</pre>
+        </div>
+        <div>
+          <p style="color:var(--muted);margin-top:0">Pause, inspect, and branch a live computation as an ordinary rose tree (<code>examples/inspect.tuna</code>):</p>
+          <pre>def guest _ = prim("host.now_ns", &lt;&gt;) + 1
+
+def deliver v state =
+  match state with
+  | &lt;"vm" | "pending", _, _, stack, dirty&gt; -&gt;
+      &lt;"vm" | "deliver", v, &lt;&gt;, stack, dirty&gt;
+  | _ -&gt; state
+
+export def main _ =
+  let paused = prim("tree.step", 100, &lt;"vm" | "run", guest, &lt;&gt;, &lt;&gt;, &lt;&gt;&gt;) in
+  finish (deliver 41 paused) ++ " / " ++ finish (deliver 99 paused)</pre>
+        </div>
+      </div>
+    </section>
+
+    <section id="pricklypear">
+      <div class="tag">Self-Hosted Deployment</div>
+      <h2>Deploy Pricklypear OS with Docker</h2>
+      <div class="two-col">
+        <div>
+          <p style="color:var(--muted);margin-top:0">Start the minimal capability-separated stack (Web + isolated Erde worker) on <code>http://localhost:8080</code>:</p>
+          <pre>git clone https://github.com/sroerick/pricklypear.git
+cd pricklypear
+cp .env.example .env
+docker compose up -d
+docker compose logs pricklypear</pre>
+        </div>
+        <div>
+          <p style="color:var(--muted);margin-top:0">Enable opt-in automatic HTTPS (Caddy) or the 5 pure-Tuna showcase apps (Office, Forge, Mail, Music, BitTorrent):</p>
+          <pre># Automatic Let's Encrypt HTTPS (set PP_DOMAIN in .env)
+docker compose --profile tls up -d
+
+# Opt-in pure-Tuna showcase suite
+docker compose --profile showcase up -d
+
+# Install opt-in .tpack packages live
+docker compose exec pricklypear pp-ctl install tcvm_lang_forth</pre>
+        </div>
+      </div>
+    </section>
+
+    <footer>
+      <div>Copyright &copy; 2026 Roerick Sweeney · Source-Available License (No Unlicensed AI/ML Training)</div>
+      <div>
+        <a href="https://github.com/sroerick/tuna">sroerick/tuna</a> ·
+        <a href="https://github.com/sroerick/pricklypear">sroerick/pricklypear</a>
+      </div>
+    </footer>
+  </div>
+</body>
+</html>
