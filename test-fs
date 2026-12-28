@@ -8,7 +8,7 @@ trap 'rm -rf "$work"' EXIT
 bin/tuna verify libraries/core_path.tpack >/dev/null
 
 cat > "$work/fs_test.tuna" <<'TUNA'
-import "core/std" [bytes_join, list_map, list_rev, list_append]
+import "core/std" [bytes_join, list_map, list_append, sort_bytes]
 import "core/path" [path_join]
 import "core/fs" [
   fs_mkdir_p, fs_mkdir, fs_write_file_atomic, fs_read_file, fs_read_file_range,
@@ -53,7 +53,7 @@ export def main base =
   let r6 = fs_read_file f2 100 in
   let ren = fs_rename f2 (path_join [base; "a/f3.txt"]) in
   let lst_names = match fs_list (path_join [base; "a"]) with
-    | <"ok" | es> -> bytes_join "," (list_rev (list_map (fn e -> e.name) es))
+    | <"ok" | es> -> bytes_join "," (sort_bytes (list_map (fn e -> e.name) es))
     | _ -> "" in
   let temp_ok = match fs_mkstemp (path_join [base; "a"]) "t-" with
     | <"ok" | <h, p>> ->
