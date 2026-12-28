@@ -52,6 +52,7 @@ suites=(
   test-verify
   test-sha256
   test-sha1
+  test-stdlib
 )
 
 pids=()

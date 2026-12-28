@@ -1,0 +1,1004 @@
+-- core/hash: Pure-Tuna cryptographic hash functions and checksums (caps []).
+-- Checksums: CRC32 (IEEE 802.3), CRC32C (Castagnoli), Adler-32, FNV-1a64.
+-- Digests: SHA-256 / SHA-1 wrappers, SHA-512, SHA-384, RIPEMD-160, HASH160,
+-- Keccak-f[1600], SHA3-224/256/384/512, Keccak-256, SHAKE128/256, streaming sponge.
+
+import "core/std" [
+  list_rev, list_map,
+  bytes_len, bytes_slice, bytes_at, bytes_join, bytes_sha256, bytes_sha1
+]
+import "core/bytes" [
+  byte_of, u32_be, hex_encode, hex_decode
+]
+
+-- --- 0. Inline Specification & Known-Answer Vectors (under 25M step budget) ---
+
+spec core_hash
+  "Pure-Tuna checksums (CRC32, CRC32C, Adler-32, FNV-1a64), SHA-256/SHA-1 wrappers, SHA-512/SHA-384, RIPEMD-160/HASH160, and FIPS 202 Keccak/SHA-3/SHAKE (caps [])."
+  status implemented
+  caps []
+  accept "crc32 and crc32c empty and 123456789 vectors" =
+    bytes_len crc32_lut == 1024
+    && crc32 "" == 0
+    && crc32 "123456789" == 3421780262
+    && crc32_hex "123456789" == "cbf43926"
+    && crc32c "" == 0
+    && crc32c "a" == 3251651376
+    && crc32c "123456789" == 3808858755
+    && crc32c_hex "123456789" == "e3069283"
+  accept "adler32 and fnv1a64 known vectors" =
+    adler32 "" == 1
+    && adler32 "Wikipedia" == 300286872
+    && fnv1a64_pair "" == <3421674724, 2216829733>
+    && fnv1a64 "" == -3750763034362895579
+    && fnv1a64_hex "" == "cbf29ce484222325"
+    && fnv1a64_hex "foobar" == "85944171f73967e8"
+  accept "sha256 and sha1 wrappers" =
+    sha256_hex "" == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    && sha256_hex "abc" == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    && bytes_len (sha256_bytes "abc") == 32
+    && hex_encode (sha256_bytes "abc") == sha256_hex "abc"
+    && sha1_hex "" == "da39a3ee5e6b4b0d3255bfef95601890afd80709"
+    && sha1_hex "abc" == "a9993e364706816aba3e25717850c26c9cd0d89d"
+    && bytes_len (sha1_bytes "abc") == 20
+    && hex_encode (sha1_bytes "abc") == sha1_hex "abc"
+  accept "sha512 and sha384 FIPS 180-4 empty and abc vectors" =
+    sha512_hex "" == "cf83e1357eefb8bdf1542850d66d8007d620e4050b5715dc83f4a921d36ce9ce47d0d13c5d85f2b0ff8318d2877eec2f63b931bd47417a81a538327af927da3e"
+    && sha512_hex "abc" == "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f"
+    && bytes_len (sha512 "abc") == 64
+    && sha384_hex "" == "38b060a751ac96384cd9327eb1b1e36a21fdb71114be07434c0cc7bf63f6e1da274edebfe76f65fbd51ad2f14898b95b"
+    && sha384_hex "abc" == "cb00753f45a35e8bb5a03d699ac65007272c32ab0eded1631a8b605a43ff5bed8086072ba1e7cc2358baeca134c825a7"
+    && bytes_len (sha384 "abc") == 48
+  accept "ripemd160 and hash160 known vectors" =
+    ripemd160_hex "" == "9c1185a5c5e9fc54612808977ee8f548b2258d31"
+    && ripemd160_hex "abc" == "8eb208f7e05d987a9b044a8e98c6b087f15a0bfc"
+    && bytes_len (ripemd160 "abc") == 20
+    && hash160_hex "" == "b472a266d0bd89c13706a4132ccfb16f7c3b9fcb"
+    && hash160_hex "abc" == "bb1be98c142444d7a56aa3981c3942a978e4dc33"
+    && bytes_len (hash160 "abc") == 20
+  accept "keccak-f1600 zero permutation and sha3_224" =
+    let perm0 = keccak_permute_bytes keccak_zeros_200 in
+    bytes_len perm0 == 200
+    && hex_encode (bytes_slice perm0 0 8) == "e7dde140798f25f1"
+    && sha3_224_hex "" == "6b4e03423667dbb73b6e15454f0eb1abd4597f9a1b078e3f5b5a6bc7"
+    && sha3_224_hex "abc" == "e642824c3f8cf24ad09234ee7d3c766fc9a3a5168d0c94ad73b46fdf"
+  accept "sha3_256 and sha3_384 vectors" =
+    sha3_256_hex "" == "a7ffc6f8bf1ed76651c14756a061d662f580ff4de43b49fa82d80a4b80f8434a"
+    && sha3_256_hex "abc" == "3a985da74fe225b2045c172d6bd390bd855f086e3e9d525b46bfe24511431532"
+    && sha3_384_hex "" == "0c63a75b845e4f7d01107d852e4c2485c51a50aaaa94fc61995e71bbee983a2ac3713831264adb47fb6bd1e058d5f004"
+    && sha3_384_hex "abc" == "ec01498288516fc926459f58e2c6ad8df9b473cb0fc08c2596da7cf0e49be4b298d88cea927ac7f539f1edf228376d25"
+  accept "sha3_512 and keccak256 vectors" =
+    sha3_512_hex "" == "a69f73cca23a9ac5c8b567dc185a756e97c982164fe25859e0d1dcc1475c80a615b2123af1f5f94c11e3e9402c3ac558f500199d95b6d3e301758586281dcd26"
+    && keccak256_hex "" == "c5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470"
+    && keccak256_hex "abc" == "4e03657aea45a94fc7d47ba826c8d667c0d1e6e33a64a036ec44f58fa12d6c45"
+  accept "shake128 and shake256 vectors" =
+    (match shake128 "" 32 with | <"ok" | o> -> hex_encode o == "7f9c2ba4e88f827d616045507605853ed73b8093f6efbc88eb1a6eacfa66ef26" | _ -> false)
+    && (match shake256 "abc" 32 with | <"ok" | o> -> hex_encode o == "483366601360a8771c6863080cc4114d8db44530f8f1e1ee4f94ea37e78b5739" | _ -> false)
+    && (match shake128 "" (-1) with | <"err" | _> -> true | _ -> false)
+  accept "sha3 streaming init, update, final" =
+    (match sha3_init 136 6 with
+     | <"ok" | c0> ->
+         (match sha3_update c0 "ab" with
+          | <"ok" | c1> ->
+              (match sha3_update c1 "c" with
+               | <"ok" | c2> ->
+                   (match sha3_final c2 32 with
+                    | <"ok" | <out, _>> -> out == sha3_256 "abc"
+                    | _ -> false)
+               | _ -> false)
+          | _ -> false)
+     | _ -> false)
+
+-- --- 1. Shared Byte & Bitwise Helpers ---
+
+def repeat_byte_str b count =
+  let ch = byte_of b in
+  let rec go st =
+    match st with
+    | <n, acc> ->
+        if n <= 0 then bytes_join "" acc
+        else go (<n - 1, ch :: acc>)
+    | _ -> ""
+  in
+  go (<count, []>)
+
+def le32_at bs off =
+  bytes_at bs off
+  + bytes_at bs (off + 1) * 256
+  + bytes_at bs (off + 2) * 65536
+  + bytes_at bs (off + 3) * 16777216
+
+def be32_at bs off =
+  bytes_at bs off * 16777216
+  + bytes_at bs (off + 1) * 65536
+  + bytes_at bs (off + 2) * 256
+  + bytes_at bs (off + 3)
+
+def le64_at bs off =
+  let lo = le32_at bs off in
+  let hi = prim("int.shl", le32_at bs (off + 4), 32) in
+  prim("int.bor", lo, hi)
+
+def be64_at bs off =
+  let hi = prim("int.shl", be32_at bs off, 32) in
+  let lo = be32_at bs (off + 4) in
+  prim("int.bor", hi, lo)
+
+def u64_to_be_bytes w =
+  u32_be (prim("int.band", prim("int.shr", w, 32), 4294967295))
+  ++ u32_be (prim("int.band", w, 4294967295))
+
+def u64_to_le_bytes w =
+  byte_of (prim("int.band", w, 255))
+  ++ byte_of (prim("int.band", prim("int.shr", w, 8), 255))
+  ++ byte_of (prim("int.band", prim("int.shr", w, 16), 255))
+  ++ byte_of (prim("int.band", prim("int.shr", w, 24), 255))
+  ++ byte_of (prim("int.band", prim("int.shr", w, 32), 255))
+  ++ byte_of (prim("int.band", prim("int.shr", w, 40), 255))
+  ++ byte_of (prim("int.band", prim("int.shr", w, 48), 255))
+  ++ byte_of (prim("int.band", prim("int.shr", w, 56), 255))
+
+def u64_from_pair p =
+  match p with
+  | <hi, lo> -> prim("int.bor", prim("int.shl", hi, 32), lo)
+  | _ -> 0
+
+def rotr64 w n =
+  let k = ((n % 64) + 64) % 64 in
+  if k == 0 then w
+  else prim("int.bor", prim("int.shr", w, k), prim("int.shl", w, 64 - k))
+
+def rotl64 w n =
+  let k = ((n % 64) + 64) % 64 in
+  if k == 0 then w
+  else prim("int.bor", prim("int.shl", w, k), prim("int.shr", w, 64 - k))
+
+def rotl32 x n =
+  let xm = prim("int.band", x, 4294967295) in
+  if n == 0 then xm
+  else prim("int.band", prim("int.bor", prim("int.shl", xm, n), prim("int.shr", xm, 32 - n)), 4294967295)
+
+-- --- 2. Checksums: CRC32, CRC32C, Adler-32, FNV-1a64 ---
+
+export def crc32_lut =
+  "\x00\x00\x00\x00\x96\x30\x07\x77\x2c\x61\x0e\xee\xba\x51\x09\x99"
+  ++ "\x19\xc4\x6d\x07\x8f\xf4\x6a\x70\x35\xa5\x63\xe9\xa3\x95\x64\x9e"
+  ++ "\x32\x88\xdb\x0e\xa4\xb8\xdc\x79\x1e\xe9\xd5\xe0\x88\xd9\xd2\x97"
+  ++ "\x2b\x4c\xb6\x09\xbd\x7c\xb1\x7e\x07\x2d\xb8\xe7\x91\x1d\xbf\x90"
+  ++ "\x64\x10\xb7\x1d\xf2\x20\xb0\x6a\x48\x71\xb9\xf3\xde\x41\xbe\x84"
+  ++ "\x7d\xd4\xda\x1a\xeb\xe4\xdd\x6d\x51\xb5\xd4\xf4\xc7\x85\xd3\x83"
+  ++ "\x56\x98\x6c\x13\xc0\xa8\x6b\x64\x7a\xf9\x62\xfd\xec\xc9\x65\x8a"
+  ++ "\x4f\x5c\x01\x14\xd9\x6c\x06\x63\x63\x3d\x0f\xfa\xf5\x0d\x08\x8d"
+  ++ "\xc8\x20\x6e\x3b\x5e\x10\x69\x4c\xe4\x41\x60\xd5\x72\x71\x67\xa2"
+  ++ "\xd1\xe4\x03\x3c\x47\xd4\x04\x4b\xfd\x85\x0d\xd2\x6b\xb5\x0a\xa5"
+  ++ "\xfa\xa8\xb5\x35\x6c\x98\xb2\x42\xd6\xc9\xbb\xdb\x40\xf9\xbc\xac"
+  ++ "\xe3\x6c\xd8\x32\x75\x5c\xdf\x45\xcf\x0d\xd6\xdc\x59\x3d\xd1\xab"
+  ++ "\xac\x30\xd9\x26\x3a\x00\xde\x51\x80\x51\xd7\xc8\x16\x61\xd0\xbf"
+  ++ "\xb5\xf4\xb4\x21\x23\xc4\xb3\x56\x99\x95\xba\xcf\x0f\xa5\xbd\xb8"
+  ++ "\x9e\xb8\x02\x28\x08\x88\x05\x5f\xb2\xd9\x0c\xc6\x24\xe9\x0b\xb1"
+  ++ "\x87\x7c\x6f\x2f\x11\x4c\x68\x58\xab\x1d\x61\xc1\x3d\x2d\x66\xb6"
+  ++ "\x90\x41\xdc\x76\x06\x71\xdb\x01\xbc\x20\xd2\x98\x2a\x10\xd5\xef"
+  ++ "\x89\x85\xb1\x71\x1f\xb5\xb6\x06\xa5\xe4\xbf\x9f\x33\xd4\xb8\xe8"
+  ++ "\xa2\xc9\x07\x78\x34\xf9\x00\x0f\x8e\xa8\x09\x96\x18\x98\x0e\xe1"
+  ++ "\xbb\x0d\x6a\x7f\x2d\x3d\x6d\x08\x97\x6c\x64\x91\x01\x5c\x63\xe6"
+  ++ "\xf4\x51\x6b\x6b\x62\x61\x6c\x1c\xd8\x30\x65\x85\x4e\x00\x62\xf2"
+  ++ "\xed\x95\x06\x6c\x7b\xa5\x01\x1b\xc1\xf4\x08\x82\x57\xc4\x0f\xf5"
+  ++ "\xc6\xd9\xb0\x65\x50\xe9\xb7\x12\xea\xb8\xbe\x8b\x7c\x88\xb9\xfc"
+  ++ "\xdf\x1d\xdd\x62\x49\x2d\xda\x15\xf3\x7c\xd3\x8c\x65\x4c\xd4\xfb"
+  ++ "\x58\x61\xb2\x4d\xce\x51\xb5\x3a\x74\x00\xbc\xa3\xe2\x30\xbb\xd4"
+  ++ "\x41\xa5\xdf\x4a\xd7\x95\xd8\x3d\x6d\xc4\xd1\xa4\xfb\xf4\xd6\xd3"
+  ++ "\x6a\xe9\x69\x43\xfc\xd9\x6e\x34\x46\x88\x67\xad\xd0\xb8\x60\xda"
+  ++ "\x73\x2d\x04\x44\xe5\x1d\x03\x33\x5f\x4c\x0a\xaa\xc9\x7c\x0d\xdd"
+  ++ "\x3c\x71\x05\x50\xaa\x41\x02\x27\x10\x10\x0b\xbe\x86\x20\x0c\xc9"
+  ++ "\x25\xb5\x68\x57\xb3\x85\x6f\x20\x09\xd4\x66\xb9\x9f\xe4\x61\xce"
+  ++ "\x0e\xf9\xde\x5e\x98\xc9\xd9\x29\x22\x98\xd0\xb0\xb4\xa8\xd7\xc7"
+  ++ "\x17\x3d\xb3\x59\x81\x0d\xb4\x2e\x3b\x5c\xbd\xb7\xad\x6c\xba\xc0"
+  ++ "\x20\x83\xb8\xed\xb6\xb3\xbf\x9a\x0c\xe2\xb6\x03\x9a\xd2\xb1\x74"
+  ++ "\x39\x47\xd5\xea\xaf\x77\xd2\x9d\x15\x26\xdb\x04\x83\x16\xdc\x73"
+  ++ "\x12\x0b\x63\xe3\x84\x3b\x64\x94\x3e\x6a\x6d\x0d\xa8\x5a\x6a\x7a"
+  ++ "\x0b\xcf\x0e\xe4\x9d\xff\x09\x93\x27\xae\x00\x0a\xb1\x9e\x07\x7d"
+  ++ "\x44\x93\x0f\xf0\xd2\xa3\x08\x87\x68\xf2\x01\x1e\xfe\xc2\x06\x69"
+  ++ "\x5d\x57\x62\xf7\xcb\x67\x65\x80\x71\x36\x6c\x19\xe7\x06\x6b\x6e"
+  ++ "\x76\x1b\xd4\xfe\xe0\x2b\xd3\x89\x5a\x7a\xda\x10\xcc\x4a\xdd\x67"
+  ++ "\x6f\xdf\xb9\xf9\xf9\xef\xbe\x8e\x43\xbe\xb7\x17\xd5\x8e\xb0\x60"
+  ++ "\xe8\xa3\xd6\xd6\x7e\x93\xd1\xa1\xc4\xc2\xd8\x38\x52\xf2\xdf\x4f"
+  ++ "\xf1\x67\xbb\xd1\x67\x57\xbc\xa6\xdd\x06\xb5\x3f\x4b\x36\xb2\x48"
+  ++ "\xda\x2b\x0d\xd8\x4c\x1b\x0a\xaf\xf6\x4a\x03\x36\x60\x7a\x04\x41"
+  ++ "\xc3\xef\x60\xdf\x55\xdf\x67\xa8\xef\x8e\x6e\x31\x79\xbe\x69\x46"
+  ++ "\x8c\xb3\x61\xcb\x1a\x83\x66\xbc\xa0\xd2\x6f\x25\x36\xe2\x68\x52"
+  ++ "\x95\x77\x0c\xcc\x03\x47\x0b\xbb\xb9\x16\x02\x22\x2f\x26\x05\x55"
+  ++ "\xbe\x3b\xba\xc5\x28\x0b\xbd\xb2\x92\x5a\xb4\x2b\x04\x6a\xb3\x5c"
+  ++ "\xa7\xff\xd7\xc2\x31\xcf\xd0\xb5\x8b\x9e\xd9\x2c\x1d\xae\xde\x5b"
+  ++ "\xb0\xc2\x64\x9b\x26\xf2\x63\xec\x9c\xa3\x6a\x75\x0a\x93\x6d\x02"
+  ++ "\xa9\x06\x09\x9c\x3f\x36\x0e\xeb\x85\x67\x07\x72\x13\x57\x00\x05"
+  ++ "\x82\x4a\xbf\x95\x14\x7a\xb8\xe2\xae\x2b\xb1\x7b\x38\x1b\xb6\x0c"
+  ++ "\x9b\x8e\xd2\x92\x0d\xbe\xd5\xe5\xb7\xef\xdc\x7c\x21\xdf\xdb\x0b"
+  ++ "\xd4\xd2\xd3\x86\x42\xe2\xd4\xf1\xf8\xb3\xdd\x68\x6e\x83\xda\x1f"
+  ++ "\xcd\x16\xbe\x81\x5b\x26\xb9\xf6\xe1\x77\xb0\x6f\x77\x47\xb7\x18"
+  ++ "\xe6\x5a\x08\x88\x70\x6a\x0f\xff\xca\x3b\x06\x66\x5c\x0b\x01\x11"
+  ++ "\xff\x9e\x65\x8f\x69\xae\x62\xf8\xd3\xff\x6b\x61\x45\xcf\x6c\x16"
+  ++ "\x78\xe2\x0a\xa0\xee\xd2\x0d\xd7\x54\x83\x04\x4e\xc2\xb3\x03\x39"
+  ++ "\x61\x26\x67\xa7\xf7\x16\x60\xd0\x4d\x47\x69\x49\xdb\x77\x6e\x3e"
+  ++ "\x4a\x6a\xd1\xae\xdc\x5a\xd6\xd9\x66\x0b\xdf\x40\xf0\x3b\xd8\x37"
+  ++ "\x53\xae\xbc\xa9\xc5\x9e\xbb\xde\x7f\xcf\xb2\x47\xe9\xff\xb5\x30"
+  ++ "\x1c\xf2\xbd\xbd\x8a\xc2\xba\xca\x30\x93\xb3\x53\xa6\xa3\xb4\x24"
+  ++ "\x05\x36\xd0\xba\x93\x06\xd7\xcd\x29\x57\xde\x54\xbf\x67\xd9\x23"
+  ++ "\x2e\x7a\x66\xb3\xb8\x4a\x61\xc4\x02\x1b\x68\x5d\x94\x2b\x6f\x2a"
+  ++ "\x37\xbe\x0b\xb4\xa1\x8e\x0c\xc3\x1b\xdf\x05\x5a\x8d\xef\x02\x2d"
+
+export def crc32 bs =
+  let n = bytes_len bs in
+  let lut = crc32_lut in
+  let rec go st =
+    match st with
+    | <i, crc> ->
+        if i >= n then prim("int.bxor", crc, 4294967295)
+        else
+          let idx = prim("int.band", prim("int.bxor", crc, bytes_at bs i), 255) * 4 in
+          let tbl = le32_at lut idx in
+          go (<i + 1, prim("int.bxor", prim("int.shr", crc, 8), tbl)>)
+    | _ -> 0
+  in
+  go (<0, 4294967295>)
+
+export def crc32_hex bs =
+  hex_encode (u32_be (crc32 bs))
+
+def crc32c_nibble_lut =
+  "\x00\x00\x00\x00\x10\x5e\xc7\x6f\x20\xbd\x8e\xde\x30\xe3\x49\xb1"
+  ++ "\x41\x7b\x1d\xbc\x51\x25\xda\xd3\x61\xc6\x93\x62\x71\x98\x54\x0d"
+  ++ "\x82\xf6\x3b\x78\x92\xa8\xfc\x17\xa2\x4b\xb5\xa6\xb2\x15\x72\xc9"
+  ++ "\xc3\x8d\x26\xc4\xd3\xd3\xe1\xab\xe3\x30\xa8\x1a\xf3\x6e\x6f\x75"
+
+def crc32c_step lut crc b =
+  let x = prim("int.bxor", crc, b) in
+  let c1 = prim("int.bxor", prim("int.shr", x, 4), be32_at lut (prim("int.band", x, 15) * 4)) in
+  prim("int.bxor", prim("int.shr", c1, 4), be32_at lut (prim("int.band", c1, 15) * 4))
+
+export def crc32c bs =
+  let n = bytes_len bs in
+  let lut = crc32c_nibble_lut in
+  let rec go st =
+    match st with
+    | <i, crc> ->
+        if i >= n then prim("int.bxor", crc, 4294967295)
+        else go (<i + 1, crc32c_step lut crc (bytes_at bs i)>)
+    | _ -> 0
+  in
+  go (<0, 4294967295>)
+
+export def crc32c_hex bs =
+  hex_encode (u32_be (crc32c bs))
+
+export def adler32 bs =
+  let n = bytes_len bs in
+  let rec go st =
+    match st with
+    | <i, s1, s2> ->
+        if i >= n then s2 * 65536 + s1
+        else
+          let ns1 = (s1 + bytes_at bs i) % 65521 in
+          go (<i + 1, ns1, (s2 + ns1) % 65521>)
+    | _ -> 1
+  in
+  go (<0, 1, 0>)
+
+def fnv1a64_step pair b =
+  match pair with
+  | <hi, lo> ->
+      let xlo = prim("int.bxor", lo, b) in
+      let plo = 435 * xlo in
+      let nlo = plo % 4294967296 in
+      let nhi = (435 * hi + plo / 4294967296 + (xlo % 16777216) * 256) % 4294967296 in
+      <nhi, nlo>
+  | _ -> pair
+
+export def fnv1a64_pair bs =
+  let n = bytes_len bs in
+  let init = <3421674724, 2216829733> in
+  let rec go st =
+    match st with
+    | <i, h> ->
+        if i >= n then h
+        else go (<i + 1, fnv1a64_step h (bytes_at bs i)>)
+    | _ -> init
+  in
+  go (<0, init>)
+
+export def fnv1a64 bs =
+  match fnv1a64_pair bs with
+  | <hi, lo> -> prim("int.bor", prim("int.shl", hi, 32), lo)
+  | _ -> 0
+
+export def fnv1a64_hex bs =
+  match fnv1a64_pair bs with
+  | <hi, lo> -> hex_encode (u32_be hi ++ u32_be lo)
+  | _ -> ""
+
+-- --- 3. SHA-256 / SHA-1 Native Wrappers ---
+
+export def sha256_hex bs = bytes_sha256 bs
+
+export def sha256_bytes bs =
+  match hex_decode (bytes_sha256 bs) with
+  | <"ok" | raw> -> raw
+  | _ -> ""
+
+export def sha1_hex bs = bytes_sha1 bs
+
+export def sha1_bytes bs =
+  match hex_decode (bytes_sha1 bs) with
+  | <"ok" | raw> -> raw
+  | _ -> ""
+
+-- --- 4. SHA-512 & SHA-384 (FIPS 180-4) ---
+
+export def sha512_h0 =
+  [<1779033703, 4089235720>; <3144134277, 2227873595>;
+   <1013904242, 4271175723>; <2773480762, 1595750129>;
+   <1359893119, 2917565137>; <2600822924, 725511199>;
+   <528734635, 4215389547>; <1541459225, 327033209>]
+
+def sha384_h0 =
+  [<3418070365, 3238371032>; <1654270250, 914150663>;
+   <2438529370, 812702999>; <355462360, 4144912697>;
+   <1731405415, 4290775857>; <2394180231, 1750603025>;
+   <3675008525, 1694076839>; <1203062813, 3204075428>]
+
+export def sha512_k =
+  [<1116352408, 3609767458>; <1899447441, 602891725>;
+   <3049323471, 3964484399>; <3921009573, 2173295548>;
+   <961987163, 4081628472>; <1508970993, 3053834265>;
+   <2453635748, 2937671579>; <2870763221, 3664609560>;
+   <3624381080, 2734883394>; <310598401, 1164996542>;
+   <607225278, 1323610764>; <1426881987, 3590304994>;
+   <1925078388, 4068182383>; <2162078206, 991336113>;
+   <2614888103, 633803317>; <3248222580, 3479774868>;
+   <3835390401, 2666613458>; <4022224774, 944711139>;
+   <264347078, 2341262773>; <604807628, 2007800933>;
+   <770255983, 1495990901>; <1249150122, 1856431235>;
+   <1555081692, 3175218132>; <1996064986, 2198950837>;
+   <2554220882, 3999719339>; <2821834349, 766784016>;
+   <2952996808, 2566594879>; <3210313671, 3203337956>;
+   <3336571891, 1034457026>; <3584528711, 2466948901>;
+   <113926993, 3758326383>; <338241895, 168717936>;
+   <666307205, 1188179964>; <773529912, 1546045734>;
+   <1294757372, 1522805485>; <1396182291, 2643833823>;
+   <1695183700, 2343527390>; <1986661051, 1014477480>;
+   <2177026350, 1206759142>; <2456956037, 344077627>;
+   <2730485921, 1290863460>; <2820302411, 3158454273>;
+   <3259730800, 3505952657>; <3345764771, 106217008>;
+   <3516065817, 3606008344>; <3600352804, 1432725776>;
+   <4094571909, 1467031594>; <275423344, 851169720>;
+   <430227734, 3100823752>; <506948616, 1363258195>;
+   <659060556, 3750685593>; <883997877, 3785050280>;
+   <958139571, 3318307427>; <1322822218, 3812723403>;
+   <1537002063, 2003034995>; <1747873779, 3602036899>;
+   <1955562222, 1575990012>; <2024104815, 1125592928>;
+   <2227730452, 2716904306>; <2361852424, 442776044>;
+   <2428436474, 593698344>; <2756734187, 3733110249>;
+   <3204031479, 2999351573>; <3329325298, 3815920427>;
+   <3391569614, 3928383900>; <3515267271, 566280711>;
+   <3940187606, 3454069534>; <4118630271, 4000239992>;
+   <116418474, 1914138554>; <174292421, 2731055270>;
+   <289380356, 3203993006>; <460393269, 320620315>;
+   <685471733, 587496836>; <852142971, 1086792851>;
+   <1017036298, 365543100>; <1126000580, 2618297676>;
+   <1288033470, 3409855158>; <1501505948, 4234509866>;
+   <1607167915, 987167468>; <1816402316, 1246189591>]
+
+def sha512_bsig0 x =
+  prim("int.bxor", prim("int.bxor", rotr64 x 28, rotr64 x 34), rotr64 x 39)
+
+def sha512_bsig1 x =
+  prim("int.bxor", prim("int.bxor", rotr64 x 14, rotr64 x 18), rotr64 x 41)
+
+def sha512_ssig0 x =
+  prim("int.bxor", prim("int.bxor", rotr64 x 1, rotr64 x 8), prim("int.shr", x, 7))
+
+def sha512_ssig1 x =
+  prim("int.bxor", prim("int.bxor", rotr64 x 19, rotr64 x 61), prim("int.shr", x, 6))
+
+def sha512_pad bs =
+  let n = bytes_len bs in
+  let rem = (n + 1) % 128 in
+  let zeros = if rem <= 112 then 112 - rem else 240 - rem in
+  bs
+  ++ "\x80"
+  ++ repeat_byte_str 0 zeros
+  ++ u64_to_be_bytes (prim("int.shr", n, 61))
+  ++ u64_to_be_bytes (prim("int.shl", n, 3))
+
+def sha512_w16 padded off =
+  [be64_at padded off; be64_at padded (off + 8);
+   be64_at padded (off + 16); be64_at padded (off + 24);
+   be64_at padded (off + 32); be64_at padded (off + 40);
+   be64_at padded (off + 48); be64_at padded (off + 56);
+   be64_at padded (off + 64); be64_at padded (off + 72);
+   be64_at padded (off + 80); be64_at padded (off + 88);
+   be64_at padded (off + 96); be64_at padded (off + 104);
+   be64_at padded (off + 112); be64_at padded (off + 120)]
+
+def sha512_next_w rev_w =
+  match rev_w with
+  | _ :: w2 :: _ :: _ :: _ :: _ :: w7 :: _ :: _ :: _ :: _ :: _ :: _ :: _ :: w15 :: w16 :: _ ->
+      prim("int.add",
+        prim("int.add", sha512_ssig1 w2, w7),
+        prim("int.add", sha512_ssig0 w15, w16))
+  | _ -> 0
+
+def sha512_schedule w16 =
+  let rev0 = list_rev w16 in
+  let rec go st =
+    match st with
+    | <t, rev_w> ->
+        if t >= 80 then rev_w
+        else go (<t + 1, sha512_next_w rev_w :: rev_w>)
+    | _ -> []
+  in
+  let res = go (<16, rev0>) in
+  list_rev res
+
+def sha512_t1 q_efgh kw =
+  match q_efgh with
+  | <<e, f>, <g, h>> ->
+      let ch = prim("int.bxor", g, prim("int.band", e, prim("int.bxor", f, g))) in
+      let s1 = sha512_bsig1 e in
+      prim("int.add", prim("int.add", h, s1), prim("int.add", ch, kw))
+  | _ -> 0
+
+def sha512_t2 q_abcd =
+  match q_abcd with
+  | <<a, b>, <c, _>> ->
+      let maj = prim("int.bor", prim("int.band", a, b), prim("int.band", c, prim("int.bor", a, b))) in
+      prim("int.add", sha512_bsig0 a, maj)
+  | _ -> 0
+
+def sha512_round_step st kw =
+  match st with
+  | <<<a, b>, <c, d>>, <<e, f>, <g, h>>> ->
+      let t1 = sha512_t1 (<<e, f>, <g, h>>) kw in
+      let t2 = sha512_t2 (<<a, b>, <c, d>>) in
+      <<<prim("int.add", t1, t2), a>, <b, c>>, <<prim("int.add", d, t1), e>, <f, g>>>
+  | _ -> st
+
+def sha512_add_quad q1 q2 =
+  match <q1, q2> with
+  | <<<a1, b1>, <c1, d1>>, <<a2, b2>, <c2, d2>>> ->
+      <<prim("int.add", a1, a2), prim("int.add", b1, b2)>,
+       <prim("int.add", c1, c2), prim("int.add", d1, d2)>>
+  | _ -> q1
+
+def sha512_add_state s1 s2 =
+  match <s1, s2> with
+  | <<ab1, ef1>, <ab2, ef2>> ->
+      <sha512_add_quad ab1 ab2, sha512_add_quad ef1 ef2>
+  | _ -> s1
+
+def sha512_compress_block st padded off =
+  let ws = sha512_schedule (sha512_w16 padded off) in
+  let rec go triple =
+    match triple with
+    | <cur, <[], _>> -> cur
+    | <cur, <w :: wt, kp :: kt>> ->
+        let kw = prim("int.add", u64_from_pair kp, w) in
+        go (<sha512_round_step cur kw, <wt, kt>>)
+    | _ -> st
+  in
+  sha512_add_state st (go (<st, <ws, sha512_k>>))
+
+def sha512_init_quad h_pairs =
+  match list_map u64_from_pair h_pairs with
+  | [a; b; c; d; e; f; g; h] -> <<<a, b>, <c, d>>, <<e, f>, <g, h>>>
+  | _ -> <<<0, 0>, <0, 0>>, <<0, 0>, <0, 0>>>
+
+def sha512_run h_pairs bs =
+  let padded = sha512_pad bs in
+  let total = bytes_len padded in
+  let init = sha512_init_quad h_pairs in
+  let rec go st =
+    match st with
+    | <off, cur> ->
+        if off >= total then cur
+        else go (<off + 128, sha512_compress_block cur padded off>)
+    | _ -> init
+  in
+  go (<0, init>)
+
+def sha512_state_to_bytes st words =
+  match st with
+  | <<<a, b>, <c, d>>, <<e, f>, <g, h>>> ->
+      let head = u64_to_be_bytes a ++ u64_to_be_bytes b ++ u64_to_be_bytes c ++ u64_to_be_bytes d in
+      if words == 6 then head ++ u64_to_be_bytes e ++ u64_to_be_bytes f
+      else head ++ u64_to_be_bytes e ++ u64_to_be_bytes f ++ u64_to_be_bytes g ++ u64_to_be_bytes h
+  | _ -> ""
+
+export def sha512 bs =
+  sha512_state_to_bytes (sha512_run sha512_h0 bs) 8
+
+export def sha512_hex bs =
+  hex_encode (sha512 bs)
+
+export def sha384 bs =
+  sha512_state_to_bytes (sha512_run sha384_h0 bs) 6
+
+export def sha384_hex bs =
+  hex_encode (sha384 bs)
+
+-- --- 5. RIPEMD-160 & HASH160 ---
+
+def rmd_rl =
+  [0; 1; 2; 3; 4; 5; 6; 7; 8; 9; 10; 11; 12; 13; 14; 15;
+   7; 4; 13; 1; 10; 6; 15; 3; 12; 0; 9; 5; 2; 14; 11; 8;
+   3; 10; 14; 4; 9; 15; 8; 1; 2; 7; 0; 6; 13; 11; 5; 12;
+   1; 9; 11; 10; 0; 8; 12; 4; 13; 3; 7; 15; 14; 5; 6; 2;
+   4; 0; 5; 9; 7; 12; 2; 10; 14; 1; 3; 8; 11; 6; 15; 13]
+
+def rmd_rr =
+  [5; 14; 7; 0; 9; 2; 11; 4; 13; 6; 15; 8; 1; 10; 3; 12;
+   6; 11; 3; 7; 0; 13; 5; 10; 14; 15; 8; 12; 4; 9; 1; 2;
+   15; 5; 1; 3; 7; 14; 6; 9; 11; 8; 12; 2; 10; 0; 4; 13;
+   8; 6; 4; 1; 3; 11; 15; 0; 5; 12; 2; 13; 9; 7; 10; 14;
+   12; 15; 10; 4; 1; 5; 8; 7; 6; 2; 13; 14; 0; 3; 9; 11]
+
+def rmd_sl =
+  [11; 14; 15; 12; 5; 8; 7; 9; 11; 13; 14; 15; 6; 7; 9; 8;
+   7; 6; 8; 13; 11; 9; 7; 15; 7; 12; 15; 9; 11; 7; 13; 12;
+   11; 13; 6; 7; 14; 9; 13; 15; 14; 8; 13; 6; 5; 12; 7; 5;
+   11; 12; 14; 15; 14; 15; 9; 8; 9; 14; 5; 6; 8; 6; 5; 12;
+   9; 15; 5; 11; 6; 8; 13; 12; 5; 12; 13; 14; 11; 8; 5; 6]
+
+def rmd_sr =
+  [8; 9; 9; 11; 13; 15; 15; 5; 7; 7; 8; 11; 14; 14; 12; 6;
+   9; 13; 15; 7; 12; 8; 9; 11; 7; 7; 12; 7; 6; 15; 13; 11;
+   9; 7; 15; 11; 8; 6; 6; 14; 12; 13; 5; 14; 13; 13; 7; 5;
+   15; 5; 8; 11; 14; 14; 6; 14; 6; 9; 12; 9; 12; 5; 15; 8;
+   8; 5; 12; 9; 12; 5; 14; 6; 8; 13; 6; 5; 15; 13; 11; 11]
+
+def rmd_kl = [0; 1518500249; 1859775393; 2400959708; 2840853838]
+
+def rmd_kr = [1352829926; 1548603684; 1836072691; 2053994217; 0]
+
+def rec rmd_zip_group st =
+  match st with
+  | <rl, sl, <0, <_, <_, acc>>>> -> <"z" | rl, sl, acc>
+  | <wi :: rt, s :: st_t, <n, <k, <fid, acc>>>> ->
+      rmd_zip_group (<rt, st_t, <n - 1, <k, <fid, <"st" | wi, s, k, fid> :: acc>>>>)
+  | <rl, sl, <_, <_, <_, acc>>>> -> <"z" | rl, sl, acc>
+
+def rmd_steps rl_in sl_in kl_in fid0 sgn =
+  let rec go st =
+    match st with
+    | <_, _, [], _, acc> -> list_rev acc
+    | <rl, sl, k :: krest, fid, acc> ->
+        (match rmd_zip_group (<rl, sl, <16, <k, <fid, acc>>>>) with
+         | <"z" | rl2, sl2, acc2> -> go (<rl2, sl2, krest, fid + sgn, acc2>)
+         | _ -> list_rev acc)
+    | _ -> []
+  in
+  go (<rl_in, sl_in, kl_in, fid0, []>)
+
+def rmd_f x y z fid =
+  match fid with
+  | 0 -> prim("int.bxor", prim("int.bxor", x, y), z)
+  | 1 -> prim("int.bor", prim("int.band", x, y), prim("int.band", 4294967295 - x, z))
+  | 2 -> prim("int.bxor", prim("int.bor", x, 4294967295 - y), z)
+  | 3 -> prim("int.bor", prim("int.band", x, z), prim("int.band", y, 4294967295 - z))
+  | _ -> prim("int.bxor", x, prim("int.bor", y, 4294967295 - z))
+
+def rmd_word_at8 w8 i =
+  let <a, b, c, d, e, f, g, h> = w8 in
+  match i with
+  | 0 -> a
+  | 1 -> b
+  | 2 -> c
+  | 3 -> d
+  | 4 -> e
+  | 5 -> f
+  | 6 -> g
+  | _ -> h
+
+def rmd_word_at16 ws i =
+  let <lo, hi> = ws in
+  if i < 8 then rmd_word_at8 lo i else rmd_word_at8 hi (i - 8)
+
+def rmd_round st step xs =
+  let <"st" | wi, s, k, fid> = step in
+  let <a, b, c, d, e> = st in
+  let inner = prim("int.band", a + rmd_f b c d fid + rmd_word_at16 xs wi + k, 4294967295) in
+  let t = prim("int.band", rotl32 inner s + e, 4294967295) in
+  <e, t, b, rotl32 c 10, d>
+
+def rmd_run_line steps xs st0 =
+  let rec go p =
+    match p with
+    | <[], st> -> st
+    | <s :: rest, st> -> go (<rest, rmd_round st s xs>)
+    | _ -> st0
+  in
+  go (<steps, st0>)
+
+def rmd_words padded off =
+  let lo =
+    <le32_at padded off, le32_at padded (off + 4),
+     le32_at padded (off + 8), le32_at padded (off + 12),
+     le32_at padded (off + 16), le32_at padded (off + 20),
+     le32_at padded (off + 24), le32_at padded (off + 28)> in
+  let hi =
+    <le32_at padded (off + 32), le32_at padded (off + 36),
+     le32_at padded (off + 40), le32_at padded (off + 44),
+     le32_at padded (off + 48), le32_at padded (off + 52),
+     le32_at padded (off + 56), le32_at padded (off + 60)> in
+  <lo, hi>
+
+def rmd_add32 a b = prim("int.band", a + b, 4294967295)
+
+def rmd_block h padded off sl sr =
+  let <h0, h1, h2, h3, h4> = h in
+  let xs = rmd_words padded off in
+  let <al, bl, cl, dl, el> = rmd_run_line sl xs h in
+  let <ar, br, cr, dr, er> = rmd_run_line sr xs h in
+  <rmd_add32 h1 (rmd_add32 cl dr),
+   rmd_add32 h2 (rmd_add32 dl er),
+   rmd_add32 h3 (rmd_add32 el ar),
+   rmd_add32 h4 (rmd_add32 al br),
+   rmd_add32 h0 (rmd_add32 bl cr)>
+
+def rmd_le64_bytes bits =
+  byte_of (prim("int.band", bits, 255))
+  ++ byte_of (prim("int.band", prim("int.shr", bits, 8), 255))
+  ++ byte_of (prim("int.band", prim("int.shr", bits, 16), 255))
+  ++ byte_of (prim("int.band", prim("int.shr", bits, 24), 255))
+  ++ byte_of (prim("int.band", prim("int.shr", bits, 32), 255))
+  ++ byte_of (prim("int.band", prim("int.shr", bits, 40), 255))
+  ++ byte_of (prim("int.band", prim("int.shr", bits, 48), 255))
+  ++ byte_of (prim("int.band", prim("int.shr", bits, 56), 255))
+
+def rmd_pad bs =
+  let n = bytes_len bs in
+  let rem = (n + 1) % 64 in
+  let z = if rem <= 56 then 56 - rem else 120 - rem in
+  bs ++ "\x80" ++ repeat_byte_str 0 z ++ rmd_le64_bytes (n * 8)
+
+def rmd_u32_le w =
+  byte_of (w % 256)
+  ++ byte_of ((w / 256) % 256)
+  ++ byte_of ((w / 65536) % 256)
+  ++ byte_of ((w / 16777216) % 256)
+
+def rmd_out h =
+  let <h0, h1, h2, h3, h4> = h in
+  rmd_u32_le h0 ++ rmd_u32_le h1 ++ rmd_u32_le h2 ++ rmd_u32_le h3 ++ rmd_u32_le h4
+
+export def ripemd160 bs =
+  let padded = rmd_pad bs in
+  let total = bytes_len padded in
+  let sl = rmd_steps rmd_rl rmd_sl rmd_kl 0 1 in
+  let sr = rmd_steps rmd_rr rmd_sr rmd_kr 4 (-1) in
+  let init = <1732584193, 4023233417, 2562383102, 271733878, 3285377520> in
+  let rec go st =
+    match st with
+    | <off, h> ->
+        if off >= total then rmd_out h
+        else go (<off + 64, rmd_block h padded off sl sr>)
+    | _ -> ""
+  in
+  go (<0, init>)
+
+export def ripemd160_hex bs =
+  hex_encode (ripemd160 bs)
+
+export def hash160 bs =
+  ripemd160 (sha256_bytes bs)
+
+export def hash160_hex bs =
+  hex_encode (hash160 bs)
+
+-- --- 6. Keccak-f[1600], SHA-3, Keccak-256 & SHAKE (FIPS 202) ---
+
+def keccak_lane4 w0 w1 w2 w3 =
+  prim("int.bor",
+    prim("int.bor", w0, prim("int.shl", w1, 16)),
+    prim("int.bor", prim("int.shl", w2, 32), prim("int.shl", w3, 48)))
+
+def keccak_rc_at ir =
+  match ir with
+  | 0 -> keccak_lane4 1 0 0 0
+  | 1 -> keccak_lane4 32898 0 0 0
+  | 2 -> keccak_lane4 32906 0 0 32768
+  | 3 -> keccak_lane4 32768 32768 0 32768
+  | 4 -> keccak_lane4 32907 0 0 0
+  | 5 -> keccak_lane4 1 32768 0 0
+  | 6 -> keccak_lane4 32897 32768 0 32768
+  | 7 -> keccak_lane4 32777 0 0 32768
+  | 8 -> keccak_lane4 138 0 0 0
+  | 9 -> keccak_lane4 136 0 0 0
+  | 10 -> keccak_lane4 32777 32768 0 0
+  | 11 -> keccak_lane4 10 32768 0 0
+  | 12 -> keccak_lane4 32907 32768 0 0
+  | 13 -> keccak_lane4 139 0 0 32768
+  | 14 -> keccak_lane4 32905 0 0 32768
+  | 15 -> keccak_lane4 32771 0 0 32768
+  | 16 -> keccak_lane4 32770 0 0 32768
+  | 17 -> keccak_lane4 128 0 0 32768
+  | 18 -> keccak_lane4 32778 0 0 0
+  | 19 -> keccak_lane4 10 32768 0 32768
+  | 20 -> keccak_lane4 32897 32768 0 32768
+  | 21 -> keccak_lane4 32896 0 0 32768
+  | 22 -> keccak_lane4 1 32768 0 0
+  | 23 -> keccak_lane4 32776 32768 0 32768
+  | _ -> 0
+
+export def keccak_theta st =
+  match st with
+  | a0 :: a1 :: a2 :: a3 :: a4 :: a5 :: a6 :: a7 :: a8 :: a9 :: a10 :: a11 :: a12 :: a13 :: a14 :: a15 :: a16 :: a17 :: a18 :: a19 :: a20 :: a21 :: a22 :: a23 :: a24 :: [] ->
+      let c0 = prim("int.bxor", prim("int.bxor", prim("int.bxor", a0, a5), prim("int.bxor", a10, a15)), a20) in
+      let c1 = prim("int.bxor", prim("int.bxor", prim("int.bxor", a1, a6), prim("int.bxor", a11, a16)), a21) in
+      let c2 = prim("int.bxor", prim("int.bxor", prim("int.bxor", a2, a7), prim("int.bxor", a12, a17)), a22) in
+      let c3 = prim("int.bxor", prim("int.bxor", prim("int.bxor", a3, a8), prim("int.bxor", a13, a18)), a23) in
+      let c4 = prim("int.bxor", prim("int.bxor", prim("int.bxor", a4, a9), prim("int.bxor", a14, a19)), a24) in
+      let d0 = prim("int.bxor", c4, prim("int.bor", prim("int.shl", c1, 1), prim("int.shr", c1, 63))) in
+      let d1 = prim("int.bxor", c0, prim("int.bor", prim("int.shl", c2, 1), prim("int.shr", c2, 63))) in
+      let d2 = prim("int.bxor", c1, prim("int.bor", prim("int.shl", c3, 1), prim("int.shr", c3, 63))) in
+      let d3 = prim("int.bxor", c2, prim("int.bor", prim("int.shl", c4, 1), prim("int.shr", c4, 63))) in
+      let d4 = prim("int.bxor", c3, prim("int.bor", prim("int.shl", c0, 1), prim("int.shr", c0, 63))) in
+      [prim("int.bxor", a0, d0); prim("int.bxor", a1, d1); prim("int.bxor", a2, d2); prim("int.bxor", a3, d3); prim("int.bxor", a4, d4);
+       prim("int.bxor", a5, d0); prim("int.bxor", a6, d1); prim("int.bxor", a7, d2); prim("int.bxor", a8, d3); prim("int.bxor", a9, d4);
+       prim("int.bxor", a10, d0); prim("int.bxor", a11, d1); prim("int.bxor", a12, d2); prim("int.bxor", a13, d3); prim("int.bxor", a14, d4);
+       prim("int.bxor", a15, d0); prim("int.bxor", a16, d1); prim("int.bxor", a17, d2); prim("int.bxor", a18, d3); prim("int.bxor", a19, d4);
+       prim("int.bxor", a20, d0); prim("int.bxor", a21, d1); prim("int.bxor", a22, d2); prim("int.bxor", a23, d3); prim("int.bxor", a24, d4)]
+  | _ -> st
+
+export def rho_pi st =
+  match st with
+  | a0 :: a1 :: a2 :: a3 :: a4 :: a5 :: a6 :: a7 :: a8 :: a9 :: a10 :: a11 :: a12 :: a13 :: a14 :: a15 :: a16 :: a17 :: a18 :: a19 :: a20 :: a21 :: a22 :: a23 :: a24 :: [] ->
+      [a0;
+       prim("int.bor", prim("int.shl", a6, 44), prim("int.shr", a6, 20));
+       prim("int.bor", prim("int.shl", a12, 43), prim("int.shr", a12, 21));
+       prim("int.bor", prim("int.shl", a18, 21), prim("int.shr", a18, 43));
+       prim("int.bor", prim("int.shl", a24, 14), prim("int.shr", a24, 50));
+       prim("int.bor", prim("int.shl", a3, 28), prim("int.shr", a3, 36));
+       prim("int.bor", prim("int.shl", a9, 20), prim("int.shr", a9, 44));
+       prim("int.bor", prim("int.shl", a10, 3), prim("int.shr", a10, 61));
+       prim("int.bor", prim("int.shl", a16, 45), prim("int.shr", a16, 19));
+       prim("int.bor", prim("int.shl", a22, 61), prim("int.shr", a22, 3));
+       prim("int.bor", prim("int.shl", a1, 1), prim("int.shr", a1, 63));
+       prim("int.bor", prim("int.shl", a7, 6), prim("int.shr", a7, 58));
+       prim("int.bor", prim("int.shl", a13, 25), prim("int.shr", a13, 39));
+       prim("int.bor", prim("int.shl", a19, 8), prim("int.shr", a19, 56));
+       prim("int.bor", prim("int.shl", a20, 18), prim("int.shr", a20, 46));
+       prim("int.bor", prim("int.shl", a4, 27), prim("int.shr", a4, 37));
+       prim("int.bor", prim("int.shl", a5, 36), prim("int.shr", a5, 28));
+       prim("int.bor", prim("int.shl", a11, 10), prim("int.shr", a11, 54));
+       prim("int.bor", prim("int.shl", a17, 15), prim("int.shr", a17, 49));
+       prim("int.bor", prim("int.shl", a23, 56), prim("int.shr", a23, 8));
+       prim("int.bor", prim("int.shl", a2, 62), prim("int.shr", a2, 2));
+       prim("int.bor", prim("int.shl", a8, 55), prim("int.shr", a8, 9));
+       prim("int.bor", prim("int.shl", a14, 39), prim("int.shr", a14, 25));
+       prim("int.bor", prim("int.shl", a15, 41), prim("int.shr", a15, 23));
+       prim("int.bor", prim("int.shl", a21, 2), prim("int.shr", a21, 62))]
+  | _ -> st
+
+export def chi st =
+  match st with
+  | a0 :: a1 :: a2 :: a3 :: a4 :: a5 :: a6 :: a7 :: a8 :: a9 :: a10 :: a11 :: a12 :: a13 :: a14 :: a15 :: a16 :: a17 :: a18 :: a19 :: a20 :: a21 :: a22 :: a23 :: a24 :: [] ->
+      [prim("int.bxor", a0, prim("int.band", prim("int.bnot", a1), a2));
+       prim("int.bxor", a1, prim("int.band", prim("int.bnot", a2), a3));
+       prim("int.bxor", a2, prim("int.band", prim("int.bnot", a3), a4));
+       prim("int.bxor", a3, prim("int.band", prim("int.bnot", a4), a0));
+       prim("int.bxor", a4, prim("int.band", prim("int.bnot", a0), a1));
+       prim("int.bxor", a5, prim("int.band", prim("int.bnot", a6), a7));
+       prim("int.bxor", a6, prim("int.band", prim("int.bnot", a7), a8));
+       prim("int.bxor", a7, prim("int.band", prim("int.bnot", a8), a9));
+       prim("int.bxor", a8, prim("int.band", prim("int.bnot", a9), a5));
+       prim("int.bxor", a9, prim("int.band", prim("int.bnot", a5), a6));
+       prim("int.bxor", a10, prim("int.band", prim("int.bnot", a11), a12));
+       prim("int.bxor", a11, prim("int.band", prim("int.bnot", a12), a13));
+       prim("int.bxor", a12, prim("int.band", prim("int.bnot", a13), a14));
+       prim("int.bxor", a13, prim("int.band", prim("int.bnot", a14), a10));
+       prim("int.bxor", a14, prim("int.band", prim("int.bnot", a10), a11));
+       prim("int.bxor", a15, prim("int.band", prim("int.bnot", a16), a17));
+       prim("int.bxor", a16, prim("int.band", prim("int.bnot", a17), a18));
+       prim("int.bxor", a17, prim("int.band", prim("int.bnot", a18), a19));
+       prim("int.bxor", a18, prim("int.band", prim("int.bnot", a19), a15));
+       prim("int.bxor", a19, prim("int.band", prim("int.bnot", a15), a16));
+       prim("int.bxor", a20, prim("int.band", prim("int.bnot", a21), a22));
+       prim("int.bxor", a21, prim("int.band", prim("int.bnot", a22), a23));
+       prim("int.bxor", a22, prim("int.band", prim("int.bnot", a23), a24));
+       prim("int.bxor", a23, prim("int.band", prim("int.bnot", a24), a20));
+       prim("int.bxor", a24, prim("int.band", prim("int.bnot", a20), a21))]
+  | _ -> st
+
+export def keccak_iota st ir =
+  match st with
+  | a0 :: rest -> prim("int.bxor", a0, keccak_rc_at ir) :: rest
+  | _ -> st
+
+export def keccak_round st ir =
+  keccak_iota (chi (rho_pi (keccak_theta st))) ir
+
+export def keccak_f1600 st =
+  let rec go p =
+    match p with
+    | <s, ir> ->
+        if ir >= 24 then s
+        else go (<keccak_round s ir, ir + 1>)
+    | _ -> st
+  in
+  go (<st, 0>)
+
+def keccak_bytes_to_state bs =
+  let rec go p =
+    match p with
+    | <idx, acc> ->
+        if idx >= 25 then list_rev acc
+        else go (<idx + 1, le64_at bs (idx * 8) :: acc>)
+    | _ -> []
+  in
+  go (<0, []>)
+
+def keccak_state_to_bytes st =
+  let rec go p =
+    match p with
+    | <[], acc> -> bytes_join "" (list_rev acc)
+    | <h :: t, acc> -> go (<t, u64_to_le_bytes h :: acc>)
+    | _ -> ""
+  in
+  go (<st, []>)
+
+export def keccak_permute_bytes block200 =
+  keccak_state_to_bytes (keccak_f1600 (keccak_bytes_to_state block200))
+
+def keccak_xor_prefix st blk n =
+  let slen = bytes_len st in
+  let blen = bytes_len blk in
+  let lim0 = if n > slen then slen else n in
+  let lim = if lim0 > blen then blen else lim0 in
+  if lim <= 0 then st
+  else
+    let rec go p =
+      match p with
+      | <i, acc> ->
+          if i >= lim then bytes_join "" (list_rev (bytes_slice st lim (slen - lim) :: acc))
+          else
+            let xb = prim("int.bxor", bytes_at st i, bytes_at blk i) in
+            go (<i + 1, byte_of xb :: acc>)
+      | _ -> st
+    in
+    go (<0, []>)
+
+def keccak_absorb_block st blk =
+  keccak_permute_bytes (keccak_xor_prefix st blk (bytes_len blk))
+
+def keccak_pad_byte rem rl rate suffix i =
+  cond
+  | i < rl -> bytes_at rem i
+  | i == rl -> if i == rate - 1 then prim("int.bxor", suffix, 128) else suffix
+  | i == rate - 1 -> 128
+  | _ -> 0
+
+def keccak_pad_block rem rate suffix =
+  let rl = bytes_len rem in
+  let rec go p =
+    match p with
+    | <i, acc> ->
+        if i >= rate then bytes_join "" (list_rev acc)
+        else go (<i + 1, byte_of (keccak_pad_byte rem rl rate suffix i) :: acc>)
+    | _ -> ""
+  in
+  go (<0, []>)
+
+def keccak_finalize_block st rem rate suffix =
+  keccak_absorb_block st (keccak_pad_block rem rate suffix)
+
+def keccak_absorb_full st msg rate =
+  let n = bytes_len msg in
+  let rec go p =
+    match p with
+    | <s, pos> ->
+        if pos + rate <= n then
+          go (<keccak_absorb_block s (bytes_slice msg pos rate), pos + rate>)
+        else <s, pos>
+    | _ -> <st, 0>
+  in
+  go (<st, 0>)
+
+def keccak_squeeze st rate pos n =
+  let rec go p =
+    match p with
+    | <s, <cur_p, <rem, acc>>> ->
+        if rem <= 0 then bytes_join "" (list_rev acc)
+        else
+          let avail = rate - cur_p in
+          let take = if rem < avail then rem else avail in
+          let chunk = bytes_slice s cur_p take in
+          if rem == take then bytes_join "" (list_rev (chunk :: acc))
+          else go (<keccak_permute_bytes s, <0, <rem - take, chunk :: acc>>>)
+    | _ -> ""
+  in
+  go (<st, <pos, <n, []>>>)
+
+def keccak_zeros_200 =
+  "\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+  ++ "\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+  ++ "\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+  ++ "\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+  ++ "\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+  ++ "\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+  ++ "\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+  ++ "\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+  ++ "\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+  ++ "\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+
+def keccak_err reason detail =
+  <"err" | <reason, detail>>
+
+def keccak_sponge msg rate suffix out_len =
+  cond
+  | out_len < 0 -> keccak_err "negative_output_len" out_len
+  | rate < 8 || rate > 200 -> keccak_err "invalid_state" rate
+  | _ ->
+      let <st1, pos1> = keccak_absorb_full keccak_zeros_200 msg rate in
+      let rem = bytes_slice msg pos1 (bytes_len msg - pos1) in
+      let st2 = keccak_finalize_block st1 rem rate suffix in
+      <"ok" | keccak_squeeze st2 rate 0 out_len>
+
+def keccak_sponge_bytes msg rate suffix out_len =
+  match keccak_sponge msg rate suffix out_len with
+  | <"ok" | out> -> out
+  | _ -> ""
+
+export def sha3_224 bs = keccak_sponge_bytes bs 144 6 28
+export def sha3_224_hex bs = hex_encode (sha3_224 bs)
+
+export def sha3_256 bs = keccak_sponge_bytes bs 136 6 32
+export def sha3_256_hex bs = hex_encode (sha3_256 bs)
+
+export def sha3_384 bs = keccak_sponge_bytes bs 104 6 48
+export def sha3_384_hex bs = hex_encode (sha3_384 bs)
+
+export def sha3_512 bs = keccak_sponge_bytes bs 72 6 64
+export def sha3_512_hex bs = hex_encode (sha3_512 bs)
+
+export def keccak256 bs = keccak_sponge_bytes bs 136 1 32
+export def keccak256_hex bs = hex_encode (keccak256 bs)
+
+export def shake128 bs out_len = keccak_sponge bs 168 31 out_len
+export def shake256 bs out_len = keccak_sponge bs 136 31 out_len
+
+export def sha3_init rate suffix =
+  if rate < 8 || rate > 200 then keccak_err "invalid_state" rate
+  else <"ok" | <"sha3_ctx" | keccak_zeros_200, rate, "", suffix, false>>
+
+def sha3_update_drain st rate buf =
+  let rec go p =
+    match p with
+    | <s, b> ->
+        let blen = bytes_len b in
+        if blen >= rate then
+          go (<keccak_absorb_block s (bytes_slice b 0 rate), bytes_slice b rate (blen - rate)>)
+        else <s, b>
+    | _ -> <st, buf>
+  in
+  go (<st, buf>)
+
+export def sha3_update ctx msg =
+  match ctx with
+  | <"sha3_ctx" | st, rate, buf, suffix, fin> ->
+      if fin then keccak_err "already_finalized" rate
+      else
+        let <st2, buf2> = sha3_update_drain st rate (buf ++ msg) in
+        <"ok" | <"sha3_ctx" | st2, rate, buf2, suffix, false>>
+  | _ -> keccak_err "invalid_state" 0
+
+export def sha3_final ctx out_len =
+  match ctx with
+  | <"sha3_ctx" | st, rate, buf, suffix, fin> ->
+      cond
+      | fin -> keccak_err "already_finalized" rate
+      | out_len < 0 -> keccak_err "negative_output_len" out_len
+      | _ ->
+          let st2 = keccak_finalize_block st buf rate suffix in
+          let out = keccak_squeeze st2 rate 0 out_len in
+          <"ok" | <out, <"sha3_ctx" | st2, rate, buf, suffix, true>>>
+  | _ -> keccak_err "invalid_state" 0

@@ -1,0 +1,452 @@
+-- core/fp: Overflow-free 10^12 fixed-point arithmetic and 10^15 transcendentals.
+-- Capabilities: caps [] (100% pure Tree Calculus).
+
+import "core/std" [
+  abs_int, min_int, max_int, clamp, safe_slice, bytes_len, int_to_bytes
+]
+import "core/decimal" [
+  pow10_int, mul_div_u, mul_div, parse_sign, parse_body
+]
+
+-- ============================================================================
+-- 1. Constants & Conversions
+-- ============================================================================
+
+export def fp_scale = 1000000000000
+
+export def fp15_scale = 1000000000000000
+
+export def bps_scale = 100000000
+
+export def pct_scale = 10000000000
+
+def fp_half_scale = 500000000000
+
+def fp15_half_scale = 500000000000000
+
+def fp_sqrt2_15 = 1414213562373095
+
+def fp_ln2_15 = 693147180559945
+
+def fp_mul_fast_lim = 1500000000000000
+
+def fp_max_int = 9223372036854775807
+
+export def fp_from_int n = n * fp_scale
+
+export def fp_from_bps bps = bps * bps_scale
+
+export def fp_from_pct pct = pct * pct_scale
+
+export def fp_from_parts neg whole frac12 =
+  let raw = whole * fp_scale + frac12 in
+  if neg then 0 - raw
+  else raw
+
+export def fp_parse s =
+  let? pair = parse_sign s in
+  match pair with
+  | <neg, body> -> parse_body neg body 12
+  | _ -> <"err" | "parse_sign">
+
+def pad_left_zero_12 s width =
+  let n = bytes_len s in
+  if n >= width then s
+  else safe_slice "000000000000" 0 (width - n) ++ s
+
+export def fp_format decimals x =
+  let dec = clamp 0 12 decimals in
+  let step = pow10_int (12 - dec) in
+  let rounded = (abs_int x + step / 2) / step in
+  let p10 = pow10_int dec in
+  let prefix = if x < 0 && rounded > 0 then "-" else "" in
+  if dec == 0 then prefix ++ int_to_bytes rounded
+  else
+    let whole = rounded / p10 in
+    let frac = rounded % p10 in
+    prefix ++ int_to_bytes whole ++ "." ++ pad_left_zero_12 (int_to_bytes frac) dec
+
+-- ============================================================================
+-- 2. Fixed-Point Arithmetic (10^12 & 10^15)
+-- ============================================================================
+
+export def fp_add a b = a + b
+
+export def fp_sub a b = a - b
+
+export def fp_neg x = 0 - x
+
+export def fp_abs x = abs_int x
+
+export def fp_clamp lo hi x = clamp lo hi x
+
+export def fp_min a b = min_int a b
+
+export def fp_max a b = max_int a b
+
+def fp_mul_fast_u a b =
+  let m = 1000000 in
+  let ahi = a / m in
+  let alo = a % m in
+  let bhi = b / m in
+  let blo = b % m in
+  let mid = ahi * blo + alo * bhi in
+  let low = (mid % m) * m + alo * blo + fp_half_scale in
+  ahi * bhi + mid / m + low / fp_scale
+
+def fp_mul_fast_ok ua ub =
+  (ua <= fp_mul_fast_lim && ub <= fp_mul_fast_lim)
+  || (ua <= 1500000000000000000 && ub <= 1500000000000)
+  || (ub <= 1500000000000000000 && ua <= 1500000000000)
+  || (ua <= 150000000000000000 && ub <= 15000000000000)
+  || (ub <= 150000000000000000 && ua <= 15000000000000)
+
+export def fp_mul a b =
+  if a == 0 || b == 0 then 0
+  else
+    let neg = (a < 0 && b > 0) || (a > 0 && b < 0) in
+    let ua = abs_int a in
+    let ub = abs_int b in
+    let mag =
+      if fp_mul_fast_ok ua ub then fp_mul_fast_u ua ub
+      else mul_div_u ua ub fp_scale
+    in
+    if neg then 0 - mag else mag
+
+export def fp_div a b =
+  if b == 0 then <"err" | "div_by_zero">
+  else if a == 0 then <"ok" | 0>
+  else
+    let neg = (a < 0 && b > 0) || (a > 0 && b < 0) in
+    let mag = mul_div_u (abs_int a) fp_scale (abs_int b) in
+    if neg then <"ok" | 0 - mag>
+    else <"ok" | mag>
+
+export def fp_mul_div a b d =
+  if d == 0 then <"err" | "div_by_zero">
+  else if a == 0 || b == 0 then <"ok" | 0>
+  else
+    let neg_ab = (a < 0 && b > 0) || (a > 0 && b < 0) in
+    let neg = if d < 0 then not neg_ab else neg_ab in
+    let mag = mul_div_u (abs_int a) (abs_int b) (abs_int d) in
+    if neg then <"ok" | 0 - mag>
+    else <"ok" | mag>
+
+def fp15_mul_fast_u a b =
+  let m9 = 1000000000 in
+  let m6 = 1000000 in
+  let ahi = a / m9 in
+  let alo = a % m9 in
+  let bhi = b / m9 in
+  let blo = b % m9 in
+  let mid = ahi * blo + alo * bhi in
+  let low = (mid % m6) * m9 + alo * blo + fp15_half_scale in
+  ahi * bhi * 1000 + mid / m6 + low / fp15_scale
+
+export def fp15_mul a b =
+  if a == 0 || b == 0 then 0
+  else
+    let lim = 20000000000000000 in
+    let neg = (a < 0 && b > 0) || (a > 0 && b < 0) in
+    let ua = abs_int a in
+    let ub = abs_int b in
+    let mag =
+      if ua <= lim && ub <= lim then fp15_mul_fast_u ua ub
+      else mul_div_u ua ub fp15_scale
+    in
+    if neg then 0 - mag else mag
+
+def fp15_div_u a b =
+  let neg = (a < 0 && b > 0) || (a > 0 && b < 0) in
+  let mag = mul_div_u (abs_int a) fp15_scale (abs_int b) in
+  if neg then 0 - mag else mag
+
+export def fp15_div a b =
+  if b == 0 then <"err" | "div_by_zero">
+  else if a == 0 then <"ok" | 0>
+  else <"ok" | fp15_div_u a b>
+
+export def fp_lerp a b t = a + fp_mul (b - a) t
+
+-- ============================================================================
+-- 3. Integer Powers & Transcendentals (10^15 Internal Precision)
+-- ============================================================================
+
+def pow2_int k =
+  let rec go st =
+    match st with
+    | <acc, n> ->
+        if n <= 0 then acc
+        else go (<acc * 2, n - 1>)
+    | _ -> 1
+  in
+  go (<1, k>)
+
+def fp_pow_pos base n =
+  let rec go st =
+    match st with
+    | <"pw" | acc, _, k> when k <= 0 -> acc
+    | <"pw" | acc, cur, k> ->
+        let acc2 = if k % 2 == 1 then fp_mul acc cur else acc in
+        let cur2 = if k > 1 then fp_mul cur cur else cur in
+        go <"pw" | acc2, cur2, k / 2>
+    | _ -> fp_scale
+  in
+  go <"pw" | fp_scale, base, n>
+
+export def fp_pow_int base n =
+  cond
+  | n == 0 -> <"ok" | fp_scale>
+  | n < 0 ->
+      if base == 0 then <"err" | "div_by_zero">
+      else fp_div fp_scale (fp_pow_pos base (0 - n))
+  | _ -> <"ok" | fp_pow_pos base n>
+
+def sqrt_initial_15 a =
+  let rec go st =
+    match st with
+    | <v, g> ->
+        if v == 0 then g
+        else go (<v / 4, g * 2>)
+    | _ -> 1
+  in
+  max_int 1 (go (<a, 1>))
+
+def fp15_sqrt_u a15 =
+  if a15 <= 0 then 0
+  else
+    let g0 = sqrt_initial_15 a15 * 31622777 in
+    let rec go st =
+      match st with
+      | <g, i> ->
+          if i >= 24 then g
+          else
+            let g_next = (g + fp15_div_u a15 g) / 2 in
+            if abs_int (g_next - g) <= 200 then g_next
+            else go (<g_next, i + 1>)
+      | _ -> g0
+    in
+    go (<g0, 0>)
+
+export def rec fp_sqrt x =
+  cond
+  | x < 0 -> <"err" | "sqrt_negative">
+  | x == 0 -> <"ok" | 0>
+  | x > 4000000000000000 ->
+      let? sub = fp_sqrt ((x + 50) / 100) in
+      <"ok" | sub * 10>
+  | _ ->
+      let s15 = fp15_sqrt_u (x * 1000) in
+      <"ok" | (s15 + 500) / 1000>
+
+def ln_series_u15 u15 =
+  let u2 = fp15_mul u15 u15 in
+  let rec go st =
+    match st with
+    | <"ln" | acc, pwr, n> ->
+        if n > 35 || abs_int pwr <= 1 then 2 * acc
+        else go <"ln" | acc + pwr / n, fp15_mul pwr u2, n + 2>
+    | _ -> 0
+  in
+  go <"ln" | 0, u15, 1>
+
+export def ln_series u =
+  let l15 = ln_series_u15 (u * 1000) in
+  let mag = (abs_int l15 + 500) / 1000 in
+  if l15 < 0 then 0 - mag else mag
+
+def ln_pre_halve x12 =
+  let lim = 4000000000000000 in
+  let rec go st =
+    match st with
+    | <v, k> ->
+        if v <= lim then <v, k>
+        else go (<(v + 1) / 2, k + 1>)
+    | _ -> <x12, 0>
+  in
+  go (<x12, 0>)
+
+def ln_norm_15 x15 k0 =
+  let hi = fp_sqrt2_15 in
+  let lo = hi / 2 in
+  let rec up st =
+    match st with
+    | <m, k> ->
+        if m >= lo then <m, k>
+        else up (<m * 2, k - 1>)
+    | _ -> <x15, k0>
+  in
+  let rec dn st =
+    match st with
+    | <m, k> ->
+        if m <= hi then <m, k>
+        else dn (<(m + 1) / 2, k + 1>)
+    | _ -> <x15, k0>
+  in
+  cond
+  | x15 > hi -> dn (<x15, k0>)
+  | x15 < lo -> up (<x15, k0>)
+  | _ -> <x15, k0>
+
+def k_ln2_15 k =
+  let ak = abs_int k in
+  let mag = ak * fp_ln2_15 + (ak * 309 + 500) / 1000 in
+  if k < 0 then 0 - mag else mag
+
+def fp15_ln_from_12 x =
+  if x <= 0 then <"err" | "ln_non_positive">
+  else
+    match ln_pre_halve x with
+    | <x_small, k0> ->
+        (match ln_norm_15 (x_small * 1000) k0 with
+         | <m15, k> ->
+             let u15 = fp15_div_u (m15 - fp15_scale) (m15 + fp15_scale) in
+             <"ok" | ln_series_u15 u15 + k_ln2_15 k>
+         | _ -> <"err" | "ln_norm">)
+    | _ -> <"err" | "ln_pre">
+
+export def fp_ln x =
+  let? l15 = fp15_ln_from_12 x in
+  let mag = (abs_int l15 + 500) / 1000 in
+  if l15 < 0 then <"ok" | 0 - mag>
+  else <"ok" | mag>
+
+def exp_reduce_k x15 =
+  let half = fp_ln2_15 / 2 in
+  if x15 >= 0 then (x15 + half) / fp_ln2_15
+  else 0 - ((0 - x15 + half) / fp_ln2_15)
+
+def exp_taylor_15 r15 =
+  let rec go st =
+    match st with
+    | <"ex" | acc, term, i> ->
+        if i > 20 || abs_int term <= 1 then acc
+        else
+          let term2 = fp15_mul term r15 / i in
+          go <"ex" | acc + term2, term2, i + 1>
+    | _ -> fp15_scale
+  in
+  go <"ex" | fp15_scale, fp15_scale, 1>
+
+def fp_exp_scale_pos er k =
+  cond
+  | k <= 12 ->
+      let e15 = er * pow2_int k in
+      <"ok" | (e15 + 500) / 1000>
+  | k > 23 -> <"err" | "exp_overflow">
+  | _ ->
+      let p2 = pow2_int k in
+      let lim = fp_max_int / p2 in
+      if (er + 999) / 1000 > lim then <"err" | "exp_overflow">
+      else <"ok" | mul_div_u er p2 1000>
+
+def fp_exp_from_15 x15 =
+  cond
+  | x15 < 0 - 30 * fp15_scale -> <"ok" | 0>
+  | x15 > 16500000000000000 -> <"err" | "exp_overflow">
+  | _ ->
+      let k = exp_reduce_k x15 in
+      let r15 = x15 - k_ln2_15 k in
+      let er = exp_taylor_15 r15 in
+      if k < 0 then
+        let nk = 0 - k in
+        if nk >= 45 then <"ok" | 0>
+        else
+          let d = pow2_int nk in
+          let e15 = (er + d / 2) / d in
+          <"ok" | (e15 + 500) / 1000>
+      else fp_exp_scale_pos er k
+
+export def fp_exp x =
+  cond
+  | x < 0 - 30 * fp_scale -> <"ok" | 0>
+  | x > 16500000000000 -> <"err" | "exp_overflow">
+  | _ -> fp_exp_from_15 (x * 1000)
+
+export def fp_pow base exp =
+  cond
+  | exp == 0 -> <"ok" | fp_scale>
+  | exp % fp_scale == 0 && abs_int (exp / fp_scale) <= 1024 ->
+      fp_pow_int base (exp / fp_scale)
+  | base == 0 ->
+      if exp > 0 then <"ok" | 0>
+      else <"err" | "div_by_zero">
+  | base < 0 -> <"err" | "pow_negative_base">
+  | _ ->
+      let? lnb15 = fp15_ln_from_12 base in
+      let? prod15 = mul_div lnb15 exp fp_scale in
+      fp_exp_from_15 prod15
+
+-- ============================================================================
+-- 4. Specs (Pure, Lightweight Accept Clauses < 25M Steps)
+-- ============================================================================
+
+spec core_fp
+  "Overflow-free 10^12 fixed-point arithmetic and 10^15 precision transcendentals."
+  status implemented
+  caps []
+  accept "constants, conversions, parsing, and formatting" =
+    fp_scale == 1000000000000
+    && fp15_scale == 1000000000000000
+    && bps_scale == 100000000
+    && pct_scale == 10000000000
+    && fp_from_int (-3) == (-3000000000000)
+    && fp_from_bps 25 == 2500000000
+    && fp_from_pct 5 == 50000000000
+    && fp_from_parts true 1 500000000000 == (-1500000000000)
+    && fp_parse " -1.25 " == <"ok" | (-1250000000000)>
+    && fp_parse "bad" == <"err" | "invalid_digit">
+    && fp_format 2 (-1500000000000) == "-1.50"
+    && fp_format 2 (-1) == "0.00"
+    && fp_format 4 1234560000000 == "1.2346"
+  accept "fp_mul, fp_div, fp_mul_div, fp15_mul, fp15_div with negatives and errors" =
+    fp_mul 2500000000000 (-3000000000000) == (-7500000000000)
+    && fp_mul (-20000000000000000) 500000000000 == (-10000000000000000)
+    && fp_div (-7000000000000) 2000000000000 == <"ok" | (-3500000000000)>
+    && fp_div 1000000000000 0 == <"err" | "div_by_zero">
+    && fp_mul_div (-6000000000000) 4000000000000 (-3000000000000) == <"ok" | 8000000000000>
+    && fp_mul_div 1000000000000 1000000000000 0 == <"err" | "div_by_zero">
+    && fp15_mul (-1500000000000000) 2000000000000000 == (-3000000000000000)
+    && fp15_div (-3000000000000000) 2000000000000000 == <"ok" | (-1500000000000000)>
+    && fp15_div 1000000000000000 0 == <"err" | "div_by_zero">
+  accept "fp_add, fp_sub, fp_neg, fp_abs, fp_clamp, fp_lerp, fp_min, fp_max" =
+    fp_add 10 20 == 30
+    && fp_sub 10 25 == (-15)
+    && fp_neg (-7) == 7
+    && fp_abs (-7) == 7
+    && fp_clamp 0 100 150 == 100
+    && fp_min 3 9 == 3
+    && fp_max 3 9 == 9
+    && fp_lerp 1000000000000 3000000000000 250000000000 == 1500000000000
+  accept "fp_pow_int and fp_sqrt including negative errors" =
+    fp_pow_int (-2000000000000) 3 == <"ok" | (-8000000000000)>
+    && fp_pow_int 2000000000000 (-2) == <"ok" | 250000000000>
+    && fp_pow_int 0 0 == <"ok" | fp_scale>
+    && fp_pow_int 0 (-1) == <"err" | "div_by_zero">
+    && fp_sqrt 0 == <"ok" | 0>
+    && fp_sqrt 4000000000000 == <"ok" | 2000000000000>
+    && fp_sqrt 2000000000000 == <"ok" | 1414213562373>
+    && fp_sqrt 10000000000000000 == <"ok" | 100000000000000>
+    && fp_sqrt (-1) == <"err" | "sqrt_negative">
+  accept "fp_ln, ln_series, fp_exp, fp_pow including negative and error cases" =
+    fp_ln 0 == <"err" | "ln_non_positive">
+    && fp_ln (-5) == <"err" | "ln_non_positive">
+    && fp_ln fp_scale == <"ok" | 0>
+    && (match fp_ln (2 * fp_scale) with
+        | <"ok" | v> -> fp_abs (v - 693147180560) <= 2
+        | _ -> false)
+    && fp_abs (ln_series 0) == 0
+    && fp_abs (ln_series (-100000000000) + ln_series 100000000000) == 0
+    && fp_exp 0 == <"ok" | fp_scale>
+    && (match fp_exp fp_scale with
+        | <"ok" | v> -> fp_abs (v - 2718281828459) <= 2
+        | _ -> false)
+    && (match fp_exp (0 - fp_scale) with
+        | <"ok" | v> -> fp_abs (v - 367879441171) <= 2
+        | _ -> false)
+    && fp_exp (-40 * fp_scale) == <"ok" | 0>
+    && fp_exp (20 * fp_scale) == <"err" | "exp_overflow">
+    && fp_pow 4000000000000 (-500000000000) == <"ok" | 500000000000>
+    && fp_pow (-2000000000000) 2000000000000 == <"ok" | 4000000000000>
+    && fp_pow (-2000000000000) 500000000000 == <"err" | "pow_negative_base">
+    && fp_pow 0 (-500000000000) == <"err" | "div_by_zero">

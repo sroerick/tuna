@@ -27,3 +27,11 @@ core/audit        0.1.0 packages/core_audit/audit.tuna    core/std
 core/superopt     0.1.0 packages/core_superopt/superopt.tuna core/std
 core/egraph_opt   0.1.0 packages/core_egraph_opt/egraph_opt.tuna core/std,core/superopt,core/audit
 core/cli          0.1.0 packages/core_cli/cli.tuna        core/std
+core/date         0.1.0 packages/core_date/date.tuna      core/std
+core/decimal      0.1.0 packages/core_decimal/decimal.tuna core/std
+core/fp           0.1.0 packages/core_fp/fp.tuna          core/std,core/decimal
+core/float        0.1.0 packages/core_float/float.tuna    core/std,core/bytes
+core/intmap       0.1.0 packages/core_intmap/intmap.tuna  core/std
+core/hash         0.1.0 packages/core_hash/hash.tuna      core/std,core/bytes
+core/crypto       0.1.0 packages/core_crypto/crypto.tuna  core/std,core/bytes,core/hash
+core/deflate      0.1.0 packages/core_deflate/deflate.tuna core/std,core/bytes,core/hash

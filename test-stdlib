@@ -1,0 +1,1463 @@
+#!/bin/bash
+set -euo pipefail
+cd "$(dirname "$0")"
+vm=${1:-"$PWD/bin/tcvm"}
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+
+# --- 1. Static Checks & Package Verification ---
+
+static_logs="$work/static"
+mkdir -p "$static_logs"
+static_pids=()
+static_names=()
+
+run_static() {
+  local name=$1
+  shift
+  "$@" > "$static_logs/$name.out" 2> "$static_logs/$name.err" &
+  static_pids+=("$!")
+  static_names+=("$name")
+}
+
+run_static "check_std" bin/tuna check packages/core_std/std.tuna
+run_static "check_bytes" bin/tuna check packages/core_bytes/bytes.tuna
+run_static "verify_std" env -i "$vm" verify "$PWD/libraries/core_std.tpack"
+run_static "verify_bytes" env -i "$vm" verify "$PWD/libraries/core_bytes.tpack"
+
+new_pkgs=(date decimal fp intmap float hash crypto deflate)
+for mod in "${new_pkgs[@]}"; do
+  src="packages/core_${mod}/${mod}.tuna"
+  tpack="$PWD/libraries/core_${mod}.tpack"
+  run_static "check_${mod}" bin/tuna check "$src"
+  run_static "lint_${mod}" bin/tuna lint --strict "$src"
+  run_static "perf_${mod}" bin/tuna perf --strict --big-o "$src"
+  run_static "verify_${mod}" env -i "$vm" verify "$tpack"
+done
+
+for i in "${!static_pids[@]}"; do
+  if ! wait "${static_pids[$i]}"; then
+    echo "Static/verify failed: ${static_names[$i]}" >&2
+    cat "$static_logs/${static_names[$i]}.out" >&2 || true
+    cat "$static_logs/${static_names[$i]}.err" >&2 || true
+    exit 1
+  fi
+done
+echo "Static checks (check, lint --strict, perf --strict --big-o, verify) passed for all stdlib packages"
+
+# --- 2. Build Driver Harnesses for Black-Box & Cross-Check Acceptance Tests ---
+
+cat > "$work/drv_std_bytes.tuna" <<'TUNA'
+import "core/std" [
+  abs_int, list_set_nth, list_sum, unique_order,
+  bytes_find_byte_from, has_byte, list_insert, skip_ws,
+  bytes_to_int, int_to_bytes, bytes_len
+]
+import "core/bytes" [
+  u64_be, u64_le, read_u64_le, read_u64_be,
+  reader_new, reader_eof, reader_u64_le, reader_u64_be,
+  writer_new, writer_u64_le, writer_u64_be, writer_finish,
+  hex_encode, hex_decode, hex_nibble, b64_val
+]
+
+def cmp_asc a b =
+  cond | a < b -> -1 | a > b -> 1 | _ -> 0
+
+def cmp_desc a b =
+  cond | a > b -> -1 | a < b -> 1 | _ -> 0
+
+export def run_std_suite _ =
+  let max_i64 = 9223372036854775807 in
+  let min_p1 = -9223372036854775807 in
+  let bin = match hex_decode "0080ff4180" with | <"ok" | b> -> b | _ -> "" in
+  let ok_abs =
+    abs_int 0 == 0
+    && abs_int 42 == 42
+    && abs_int (-42) == 42
+    && abs_int max_i64 == max_i64
+    && abs_int min_p1 == max_i64
+  in
+  let ok_set =
+    list_set_nth [] 0 9 == []
+    && list_set_nth [] (-1) 9 == []
+    && list_set_nth [ 10 ] 0 99 == [ 99 ]
+    && list_set_nth [ 10 ] (-1) 99 == [ 10 ]
+    && list_set_nth [ 10 ] 1 99 == [ 10 ]
+    && list_set_nth [ 1; 2; 3; 4 ] 0 10 == [ 10; 2; 3; 4 ]
+    && list_set_nth [ 1; 2; 3; 4 ] 2 30 == [ 1; 2; 30; 4 ]
+    && list_set_nth [ 1; 2; 3; 4 ] 3 40 == [ 1; 2; 3; 40 ]
+    && list_set_nth [ 1; 2; 3; 4 ] 4 50 == [ 1; 2; 3; 4 ]
+    && list_set_nth [ 1; 2; 3; 4 ] (-3) 50 == [ 1; 2; 3; 4 ]
+  in
+  let ok_sum =
+    list_sum [] == 0
+    && list_sum [ 7 ] == 7
+    && list_sum [ -10; 3; 7; -2; 5 ] == 3
+    && list_sum [ -5; -5; 10 ] == 0
+  in
+  let ok_uniq =
+    unique_order [] == []
+    && unique_order [ 1 ] == [ 1 ]
+    && unique_order [ 4; 4; 4 ] == [ 4 ]
+    && unique_order [ 3; 1; 2; 1; 3; 0; 2; -1; 0 ] == [ 3; 1; 2; 0; -1 ]
+    && unique_order [ "b"; "a"; "b"; "c"; "a" ] == [ "b"; "a"; "c" ]
+  in
+  let ok_find =
+    bytes_find_byte_from "" 65 0 == -1
+    && bytes_find_byte_from "abca" 97 0 == 0
+    && bytes_find_byte_from "abca" 97 1 == 3
+    && bytes_find_byte_from "abca" 97 (-5) == 0
+    && bytes_find_byte_from "abca" 97 4 == -1
+    && bytes_find_byte_from "abca" 122 0 == -1
+    && bytes_find_byte_from "abca" (-1) 0 == -1
+    && bytes_find_byte_from "abca" 256 0 == -1
+    && bytes_find_byte_from bin 0 0 == 0
+    && bytes_find_byte_from bin 128 0 == 1
+    && bytes_find_byte_from bin 128 2 == 4
+    && bytes_find_byte_from bin 255 0 == 2
+  in
+  let ok_has =
+    not (has_byte "" 0)
+    && not (has_byte "" (-1))
+    && not (has_byte "abc" (-1))
+    && has_byte "abc" 0
+    && has_byte "abc" 2
+    && not (has_byte "abc" 3)
+  in
+  let ok_ins =
+    list_insert cmp_asc 5 [] == [ 5 ]
+    && list_insert cmp_asc (-3) [ -1; 2; 5 ] == [ -3; -1; 2; 5 ]
+    && list_insert cmp_asc 2 [ -1; 2; 5 ] == [ -1; 2; 2; 5 ]
+    && list_insert cmp_asc 9 [ -1; 2; 5 ] == [ -1; 2; 5; 9 ]
+    && list_insert cmp_desc 4 [ 10; 5; 1 ] == [ 10; 5; 4; 1 ]
+  in
+  let ok_ws =
+    skip_ws "" 0 == 0
+    && skip_ws "" (-2) == 0
+    && skip_ws "" 5 == 5
+    && skip_ws " \t\r\n  " 0 == 6
+    && skip_ws " \t\r\n abc" (-3) == 5
+    && skip_ws "abc  def" 3 == 5
+    && skip_ws "abc" 0 == 0
+  in
+  if ok_abs && ok_set && ok_sum && ok_uniq && ok_find && ok_has && ok_ins && ok_ws
+  then "ok" else "fail"
+
+export def run_bytes_suite _ =
+  let min_i64 = -9223372036854775807 - 1 in
+  let neg1_f64 = -4616189618054758400 in
+  let bs =
+    writer_new
+    |> writer_u64_le 0
+    |> writer_u64_be (-1)
+    |> writer_u64_le min_i64
+    |> writer_u64_be neg1_f64
+    |> writer_u64_le 81985529216486895
+    |> writer_finish
+  in
+  let r0 = reader_new bs in
+  let ok_rw =
+    bytes_len bs == 40
+    && (match reader_u64_le r0 with
+        | <"ok" | v0, r1> ->
+            (match reader_u64_be r1 with
+             | <"ok" | v1, r2> ->
+                 (match reader_u64_le r2 with
+                  | <"ok" | v2, r3> ->
+                      (match reader_u64_be r3 with
+                       | <"ok" | v3, r4> ->
+                           (match reader_u64_le r4 with
+                            | <"ok" | v4, r5> ->
+                                v0 == 0 && v1 == -1 && v2 == min_i64 && v3 == neg1_f64
+                                && v4 == 81985529216486895 && reader_eof r5
+                                && (match reader_u64_le r5 with | <"err" | _> -> true | _ -> false)
+                            | _ -> false)
+                       | _ -> false)
+                  | _ -> false)
+             | _ -> false)
+        | _ -> false)
+  in
+  let ok_eof =
+    (match read_u64_le "\x01\x02\x03\x04\x05\x06\x07" 0 with | <"err" | _> -> true | _ -> false)
+    && (match read_u64_be "\x01\x02\x03\x04\x05\x06\x07" 0 with | <"err" | _> -> true | _ -> false)
+    && (match read_u64_le (u64_le 42) (-1) with | <"err" | _> -> true | _ -> false)
+    && (match read_u64_be (u64_be 42) 1 with | <"err" | _> -> true | _ -> false)
+    && (match reader_u64_be (reader_new "\x00\x01\x02") with | <"err" | _> -> true | _ -> false)
+    && (match reader_u64_le (reader_new "\x00\x01\x02") with | <"err" | _> -> true | _ -> false)
+  in
+  let ok_hex =
+    hex_nibble 48 == 0 && hex_nibble 57 == 9
+    && hex_nibble 97 == 10 && hex_nibble 102 == 15
+    && hex_nibble 65 == 10 && hex_nibble 70 == 15
+    && hex_nibble 47 == -1 && hex_nibble 58 == -1
+    && hex_nibble 64 == -1 && hex_nibble 71 == -1
+    && hex_nibble 96 == -1 && hex_nibble 103 == -1
+    && hex_nibble 0 == -1 && hex_nibble 255 == -1
+  in
+  let ok_b64 =
+    b64_val 65 == 0 && b64_val 90 == 25
+    && b64_val 97 == 26 && b64_val 122 == 51
+    && b64_val 48 == 52 && b64_val 57 == 61
+    && b64_val 43 == 62 && b64_val 47 == 63
+    && b64_val 61 == -1 && b64_val 45 == -1 && b64_val 95 == -1
+    && b64_val 32 == -1 && b64_val 0 == -1 && b64_val 255 == -1
+  in
+  if ok_rw && ok_eof && ok_hex && ok_b64 then "ok" else "fail"
+
+export def bytes_u64_encode s =
+  match bytes_to_int s with
+  | <"some" | n> ->
+      let le = u64_le n in
+      let be = u64_be n in
+      let rle = match read_u64_le ("\xaa" ++ le) 1 with | <"ok" | v> -> int_to_bytes v | _ -> "err" in
+      let rbe = match read_u64_be ("\xaa" ++ be) 1 with | <"ok" | v> -> int_to_bytes v | _ -> "err" in
+      hex_encode le ++ "|" ++ hex_encode be ++ "|" ++ rle ++ "|" ++ rbe
+  | _ -> "parse_err"
+TUNA
+
+cat > "$work/drv_date.tuna" <<'TUNA'
+import "core/std" [bytes_split, bytes_to_int, int_to_bytes]
+import "core/date" [
+  is_leap_year, days_in_year, days_in_month,
+  days_from_civil, civil_to_days, days_to_ymd,
+  date_to_epoch_days, epoch_days_to_date,
+  is_valid_date, make_date, format_date, format_ymd,
+  parse_date, parse_date_compact,
+  day_of_week, iso_weekday, day_of_year, is_end_of_month,
+  date_cmp, date_add_days, date_diff_days, add_months,
+  nth_weekday_in_month, dt_to_epoch, epoch_to_dt
+]
+
+def to_i s =
+  match bytes_to_int s with
+  | <"some" | n> -> n
+  | _ -> 0
+
+export def eval_date_days s =
+  match bytes_split "," s with
+  | [ ys; ms; ds ] ->
+      let y = to_i ys in
+      let m = to_i ms in
+      let d = to_i ds in
+      let z = days_from_civil y m d in
+      let rt = match days_to_ymd z with | <ry, rm, rd> -> format_ymd ry rm rd | _ -> "err" in
+      int_to_bytes z ++ "|" ++ int_to_bytes (civil_to_days y m d) ++ "|" ++ rt
+        ++ "|" ++ int_to_bytes (day_of_week z) ++ "|" ++ int_to_bytes (iso_weekday z)
+  | _ -> "bad_args"
+
+export def eval_dt_epoch s =
+  match bytes_split "," s with
+  | [ ys; ms; ds; hhs; mms; sss ] ->
+      let ep = dt_to_epoch (to_i ys) (to_i ms) (to_i ds) (to_i hhs) (to_i mms) (to_i sss) in
+      let back =
+        match epoch_to_dt ep with
+        | <"dt" | y, m, d, hh, mm, ss> ->
+            int_to_bytes y ++ "," ++ int_to_bytes m ++ "," ++ int_to_bytes d
+            ++ "," ++ int_to_bytes hh ++ "," ++ int_to_bytes mm ++ "," ++ int_to_bytes ss
+        | _ -> "err"
+      in
+      int_to_bytes ep ++ "|" ++ back
+  | _ -> "bad_args"
+
+export def run_date_suite _ =
+  let ok_leaps =
+    is_leap_year 1600 && not (is_leap_year 1700) && not (is_leap_year 1800)
+    && not (is_leap_year 1900) && is_leap_year 2000 && not (is_leap_year 2100)
+    && is_leap_year 2024 && not (is_leap_year 2025) && is_leap_year 2400
+    && is_leap_year 0 && not (is_leap_year (-1)) && is_leap_year (-4)
+    && not (is_leap_year (-100)) && is_leap_year (-400)
+    && days_in_year 1900 == 365 && days_in_year 2000 == 366
+    && days_in_month 1900 2 == 28 && days_in_month 2000 2 == 29
+    && days_in_month 2024 0 == 0 && days_in_month 2024 13 == 0
+  in
+  let ok_neg =
+    days_from_civil 0 1 1 - days_from_civil (-1) 12 31 == 1
+    && days_from_civil (-4) 3 1 - days_from_civil (-4) 2 29 == 1
+    && days_from_civil (-100) 3 1 - days_from_civil (-100) 2 28 == 1
+    && days_from_civil (-400) 3 1 - days_from_civil (-400) 2 29 == 1
+    && days_to_ymd (days_from_civil (-400) 2 29) == <-400, 2, 29>
+    && days_to_ymd (days_from_civil (-1) 12 31) == <-1, 12, 31>
+  in
+  let ok_eom =
+    let jan31 = { year = 2024; month = 1; day = 31 } in
+    let feb29 = { year = 2024; month = 2; day = 29 } in
+    let feb28 = { year = 2025; month = 2; day = 28 } in
+    let mar31 = { year = 2024; month = 3; day = 31 } in
+    let mar31_23 = { year = 2023; month = 3; day = 31 } in
+    add_months jan31 1 true == feb29
+    && add_months jan31 1 false == feb29
+    && add_months feb29 1 true == mar31
+    && add_months feb29 1 false == { year = 2024; month = 3; day = 29 }
+    && add_months feb29 12 true == feb28
+    && add_months feb28 1 true == { year = 2025; month = 3; day = 31 }
+    && add_months feb28 1 false == { year = 2025; month = 3; day = 28 }
+    && add_months mar31 (-1) true == feb29
+    && add_months mar31_23 (-1) true == { year = 2023; month = 2; day = 28 }
+    && add_months { year = 2024; month = 1; day = 15 } (-2) false == { year = 2023; month = 11; day = 15 }
+    && is_end_of_month feb29 && is_end_of_month feb28 && not (is_end_of_month { year = 2024; month = 2; day = 28 })
+  in
+  let ok_parse =
+    format_date (epoch_days_to_date (date_to_epoch_days { year = 2024; month = 2; day = 29 })) == "2024-02-29"
+    && parse_date "  2000-02-29 \t" == <"ok" | { year = 2000; month = 2; day = 29 }>
+    && parse_date "-0400-02-29" == <"ok" | { year = -400; month = 2; day = 29 }>
+    && parse_date_compact "20240229" == <"ok" | { year = 2024; month = 2; day = 29 }>
+    && (match parse_date "1900-02-29" with | <"err" | _> -> true | _ -> false)
+    && (match make_date 1900 2 29 with | <"err" | _> -> true | _ -> false)
+    && not (is_valid_date 1900 2 29)
+    && day_of_year 2000 12 31 == 366
+    && day_of_year 1900 12 31 == 365
+    && date_cmp { year = 2024; month = 1; day = 1 } { year = 2024; month = 1; day = 2 } == -1
+    && date_add_days { year = 2024; month = 2; day = 28 } 2 == { year = 2024; month = 3; day = 1 }
+    && date_diff_days { year = 2024; month = 2; day = 28 } { year = 2024; month = 3; day = 1 } == 2
+    && nth_weekday_in_month 2024 11 4 4 == <"some" | 28>
+    && nth_weekday_in_month 2024 2 5 4 == <"some" | 29>
+    && nth_weekday_in_month 2025 2 5 4 == <"none" |>
+  in
+  if ok_leaps && ok_neg && ok_eom && ok_parse then "ok" else "fail"
+TUNA
+
+cat > "$work/drv_decimal_fp.tuna" <<'TUNA'
+import "core/std" [bytes_split, bytes_to_int, int_to_bytes]
+import "core/decimal" [
+  pow10_int, md_add, md_dub, mul_div_slow, mul_div_u, mul_div, mul_div_round,
+  parse_sign, find_dot, parse_body,
+  dec_make, dec_from_int, dec_coeff, dec_scale, dec_parse, dec_to_string,
+  dec_rescale, dec_neg, dec_abs, dec_cmp, dec_add, dec_sub, dec_mul, dec_div
+]
+import "core/fp" [
+  fp_scale, fp15_scale, bps_scale, pct_scale,
+  fp_from_int, fp_from_bps, fp_from_pct, fp_from_parts, fp_parse, fp_format,
+  fp_add, fp_sub, fp_neg, fp_abs, fp_clamp, fp_min, fp_max,
+  fp_mul, fp_div, fp_mul_div, fp15_mul, fp15_div, fp_lerp,
+  fp_pow_int, fp_sqrt, ln_series, fp_ln, fp_exp, fp_pow
+]
+
+def to_i s =
+  match bytes_to_int s with
+  | <"some" | n> -> n
+  | _ -> 0
+
+export def eval_mul_div s =
+  match bytes_split "," s with
+  | [ as; bs; ds; ms ] ->
+      let a = to_i as in
+      let b = to_i bs in
+      let d = to_i ds in
+      let mode =
+        cond
+        | ms == "half_up" -> #half_up
+        | ms == "half_even" -> #half_even
+        | ms == "floor" -> #floor
+        | ms == "ceil" -> #ceil
+        | _ -> #trunc
+      in
+      (match mul_div_round a b d mode with
+       | <"ok" | v> -> "ok:" ++ int_to_bytes v
+       | <"err" | e> -> "err:" ++ e
+       | _ -> "bad")
+  | _ -> "bad_args"
+
+export def eval_dec_arith s =
+  match bytes_split "|" s with
+  | [ sa; sb; sc ] ->
+      let sc_i = to_i sc in
+      (match <dec_parse sa, dec_parse sb> with
+       | << "ok" | da >, < "ok" | db >> ->
+           let sum = dec_to_string (dec_add da db) in
+           let diff = dec_to_string (dec_sub da db) in
+           let prod = dec_to_string (dec_mul da db) in
+           let quot =
+             match dec_div da db sc_i with
+             | <"ok" | q> -> dec_to_string q
+             | <"err" | e> -> "err:" ++ e
+             | _ -> "bad"
+           in
+           sum ++ "|" ++ diff ++ "|" ++ prod ++ "|" ++ quot
+       | _ -> "parse_err")
+  | _ -> "bad_args"
+
+export def eval_fp_op s =
+  match bytes_split "|" s with
+  | [ op; arg1; arg2 ] ->
+      let x = to_i arg1 in
+      let y = to_i arg2 in
+      cond
+      | op == "sqrt" ->
+          (match fp_sqrt x with | <"ok" | v> -> int_to_bytes v | <"err" | e> -> "err:" ++ e | _ -> "bad")
+      | op == "ln" ->
+          (match fp_ln x with | <"ok" | v> -> int_to_bytes v | <"err" | e> -> "err:" ++ e | _ -> "bad")
+      | op == "exp" ->
+          (match fp_exp x with | <"ok" | v> -> int_to_bytes v | <"err" | e> -> "err:" ++ e | _ -> "bad")
+      | op == "pow" ->
+          (match fp_pow x y with | <"ok" | v> -> int_to_bytes v | <"err" | e> -> "err:" ++ e | <"err" | _> -> "err" | _ -> "bad")
+      | op == "mul" -> int_to_bytes (fp_mul x y)
+      | op == "div" ->
+          (match fp_div x y with | <"ok" | v> -> int_to_bytes v | <"err" | e> -> "err:" ++ e | _ -> "bad")
+      | _ -> "bad_op"
+  | _ -> "bad_args"
+
+export def run_decimal_fp_suite _ =
+  let big62 = 4611686018427387904 in
+  let big_md =
+    mul_div big62 big62 big62 == <"ok" | big62>
+    && mul_div 4000000000000000000 3000000000000000000 6000000000000000000 == <"ok" | 2000000000000000000>
+    && mul_div_slow 4000000000000000000 3000000000000000000 6000000000000000000 == <2000000000000000000, 0>
+    && mul_div_u 1000000000000000000 5 2 == 2500000000000000000
+    && md_add 1 3 2 4 5 == <4, 2>
+    && md_dub 2 3 5 == <5, 1>
+  in
+  let ok_dec =
+    dec_to_string (dec_rescale (dec_make (-125) 2) 1) == "-1.3"
+    && dec_to_string (dec_rescale (dec_make 5 1) 3) == "0.500"
+    && dec_cmp (dec_make 12 1) (dec_make 1200 3) == 0
+    && dec_coeff (dec_abs (dec_neg (dec_from_int 7))) == 7
+    && dec_scale (dec_make 42 (-2)) == 0
+    && dec_coeff (dec_make 42 (-2)) == 4200
+    && parse_sign "-0.5" == <"ok" | <true, "0.5">>
+    && find_dot "abc" == <"none" |>
+    && parse_body false "1.5" 12 == <"ok" | 1500000000000>
+  in
+  let ok_fp =
+    fp_mul 2000000000000000000 3000000000000 == 6000000000000000000
+    && fp15_mul 30000000000000000 2000000000000000 == 60000000000000000
+    && fp15_div 3000000000000000 2000000000000000 == <"ok" | 1500000000000000>
+    && fp_mul_div 3000000000000 4000000000000 6000000000000 == <"ok" | 2000000000000>
+    && fp_pow_int 3000000000000 4 == <"ok" | 81000000000000>
+    && fp_pow_int 2000000000000 (-3) == <"ok" | 125000000000>
+    && fp_pow_int 0 (-2) == <"err" | "div_by_zero">
+    && fp_format 3 (fp_from_bps 125) == "0.013"
+    && fp_format 2 (fp_from_pct 5) == "0.05"
+    && fp_parse "1.25" == <"ok" | fp_from_parts false 1 250000000000>
+    && fp_lerp (fp_from_int 10) (fp_from_int 20) 250000000000 == fp_from_int 12 + 500000000000
+    && fp_clamp 0 10 99 == 10 && fp_min 3 9 == 3 && fp_max 3 9 == 9
+    && fp_add 1 2 == 3 && fp_sub 5 8 == (-3) && fp_neg (-4) == 4 && fp_abs (-4) == 4
+    && fp_scale == 1000000000000 && fp15_scale == 1000000000000000
+    && bps_scale == 100000000 && pct_scale == 10000000000
+    && pow10_int 3 == 1000 && ln_series 0 == 0
+  in
+  if big_md && ok_dec && ok_fp then "ok" else "fail"
+TUNA
+
+cat > "$work/drv_intmap.tuna" <<'TUNA'
+import "core/std" [int_to_bytes]
+import "core/intmap" [
+  iset_empty, iset_singleton, iset_mem, iset_has, iset_add, iset_del,
+  iset_from_list, iset_to_list, iset_union, iset_inter, iset_diff,
+  iset_subset, iset_eq, iset_size, iset_is_empty, iset_min, iset_max,
+  iset_filter, iset_map, iset_fold,
+  imap_empty, imap_get, imap_get_or, imap_has, imap_set, imap_del,
+  imap_from_list, imap_to_list, imap_keys, imap_vals, imap_size,
+  imap_is_empty, imap_map, imap_filter, imap_fold, imap_merge, imap_add_iset
+]
+
+def check_set_laws a b c =
+  let u_ab = iset_union a b in
+  let u_ba = iset_union b a in
+  let i_ab = iset_inter a b in
+  let i_ba = iset_inter b a in
+  iset_eq u_ab u_ba
+  && iset_eq i_ab i_ba
+  && iset_eq (iset_union u_ab c) (iset_union a (iset_union b c))
+  && iset_eq (iset_inter a (iset_union b c)) (iset_union i_ab (iset_inter a c))
+  && iset_eq (iset_union a []) a
+  && iset_eq (iset_inter a []) []
+  && iset_eq (iset_diff a a) []
+  && iset_subset i_ab a
+  && iset_subset a u_ab
+  && iset_eq (iset_diff a b) (iset_diff a i_ab)
+  && iset_size u_ab == iset_size a + iset_size b - iset_size i_ab
+
+export def run_intmap_suite _ =
+  let e = iset_empty <> in
+  let s1 = iset_from_list [ 10; -5; 3; 10; 0; -5; 7 ] in
+  let s2 = iset_from_list [ -5; 1; 3; 8; 10; 20 ] in
+  let s3 = iset_from_list [ -100; 0; 3; 20; 99 ] in
+  let ok_laws =
+    check_set_laws e s1 s2
+    && check_set_laws s1 s2 s3
+    && check_set_laws (iset_singleton 3) s1 s3
+  in
+  let ok_ops =
+    iset_is_empty e
+    && iset_to_list s1 == [ -5; 0; 3; 7; 10 ]
+    && iset_add 3 s1 == s1
+    && iset_del 99 s1 == s1
+    && iset_to_list (iset_del 3 (iset_add 4 s1)) == [ -5; 0; 4; 7; 10 ]
+    && iset_mem 7 s1 && iset_has (-5) s1 && not (iset_mem 2 s1)
+    && iset_min s1 == <"some" | -5> && iset_max s1 == <"some" | 10>
+    && iset_min e == <"none" |> && iset_max e == <"none" |>
+    && iset_filter (fn x -> x > 0) s1 == [ 3; 7; 10 ]
+    && iset_map (fn x -> x / 5) [ -5; 0; 5; 6; 10; 11 ] == [ -1; 0; 1; 2 ]
+    && iset_fold (fn acc x -> acc + x) 0 s1 == 15
+  in
+  let m0 = imap_empty <> in
+  let m1 =
+    m0 |> imap_set 5 "five" |> imap_set (-2) "neg2" |> imap_set 0 "zero"
+    |> imap_set 5 "FIVE"
+  in
+  let m2 = imap_from_list [ <0, "Z">; <2, "two">; <-2, "N2">; <0, "Z2"> ] in
+  let merged = imap_merge (fn k v1 v2 -> v1 ++ "+" ++ v2) m1 m2 in
+  let grp = m0 |> imap_add_iset 10 3 |> imap_add_iset 10 1 |> imap_add_iset 10 3 |> imap_add_iset (-1) 9 in
+  let ok_map =
+    imap_is_empty m0 && imap_size m0 == 0
+    && imap_get 0 m0 == <"none" |>
+    && imap_get_or 0 "dflt" m0 == "dflt"
+    && imap_has (-2) m1 && not (imap_has 99 m1)
+    && imap_get 5 m1 == <"some" | "FIVE">
+    && imap_keys m1 == [ -2; 0; 5 ]
+    && imap_vals m1 == [ "neg2"; "zero"; "FIVE" ]
+    && imap_to_list (imap_del 0 m1) == [ <-2, "neg2">; <5, "FIVE"> ]
+    && imap_del 99 m1 == m1
+    && imap_size m1 == 3
+    && imap_to_list m2 == [ <-2, "N2">; <0, "Z2">; <2, "two"> ]
+    && merged == [ <-2, "neg2+N2">; <0, "zero+Z2">; <2, "two">; <5, "FIVE"> ]
+    && imap_merge (fn _ a b -> a) m1 [] == m1
+    && imap_merge (fn _ a b -> a) [] m2 == m2
+    && imap_map (fn k v -> int_to_bytes k ++ ":" ++ v) m2 == [ <-2, "-2:N2">; <0, "0:Z2">; <2, "2:two"> ]
+    && imap_filter (fn k _ -> k >= 0) m2 == [ <0, "Z2">; <2, "two"> ]
+    && imap_fold (fn acc k _ -> acc + k) 0 m2 == 0
+    && imap_to_list grp == [ <-1, [ 9 ]>; <10, [ 1; 3 ]> ]
+  in
+  if ok_laws && ok_ops && ok_map then "ok" else "fail"
+TUNA
+
+cat > "$work/drv_float.tuna" <<'TUNA'
+import "core/std" [bytes_split, bytes_to_int, int_to_bytes]
+import "core/bytes" [hex_encode, hex_decode]
+import "core/float" [
+  f64_zero, f64_neg_zero, f64_one, f64_neg_one, f64_half,
+  f64_pos_inf, f64_neg_inf, f64_nan, f64_pi, f64_ln2, f64_sqrt2,
+  f64_sign_bit, f64_is_finite, f64_is_nan, f64_is_inf, f64_is_zero,
+  f64_pack, f64_unpack, align_shift, add_core,
+  f64_neg, f64_abs, f64_add, f64_sub, f64_mul, f64_div, f64_sqrt, f64_exp, f64_poly,
+  f64_from_int, f64_trunc_int, f64_round_int, f64_from_rational, f64_ldexp,
+  f64_cmp, f64_eq, f64_lt, f64_le, f64_gt, f64_ge, f64_min, f64_max, f64_abs_diff, f64_close,
+  f64_to_le_bytes, f64_from_le_bytes, f64_to_be_bytes, f64_from_be_bytes
+]
+
+def to_i s =
+  match bytes_to_int s with
+  | <"some" | n> -> n
+  | _ -> 0
+
+export def eval_f64_bytes s =
+  let b = to_i s in
+  let le = f64_to_le_bytes b in
+  let be = f64_to_be_bytes b in
+  let rle = match f64_from_le_bytes ("\x00" ++ le) 1 with | <"ok" | v> -> int_to_bytes v | _ -> "err" in
+  let rbe = match f64_from_be_bytes ("\x00" ++ be) 1 with | <"ok" | v> -> int_to_bytes v | _ -> "err" in
+  hex_encode le ++ "|" ++ hex_encode be ++ "|" ++ rle ++ "|" ++ rbe
+
+export def eval_f64_op s =
+  match bytes_split "," s with
+  | [ op; sa; sb ] ->
+      let a = to_i sa in
+      let b = to_i sb in
+      cond
+      | op == "add" -> int_to_bytes (f64_add a b)
+      | op == "sub" -> int_to_bytes (f64_sub a b)
+      | op == "mul" -> int_to_bytes (f64_mul a b)
+      | op == "div" -> int_to_bytes (f64_div a b)
+      | op == "sqrt" -> int_to_bytes (f64_sqrt a)
+      | op == "exp" -> int_to_bytes (f64_exp a)
+      | op == "from_int" -> int_to_bytes (f64_from_int a)
+      | op == "trunc" -> int_to_bytes (f64_trunc_int a)
+      | op == "round" -> int_to_bytes (f64_round_int a)
+      | op == "ldexp" -> int_to_bytes (f64_ldexp a b)
+      | op == "rat" -> int_to_bytes (f64_from_rational a b)
+      | _ -> "bad_op"
+  | _ -> "bad_args"
+
+export def run_float_suite _ =
+  let ok_eof =
+    (match f64_from_le_bytes "\x00\x01\x02" 0 with | <"err" | _> -> true | _ -> false)
+    && (match f64_from_be_bytes "\x00\x01\x02" 0 with | <"err" | _> -> true | _ -> false)
+    && (match f64_from_le_bytes (f64_to_le_bytes f64_one) 1 with | <"err" | _> -> true | _ -> false)
+  in
+  let ok_special =
+    f64_is_nan (f64_add f64_pos_inf f64_neg_inf)
+    && f64_is_nan (f64_sub f64_pos_inf f64_pos_inf)
+    && f64_is_nan (f64_mul f64_neg_zero f64_pos_inf)
+    && f64_is_nan (f64_div f64_neg_zero f64_zero)
+    && f64_is_nan (f64_div f64_pos_inf f64_neg_inf)
+    && f64_is_nan (f64_sqrt (-1))
+    && f64_div f64_one f64_neg_zero == f64_neg_inf
+    && f64_div f64_neg_one f64_neg_zero == f64_pos_inf
+    && f64_add f64_neg_zero f64_neg_zero == f64_neg_zero
+    && f64_add f64_neg_zero f64_zero == f64_zero
+    && f64_sub f64_neg_zero f64_zero == f64_neg_zero
+    && f64_mul f64_neg_one f64_zero == f64_neg_zero
+    && f64_is_zero (f64_ldexp f64_one (-1100))
+    && f64_ldexp f64_one 1024 == f64_pos_inf
+    && f64_is_nan (f64_exp f64_nan)
+    && f64_exp (f64_from_int 800) == f64_pos_inf
+    && f64_exp (f64_from_int (-800)) == f64_zero
+  in
+  let ok_denorm =
+    let min_sub = 1 in
+    let neg_min_sub = f64_neg min_sub in
+    f64_is_finite min_sub && not (f64_is_zero min_sub)
+    && f64_unpack min_sub == <0, -1074, 4503599627370496>
+    && f64_add min_sub min_sub == 2
+    && f64_add min_sub neg_min_sub == f64_zero
+    && f64_mul (f64_from_int 2) min_sub == 2
+    && f64_div (f64_from_int 2) (f64_from_int 2) == f64_one
+    && f64_lt min_sub (f64_ldexp f64_one (-1022))
+    && f64_gt min_sub f64_zero
+    && f64_lt neg_min_sub f64_zero
+  in
+  let ok_cmp =
+    f64_eq f64_zero f64_neg_zero
+    && f64_cmp f64_zero f64_neg_zero == 0
+    && f64_cmp f64_neg_one f64_one == -1
+    && f64_cmp f64_pos_inf f64_one == 1
+    && f64_min f64_neg_zero f64_zero == f64_neg_zero
+    && f64_max f64_neg_zero f64_zero == f64_zero
+    && f64_is_nan (f64_min f64_nan f64_one)
+    && f64_is_nan (f64_max f64_one f64_nan)
+    && not (f64_eq f64_nan f64_nan)
+    && not (f64_lt f64_nan f64_one)
+    && not (f64_le f64_one f64_nan)
+    && not (f64_gt f64_nan f64_one)
+    && not (f64_ge f64_one f64_nan)
+    && f64_sign_bit f64_neg_zero == 1
+    && f64_is_inf f64_neg_inf
+    && f64_pack 1 0 4503599627370496 == f64_neg_one
+    && add_core 0 0 4503599627370496 0 0 4503599627370496 == f64_from_int 2
+    && align_shift 4503599627370497 1 == <2251799813685248, true, false>
+    && f64_poly [f64_one; f64_from_int 2; f64_from_int 3] (f64_from_int 4) == f64_from_int 27
+    && f64_abs_diff f64_pi f64_sqrt2 != 0
+    && f64_close f64_ln2 f64_ln2 (f64_ldexp f64_one (-50))
+    && f64_half == f64_from_rational 1 2
+  in
+  if ok_eof && ok_special && ok_denorm && ok_cmp then "ok" else "fail"
+TUNA
+
+cat > "$work/drv_hash.tuna" <<'TUNA'
+import "core/std" [bytes_split, bytes_to_int, int_to_bytes, bytes_slice, bytes_len]
+import "core/bytes" [hex_encode, hex_decode]
+import "core/hash" [
+  crc32_lut, crc32, crc32_hex, crc32c, crc32c_hex, adler32,
+  fnv1a64_pair, fnv1a64, fnv1a64_hex,
+  sha256_hex, sha256_bytes, sha1_hex, sha1_bytes,
+  sha512, sha512_hex, sha384, sha384_hex,
+  ripemd160, ripemd160_hex, hash160, hash160_hex,
+  keccak_theta, rho_pi, chi, keccak_iota, keccak_round, keccak_f1600, keccak_permute_bytes,
+  sha3_224, sha3_224_hex, sha3_256, sha3_256_hex,
+  sha3_384, sha3_384_hex, sha3_512, sha3_512_hex,
+  keccak256, keccak256_hex, shake128, shake256,
+  sha3_init, sha3_update, sha3_final
+]
+
+def to_i s =
+  match bytes_to_int s with
+  | <"some" | n> -> n
+  | _ -> 0
+
+export def eval_hash s =
+  match bytes_split "|" s with
+  | [ alg; hex_in; param ] ->
+      let msg = match hex_decode hex_in with | <"ok" | b> -> b | _ -> "" in
+      let n = to_i param in
+      cond
+      | alg == "crc32" -> int_to_bytes (crc32 msg) ++ "|" ++ crc32_hex msg
+      | alg == "crc32c" -> int_to_bytes (crc32c msg) ++ "|" ++ crc32c_hex msg
+      | alg == "adler32" -> int_to_bytes (adler32 msg)
+      | alg == "fnv1a64" -> fnv1a64_hex msg
+      | alg == "sha256" -> sha256_hex msg ++ "|" ++ hex_encode (sha256_bytes msg)
+      | alg == "sha1" -> sha1_hex msg ++ "|" ++ hex_encode (sha1_bytes msg)
+      | alg == "sha512" -> sha512_hex msg ++ "|" ++ hex_encode (sha512 msg)
+      | alg == "sha384" -> sha384_hex msg ++ "|" ++ hex_encode (sha384 msg)
+      | alg == "ripemd160" -> ripemd160_hex msg ++ "|" ++ hex_encode (ripemd160 msg)
+      | alg == "hash160" -> hash160_hex msg ++ "|" ++ hex_encode (hash160 msg)
+      | alg == "sha3_224" -> sha3_224_hex msg ++ "|" ++ hex_encode (sha3_224 msg)
+      | alg == "sha3_256" -> sha3_256_hex msg ++ "|" ++ hex_encode (sha3_256 msg)
+      | alg == "sha3_384" -> sha3_384_hex msg ++ "|" ++ hex_encode (sha3_384 msg)
+      | alg == "sha3_512" -> sha3_512_hex msg ++ "|" ++ hex_encode (sha3_512 msg)
+      | alg == "keccak256" -> keccak256_hex msg ++ "|" ++ hex_encode (keccak256 msg)
+      | alg == "shake128" ->
+          (match shake128 msg n with | <"ok" | o> -> "ok:" ++ hex_encode o | _ -> "err")
+      | alg == "shake256" ->
+          (match shake256 msg n with | <"ok" | o> -> "ok:" ++ hex_encode o | _ -> "err")
+      | _ -> "bad_alg"
+  | _ -> "bad_args"
+
+export def run_hash_stream hex_in =
+  let msg = match hex_decode hex_in with | <"ok" | b> -> b | _ -> "" in
+  let n = bytes_len msg in
+  let c1_len = if n >= 70 then 70 else n / 2 in
+  let c2_len = if n >= 150 then 80 else 0 in
+  let p1 = bytes_slice msg 0 c1_len in
+  let p2 = bytes_slice msg c1_len c2_len in
+  let p3 = bytes_slice msg (c1_len + c2_len) (n - c1_len - c2_len) in
+  match sha3_init 136 6 with
+  | <"ok" | ctx0> ->
+      (match sha3_update ctx0 p1 with
+       | <"ok" | ctx1> ->
+           (match sha3_update ctx1 p2 with
+            | <"ok" | ctx2> ->
+                (match sha3_update ctx2 p3 with
+                 | <"ok" | ctx3> ->
+                     (match sha3_final ctx3 32 with
+                      | <"ok" | <out, ctx_done>> ->
+                          let err_after_fin =
+                            (match sha3_update ctx_done "x" with | <"err" | _> -> true | _ -> false)
+                            && (match sha3_final ctx_done 32 with | <"err" | _> -> true | _ -> false)
+                            && (match sha3_init 7 6 with | <"err" | _> -> true | _ -> false)
+                          in
+                          if out == sha3_256 msg && err_after_fin then hex_encode out else "mismatch"
+                      | _ -> "final_err")
+                 | _ -> "u3_err")
+            | _ -> "u2_err")
+       | _ -> "u1_err")
+  | _ -> "init_err"
+TUNA
+
+cat > "$work/drv_crypto.tuna" <<'TUNA'
+import "core/std" [bytes_split, bytes_to_int, int_to_bytes, bytes_repeat]
+import "core/bytes" [hex_encode, hex_decode]
+import "core/crypto" [
+  ct_eq, ct_hex_eq,
+  hmac_sha256, hmac_sha256_hex, hmac_sha512, hmac_sha512_hex,
+  hkdf_extract, hkdf_expand, hkdf_sha256, pbkdf2_hmac_sha256,
+  bn_zero, bn_one, bn_trim, bn_from_int, bn_to_int, bn_cmp, bn_eq, bn_is_zero,
+  bn_bit_len, bn_from_be_bytes, bn_to_be_bytes, bn_from_le_bytes, bn_to_le_bytes,
+  bn_add, bn_sub, bn_mul, bn_mul_small, bn_div_mod, bn_mod, bn_pow_mod,
+  fe_zero, fe_one, fe_add, fe_sub, fe_neg, fe_mul, fe_sq, fe_mul_small,
+  fe_invert, fe_canon, fe_cswap, fe_from_bytes, fe_to_bytes,
+  x25519, x25519_base
+]
+
+def to_i s =
+  match bytes_to_int s with
+  | <"some" | n> -> n
+  | _ -> 0
+
+def dec_hex h =
+  match hex_decode h with | <"ok" | b> -> b | _ -> ""
+
+export def eval_hmac s =
+  match bytes_split "|" s with
+  | [ alg; kh; mh ] ->
+      let k = dec_hex kh in
+      let m = dec_hex mh in
+      if alg == "sha256" then hmac_sha256_hex k m ++ "|" ++ hex_encode (hmac_sha256 k m)
+      else hmac_sha512_hex k m ++ "|" ++ hex_encode (hmac_sha512 k m)
+  | _ -> "bad_args"
+
+export def eval_hkdf s =
+  match bytes_split "|" s with
+  | [ salt_h; ikm_h; info_h; len_s ] ->
+      let salt = dec_hex salt_h in
+      let ikm = dec_hex ikm_h in
+      let info = dec_hex info_h in
+      let out_len = to_i len_s in
+      let prk = hkdf_extract salt ikm in
+      let exp_r = match hkdf_expand prk info out_len with | <"ok" | o> -> hex_encode o | _ -> "err" in
+      let full_r = match hkdf_sha256 salt ikm info out_len with | <"ok" | o> -> hex_encode o | _ -> "err" in
+      hex_encode prk ++ "|" ++ exp_r ++ "|" ++ full_r
+  | _ -> "bad_args"
+
+export def eval_pbkdf2 s =
+  match bytes_split "|" s with
+  | [ pw_h; salt_h; iter_s; len_s ] ->
+      let pw = dec_hex pw_h in
+      let salt = dec_hex salt_h in
+      (match pbkdf2_hmac_sha256 pw salt (to_i iter_s) (to_i len_s) with
+       | <"ok" | dk> -> hex_encode dk
+       | <"err" | e> -> "err:" ++ e
+       | _ -> "bad")
+  | _ -> "bad_args"
+
+export def eval_bn s =
+  match bytes_split "|" s with
+  | [ ah; bh; mh ] ->
+      let a = bn_from_be_bytes (dec_hex ah) in
+      let b = bn_from_be_bytes (dec_hex bh) in
+      let m = bn_from_be_bytes (dec_hex mh) in
+      let dm =
+        match bn_div_mod a b with
+        | <"ok" | <q, r>> -> hex_encode (bn_to_be_bytes q) ++ "," ++ hex_encode (bn_to_be_bytes r)
+        | <"err" | e> -> "err:" ++ e
+        | _ -> "bad"
+      in
+      let pm = hex_encode (bn_to_be_bytes (bn_pow_mod a b m)) in
+      let sum_h = hex_encode (bn_to_be_bytes (bn_add a b)) in
+      let prod_h = hex_encode (bn_to_be_bytes (bn_mul a b)) in
+      let diff_h = hex_encode (bn_to_be_bytes (bn_sub a b)) in
+      sum_h ++ "|" ++ diff_h ++ "|" ++ prod_h ++ "|" ++ dm ++ "|" ++ pm
+  | _ -> "bad_args"
+
+export def eval_x25519 s =
+  match bytes_split "|" s with
+  | [ "base"; scalar_h ] ->
+      (match x25519_base (dec_hex scalar_h) with
+       | <"ok" | out> -> hex_encode out
+       | <"err" | e> -> "err:" ++ e
+       | _ -> "bad")
+  | [ "dh"; scalar_h; u_h ] ->
+      (match x25519 (dec_hex scalar_h) (dec_hex u_h) with
+       | <"ok" | out> -> hex_encode out
+       | <"err" | e> -> "err:" ++ e
+       | _ -> "bad")
+  | [ "fe_inv"; x_h ] ->
+      let x = fe_from_bytes (dec_hex x_h) in
+      let inv = fe_invert x in
+      let prod = fe_canon (fe_mul x inv) in
+      hex_encode (fe_to_bytes prod) ++ "|" ++ hex_encode (fe_to_bytes inv)
+  | _ -> "bad_args"
+
+export def run_crypto_suite _ =
+  let a = bn_from_be_bytes "\x12\x34\x56\x78\x9a\xbc\xde\xf0\x11\x22\x33\x44" in
+  let le_rt = bn_from_le_bytes (bn_to_le_bytes a) == a in
+  let ct_ok =
+    ct_eq "abc" "abc" && not (ct_eq "abc" "abd") && not (ct_eq "ab" "abc")
+    && ct_hex_eq "AbCd09" "aBcD09" && not (ct_hex_eq "abcd" "abce") && not (ct_hex_eq "zz" "zz")
+  in
+  let fe_ok =
+    let f = fe_from_bytes ("\x2a" ++ bytes_repeat 31 "\x00") in
+    let f2 = fe_sq f in
+    let f_m = fe_mul_small f (-3) in
+    let f_sum = fe_canon (fe_add (fe_mul_small f 3) f_m) in
+    fe_to_bytes f_sum == fe_to_bytes fe_zero
+    && fe_to_bytes (fe_canon (fe_sub f2 (fe_mul f f))) == fe_to_bytes fe_zero
+    && fe_cswap 1 (<fe_zero, fe_one>) == <fe_one, fe_zero>
+    && fe_bit_ok
+  where fe_bit_ok = bn_bit_len (bn_from_int 256) == 9
+    && bn_cmp (bn_mul_small (bn_from_int 70000) 70000) (bn_from_int 4900000000) == 0
+    && bn_to_int (bn_from_int 123456789) == <"ok" | 123456789>
+    && bn_eq (bn_trim [ 1; 0; 0 ]) bn_one
+    && bn_is_zero bn_zero
+  in
+  if le_rt && ct_ok && fe_ok then "ok" else "fail"
+TUNA
+
+cat > "$work/drv_deflate.tuna" <<'TUNA'
+import "core/std" [bytes_split, bytes_to_int, bytes_len]
+import "core/bytes" [hex_encode, hex_decode]
+import "core/deflate" [
+  cl_order, len_bases, len_extras, dist_bases, dist_extras,
+  len_base, len_extra, dist_base, dist_extra,
+  fixed_litlen_lengths, fixed_dist_lengths,
+  canonical_codes, kraft_scaled, validate_lengths,
+  deflate, deflate_level, inflate, inflate_max,
+  zlib_compress, zlib_decompress, gzip_compress, gzip_decompress
+]
+
+def to_i s =
+  match bytes_to_int s with
+  | <"some" | n> -> n
+  | _ -> 0
+
+def dec_hex h =
+  match hex_decode h with | <"ok" | b> -> b | _ -> ""
+
+export def eval_deflate s =
+  match bytes_split "|" s with
+  | [ op; param; hex_in ] ->
+      let data = dec_hex hex_in in
+      let n = to_i param in
+      cond
+      | op == "deflate" ->
+          (match deflate data with
+           | <"ok" | out> -> "ok:" ++ hex_encode out
+           | <"err" | <tag, _, _>> -> "err:" ++ tag
+           | _ -> "bad")
+      | op == "deflate_lvl" ->
+          (match deflate_level data n with
+           | <"ok" | out> -> "ok:" ++ hex_encode out
+           | <"err" | <tag, _, _>> -> "err:" ++ tag
+           | _ -> "bad")
+      | op == "inflate" ->
+          (match inflate data with
+           | <"ok" | out> -> "ok:" ++ hex_encode out
+           | <"err" | <tag, _, _>> -> "err:" ++ tag
+           | _ -> "bad")
+      | op == "inflate_max" ->
+          (match inflate_max data n with
+           | <"ok" | out> -> "ok:" ++ hex_encode out
+           | <"err" | <tag, _, _>> -> "err:" ++ tag
+           | _ -> "bad")
+      | op == "zlib_c" ->
+          (match zlib_compress data n with
+           | <"ok" | out> -> "ok:" ++ hex_encode out
+           | <"err" | <tag, _, _>> -> "err:" ++ tag
+           | _ -> "bad")
+      | op == "zlib_d" ->
+          (match zlib_decompress data n with
+           | <"ok" | out> -> "ok:" ++ hex_encode out
+           | <"err" | <tag, _, _>> -> "err:" ++ tag
+           | _ -> "bad")
+      | op == "gzip_c" ->
+          (match gzip_compress data n with
+           | <"ok" | out> -> "ok:" ++ hex_encode out
+           | <"err" | <tag, _, _>> -> "err:" ++ tag
+           | _ -> "bad")
+      | op == "gzip_d" ->
+          (match gzip_decompress data n with
+           | <"ok" | out> -> "ok:" ++ hex_encode out
+           | <"err" | <tag, _, _>> -> "err:" ++ tag
+           | _ -> "bad")
+      | _ -> "bad_op"
+  | _ -> "bad_args"
+TUNA
+
+# Note: drv_crypto.tuna used `where`, which Tuna does not have; fix that helper cleanly before packing.
+python3 - "$work/drv_crypto.tuna" <<'PY'
+import sys
+p = sys.argv[1]
+txt = open(p).read()
+old = """    && fe_bit_ok
+  where fe_bit_ok = bn_bit_len (bn_from_int 256) == 9
+    && bn_cmp (bn_mul_small (bn_from_int 70000) 70000) (bn_from_int 4900000000) == 0
+    && bn_to_int (bn_from_int 123456789) == <"ok" | 123456789>
+    && bn_eq (bn_trim [ 1; 0; 0 ]) bn_one
+    && bn_is_zero bn_zero"""
+new = """  in
+  let bn_ok =
+    bn_bit_len (bn_from_int 256) == 9
+    && bn_cmp (bn_mul_small (bn_from_int 70000) 70000) (bn_from_int 4900000000) == 0
+    && bn_to_int (bn_from_int 123456789) == <"ok" | 123456789>
+    && bn_eq (bn_trim [ 1; 0; 0 ]) bn_one
+    && bn_is_zero bn_zero"""
+assert old in txt
+txt = txt.replace(old, new).replace("if le_rt && ct_ok && fe_ok", "if le_rt && ct_ok && fe_ok && bn_ok")
+open(p, "w").write(txt)
+PY
+
+pack_drv() {
+  local name=$1
+  local src=$2
+  local out=$3
+  shift 3
+  env -i "$vm" pack --no-stdlib --toolchain "$PWD/seed" "$@" \
+    "test/$name" 0.1.0 "$src" "$out" >/dev/null
+}
+
+L="$PWD/libraries"
+pack_pids=()
+pack_drv drv_std_bytes "$work/drv_std_bytes.tuna" "$work/drv_std_bytes.tpack" \
+  --dep "$L/core_std.tpack" --dep "$L/core_bytes.tpack" & pack_pids+=("$!")
+pack_drv drv_date "$work/drv_date.tuna" "$work/drv_date.tpack" \
+  --dep "$L/core_std.tpack" --dep "$L/core_date.tpack" & pack_pids+=("$!")
+pack_drv drv_decimal_fp "$work/drv_decimal_fp.tuna" "$work/drv_decimal_fp.tpack" \
+  --dep "$L/core_std.tpack" --dep "$L/core_decimal.tpack" --dep "$L/core_fp.tpack" & pack_pids+=("$!")
+pack_drv drv_intmap "$work/drv_intmap.tuna" "$work/drv_intmap.tpack" \
+  --dep "$L/core_std.tpack" --dep "$L/core_intmap.tpack" & pack_pids+=("$!")
+pack_drv drv_float "$work/drv_float.tuna" "$work/drv_float.tpack" \
+  --dep "$L/core_std.tpack" --dep "$L/core_bytes.tpack" --dep "$L/core_float.tpack" & pack_pids+=("$!")
+pack_drv drv_hash "$work/drv_hash.tuna" "$work/drv_hash.tpack" \
+  --dep "$L/core_std.tpack" --dep "$L/core_bytes.tpack" --dep "$L/core_hash.tpack" & pack_pids+=("$!")
+pack_drv drv_crypto "$work/drv_crypto.tuna" "$work/drv_crypto.tpack" \
+  --dep "$L/core_std.tpack" --dep "$L/core_bytes.tpack" --dep "$L/core_hash.tpack" --dep "$L/core_crypto.tpack" & pack_pids+=("$!")
+pack_drv drv_deflate "$work/drv_deflate.tuna" "$work/drv_deflate.tpack" \
+  --dep "$L/core_std.tpack" --dep "$L/core_bytes.tpack" --dep "$L/core_hash.tpack" --dep "$L/core_deflate.tpack" & pack_pids+=("$!")
+
+for p in "${pack_pids[@]}"; do
+  wait "$p"
+done
+
+# --- 3. Execute Suites & Python Reference Cross-Checks ---
+
+python3 - "$vm" "$work" <<'PY'
+import datetime
+import decimal
+import gzip
+import hashlib
+import hmac
+import math
+import struct
+import subprocess
+import sys
+import zlib
+
+vm, work = sys.argv[1], sys.argv[2]
+
+def eval_fn(drv, fn, arg=""):
+    tpack = f"{work}/{drv}.tpack"
+    res = subprocess.run([vm, "eval", tpack, fn, arg], capture_output=True, text=True)
+    if res.returncode != 0:
+        raise SystemExit(f"{drv}:{fn}({arg[:60]!r}) failed rc={res.returncode}: {res.stderr!r}")
+    return res.stdout.strip()
+
+def check_eq(label, got, exp):
+    if got != exp:
+        raise SystemExit(f"FAIL {label}: got={got!r} expected={exp!r}")
+
+# 1) core/std & core/bytes
+check_eq("core/std suite", eval_fn("drv_std_bytes", "run_std_suite", ""), "ok")
+check_eq("core/bytes suite", eval_fn("drv_std_bytes", "run_bytes_suite", ""), "ok")
+u64_vals = [
+    0, 1, -1, (1 << 63) - 1, -(1 << 63),
+    0x0123456789ABCDEF, -0x0123456789ABCDEF,
+    struct.unpack("<q", struct.pack("<d", -1.0))[0],
+    struct.unpack("<q", struct.pack("<d", -0.0))[0],
+    struct.unpack("<q", struct.pack("<d", math.pi))[0],
+]
+for v in u64_vals:
+    le_hex = struct.pack("<q", v).hex()
+    be_hex = struct.pack(">q", v).hex()
+    got = eval_fn("drv_std_bytes", "bytes_u64_encode", str(v))
+    check_eq(f"u64({v})", got, f"{le_hex}|{be_hex}|{v}|{v}")
+
+# 2) core/date cross-checked against Python datetime
+check_eq("core/date suite", eval_fn("drv_date", "run_date_suite", ""), "ok")
+epoch_date = datetime.date(1970, 1, 1)
+date_samples = [
+    (1, 1, 1), (1582, 10, 15), (1600, 2, 29), (1700, 3, 1),
+    (1900, 2, 28), (1900, 3, 1), (1969, 12, 31), (1970, 1, 1),
+    (1999, 12, 31), (2000, 2, 29), (2024, 2, 29), (2026, 12, 31),
+    (2100, 3, 1), (2400, 2, 29), (9999, 12, 31),
+]
+for y, m, d in date_samples:
+    dt = datetime.date(y, m, d)
+    exp_days = (dt - epoch_date).days
+    exp_iso = f"{y:04d}-{m:02d}-{d:02d}"
+    exp_iso_w = dt.isoweekday()
+    exp_dow = 0 if exp_iso_w == 7 else exp_iso_w
+    got = eval_fn("drv_date", "eval_date_days", f"{y},{m},{d}")
+    check_eq(f"date({exp_iso})", got, f"{exp_days}|{exp_days}|{exp_iso}|{exp_dow}|{exp_iso_w}")
+
+dt_samples = [
+    (1900, 1, 1, 0, 0, 0),
+    (1960, 2, 29, 12, 34, 56),
+    (1969, 12, 31, 23, 59, 59),
+    (1970, 1, 1, 0, 0, 0),
+    (2024, 2, 29, 23, 59, 59),
+    (2038, 1, 19, 3, 14, 8),
+    (2100, 3, 1, 18, 45, 7),
+]
+for y, m, d, hh, mm, ss in dt_samples:
+    py_dt = datetime.datetime(y, m, d, hh, mm, ss, tzinfo=datetime.timezone.utc)
+    exp_ep = int(py_dt.timestamp())
+    got = eval_fn("drv_date", "eval_dt_epoch", f"{y},{m},{d},{hh},{mm},{ss}")
+    check_eq(f"dt_epoch({y},{m},{d})", got, f"{exp_ep}|{y},{m},{d},{hh},{mm},{ss}")
+
+# 3) core/decimal & core/fp cross-checked against Python Decimal/math
+check_eq("core/decimal+fp suite", eval_fn("drv_decimal_fp", "run_decimal_fp_suite", ""), "ok")
+md_cases = [
+    (7, 1, 2, "half_up", "ok:4"),
+    (7, 1, 2, "half_even", "ok:4"),
+    (5, 1, 2, "half_even", "ok:2"),
+    (7, 1, 2, "floor", "ok:3"),
+    (7, 1, 2, "ceil", "ok:4"),
+    (7, 1, 2, "trunc", "ok:3"),
+    (-7, 1, 2, "half_up", "ok:-4"),
+    (-7, 1, 2, "half_even", "ok:-4"),
+    (-5, 1, 2, "half_even", "ok:-2"),
+    (-7, 1, 2, "floor", "ok:-4"),
+    (-7, 1, 2, "ceil", "ok:-3"),
+    (-7, 1, 2, "trunc", "ok:-3"),
+    (-7, 1, 3, "floor", "ok:-3"),
+    (-7, 1, 3, "ceil", "ok:-2"),
+    (10**18, 10**18, 10**18, "half_up", f"ok:{10**18}"),
+    (5, 3, 0, "half_up", "err:non_positive_denominator"),
+]
+for a, b, d, mode, exp in md_cases:
+    check_eq(f"mul_div({a},{b},{d},{mode})", eval_fn("drv_decimal_fp", "eval_mul_div", f"{a},{b},{d},{mode}"), exp)
+
+def fmt_dec(val, scale):
+    if scale == 0:
+        return str(val)
+    return f"{val:.{scale}f}"
+
+decimal.getcontext().prec = 50
+dec_cases = [
+    ("123.45", "-0.050", 4),
+    ("-0.005", "0.005", 6),
+    ("1000.125", "8.0", 5),
+    ("1.0", "0.0", 4),
+]
+for sa, sb, sc in dec_cases:
+    da, db = decimal.Decimal(sa), decimal.Decimal(sb)
+    exp_s = str(da + db)
+    exp_d = str(da - db)
+    exp_p = str(da * db)
+    if db == 0:
+        exp_q = "err:div_by_zero"
+    else:
+        q = (da / db).quantize(decimal.Decimal(10) ** -sc, rounding=decimal.ROUND_HALF_UP)
+        exp_q = f"{q:f}"
+    got = eval_fn("drv_decimal_fp", "eval_dec_arith", f"{sa}|{sb}|{sc}")
+    check_eq(f"dec({sa},{sb})", got, f"{exp_s}|{exp_d}|{exp_p}|{exp_q}")
+
+FP_SCALE = 10**12
+for val in [0.0, 0.25, 2.0, 10.0, 1234.5678, 1e6]:
+    x = int(round(val * FP_SCALE))
+    got = int(eval_fn("drv_decimal_fp", "eval_fp_op", f"sqrt|{x}|0"))
+    exp = math.sqrt(val) * FP_SCALE
+    if abs(got - exp) > max(3.0, abs(exp) * 1e-11):
+        raise SystemExit(f"fp_sqrt({val}) inaccurate: got={got} exp={exp}")
+check_eq("fp_sqrt(-1)", eval_fn("drv_decimal_fp", "eval_fp_op", "sqrt|-1|0"), "err:sqrt_negative")
+
+for val in [0.01, 0.5, 1.0, 2.0, math.e, 10.0, 1000.0, 1e6]:
+    x = int(round(val * FP_SCALE))
+    got = int(eval_fn("drv_decimal_fp", "eval_fp_op", f"ln|{x}|0"))
+    exp = math.log(val) * FP_SCALE
+    if abs(got - exp) > max(5.0, abs(exp) * 1e-11):
+        raise SystemExit(f"fp_ln({val}) inaccurate: got={got} exp={exp}")
+check_eq("fp_ln(0)", eval_fn("drv_decimal_fp", "eval_fp_op", "ln|0|0"), "err:ln_non_positive")
+
+for val in [-20.0, -5.0, -1.0, 0.0, 0.5, 1.0, 5.0, 10.0, 15.0]:
+    x = int(round(val * FP_SCALE))
+    got = int(eval_fn("drv_decimal_fp", "eval_fp_op", f"exp|{x}|0"))
+    exp = math.exp(val) * FP_SCALE
+    if abs(got - exp) > max(5.0, abs(exp) * 1e-11):
+        raise SystemExit(f"fp_exp({val}) inaccurate: got={got} exp={exp}")
+check_eq("fp_exp(20)", eval_fn("drv_decimal_fp", "eval_fp_op", f"exp|{20 * FP_SCALE}|0"), "err:exp_overflow")
+
+for base, exponent in [(2.0, 0.5), (3.0, -1.5), (1.05, 10.5), (0.5, 3.5)]:
+    b_i = int(round(base * FP_SCALE))
+    e_i = int(round(exponent * FP_SCALE))
+    got = int(eval_fn("drv_decimal_fp", "eval_fp_op", f"pow|{b_i}|{e_i}"))
+    exp = (base ** exponent) * FP_SCALE
+    if abs(got - exp) > max(10.0, abs(exp) * 1e-10):
+        raise SystemExit(f"fp_pow({base},{exponent}) inaccurate: got={got} exp={exp}")
+
+# 4) core/intmap
+check_eq("core/intmap suite", eval_fn("drv_intmap", "run_intmap_suite", ""), "ok")
+
+# 5) core/float cross-checked against Python struct.pack('<d', ...)
+check_eq("core/float suite", eval_fn("drv_float", "run_float_suite", ""), "ok")
+
+def f2bits(x):
+    return struct.unpack("<q", struct.pack("<d", x))[0]
+
+def bits2f(b):
+    return struct.unpack("<d", struct.pack("<q", b))[0]
+
+float_samples = [
+    0.0, -0.0, 1.0, -1.0, 0.5, -0.5, math.pi, -math.e,
+    float("inf"), float("-inf"),
+    2.0 ** -1022, 2.0 ** -1074, -(2.0 ** -1074),
+    sys.float_info.max, -sys.float_info.max,
+]
+for x in float_samples:
+    b = f2bits(x)
+    le_h = struct.pack("<d", x).hex()
+    be_h = struct.pack(">d", x).hex()
+    check_eq(f"f64_bytes({x})", eval_fn("drv_float", "eval_f64_bytes", str(b)), f"{le_h}|{be_h}|{b}|{b}")
+
+nan_bits = f2bits(float("nan"))
+check_eq("f64_bytes(nan)", eval_fn("drv_float", "eval_f64_bytes", str(nan_bits)),
+         f"{struct.pack('<q', nan_bits).hex()}|{struct.pack('>q', nan_bits).hex()}|{nan_bits}|{nan_bits}")
+
+arith_pairs = [
+    (1.5, 2.25), (-3.75, 1.25), (0.1, 0.2), (1.0, 3.0),
+    (1e100, 1e-100), (1e200, 1e200), (2.0 ** -1074, 2.0 ** -1074),
+    (-123.456, 78.9),
+]
+for x, y in arith_pairs:
+    bx, by = f2bits(x), f2bits(y)
+    for op, py_val in [
+        ("add", x + y),
+        ("sub", x - y),
+        ("mul", x * y),
+        ("div", x / y),
+    ]:
+        got_b = int(eval_fn("drv_float", "eval_f64_op", f"{op},{bx},{by}"))
+        got_f = bits2f(got_b)
+        if math.isinf(py_val):
+            assert got_f == py_val, f"{op}({x},{y}) expected {py_val}, got {got_f}"
+        else:
+            assert math.isfinite(got_f), f"f64_{op}({x},{y}) returned non-finite {got_f}"
+            tol = max(1e-320, abs(py_val) * 1e-14)
+            if abs(got_f - py_val) > tol:
+                raise SystemExit(f"f64_{op}({x},{y}): got={got_f} exp={py_val}")
+
+for x in [0.0, 1.0, 2.0, 9.0, 0.25, 1e-308, 12345.6789]:
+    got_f = bits2f(int(eval_fn("drv_float", "eval_f64_op", f"sqrt,{f2bits(x)},0")))
+    exp = math.sqrt(x)
+    assert math.isfinite(got_f), f"f64_sqrt({x}) returned non-finite {got_f}"
+    if abs(got_f - exp) > max(1e-320, exp * 1e-14):
+        raise SystemExit(f"f64_sqrt({x}): got={got_f} exp={exp}")
+
+for x in [-50.0, -10.0, -1.0, 0.0, 0.5, 1.0, 2.0, 10.0, 100.0]:
+    got_f = bits2f(int(eval_fn("drv_float", "eval_f64_op", f"exp,{f2bits(x)},0")))
+    exp = math.exp(x)
+    assert math.isfinite(got_f), f"f64_exp({x}) returned non-finite {got_f}"
+    if abs(got_f - exp) > max(1e-300, exp * 1e-12):
+        raise SystemExit(f"f64_exp({x}): got={got_f} exp={exp}")
+
+for n in [0, 1, -1, 42, -42, (1 << 52) - 1, -((1 << 52) - 1)]:
+    got_b = int(eval_fn("drv_float", "eval_f64_op", f"from_int,{n},0"))
+    check_eq(f"f64_from_int({n})", got_b, f2bits(float(n)))
+
+for val, tr, rd in [(1.5, 1, 2), (-1.5, -1, -2), (2.49, 2, 2), (-2.49, -2, -2), (0.0, 0, 0)]:
+    b = f2bits(val)
+    check_eq(f"f64_trunc({val})", int(eval_fn("drv_float", "eval_f64_op", f"trunc,{b},0")), tr)
+    check_eq(f"f64_round({val})", int(eval_fn("drv_float", "eval_f64_op", f"round,{b},0")), rd)
+
+# 6) core/hash cross-checked against zlib, hashlib, and NIST/RFC vectors
+nist_112 = b"abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmnoijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu"
+seq_256 = bytes(range(256))
+pat_512 = (b"core/hash-multi-block-test\x00\xff" * 20)[:512]
+
+for name, payload in [("empty", b""), ("abc", b"abc"), ("nist112", nist_112), ("seq256", seq_256), ("pat512", pat_512)]:
+    hx = payload.hex()
+    c32 = zlib.crc32(payload) & 0xFFFFFFFF
+    check_eq(f"crc32({name})", eval_fn("drv_hash", "eval_hash", f"crc32|{hx}|0"), f"{c32}|{c32:08x}")
+    a32 = zlib.adler32(payload) & 0xFFFFFFFF
+    check_eq(f"adler32({name})", eval_fn("drv_hash", "eval_hash", f"adler32|{hx}|0"), f"{a32}")
+    for alg, hfn in [
+        ("sha256", hashlib.sha256),
+        ("sha1", hashlib.sha1),
+        ("sha512", hashlib.sha512),
+        ("sha384", hashlib.sha384),
+        ("sha3_224", hashlib.sha3_224),
+        ("sha3_256", hashlib.sha3_256),
+        ("sha3_384", hashlib.sha3_384),
+        ("sha3_512", hashlib.sha3_512),
+    ]:
+        dig = hfn(payload).hexdigest()
+        check_eq(f"{alg}({name})", eval_fn("drv_hash", "eval_hash", f"{alg}|{hx}|0"), f"{dig}|{dig}")
+
+# Streaming SHA3-256 across rate boundaries (136 bytes)
+for name, payload in [("empty", b""), ("nist112", nist_112), ("seq256", seq_256)]:
+    check_eq(f"sha3_stream({name})", eval_fn("drv_hash", "run_hash_stream", payload.hex()), hashlib.sha3_256(payload).hexdigest())
+
+# SHAKE128 / SHAKE256
+for out_len in [0, 16, 32, 64, 200]:
+    for payload in [b"", b"abc", seq_256]:
+        hx = payload.hex()
+        e128 = hashlib.shake_128(payload).hexdigest(out_len)
+        e256 = hashlib.shake_256(payload).hexdigest(out_len)
+        check_eq(f"shake128({len(payload)},{out_len})", eval_fn("drv_hash", "eval_hash", f"shake128|{hx}|{out_len}"), f"ok:{e128}")
+        check_eq(f"shake256({len(payload)},{out_len})", eval_fn("drv_hash", "eval_hash", f"shake256|{hx}|{out_len}"), f"ok:{e256}")
+
+# CRC32C (RFC 3720), FNV-1a64, RIPEMD-160, HASH160, Keccak-256 vectors
+crc32c_vecs = [
+    (b"", "00000000"),
+    (b"\x00" * 32, "8a9136aa"),
+    (b"\xff" * 32, "62a8ab43"),
+    (bytes(range(32)), "46dd794e"),
+    (bytes(range(31, -1, -1)), "113fdb5c"),
+    (b"123456789", "e3069283"),
+]
+for payload, exp_h in crc32c_vecs:
+    exp_i = int(exp_h, 16)
+    check_eq(f"crc32c({exp_h})", eval_fn("drv_hash", "eval_hash", f"crc32c|{payload.hex()}|0"), f"{exp_i}|{exp_h}")
+
+def py_fnv1a64(bs):
+    h = 0xCBF29CE484222325
+    for b in bs:
+        h = ((h ^ b) * 0x100000001B3) & 0xFFFFFFFFFFFFFFFF
+    return f"{h:016x}"
+
+for payload in [b"", b"a", b"foobar", b"chongo was here!\n", bytes(range(64))]:
+    check_eq(f"fnv1a64({payload!r})", eval_fn("drv_hash", "eval_hash", f"fnv1a64|{payload.hex()}|0"), py_fnv1a64(payload))
+
+ripemd_vecs = [
+    (b"", "9c1185a5c5e9fc54612808977ee8f548b2258d31", "b472a266d0bd89c13706a4132ccfb16f7c3b9fcb"),
+    (b"a", "0bdc9d2d256b3ee9daae347be6f4dc835a467ffe", None),
+    (b"abc", "8eb208f7e05d987a9b044a8e98c6b087f15a0bfc", "bb1be98c142444d7a56aa3981c3942a978e4dc33"),
+    (b"message digest", "5d0689ef49d2fae572b881b123a85ffa21595f36", None),
+    (b"abcdefghijklmnopqrstuvwxyz", "f71c27109c692c1b56bbdceb5b9d2865b3708dbc", None),
+    (b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq", "12a053384a9c0c88e405a06c27dcf49ada62eb2b", None),
+    (b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789", "b0e20b6e3116640286ed3a87a5713079b21f5189", None),
+]
+for payload, exp_rmd, exp_h160 in ripemd_vecs:
+    check_eq(f"ripemd160({payload!r})", eval_fn("drv_hash", "eval_hash", f"ripemd160|{payload.hex()}|0"), f"{exp_rmd}|{exp_rmd}")
+    if exp_h160 is not None:
+        check_eq(f"hash160({payload!r})", eval_fn("drv_hash", "eval_hash", f"hash160|{payload.hex()}|0"), f"{exp_h160}|{exp_h160}")
+
+keccak_vecs = [
+    (b"", "c5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470"),
+    (b"abc", "4e03657aea45a94fc7d47ba826c8d667c0d1e6e33a64a036ec44f58fa12d6c45"),
+    (b"testing", "5f16f4c7f149ac4f9510d9cf8cf384038ad348b3bcdc01915f95de12df9d1b02"),
+    (b"a" * 136, "c5e3a420bf1a847df7b4d5f8d04bb194c4c9f8b55d1a385b92a117a5f6f795bd"),
+]
+# Wait: verify the 136-byte Keccak-256 vector only if deterministic from PyCryptodome/exact spec;
+# let's check if Python hashlib has keccak (no, FIPS 202 uses 0x06), so keep authoritative Ethereum vectors:
+for payload, exp_k in keccak_vecs[:3]:
+    check_eq(f"keccak256({payload!r})", eval_fn("drv_hash", "eval_hash", f"keccak256|{payload.hex()}|0"), f"{exp_k}|{exp_k}")
+
+# 7) core/crypto: RFC 4231 HMAC, RFC 5869 HKDF, RFC 6070 PBKDF2 (c=4096), BigInt, RFC 7748 X25519
+check_eq("core/crypto suite", eval_fn("drv_crypto", "run_crypto_suite", ""), "ok")
+
+rfc4231_cases = [
+    (b"\x0b" * 20, b"Hi There"),
+    (b"Jefe", b"what do ya want for nothing?"),
+    (b"\xaa" * 20, b"\xdd" * 50),
+    (bytes(range(1, 26)), b"\xcd" * 50),
+    (b"\x0c" * 20, b"Test With Truncation"),
+    (b"\xaa" * 131, b"Test Using Larger Than Block-Size Key - Hash Key First"),
+    (b"\xaa" * 131, b"This is a test using a larger than block-size key and a larger than block-size data. The key needs to be hashed before being used by the HMAC algorithm."),
+]
+for idx, (key, msg) in enumerate(rfc4231_cases, 1):
+    exp256 = hmac.new(key, msg, hashlib.sha256).hexdigest()
+    exp512 = hmac.new(key, msg, hashlib.sha512).hexdigest()
+    check_eq(f"rfc4231_sha256#{idx}", eval_fn("drv_crypto", "eval_hmac", f"sha256|{key.hex()}|{msg.hex()}"), f"{exp256}|{exp256}")
+    check_eq(f"rfc4231_sha512#{idx}", eval_fn("drv_crypto", "eval_hmac", f"sha512|{key.hex()}|{msg.hex()}"), f"{exp512}|{exp512}")
+
+# RFC 5869 Case 1, Case 2, Case 3
+hkdf_cases = [
+    (
+        bytes.fromhex("000102030405060708090a0b0c"),
+        b"\x0b" * 22,
+        bytes.fromhex("f0f1f2f3f4f5f6f7f8f9"),
+        42,
+        "077709362c2e32df0ddc3f0dc47bba6390b6c73bb50f9c3122ec844ad7c2b3e5",
+        "3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865",
+    ),
+    (
+        bytes(range(0x60, 0xB0)),
+        bytes(range(0x00, 0x50)),
+        bytes(range(0xB0, 0x100)),
+        82,
+        "06a6b88c5853361a06104c9ceb35b45cef760014904671014a193f40c15fc244",
+        "b11e398dc80327a1c8e7f78c596a49344f012eda2d4efad8a050cc4c19afa97c59045a99cac7827271cb41c65e590e09da3275600c2f09b8367793a9aca3db71cc30c58179ec3e87c14c01d5c1f3434f1d87",
+    ),
+    (
+        b"",
+        b"\x0b" * 22,
+        b"",
+        42,
+        "19ef24a32c717b167f33a91d6f648bdf96596776afdb6377ac434c1c293ccb04",
+        "8da4e775a563c18f715f802a063c5a31b8a11f5c5ee1879ec3454e5f3c738d2d9d201395faa4b61a96c8",
+    ),
+]
+for idx, (salt, ikm, info, out_len, exp_prk, exp_okm) in enumerate(hkdf_cases, 1):
+    got = eval_fn("drv_crypto", "eval_hkdf", f"{salt.hex()}|{ikm.hex()}|{info.hex()}|{out_len}")
+    check_eq(f"rfc5869#{idx}", got, f"{exp_prk}|{exp_okm}|{exp_okm}")
+
+# Heavy PBKDF2-HMAC-SHA256 c=4096 (RFC 6070 / RFC 7914 vectors cross-checked vs hashlib)
+pbkdf2_cases = [
+    (b"password", b"salt", 4096, 32),
+    (b"passwordPASSWORDpassword", b"saltSALTsaltSALTsaltSALTsaltSALTsalt", 4096, 40),
+]
+for pw, salt, iters, dk_len in pbkdf2_cases:
+    exp = hashlib.pbkdf2_hmac("sha256", pw, salt, iters, dk_len).hex()
+    got = eval_fn("drv_crypto", "eval_pbkdf2", f"{pw.hex()}|{salt.hex()}|{iters}|{dk_len}")
+    check_eq(f"pbkdf2(c={iters},dk={dk_len})", got, exp)
+
+# BigInt multi-limb arithmetic vs Python int
+def int_to_be_hex(n):
+    if n == 0:
+        return "00"
+    b = n.to_bytes((n.bit_length() + 7) // 8, "big")
+    return b.hex()
+
+bn_cases = [
+    (0x123456789ABCDEF0123456789ABCDEF012345678, 0x100000000000000010001, 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFC5),
+    (0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF, 0x7FFFFFFFFFFFFFFFFFFFFFFF, 1000000000000000000000007),
+    (65537, 0x123456789ABCDEF012345678, 0x99887766554433221100AABBCCDDEEFF),
+]
+for a, b, m in bn_cases:
+    exp_s = int_to_be_hex(a + b)
+    exp_d = int_to_be_hex(max(0, a - b))
+    exp_p = int_to_be_hex(a * b)
+    q, r = divmod(a, b)
+    exp_dm = f"{int_to_be_hex(q)},{int_to_be_hex(r)}"
+    exp_pm = int_to_be_hex(pow(a, b, m))
+    got = eval_fn("drv_crypto", "eval_bn", f"{int_to_be_hex(a)}|{int_to_be_hex(b)}|{int_to_be_hex(m)}")
+    check_eq(f"bn({a.bit_length()},{b.bit_length()})", got, f"{exp_s}|{exp_d}|{exp_p}|{exp_dm}|{exp_pm}")
+
+# Curve25519 fe_invert & RFC 7748 §5.2 & §6.1 X25519 vectors
+fe_test = "4a30b9f6e1c2d3a4b5c6d7e8f90112233445566778899aabbccddeeff0011223"
+fe_one_hex = "01" + "00" * 31
+got_fe = eval_fn("drv_crypto", "eval_x25519", f"fe_inv|{fe_test}")
+prod_h, inv_h = got_fe.split("|")
+check_eq("fe_invert(x)*x==1", prod_h, fe_one_hex)
+p25519 = (1 << 255) - 19
+x_int = int.from_bytes(bytes.fromhex(fe_test), "little") & ((1 << 255) - 1)
+inv_int = int.from_bytes(bytes.fromhex(inv_h), "little")
+assert (x_int * inv_int) % p25519 == 1
+
+# RFC 7748 §5.2 vectors
+rfc7748_52 = [
+    (
+        "a546e36bf0527c9d3b16154b82465edd62144c0ac1fc5a18506a2244ba449ac4",
+        "e6db6867583030db3594c1a424b15f7c726624ec26b3353b10a903a6d0ab1c4c",
+        "c3da55379de9c6908e94ea4df28d084f32eccf03491c71f754b4075577a28552",
+    ),
+    (
+        "4b66e9d4d1b4673c5ad22691957d6af5c11b6421e0ea01d42ca4169e7918ba0d",
+        "e5210f12786811d3f4b7959d0538ae2c31dbe7106fc03c3efc4cd549c715a493",
+        "95cbde9476e8907d7aade45cb4b873f88b595a68799fa152e6f8f7647aac7957",
+    ),
+]
+for idx, (scalar, u_coord, exp_out) in enumerate(rfc7748_52, 1):
+    check_eq(f"rfc7748_5.2#{idx}", eval_fn("drv_crypto", "eval_x25519", f"dh|{scalar}|{u_coord}"), exp_out)
+
+# RFC 7748 §6.1 Alice & Bob Diffie-Hellman key exchange
+alice_priv = "77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a"
+alice_pub_exp = "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a"
+bob_priv = "5dab087e624a8a4b79e17f8b83800ee66f3bb1292618b6fd1c2f8b27ff88e0eb"
+bob_pub_exp = "de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f"
+shared_exp = "4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742"
+
+alice_pub = eval_fn("drv_crypto", "eval_x25519", f"base|{alice_priv}")
+bob_pub = eval_fn("drv_crypto", "eval_x25519", f"base|{bob_priv}")
+check_eq("rfc7748_6.1_alice_pub", alice_pub, alice_pub_exp)
+check_eq("rfc7748_6.1_bob_pub", bob_pub, bob_pub_exp)
+check_eq("rfc7748_6.1_shared_ab", eval_fn("drv_crypto", "eval_x25519", f"dh|{alice_priv}|{bob_pub}"), shared_exp)
+check_eq("rfc7748_6.1_shared_ba", eval_fn("drv_crypto", "eval_x25519", f"dh|{bob_priv}|{alice_pub}"), shared_exp)
+
+# 8) core/deflate multi-block, dynamic Huffman, zlib & gzip Python interop
+# Dynamic Huffman trigger: >= 4096 bytes and > 512 tokens
+dyn_payload = "".join(
+    f'{{"id":{i},"kind":"event_{i % 7}","flag":{i % 2},"val":{(i * 37) % 97}}}\n'
+    for i in range(110)
+).encode("ascii")
+assert len(dyn_payload) > 4096
+
+# Multi-block (> 32768 bytes -> 2 DEFLATE blocks)
+multi_payload = (b"Multi-block DEFLATE stream payload 0123456789abcdef! " * 660)[:34000]
+assert len(multi_payload) > 32768
+
+for name, payload in [("empty", b""), ("dynamic", dyn_payload), ("multiblock", multi_payload)]:
+    hx = payload.hex()
+    # Tuna deflate -> Python zlib.decompress(-15) -> Tuna inflate
+    for lvl in ([0, 1, 6, 9] if name != "multiblock" else [0, 6]):
+        res = eval_fn("drv_deflate", "eval_deflate", f"deflate_lvl|{lvl}|{hx}")
+        assert res.startswith("ok:"), f"deflate_lvl({name},{lvl}) failed: {res}"
+        comp = bytes.fromhex(res[3:])
+        py_dec = zlib.decompress(comp, -zlib.MAX_WBITS)
+        check_eq(f"py_inflate(tuna_deflate {name} l={lvl})", py_dec, payload)
+        res_inf = eval_fn("drv_deflate", "eval_deflate", f"inflate_max|{len(payload) + 1024}|{comp.hex()}")
+        check_eq(f"tuna_inflate(tuna_deflate {name} l={lvl})", res_inf, f"ok:{hx}")
+
+    # Tuna zlib_compress -> Python zlib.decompress -> Tuna zlib_decompress
+    zres = eval_fn("drv_deflate", "eval_deflate", f"zlib_c|6|{hx}")
+    assert zres.startswith("ok:"), zres
+    zbytes = bytes.fromhex(zres[3:])
+    check_eq(f"py_zlib_d({name})", zlib.decompress(zbytes), payload)
+    check_eq(f"tuna_zlib_d(tuna {name})", eval_fn("drv_deflate", "eval_deflate", f"zlib_d|{len(payload) + 1024}|{zbytes.hex()}"), f"ok:{hx}")
+
+    # Tuna gzip_compress -> Python gzip.decompress -> Tuna gzip_decompress
+    gres = eval_fn("drv_deflate", "eval_deflate", f"gzip_c|9|{hx}")
+    assert gres.startswith("ok:"), gres
+    gbytes = bytes.fromhex(gres[3:])
+    check_eq(f"py_gzip_d({name})", gzip.decompress(gbytes), payload)
+    check_eq(f"tuna_gzip_d(tuna {name})", eval_fn("drv_deflate", "eval_deflate", f"gzip_d|{len(payload) + 1024}|{gbytes.hex()}"), f"ok:{hx}")
+
+# Python zlib/gzip (including multi-block dynamic + mixed stored/fixed/dynamic raw stream) -> Tuna inflate/decompress
+cobj = zlib.compressobj(level=6, wbits=-zlib.MAX_WBITS)
+py_multi_raw = (
+    cobj.compress(b"Stored-like block? ")
+    + cobj.flush(zlib.Z_FULL_FLUSH)
+    + cobj.compress(dyn_payload)
+    + cobj.flush(zlib.Z_BLOCK)
+    + cobj.compress(b"Final block tail 1234567890")
+    + cobj.flush(zlib.Z_FINISH)
+)
+expected_multi = b"Stored-like block? " + dyn_payload + b"Final block tail 1234567890"
+check_eq("tuna_inflate(py_3block_raw)", eval_fn("drv_deflate", "eval_deflate", f"inflate|{len(expected_multi) + 1024}|{py_multi_raw.hex()}"), f"ok:{expected_multi.hex()}")
+
+py_z = zlib.compress(multi_payload, level=9)
+check_eq("tuna_zlib_d(py_zlib_multi)", eval_fn("drv_deflate", "eval_deflate", f"zlib_d|{len(multi_payload) + 1024}|{py_z.hex()}"), f"ok:{multi_payload.hex()}")
+
+py_g = gzip.compress(dyn_payload, mtime=1700000000)
+check_eq("tuna_gzip_d(py_gzip_dyn)", eval_fn("drv_deflate", "eval_deflate", f"gzip_d|{len(dyn_payload) + 1024}|{py_g.hex()}"), f"ok:{dyn_payload.hex()}")
+
+# Default deflate, invalid level, and output_limit_exceeded guard
+def_msg = b"default deflate compression check!" * 10
+def_res = eval_fn("drv_deflate", "eval_deflate", f"deflate|0|{def_msg.hex()}")
+assert def_res.startswith("ok:"), def_res
+check_eq("py_inflate(default deflate)", zlib.decompress(bytes.fromhex(def_res[3:]), -zlib.MAX_WBITS), def_msg)
+check_eq("deflate invalid level", eval_fn("drv_deflate", "eval_deflate", f"deflate_lvl|99|{b'x'.hex()}"), "err:invalid_level")
+check_eq("inflate bomb guard", eval_fn("drv_deflate", "eval_deflate", f"inflate_max|10|{def_res[3:]}"), "err:output_limit_exceeded")
+
+print("All core/* stdlib black-box acceptance & RFC/reference cross-checks passed!")
+PY

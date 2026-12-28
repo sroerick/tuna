@@ -71,6 +71,43 @@ spec core_bytes
     && base64_decode "Zm9vYmFy" == <"ok" | "foobar">
     && base64_decode "Zg==" == <"ok" | "f">
     && base64_decode "Zm8=" == <"ok" | "fo">
+  accept "u64_be, u64_le, read_u64_be, read_u64_le including 64-bit negative and EOF" =
+    let neg_f64 = -4616189618054758400 in
+    let min_i64 = -9223372036854775807 - 1 in
+    u64_be 81985529216486895 == "\x01\x23\x45\x67\x89\xab\xcd\xef"
+    && u64_le 81985529216486895 == "\xef\xcd\xab\x89\x67\x45\x23\x01"
+    && u64_be 0 == "\x00\x00\x00\x00\x00\x00\x00\x00"
+    && u64_le 0 == "\x00\x00\x00\x00\x00\x00\x00\x00"
+    && u64_be (-1) == "\xff\xff\xff\xff\xff\xff\xff\xff"
+    && u64_le (-1) == "\xff\xff\xff\xff\xff\xff\xff\xff"
+    && u64_be min_i64 == "\x80\x00\x00\x00\x00\x00\x00\x00"
+    && u64_le min_i64 == "\x00\x00\x00\x00\x00\x00\x00\x80"
+    && u64_be neg_f64 == "\xbf\xf0\x00\x00\x00\x00\x00\x00"
+    && u64_le neg_f64 == "\x00\x00\x00\x00\x00\x00\xf0\xbf"
+    && read_u64_be "\x01\x23\x45\x67\x89\xab\xcd\xef" 0 == <"ok" | 81985529216486895>
+    && read_u64_le "\xef\xcd\xab\x89\x67\x45\x23\x01" 0 == <"ok" | 81985529216486895>
+    && read_u64_be ("\xaa\xbb" ++ u64_be neg_f64) 2 == <"ok" | neg_f64>
+    && read_u64_le ("\xaa\xbb" ++ u64_le neg_f64) 2 == <"ok" | neg_f64>
+    && read_u64_be (u64_be min_i64) 0 == <"ok" | min_i64>
+    && read_u64_le (u64_le min_i64) 0 == <"ok" | min_i64>
+    && read_u64_be (u64_be (-1)) 0 == <"ok" | -1>
+    && read_u64_le (u64_le (-1)) 0 == <"ok" | -1>
+    && (match read_u64_be "\x01\x02\x03\x04\x05\x06\x07" 0 with | <"err" | _> -> true | _ -> false)
+    && (match read_u64_le (u64_le 1) 1 with | <"err" | _> -> true | _ -> false)
+    && (match read_u64_le (u64_le 1) (-1) with | <"err" | _> -> true | _ -> false)
+  accept "u64 cursors, hex_nibble, and b64_val" =
+    let bs = writer_new |> writer_u64_be (-1) |> writer_u64_le 81985529216486895 |> writer_finish in
+    let r0 = reader_new bs in
+    (match reader_u64_be r0 with
+     | <"ok" | v1, r1> ->
+         (match reader_u64_le r1 with
+          | <"ok" | v2, r2> -> v1 == -1 && v2 == 81985529216486895 && reader_eof r2
+          | _ -> false)
+     | _ -> false)
+    && (match reader_u64_le (reader_new "\x00\x01") with | <"err" | _> -> true | _ -> false)
+    && (match reader_u64_be (reader_new "\x00\x01") with | <"err" | _> -> true | _ -> false)
+    && hex_nibble 48 == 0 && hex_nibble 102 == 15 && hex_nibble 70 == 15 && hex_nibble 122 == -1
+    && b64_val 65 == 0 && b64_val 97 == 26 && b64_val 48 == 52 && b64_val 43 == 62 && b64_val 47 == 63 && b64_val 61 == -1
 
 -- --- 1. O(1) Byte Construction ---
 
@@ -156,22 +193,24 @@ export def u32_le n =
   byte_of b0 ++ byte_of b1 ++ byte_of b2 ++ byte_of n3
 
 export def u64_le n =
-  let b0 = low_byte n in
-  let n1 = (n - b0) / 256 in
-  let b1 = low_byte n1 in
-  let n2 = (n1 - b1) / 256 in
-  let b2 = low_byte n2 in
-  let n3 = (n2 - b2) / 256 in
-  let b3 = low_byte n3 in
-  let n4 = (n3 - b3) / 256 in
-  let b4 = low_byte n4 in
-  let n5 = (n4 - b4) / 256 in
-  let b5 = low_byte n5 in
-  let n6 = (n5 - b5) / 256 in
-  let b6 = low_byte n6 in
-  let n7 = (n6 - b6) / 256 in
-  byte_of b0 ++ byte_of b1 ++ byte_of b2 ++ byte_of b3
-  ++ byte_of b4 ++ byte_of b5 ++ byte_of b6 ++ byte_of n7
+  byte_of (prim("int.band", n, 255))
+  ++ byte_of (prim("int.band", prim("int.shr", n, 8), 255))
+  ++ byte_of (prim("int.band", prim("int.shr", n, 16), 255))
+  ++ byte_of (prim("int.band", prim("int.shr", n, 24), 255))
+  ++ byte_of (prim("int.band", prim("int.shr", n, 32), 255))
+  ++ byte_of (prim("int.band", prim("int.shr", n, 40), 255))
+  ++ byte_of (prim("int.band", prim("int.shr", n, 48), 255))
+  ++ byte_of (prim("int.band", prim("int.shr", n, 56), 255))
+
+export def u64_be n =
+  byte_of (prim("int.band", prim("int.shr", n, 56), 255))
+  ++ byte_of (prim("int.band", prim("int.shr", n, 48), 255))
+  ++ byte_of (prim("int.band", prim("int.shr", n, 40), 255))
+  ++ byte_of (prim("int.band", prim("int.shr", n, 32), 255))
+  ++ byte_of (prim("int.band", prim("int.shr", n, 24), 255))
+  ++ byte_of (prim("int.band", prim("int.shr", n, 16), 255))
+  ++ byte_of (prim("int.band", prim("int.shr", n, 8), 255))
+  ++ byte_of (prim("int.band", n, 255))
 
 export def read_u8 bs off =
   match off >= 0 && off < bytes_len bs with
@@ -211,6 +250,30 @@ export def read_u32_le bs off =
               + bytes_at bs (off + 2) * 65536
               + bytes_at bs (off + 3) * 16777216>
   | false -> <"err" | "unexpected EOF reading u32_le">
+
+def read_u32_le_raw bs off =
+  prim("int.bor",
+    prim("int.bor", bytes_at bs off, prim("int.shl", bytes_at bs (off + 1), 8)),
+    prim("int.bor", prim("int.shl", bytes_at bs (off + 2), 16), prim("int.shl", bytes_at bs (off + 3), 24)))
+
+def read_u32_be_raw bs off =
+  prim("int.bor",
+    prim("int.bor", prim("int.shl", bytes_at bs off, 24), prim("int.shl", bytes_at bs (off + 1), 16)),
+    prim("int.bor", prim("int.shl", bytes_at bs (off + 2), 8), bytes_at bs (off + 3)))
+
+export def read_u64_le bs off =
+  if off >= 0 && off + 8 <= bytes_len bs then
+    let lo = read_u32_le_raw bs off in
+    let hi = prim("int.shl", read_u32_le_raw bs (off + 4), 32) in
+    <"ok" | prim("int.bor", lo, hi)>
+  else <"err" | "unexpected EOF reading u64_le">
+
+export def read_u64_be bs off =
+  if off >= 0 && off + 8 <= bytes_len bs then
+    let hi = prim("int.shl", read_u32_be_raw bs off, 32) in
+    let lo = read_u32_be_raw bs (off + 4) in
+    <"ok" | prim("int.bor", hi, lo)>
+  else <"err" | "unexpected EOF reading u64_be">
 
 -- --- 3. Variable-Length Quantity (MIDI VLQ) ---
 
@@ -295,6 +358,20 @@ export def reader_u32_le r =
       <"ok" | v, <"reader" | bs, pos + 4>>
   | _ -> <"err" | "invalid reader">
 
+export def reader_u64_le r =
+  match r with
+  | <"reader" | bs, pos> ->
+      let? v = read_u64_le bs pos in
+      <"ok" | v, <"reader" | bs, pos + 8>>
+  | _ -> <"err" | "invalid reader">
+
+export def reader_u64_be r =
+  match r with
+  | <"reader" | bs, pos> ->
+      let? v = read_u64_be bs pos in
+      <"ok" | v, <"reader" | bs, pos + 8>>
+  | _ -> <"err" | "invalid reader">
+
 export def reader_vlq r =
   match r with
   | <"reader" | bs, pos> ->
@@ -311,6 +388,8 @@ export def writer_u24_be n w = u24_be n :: w
 export def writer_u32_be n w = u32_be n :: w
 export def writer_u16_le n w = u16_le n :: w
 export def writer_u32_le n w = u32_le n :: w
+export def writer_u64_le n w = u64_le n :: w
+export def writer_u64_be n w = u64_be n :: w
 export def writer_vlq n w = vlq_encode n :: w
 export def writer_finish w = bytes_join "" (list_rev w)
 
@@ -318,7 +397,7 @@ export def writer_finish w = bytes_join "" (list_rev w)
 
 def hex_chars = "0123456789abcdef"
 
-def hex_nibble c =
+export def hex_nibble c =
   match c >= 48 && c <= 57 with
   | true -> c - 48
   | false ->
@@ -363,7 +442,7 @@ export def hex_decode s =
 
 def b64_chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
 
-def b64_val c =
+export def b64_val c =
   match c >= 65 && c <= 90 with
   | true -> c - 65
   | false ->

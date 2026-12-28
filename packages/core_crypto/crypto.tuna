@@ -1,0 +1,821 @@
+-- core/crypto: Pure-Tuna keyed cryptography, BigInt, and Curve25519/X25519 (caps []).
+-- Constant-time compare, HMAC-SHA256/512, HKDF-SHA256, PBKDF2-HMAC-SHA256,
+-- arbitrary-precision unsigned BigInt (16-bit LE limbs), GF(2^255-19), X25519.
+
+import "core/std" [
+  list_len, list_rev, list_drop,
+  bytes_len, bytes_slice, bytes_at, bytes_join, bytes_repeat,
+  min_int, int_band, int_bor, int_bxor, int_shl, int_shr
+]
+import "core/bytes" [
+  byte_of, u32_be, u32_le, read_u32_le, hex_encode, hex_nibble
+]
+import "core/hash" [
+  sha256_bytes, sha512
+]
+
+-- --- 0. Inline Specification & Lightweight Vectors (under 25M step budget) ---
+
+spec core_crypto
+  "Pure-Tuna constant-time equality, HMAC-SHA256/512, HKDF-SHA256, PBKDF2-HMAC-SHA256, 16-bit limb BigInt, and Curve25519/X25519 (caps [])."
+  status implemented
+  caps []
+  accept "constant-time ct_eq and ct_hex_eq" =
+    ct_eq "deadbeef" "deadbeef"
+    && ct_eq "" ""
+    && not (ct_eq "deadbeef" "deadbeee")
+    && not (ct_eq "dead" "deadbeef")
+    && ct_hex_eq "B0344C61" "b0344c61"
+    && ct_hex_eq "" ""
+    && not (ct_hex_eq "b0344c61" "b0344c62")
+    && not (ct_hex_eq "b034" "b0344c")
+    && not (ct_hex_eq "zzzz" "zzzz")
+  accept "RFC 4231 HMAC-SHA256 and HMAC-SHA512 vectors" =
+    let k1 = "\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b" in
+    let long_key = bytes_repeat 80 "a" in
+    hmac_sha256_hex k1 "Hi There" == "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"
+    && hmac_sha256_hex "Jefe" "what do ya want for nothing?" == "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+    && hmac_sha256_hex long_key "msg" == "799b3d27f2eee1a8fbd7ef6253d90724ecb0c51b8f4bc0db980595c03babf07c"
+    && bytes_len (hmac_sha256 "Jefe" "what do ya want for nothing?") == 32
+    && hmac_sha512_hex k1 "Hi There" == "87aa7cdea5ef619d4ff0b4241a1d6cb02379f4e2ce4ec2787ad0b30545e17cdedaa833b7d6b8a702038b274eaea3f4e4be9d914eeb61f1702e696c203a126854"
+    && hmac_sha512_hex "Jefe" "what do ya want for nothing?" == "164b7a7bfcf819e2e395fbe73b56e0a387bd64222e831fd610270cd7ea2505549758bf75c05a994a6d034f65f8f0e6fdcaeab1a34d4a6b4b636e070a38bce737"
+    && bytes_len (hmac_sha512 "Jefe" "what do ya want for nothing?") == 64
+  accept "RFC 5869 HKDF-SHA256 and RFC 7914 PBKDF2-HMAC-SHA256 c=1..2" =
+    let salt = "\x00\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c" in
+    let ikm = bytes_repeat 22 "\x0b" in
+    let info = "\xf0\xf1\xf2\xf3\xf4\xf5\xf6\xf7\xf8\xf9" in
+    let prk = hkdf_extract salt ikm in
+    hex_encode prk == "077709362c2e32df0ddc3f0dc47bba6390b6c73bb50f9c3122ec844ad7c2b3e5"
+    && (match hkdf_expand prk info 42 with
+        | <"ok" | okm> -> hex_encode okm == "3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865"
+        | _ -> false)
+    && (match hkdf_sha256 salt ikm info 42 with
+        | <"ok" | okm2> -> hex_encode okm2 == "3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865"
+        | _ -> false)
+    && (match hkdf_expand prk info 8161 with | <"err" | _> -> true | _ -> false)
+    && (match pbkdf2_hmac_sha256 "passwd" "salt" 1 32 with
+        | <"ok" | dk1> -> hex_encode dk1 == "55ac046e56e3089fec1691c22544b605f94185216dde0465e68b9d57c20dacbc"
+        | _ -> false)
+    && (match pbkdf2_hmac_sha256 "password" "salt" 2 20 with
+        | <"ok" | dk2> -> hex_encode dk2 == "ae4d0c95af6b46d32d0adff928f06dd02a303f8e"
+        | _ -> false)
+    && (match pbkdf2_hmac_sha256 "pw" "salt" 0 16 with | <"err" | _> -> true | _ -> false)
+  accept "BigInt conversions, comparisons, add, sub, mul, div_mod, mod, pow_mod" =
+    let a = bn_from_int 1000000 in
+    let b = bn_from_int 65537 in
+    let big = bn_from_be_bytes "\x01\x00\x00\x00\x00\x00\x00\x00\x00" in
+    bn_is_zero bn_zero
+    && bn_is_zero []
+    && bn_trim [0; 0; 0] == [0]
+    && bn_trim [5; 0; 0] == [5]
+    && bn_eq bn_one (bn_from_int 1)
+    && bn_bit_len bn_zero == 0
+    && bn_bit_len [255] == 8
+    && bn_bit_len [0; 1] == 17
+    && bn_to_int a == <"ok" | 1000000>
+    && bn_to_int big == <"err" | "overflow">
+    && bn_from_be_bytes (bn_to_be_bytes a) == a
+    && bn_from_le_bytes (bn_to_le_bytes a) == a
+    && bn_to_be_bytes bn_zero == "\x00"
+    && bn_to_le_bytes bn_zero == "\x00"
+    && bn_to_be_bytes [515; 1] == "\x01\x02\x03"
+    && bn_to_le_bytes [515; 1] == "\x03\x02\x01"
+    && bn_cmp a b == 1
+    && bn_cmp b a == -1
+    && bn_cmp a a == 0
+    && bn_to_int (bn_add a b) == <"ok" | 1065537>
+    && bn_to_int (bn_sub a b) == <"ok" | 934463>
+    && bn_sub b a == bn_zero
+    && bn_to_int (bn_mul_small b 7) == <"ok" | 458759>
+    && bn_mul a b == bn_mul b a
+    && bn_div_mod a b == <"ok" | <bn_from_int 15, bn_from_int 16945>>
+    && bn_div_mod a bn_zero == <"err" | "div_by_zero">
+    && bn_mod a b == bn_from_int 16945
+    && bn_pow_mod (bn_from_int 4) (bn_from_int 13) (bn_from_int 497) == bn_from_int 445
+    && bn_pow_mod (bn_from_int 65) (bn_from_int 17) (bn_from_int 3233) == bn_from_int 2790
+  accept "Curve25519 field arithmetic, fe_invert, bytes round-trip, and x25519 checks" =
+    let nine = fe_from_bytes ("\x09" ++ bytes_repeat 31 "\x00") in
+    let inv9 = fe_invert nine in
+    let prod = fe_canon (fe_mul nine inv9) in
+    let neg1 = fe_canon (fe_neg fe_one) in
+    let sum = fe_canon (fe_add fe_one neg1) in
+    fe_to_bytes fe_zero == bytes_repeat 32 "\x00"
+    && fe_to_bytes fe_one == "\x01" ++ bytes_repeat 31 "\x00"
+    && fe_to_bytes prod == fe_to_bytes fe_one
+    && fe_to_bytes sum == fe_to_bytes fe_zero
+    && fe_canon (fe_sub (fe_mul_small fe_one 5) (fe_sq (fe_mul_small fe_one 2))) == fe_one
+    && fe_cswap 0 (<fe_zero, fe_one>) == <fe_zero, fe_one>
+    && fe_cswap 1 (<fe_zero, fe_one>) == <fe_one, fe_zero>
+    && (match x25519 "short" (bytes_repeat 32 "\x00") with | <"err" | _> -> true | _ -> false)
+    && (match x25519_base "short" with | <"err" | _> -> true | _ -> false)
+
+-- --- 1. Constant-Time Comparison ---
+
+export def ct_eq a b =
+  let la = bytes_len a in
+  if la != bytes_len b then false
+  else
+    let rec go st =
+      match st with
+      | <i, acc> ->
+          if i >= la then acc == 0
+          else go (<i + 1, int_bor acc (int_bxor (bytes_at a i) (bytes_at b i))>)
+      | _ -> false
+    in
+    go (<0, 0>)
+
+def hex_char_diff ca cb =
+  let na = hex_nibble ca in
+  let nb = hex_nibble cb in
+  if na < 0 || nb < 0 then 256
+  else int_bxor na nb
+
+export def ct_hex_eq a b =
+  let la = bytes_len a in
+  if la != bytes_len b then false
+  else
+    let rec go st =
+      match st with
+      | <i, acc> ->
+          if i >= la then acc == 0
+          else go (<i + 1, int_bor acc (hex_char_diff (bytes_at a i) (bytes_at b i))>)
+      | _ -> false
+    in
+    go (<0, 0>)
+
+-- --- 2. MAC & KDF (HMAC-SHA256, HMAC-SHA512, HKDF-SHA256, PBKDF2-HMAC-SHA256) ---
+
+def xor_bytes a b =
+  let n = min_int (bytes_len a) (bytes_len b) in
+  let rec go st =
+    match st with
+    | <i, acc> ->
+        if i >= n then bytes_join "" (list_rev acc)
+        else go (<i + 1, byte_of (int_bxor (bytes_at a i) (bytes_at b i)) :: acc>)
+    | _ -> ""
+  in
+  go (<0, []>)
+
+def xor_pad block pad_byte =
+  let n = bytes_len block in
+  let rec go st =
+    match st with
+    | <i, acc> ->
+        if i >= n then bytes_join "" (list_rev acc)
+        else go (<i + 1, byte_of (int_bxor (bytes_at block i) pad_byte) :: acc>)
+    | _ -> ""
+  in
+  go (<0, []>)
+
+def hmac_pads hash_fn block_len key =
+  let k0 = if bytes_len key > block_len then hash_fn key else key in
+  let padded = k0 ++ bytes_repeat (block_len - bytes_len k0) "\x00" in
+  <xor_pad padded 54, xor_pad padded 92>
+
+def hmac_with_pads hash_fn pads msg =
+  match pads with
+  | <ipad, opad> -> hash_fn (opad ++ hash_fn (ipad ++ msg))
+  | _ -> ""
+
+export def hmac_sha256 key msg =
+  hmac_with_pads sha256_bytes (hmac_pads sha256_bytes 64 key) msg
+
+export def hmac_sha256_hex key msg =
+  hex_encode (hmac_sha256 key msg)
+
+export def hmac_sha512 key msg =
+  hmac_with_pads sha512 (hmac_pads sha512 128 key) msg
+
+export def hmac_sha512_hex key msg =
+  hex_encode (hmac_sha512 key msg)
+
+export def hkdf_extract salt ikm =
+  let eff_salt = if bytes_len salt == 0 then bytes_repeat 32 "\x00" else salt in
+  hmac_sha256 eff_salt ikm
+
+def hkdf_step pads prev info i =
+  hmac_with_pads sha256_bytes pads (prev ++ info ++ byte_of i)
+
+export def hkdf_expand prk info out_len =
+  cond
+  | bytes_len prk < 32 -> <"err" | "prk_too_short">
+  | out_len < 0 || out_len > 8160 -> <"err" | "invalid_okm_len">
+  | out_len == 0 -> <"ok" | "">
+  | _ ->
+      let pads = hmac_pads sha256_bytes 64 prk in
+      let n_blocks = (out_len + 31) / 32 in
+      let rec go st =
+        match st with
+        | <i, <prev, acc>> ->
+            if i > n_blocks then
+              <"ok" | bytes_slice (bytes_join "" (list_rev acc)) 0 out_len>
+            else
+              let ti = hkdf_step pads prev info i in
+              go (<i + 1, <ti, ti :: acc>>)
+        | _ -> <"err" | "hkdf_failed">
+      in
+      go (<1, <"", []>>)
+
+export def hkdf_sha256 salt ikm info out_len =
+  hkdf_expand (hkdf_extract salt ikm) info out_len
+
+def pbkdf2_u1 pads salt idx =
+  hmac_with_pads sha256_bytes pads (salt ++ u32_be idx)
+
+def pbkdf2_block pads salt iters idx =
+  let u1 = pbkdf2_u1 pads salt idx in
+  let rec go st =
+    match st with
+    | <rem, <prev_u, acc>> ->
+        if rem <= 0 then acc
+        else
+          let next_u = hmac_with_pads sha256_bytes pads prev_u in
+          go (<rem - 1, <next_u, xor_bytes acc next_u>>)
+    | _ -> ""
+  in
+  go (<iters - 1, <u1, u1>>)
+
+export def pbkdf2_hmac_sha256 password salt iters dk_len =
+  cond
+  | iters < 1 -> <"err" | "invalid_iterations">
+  | dk_len < 1 || dk_len > 1048576 -> <"err" | "invalid_dk_len">
+  | _ ->
+      let pads = hmac_pads sha256_bytes 64 password in
+      let n_blocks = (dk_len + 31) / 32 in
+      let rec go st =
+        match st with
+        | <i, acc> ->
+            if i > n_blocks then
+              <"ok" | bytes_slice (bytes_join "" (list_rev acc)) 0 dk_len>
+            else
+              let blk = pbkdf2_block pads salt iters i in
+              go (<i + 1, blk :: acc>)
+        | _ -> <"err" | "pbkdf2_failed">
+      in
+      go (<1, []>)
+
+-- --- 3. Unsigned BigInt (little-endian 16-bit limbs List(Nat) in 0..65535) ---
+
+export def bn_zero = [ 0 ]
+
+export def bn_one = [ 1 ]
+
+def rec drop_leading_zeros xs =
+  match xs with
+  | [] -> []
+  | 0 :: t -> drop_leading_zeros t
+  | _ -> xs
+
+export def bn_trim a =
+  match drop_leading_zeros (list_rev a) with
+  | [] -> [ 0 ]
+  | r -> list_rev r
+
+export def bn_from_int n =
+  if n <= 0 then [ 0 ]
+  else
+    let rec go v =
+      if v == 0 then []
+      else (v % 65536) :: go (v / 65536)
+    in
+    go n
+
+export def bn_to_int a =
+  match bn_trim a with
+  | [] -> <"ok" | 0>
+  | [ l0 ] -> <"ok" | l0>
+  | [ l0; l1 ] -> <"ok" | l0 + l1 * 65536>
+  | [ l0; l1; l2 ] -> <"ok" | l0 + l1 * 65536 + l2 * 4294967296>
+  | [ l0; l1; l2; l3 ] ->
+      if l3 >= 32768 then <"err" | "overflow">
+      else <"ok" | l0 + l1 * 65536 + l2 * 4294967296 + l3 * 281474976710656>
+  | _ -> <"err" | "overflow">
+
+def rec bn_cmp_rev a b =
+  match <a, b> with
+  | <[], []> -> 0
+  | <[], _> -> -1
+  | <_, []> -> 1
+  | <x :: xs, y :: ys> ->
+      cond
+      | x < y -> -1
+      | x > y -> 1
+      | _ -> bn_cmp_rev xs ys
+
+export def bn_cmp a b =
+  let ta = bn_trim a in
+  let tb = bn_trim b in
+  let la = list_len ta in
+  let lb = list_len tb in
+  cond
+  | la < lb -> -1
+  | la > lb -> 1
+  | _ -> bn_cmp_rev (list_rev ta) (list_rev tb)
+
+export def bn_eq a b = bn_cmp a b == 0
+
+export def bn_is_zero a = bn_cmp a bn_zero == 0
+
+def msb_bits v =
+  let rec go st =
+    match st with
+    | <x, acc> ->
+        if x <= 0 then acc
+        else go (<x / 2, acc + 1>)
+    | _ -> 0
+  in
+  go (<v, 0>)
+
+def bn_last xs =
+  match list_rev xs with
+  | [] -> 0
+  | h :: _ -> h
+
+export def bn_bit_len a =
+  let t = bn_trim a in
+  if bn_is_zero t then 0
+  else
+    let n = list_len t in
+    (n - 1) * 16 + msb_bits (bn_last t)
+
+export def bn_from_be_bytes bs =
+  let n = bytes_len bs in
+  if n == 0 then [ 0 ]
+  else
+    let odd = n % 2 == 1 in
+    let start = if odd then 1 else 0 in
+    let init = if odd then [ bytes_at bs 0 ] else [] in
+    let rec go st =
+      match st with
+      | <i, acc> ->
+          if i >= n then bn_trim acc
+          else
+            let limb = bytes_at bs i * 256 + bytes_at bs (i + 1) in
+            go (<i + 2, limb :: acc>)
+      | _ -> [ 0 ]
+    in
+    go (<start, init>)
+
+export def bn_to_be_bytes a =
+  let t = bn_trim a in
+  match list_rev t with
+  | [] -> "\x00"
+  | [ 0 ] -> "\x00"
+  | top :: rest ->
+      let head = if top < 256 then [ byte_of top ] else [ byte_of (top % 256); byte_of (top / 256) ] in
+      let rec go st =
+        match st with
+        | <[], acc> -> bytes_join "" (list_rev acc)
+        | <x :: xs, acc> -> go (<xs, byte_of (x % 256) :: byte_of (x / 256) :: acc>)
+        | _ -> ""
+      in
+      go (<rest, head>)
+
+export def bn_from_le_bytes bs =
+  let n = bytes_len bs in
+  if n == 0 then [ 0 ]
+  else
+    let rec go st =
+      match st with
+      | <i, acc> ->
+          cond
+          | i >= n -> bn_trim (list_rev acc)
+          | i + 1 >= n -> bn_trim (list_rev (bytes_at bs i :: acc))
+          | _ ->
+              let limb = bytes_at bs i + bytes_at bs (i + 1) * 256 in
+              go (<i + 2, limb :: acc>)
+      | _ -> [ 0 ]
+    in
+    go (<0, []>)
+
+export def bn_to_le_bytes a =
+  let t = bn_trim a in
+  if bn_is_zero t then "\x00"
+  else
+    let rec go st =
+      match st with
+      | <[], acc> -> bytes_join "" (list_rev acc)
+      | <[ top ], acc> ->
+          let acc2 =
+            if top < 256 then byte_of top :: acc
+            else byte_of (top / 256) :: byte_of (top % 256) :: acc
+          in
+          bytes_join "" (list_rev acc2)
+      | <x :: xs, acc> -> go (<xs, byte_of (x / 256) :: byte_of (x % 256) :: acc>)
+      | _ -> ""
+    in
+    go (<t, []>)
+
+def rec bn_add_go st =
+  match st with
+  | <[], [], c> -> if c == 0 then [] else [ c ]
+  | <x :: xs, [], c> ->
+      let s = x + c in
+      (s % 65536) :: bn_add_go (<xs, [], s / 65536>)
+  | <[], y :: ys, c> ->
+      let s = y + c in
+      (s % 65536) :: bn_add_go (<[], ys, s / 65536>)
+  | <x :: xs, y :: ys, c> ->
+      let s = x + y + c in
+      (s % 65536) :: bn_add_go (<xs, ys, s / 65536>)
+  | _ -> []
+
+export def bn_add a b =
+  bn_trim (bn_add_go (<a, b, 0>))
+
+def rec bn_sub_go st =
+  match st with
+  | <[], _, _> -> []
+  | <x :: xs, [], brw> ->
+      let d = x - brw in
+      if d < 0 then (d + 65536) :: bn_sub_go (<xs, [], 1>)
+      else d :: bn_sub_go (<xs, [], 0>)
+  | <x :: xs, y :: ys, brw> ->
+      let d = x - y - brw in
+      if d < 0 then (d + 65536) :: bn_sub_go (<xs, ys, 1>)
+      else d :: bn_sub_go (<xs, ys, 0>)
+  | _ -> []
+
+def bn_sub_raw a b =
+  bn_trim (bn_sub_go (<a, b, 0>))
+
+export def bn_sub a b =
+  if bn_cmp a b <= 0 then [ 0 ]
+  else bn_sub_raw a b
+
+def rec bn_mul_small_go st =
+  match st with
+  | <[], _, c> -> if c == 0 then [] else [ c ]
+  | <x :: xs, m, c> ->
+      let s = x * m + c in
+      (s % 65536) :: bn_mul_small_go (<xs, m, s / 65536>)
+  | _ -> []
+
+def bn_mul_small_raw a m =
+  bn_trim (bn_mul_small_go (<a, m, 0>))
+
+def prepend_zeros xs k =
+  let rec go st =
+    match st with
+    | <n, acc> ->
+        if n <= 0 then acc
+        else go (<n - 1, 0 :: acc>)
+    | _ -> xs
+  in
+  go (<k, xs>)
+
+export def bn_mul a b =
+  if bn_is_zero a || bn_is_zero b then [ 0 ]
+  else
+    let rec go st =
+      match st with
+      | <[], _, acc> -> bn_trim acc
+      | <x :: xs, shift, acc> ->
+          if x == 0 then go (<xs, shift + 1, acc>)
+          else
+            let term = prepend_zeros (bn_mul_small_raw b x) shift in
+            go (<xs, shift + 1, bn_add acc term>)
+      | _ -> [ 0 ]
+    in
+    go (<a, 0, [ 0 ]>)
+
+export def bn_mul_small a m =
+  cond
+  | m <= 0 -> [ 0 ]
+  | m >= 65536 -> bn_mul a (bn_from_int m)
+  | _ -> bn_mul_small_raw a m
+
+def rec bn_divmod_small_go st =
+  match st with
+  | <[], _, rem, q_rev> -> <q_rev, rem>
+  | <x :: xs, d, rem, q_rev> ->
+      let cur = rem * 65536 + x in
+      bn_divmod_small_go (<xs, d, cur % d, (cur / d) :: q_rev>)
+  | _ -> <[ 0 ], 0>
+
+def bn_divmod_small a d =
+  let <q_rev, rem> = bn_divmod_small_go (<list_rev (bn_trim a), d, 0, []>) in
+  <bn_trim q_rev, rem>
+
+def bn_top2 xs k =
+  match list_drop (k - 1) xs with
+  | [] -> <0, 0>
+  | [ uk1 ] -> <0, uk1>
+  | uk1 :: uk :: _ -> <uk, uk1>
+
+def bn_adj_once b_sc rem1 qp =
+  let <q, prod> = qp in
+  if bn_cmp rem1 prod >= 0 then qp
+  else if q <= 0 then <0, [ 0 ]>
+  else <q - 1, bn_sub_raw prod b_sc>
+
+def bn_div_step b_sc k v_top rem1 =
+  if bn_cmp rem1 b_sc < 0 then <0, rem1>
+  else
+    let <uk, uk1> = bn_top2 rem1 k in
+    let q_hat = min_int ((uk * 65536 + uk1) / v_top) 65535 in
+    let prod0 = bn_mul_small_raw b_sc q_hat in
+    let qp1 = bn_adj_once b_sc rem1 (<q_hat, prod0>) in
+    let qp2 = bn_adj_once b_sc rem1 qp1 in
+    let <q_fin, prod_fin> = bn_adj_once b_sc rem1 qp2 in
+    <q_fin, bn_sub rem1 prod_fin>
+
+export def bn_div_mod a b =
+  let na = bn_trim a in
+  let nb = bn_trim b in
+  cond
+  | bn_is_zero nb -> <"err" | "div_by_zero">
+  | bn_cmp na nb < 0 -> <"ok" | <[ 0 ], na>>
+  | _ ->
+      match nb with
+      | [ d ] ->
+          let <q, r> = bn_divmod_small na d in
+          <"ok" | <q, [ r ]>>
+      | _ ->
+          let scale = 65536 / (bn_last nb + 1) in
+          let a_sc = bn_mul_small_raw na scale in
+          let b_sc = bn_mul_small_raw nb scale in
+          let k = list_len b_sc in
+          let v_top = bn_last b_sc in
+          let rec go st =
+            match st with
+            | <[], q_rev, rem> ->
+                let <rem_unsc, _> = bn_divmod_small rem scale in
+                <"ok" | <bn_trim q_rev, rem_unsc>>
+            | <l :: lt, q_rev, rem> ->
+                let rem1 = if bn_is_zero rem then [ l ] else l :: rem in
+                let <ql, rem2> = bn_div_step b_sc k v_top rem1 in
+                go (<lt, ql :: q_rev, rem2>)
+            | _ -> <"err" | "div_by_zero">
+          in
+          go (<list_rev a_sc, [], [ 0 ]>)
+
+export def bn_mod a m =
+  if bn_is_zero m then [ 0 ]
+  else
+    match bn_div_mod a m with
+    | <"ok" | <_, r>> -> r
+    | _ -> [ 0 ]
+
+def bn_shr1 a =
+  let <q, _> = bn_divmod_small a 2 in
+  q
+
+def bn_is_odd a =
+  match a with
+  | [] -> false
+  | h :: _ -> (h % 2) == 1
+
+export def bn_pow_mod base exp modn =
+  cond
+  | bn_is_zero modn -> [ 0 ]
+  | bn_eq modn bn_one -> [ 0 ]
+  | bn_is_zero exp -> [ 1 ]
+  | _ ->
+      let b0 = bn_mod base modn in
+      let rec go st =
+        match st with
+        | <acc, cur, e> ->
+            if bn_is_zero e then acc
+            else
+              let acc1 = if bn_is_odd e then bn_mod (bn_mul acc cur) modn else acc in
+              let e1 =
+                match e with
+                | [ w ] -> [ int_shr w 1 ]
+                | _ -> bn_shr1 e
+              in
+              if bn_is_zero e1 then acc1
+              else go (<acc1, bn_mod (bn_mul cur cur) modn, e1>)
+        | _ -> [ 0 ]
+      in
+      go (<[ 1 ], b0, exp>)
+
+-- --- 4. Curve25519 Field GF(2^255 - 19) & X25519 ---
+
+export def fe_zero = <<0, 0, 0, 0, 0>, <0, 0, 0, 0, 0>>
+
+export def fe_one = <<1, 0, 0, 0, 0>, <0, 0, 0, 0, 0>>
+
+def fe_carry fe =
+  let <<a0, a1, a2, a3, a4>, <a5, a6, a7, a8, a9>> = fe in
+  let b0 = int_band a0 67108863 in
+  let v1 = a1 + int_shr a0 26 in
+  let b1 = int_band v1 33554431 in
+  let v2 = a2 + int_shr v1 25 in
+  let b2 = int_band v2 67108863 in
+  let v3 = a3 + int_shr v2 26 in
+  let b3 = int_band v3 33554431 in
+  let v4 = a4 + int_shr v3 25 in
+  let b4 = int_band v4 67108863 in
+  let v5 = a5 + int_shr v4 26 in
+  let b5 = int_band v5 33554431 in
+  let v6 = a6 + int_shr v5 25 in
+  let b6 = int_band v6 67108863 in
+  let v7 = a7 + int_shr v6 26 in
+  let b7 = int_band v7 33554431 in
+  let v8 = a8 + int_shr v7 25 in
+  let b8 = int_band v8 67108863 in
+  let v9 = a9 + int_shr v8 26 in
+  let b9 = int_band v9 33554431 in
+  let w0 = b0 + 19 * int_shr v9 25 in
+  let f0 = int_band w0 67108863 in
+  let w1 = b1 + int_shr w0 26 in
+  let f1 = int_band w1 33554431 in
+  <<f0, f1, b2 + int_shr w1 25, b3, b4>, <b5, b6, b7, b8, b9>>
+
+export def fe_add a b =
+  let <<a0, a1, a2, a3, a4>, <a5, a6, a7, a8, a9>> = a in
+  let <<b0, b1, b2, b3, b4>, <b5, b6, b7, b8, b9>> = b in
+  fe_carry (<<a0 + b0, a1 + b1, a2 + b2, a3 + b3, a4 + b4>, <a5 + b5, a6 + b6, a7 + b7, a8 + b8, a9 + b9>>)
+
+export def fe_sub a b =
+  let <<a0, a1, a2, a3, a4>, <a5, a6, a7, a8, a9>> = a in
+  let <<b0, b1, b2, b3, b4>, <b5, b6, b7, b8, b9>> = b in
+  fe_carry (<<a0 - b0 + 268435380, a1 - b1 + 134217724, a2 - b2 + 268435452, a3 - b3 + 134217724, a4 - b4 + 268435452>,
+    <a5 - b5 + 134217724, a6 - b6 + 268435452, a7 - b7 + 134217724, a8 - b8 + 268435452, a9 - b9 + 134217724>>)
+
+export def fe_neg a = fe_sub fe_zero a
+
+export def fe_mul a b =
+  let <<a0, a1, a2, a3, a4>, <a5, a6, a7, a8, a9>> = a in
+  let <<b0, b1, b2, b3, b4>, <b5, b6, b7, b8, b9>> = b in
+  let lo =
+    <a0 * b0 + 19 * (2 * (a1 * b9 + a3 * b7) + a2 * b8 + a4 * b6 + 2 * (b1 * a9 + b3 * a7) + b2 * a8 + b4 * a6 + 2 * (a5 * b5)),
+     a0 * b1 + a1 * b0 + 19 * (a2 * b9 + a3 * b8 + a4 * b7 + b2 * a9 + b3 * a8 + b4 * a7 + a5 * b6 + a6 * b5),
+     a0 * b2 + 2 * (a1 * b1) + a2 * b0 + 19 * (2 * (a3 * b9) + a4 * b8 + 2 * (b3 * a9) + b4 * a8 + 2 * (a5 * b7 + a7 * b5) + a6 * b6),
+     a0 * b3 + a1 * b2 + a2 * b1 + a3 * b0 + 19 * (a4 * b9 + b4 * a9 + a5 * b8 + a6 * b7 + a7 * b6 + a8 * b5),
+     a0 * b4 + 2 * (a1 * b3 + a3 * b1) + a2 * b2 + a4 * b0 + 19 * (2 * (a5 * b9 + a7 * b7 + a9 * b5) + a6 * b8 + a8 * b6)> in
+  let hi =
+    <a1 * b4 + a2 * b3 + a3 * b2 + a4 * b1 + a0 * b5 + b0 * a5 + 19 * (a6 * b9 + a7 * b8 + a8 * b7 + a9 * b6),
+     a2 * b4 + 2 * (a3 * b3) + a4 * b2 + a0 * b6 + 2 * (a1 * b5) + b0 * a6 + 2 * (b1 * a5) + 19 * (2 * (a7 * b9 + a9 * b7) + a8 * b8),
+     a3 * b4 + a4 * b3 + a0 * b7 + a1 * b6 + a2 * b5 + b0 * a7 + b1 * a6 + b2 * a5 + 19 * (a8 * b9 + a9 * b8),
+     a4 * b4 + a0 * b8 + 2 * (a1 * b7 + a3 * b5) + a2 * b6 + b0 * a8 + 2 * (b1 * a7 + b3 * a5) + b2 * a6 + 19 * (2 * (a9 * b9)),
+     a0 * b9 + a1 * b8 + a2 * b7 + a3 * b6 + a4 * b5 + b0 * a9 + b1 * a8 + b2 * a7 + b3 * a6 + b4 * a5> in
+  fe_carry (<lo, hi>)
+
+export def fe_sq a =
+  let <<a0, a1, a2, a3, a4>, <a5, a6, a7, a8, a9>> = a in
+  let lo =
+    <a0 * a0 + 19 * (2 * (2 * (a1 * a9 + a3 * a7) + a2 * a8 + a4 * a6) + 2 * (a5 * a5)),
+     2 * (a0 * a1) + 19 * (2 * (a2 * a9 + a3 * a8 + a4 * a7) + 2 * (a5 * a6)),
+     2 * (a0 * a2 + a1 * a1) + 19 * (2 * (2 * (a3 * a9) + a4 * a8) + 4 * (a5 * a7) + a6 * a6),
+     2 * (a0 * a3 + a1 * a2) + 19 * (2 * (a4 * a9) + 2 * (a5 * a8 + a6 * a7)),
+     2 * (a0 * a4) + 4 * (a1 * a3) + a2 * a2 + 19 * (4 * (a5 * a9) + 2 * (a6 * a8 + a7 * a7))> in
+  let hi =
+    <2 * (a1 * a4 + a2 * a3) + 2 * (a0 * a5) + 19 * (2 * (a6 * a9 + a7 * a8)),
+     2 * (a2 * a4 + a3 * a3) + 2 * (a0 * a6 + 2 * (a1 * a5)) + 19 * (4 * (a7 * a9) + a8 * a8),
+     2 * (a3 * a4) + 2 * (a0 * a7 + a1 * a6 + a2 * a5) + 19 * (2 * (a8 * a9)),
+     a4 * a4 + 2 * (a0 * a8 + 2 * (a1 * a7 + a3 * a5) + a2 * a6) + 19 * (2 * (a9 * a9)),
+     2 * (a0 * a9 + a1 * a8 + a2 * a7 + a3 * a6 + a4 * a5)> in
+  fe_carry (<lo, hi>)
+
+def fe_mul_small_pos a k =
+  let <<a0, a1, a2, a3, a4>, <a5, a6, a7, a8, a9>> = a in
+  fe_carry (<<a0 * k, a1 * k, a2 * k, a3 * k, a4 * k>, <a5 * k, a6 * k, a7 * k, a8 * k, a9 * k>>)
+
+export def fe_mul_small a k =
+  if k < 0 then fe_neg (fe_mul_small_pos a (0 - k))
+  else fe_mul_small_pos a k
+
+def fe_sq_n a n =
+  let rec go st =
+    match st with
+    | <k, cur> ->
+        if k <= 0 then cur
+        else go (<k - 1, fe_sq cur>)
+    | _ -> a
+  in
+  go (<n, a>)
+
+export def fe_invert z =
+  let z2 = fe_sq z in
+  let z9 = fe_mul (fe_sq_n z2 2) z in
+  let z11 = fe_mul z9 z2 in
+  let z2_5 = fe_mul (fe_sq z11) z9 in
+  let z2_10 = fe_mul (fe_sq_n z2_5 5) z2_5 in
+  let z2_20 = fe_mul (fe_sq_n z2_10 10) z2_10 in
+  let z2_40 = fe_mul (fe_sq_n z2_20 20) z2_20 in
+  let z2_50 = fe_mul (fe_sq_n z2_40 10) z2_10 in
+  let z2_100 = fe_mul (fe_sq_n z2_50 50) z2_50 in
+  let z2_200 = fe_mul (fe_sq_n z2_100 100) z2_100 in
+  let z2_250 = fe_mul (fe_sq_n z2_200 50) z2_50 in
+  fe_mul (fe_sq_n z2_250 5) z11
+
+export def fe_canon fe =
+  let fe1 = fe_carry (fe_carry fe) in
+  let <<a0, a1, a2, a3, a4>, <a5, a6, a7, a8, a9>> = fe1 in
+  let g0 = a0 + 19 in
+  let g1 = a1 + int_shr g0 26 in
+  let g2 = a2 + int_shr g1 25 in
+  let g3 = a3 + int_shr g2 26 in
+  let g4 = a4 + int_shr g3 25 in
+  let g5 = a5 + int_shr g4 26 in
+  let g6 = a6 + int_shr g5 25 in
+  let g7 = a7 + int_shr g6 26 in
+  let g8 = a8 + int_shr g7 25 in
+  let g9 = a9 + int_shr g8 26 - 33554432 in
+  if g9 >= 0 then
+    <<int_band g0 67108863, int_band g1 33554431, int_band g2 67108863, int_band g3 33554431, int_band g4 67108863>,
+     <int_band g5 33554431, int_band g6 67108863, int_band g7 33554431, int_band g8 67108863, g9>>
+  else fe1
+
+export def fe_cswap swap pair =
+  match pair with
+  | <a, b> -> if swap == 0 then <a, b> else <b, a>
+  | _ -> pair
+
+def ld32_le_raw bs off =
+  match read_u32_le bs off with
+  | <"ok" | v> -> v
+  | _ -> 0
+
+export def fe_from_bytes s =
+  let bs = if bytes_len s < 32 then s ++ bytes_repeat (32 - bytes_len s) "\x00" else s in
+  let w0 = ld32_le_raw bs 0 in
+  let w1 = ld32_le_raw bs 4 in
+  let w2 = ld32_le_raw bs 8 in
+  let w3 = ld32_le_raw bs 12 in
+  let w4 = ld32_le_raw bs 16 in
+  let w5 = ld32_le_raw bs 20 in
+  let w6 = ld32_le_raw bs 24 in
+  let w7 = int_band (ld32_le_raw bs 28) 2147483647 in
+  let lo =
+    <int_band w0 67108863,
+     int_band (int_bor (int_shr w0 26) (int_shl w1 6)) 33554431,
+     int_band (int_bor (int_shr w1 19) (int_shl w2 13)) 67108863,
+     int_band (int_bor (int_shr w2 13) (int_shl w3 19)) 33554431,
+     int_band (int_shr w3 6) 67108863> in
+  let hi =
+    <int_band w4 33554431,
+     int_band (int_bor (int_shr w4 25) (int_shl w5 7)) 67108863,
+     int_band (int_bor (int_shr w5 19) (int_shl w6 13)) 33554431,
+     int_band (int_bor (int_shr w6 12) (int_shl w7 20)) 67108863,
+     int_shr w7 6> in
+  <lo, hi>
+
+export def fe_to_bytes fe =
+  let <<f0, f1, f2, f3, f4>, <f5, f6, f7, f8, f9>> = fe_canon fe in
+  let w0 = int_bor f0 (int_shl f1 26) in
+  let w1 = int_bor (int_shr f1 6) (int_shl f2 19) in
+  let w2 = int_bor (int_shr f2 13) (int_shl f3 13) in
+  let w3 = int_bor (int_shr f3 19) (int_shl f4 6) in
+  let w4 = int_bor f5 (int_shl f6 25) in
+  let w5 = int_bor (int_shr f6 7) (int_shl f7 19) in
+  let w6 = int_bor (int_shr f7 13) (int_shl f8 12) in
+  let w7 = int_bor (int_shr f8 20) (int_shl f9 6) in
+  u32_le w0 ++ u32_le w1 ++ u32_le w2 ++ u32_le w3
+  ++ u32_le w4 ++ u32_le w5 ++ u32_le w6 ++ u32_le w7
+
+def x25519_clamp scalar =
+  let b0 = int_band (bytes_at scalar 0) 248 in
+  let b31 = int_bor (int_band (bytes_at scalar 31) 127) 64 in
+  byte_of b0 ++ bytes_slice scalar 1 30 ++ byte_of b31
+
+def x25519_step x1 st kt =
+  let <x2, z2, x3, z3, swap> = st in
+  let sw = int_bxor swap kt in
+  let <x_two_a, x_three_a> = fe_cswap sw (<x2, x3>) in
+  let <z_two_a, z_three_a> = fe_cswap sw (<z2, z3>) in
+  let a = fe_add x_two_a z_two_a in
+  let aa = fe_sq a in
+  let b = fe_sub x_two_a z_two_a in
+  let bb = fe_sq b in
+  let e = fe_sub aa bb in
+  let c = fe_add x_three_a z_three_a in
+  let d = fe_sub x_three_a z_three_a in
+  let da = fe_mul d a in
+  let cb = fe_mul c b in
+  let x3n = fe_sq (fe_add da cb) in
+  let z3n = fe_mul x1 (fe_sq (fe_sub da cb)) in
+  let x2n = fe_mul aa bb in
+  let z2n = fe_mul e (fe_add aa (fe_mul_small e 121665)) in
+  <x2n, z2n, x3n, z3n, kt>
+
+def x25519_ladder x1 k =
+  let rec go st =
+    match st with
+    | <t, lstate> ->
+        if t < 0 then lstate
+        else
+          let kt = int_band (int_shr (bytes_at k (int_shr t 3)) (int_band t 7)) 1 in
+          go (<t - 1, x25519_step x1 lstate kt>)
+    | _ -> st
+  in
+  go (<254, <fe_one, fe_zero, x1, fe_one, 0>>)
+
+def x25519_finish st =
+  let <x_two_f, z_two_f, x_three_f, z_three_f, swf> = st in
+  let <x2fin, _> = fe_cswap swf (<x_two_f, x_three_f>) in
+  let <z2fin, _> = fe_cswap swf (<z_two_f, z_three_f>) in
+  fe_to_bytes (fe_mul x2fin (fe_invert z2fin))
+
+export def x25519 scalar u_bytes =
+  if bytes_len scalar != 32 || bytes_len u_bytes != 32 then
+    <"err" | "invalid_key_length">
+  else
+    let k = x25519_clamp scalar in
+    let x1 = fe_from_bytes u_bytes in
+    <"ok" | x25519_finish (x25519_ladder x1 k)>
+
+export def x25519_base scalar =
+  x25519 scalar ("\x09" ++ bytes_repeat 31 "\x00")

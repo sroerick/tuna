@@ -1,0 +1,389 @@
+-- core/intmap: Pure-Tuna Sorted Integer Sets & Integer-Keyed Maps (caps [])
+-- Canonical representation: strictly ascending PackInt lists (List(Nat))
+-- and strictly ascending <Nat, 'v> pair lists (List(<Nat, 'v>)).
+
+import "core/std" [
+  list_len, list_rev, list_map, list_filter, list_fold, sort_by
+]
+
+spec core_intmap
+  "Sorted ascending integer sets (iset_*) and integer-keyed maps (imap_*)."
+  status implemented
+  caps []
+  accept "iset membership, add, del, from_list, min, max, size, and empty" =
+    let s0 = iset_empty <> in
+    let s1 = iset_from_list [ 5; -2; 3; 5; 0; -2 ] in
+    let s2 = iset_add 4 (iset_del 3 s1) in
+    iset_is_empty s0
+    && iset_size s0 == 0
+    && iset_min s0 == <"none" |>
+    && iset_max s0 == <"none" |>
+    && iset_singleton 7 == [ 7 ]
+    && iset_to_list s1 == [ -2; 0; 3; 5 ]
+    && iset_mem (-2) s1
+    && iset_has 5 s1
+    && not (iset_mem 4 s1)
+    && iset_to_list s2 == [ -2; 0; 4; 5 ]
+    && iset_del 99 s2 == s2
+    && iset_size s2 == 4
+    && iset_min s2 == <"some" | -2>
+    && iset_max s2 == <"some" | 5>
+  accept "iset set algebra and higher-order operations" =
+    let a = iset_from_list [ 1; 2; 3; 5 ] in
+    let b = iset_from_list [ 2; 4; 5; 6 ] in
+    iset_union a b == [ 1; 2; 3; 4; 5; 6 ]
+    && iset_union [] a == a
+    && iset_union a [] == a
+    && iset_inter a b == [ 2; 5 ]
+    && iset_inter a [] == []
+    && iset_diff a b == [ 1; 3 ]
+    && iset_diff [] a == []
+    && iset_diff a [] == a
+    && iset_subset [ 2; 5 ] a
+    && iset_subset [] a
+    && not (iset_subset a b)
+    && not (iset_subset [ 1 ] [])
+    && iset_eq a [ 1; 2; 3; 5 ]
+    && iset_filter (fn x -> x % 2 == 1) a == [ 1; 3; 5 ]
+    && iset_map (fn x -> x / 2) [ 2; 3; 4; 5 ] == [ 1; 2 ]
+    && iset_fold (fn acc x -> acc + x) 0 a == 11
+  accept "imap insert, overwrite, delete, lookup, keys, vals, and from_list" =
+    let m0 = imap_empty <> in
+    let m1 = m0 |> imap_set 3 "c" |> imap_set (-1) "neg" |> imap_set 1 "a" |> imap_set 1 "a2" in
+    let m2 = imap_del 3 m1 in
+    let m3 = imap_from_list [ <2, "x">; <1, "y">; <2, "z"> ] in
+    imap_is_empty m0
+    && imap_size m0 == 0
+    && imap_get 1 m0 == <"none" |>
+    && imap_get_or 1 "dflt" m0 == "dflt"
+    && imap_get 1 m1 == <"some" | "a2">
+    && imap_get_or 1 "dflt" m1 == "a2"
+    && imap_has (-1) m1
+    && not (imap_has 99 m1)
+    && imap_keys m1 == [ -1; 1; 3 ]
+    && imap_vals m1 == [ "neg"; "a2"; "c" ]
+    && imap_to_list m2 == [ <-1, "neg">; <1, "a2"> ]
+    && imap_del 99 m2 == m2
+    && imap_size m2 == 2
+    && imap_to_list m3 == [ <1, "y">; <2, "z"> ]
+  accept "imap map, filter, fold, merge, and add_iset" =
+    let m1 = imap_from_list [ <1, 10>; <2, 20>; <3, 30> ] in
+    let m2 = imap_from_list [ <2, 5>; <4, 40> ] in
+    let merged = imap_merge (fn _ a b -> a + b) m1 m2 in
+    let g0 = imap_empty <> |> imap_add_iset 1 30 |> imap_add_iset 1 10 |> imap_add_iset 2 5 in
+    imap_map (fn k v -> k + v) m1 == [ <1, 11>; <2, 22>; <3, 33> ]
+    && imap_filter (fn _ v -> v >= 20) m1 == [ <2, 20>; <3, 30> ]
+    && imap_fold (fn acc k v -> acc + k * v) 0 m1 == 140
+    && merged == [ <1, 10>; <2, 25>; <3, 30>; <4, 40> ]
+    && imap_merge (fn _ a b -> a + b) [] m2 == m2
+    && imap_merge (fn _ a b -> a + b) m1 [] == m1
+    && imap_get 1 g0 == <"some" | [ 10; 30 ]>
+    && imap_get 2 g0 == <"some" | [ 5 ]>
+
+-- --- 1. Internal Helpers ---
+
+def rec rev_onto acc ys =
+  match acc with
+  | []     -> ys
+  | h :: t -> rev_onto t (h :: ys)
+
+def cmp_int a b =
+  cond
+  | a < b -> -1
+  | a > b -> 1
+  | _     -> 0
+
+def dedup_sorted xs =
+  let rec go st =
+    match st with
+    | <[], acc>          -> list_rev acc
+    | <h :: t, []>       -> go (<t, [ h ]>)
+    | <h :: t, p :: rest> ->
+        if h == p then go (<t, p :: rest>)
+        else go (<t, h :: p :: rest>)
+    | _ -> []
+  in
+  go (<xs, []>)
+
+def cmp_kv a b =
+  match <a, b> with
+  | <<ka, _>, <kb, _>> -> cmp_int ka kb
+  | _                  -> 0
+
+def dedup_kv_last kvs =
+  let rec go st =
+    match st with
+    | <[], acc> -> list_rev acc
+    | <<k, v> :: t, []> -> go (<t, [ <k, v> ]>)
+    | <<k, v> :: t, <pk, pv> :: rest> ->
+        if k == pk then go (<t, <k, v> :: rest>)
+        else go (<t, <k, v> :: <pk, pv> :: rest>)
+    | <_ :: t, acc> -> go (<t, acc>)
+    | _ -> []
+  in
+  go (<kvs, []>)
+
+-- --- 2. Sorted Integer Sets (iset_*) ---
+
+export def iset_empty _ = []
+
+export def iset_singleton x = [ x ]
+
+export def iset_mem x s =
+  let rec go l =
+    match l with
+    | []     -> false
+    | h :: t ->
+        (cond
+        | h == x -> true
+        | h > x  -> false
+        | _      -> go t)
+  in
+  go s
+
+export def iset_has x s = iset_mem x s
+
+export def iset_add x s =
+  let rec go st =
+    match st with
+    | <[], acc> -> rev_onto acc [ x ]
+    | <h :: t, acc> ->
+        (cond
+        | h == x -> s
+        | h > x  -> rev_onto acc (x :: h :: t)
+        | _      -> go (<t, h :: acc>))
+    | _ -> [ x ]
+  in
+  go (<s, []>)
+
+export def iset_del x s =
+  let rec go st =
+    match st with
+    | <[], _> -> s
+    | <h :: t, acc> ->
+        (cond
+        | h == x -> rev_onto acc t
+        | h > x  -> s
+        | _      -> go (<t, h :: acc>))
+    | _ -> s
+  in
+  go (<s, []>)
+
+export def iset_from_list xs =
+  dedup_sorted (sort_by cmp_int xs)
+
+export def iset_to_list s = s
+
+export def iset_union a b =
+  let rec go st =
+    match st with
+    | <[], ys, acc> -> rev_onto acc ys
+    | <xs, [], acc> -> rev_onto acc xs
+    | <x :: xt, y :: yt, acc> ->
+        (cond
+        | x == y -> go (<xt, yt, x :: acc>)
+        | x < y  -> go (<xt, y :: yt, x :: acc>)
+        | _      -> go (<x :: xt, yt, y :: acc>))
+    | _ -> []
+  in
+  go (<a, b, []>)
+
+export def iset_inter a b =
+  let rec go st =
+    match st with
+    | <[], _, acc> -> list_rev acc
+    | <_, [], acc> -> list_rev acc
+    | <x :: xt, y :: yt, acc> ->
+        (cond
+        | x == y -> go (<xt, yt, x :: acc>)
+        | x < y  -> go (<xt, y :: yt, acc>)
+        | _      -> go (<x :: xt, yt, acc>))
+    | _ -> []
+  in
+  go (<a, b, []>)
+
+export def iset_diff a b =
+  let rec go st =
+    match st with
+    | <[], _, acc>  -> list_rev acc
+    | <xs, [], acc> -> rev_onto acc xs
+    | <x :: xt, y :: yt, acc> ->
+        (cond
+        | x == y -> go (<xt, yt, acc>)
+        | x < y  -> go (<xt, y :: yt, x :: acc>)
+        | _      -> go (<x :: xt, yt, acc>))
+    | _ -> []
+  in
+  go (<a, b, []>)
+
+export def iset_subset a b =
+  let rec go st =
+    match st with
+    | <[], _> -> true
+    | <_, []> -> false
+    | <x :: xt, y :: yt> ->
+        (cond
+        | x == y -> go (<xt, yt>)
+        | x < y  -> false
+        | _      -> go (<x :: xt, yt>))
+    | _ -> false
+  in
+  go (<a, b>)
+
+export def iset_eq a b = a == b
+
+export def iset_size s = list_len s
+
+export def iset_is_empty s =
+  match s with
+  | [] -> true
+  | _  -> false
+
+export def iset_min s =
+  match s with
+  | []     -> <"none" |>
+  | h :: _ -> <"some" | h>
+
+export def iset_max s =
+  let rec go l =
+    match l with
+    | []     -> <"none" |>
+    | [ x ]  -> <"some" | x>
+    | _ :: t -> go t
+  in
+  go s
+
+export def iset_filter p s = list_filter p s
+
+export def iset_map f s = iset_from_list (list_map f s)
+
+export def iset_fold f acc s = list_fold f acc s
+
+-- --- 3. Sorted Integer-Keyed Maps (imap_*) ---
+
+export def imap_empty _ = []
+
+export def imap_get k m =
+  let rec go l =
+    match l with
+    | []           -> <"none" |>
+    | <mk, mv> :: t ->
+        (cond
+        | mk == k -> <"some" | mv>
+        | mk > k  -> <"none" |>
+        | _       -> go t)
+    | _ :: t -> go t
+  in
+  go m
+
+export def imap_get_or k dflt m =
+  match imap_get k m with
+  | <"some" | v> -> v
+  | _            -> dflt
+
+export def imap_has k m =
+  match imap_get k m with
+  | <"some" | _> -> true
+  | _            -> false
+
+export def imap_set k v m =
+  let rec go st =
+    match st with
+    | <[], acc> -> rev_onto acc [ <k, v> ]
+    | <<mk, mv> :: t, acc> ->
+        (cond
+        | mk == k -> rev_onto acc (<k, v> :: t)
+        | mk > k  -> rev_onto acc (<k, v> :: <mk, mv> :: t)
+        | _       -> go (<t, <mk, mv> :: acc>))
+    | <h :: t, acc> -> go (<t, h :: acc>)
+    | _ -> [ <k, v> ]
+  in
+  go (<m, []>)
+
+export def imap_del k m =
+  let rec go st =
+    match st with
+    | <[], _> -> m
+    | <<mk, mv> :: t, acc> ->
+        (cond
+        | mk == k -> rev_onto acc t
+        | mk > k  -> m
+        | _       -> go (<t, <mk, mv> :: acc>))
+    | <h :: t, acc> -> go (<t, h :: acc>)
+    | _ -> m
+  in
+  go (<m, []>)
+
+export def imap_from_list kvs =
+  dedup_kv_last (sort_by cmp_kv kvs)
+
+export def imap_to_list m = m
+
+export def imap_keys m =
+  list_map (fn kv -> match kv with | <k, _> -> k | _ -> 0) m
+
+export def imap_vals m =
+  let rec go l =
+    match l with
+    | []          -> []
+    | <_, v> :: t -> v :: go t
+    | _ :: t      -> go t
+  in
+  go m
+
+export def imap_size m = list_len m
+
+export def imap_is_empty m =
+  match m with
+  | [] -> true
+  | _  -> false
+
+export def imap_map f m =
+  let rec go st =
+    match st with
+    | <[], acc>          -> list_rev acc
+    | <<k, v> :: t, acc> -> go (<t, <k, f k v> :: acc>)
+    | <_ :: t, acc>      -> go (<t, acc>)
+    | _                  -> []
+  in
+  go (<m, []>)
+
+export def imap_filter p m =
+  let rec go st =
+    match st with
+    | <[], acc> -> list_rev acc
+    | <<k, v> :: t, acc> ->
+        if p k v then go (<t, <k, v> :: acc>)
+        else go (<t, acc>)
+    | <_ :: t, acc> -> go (<t, acc>)
+    | _ -> []
+  in
+  go (<m, []>)
+
+export def imap_fold f acc m =
+  let rec go st =
+    match st with
+    | <a, []>          -> a
+    | <a, <k, v> :: t> -> go (<f a k v, t>)
+    | <a, _ :: t>      -> go (<a, t>)
+    | _                -> acc
+  in
+  go (<acc, m>)
+
+export def imap_merge combine a b =
+  let rec go st =
+    match st with
+    | <[], ys, acc> -> rev_onto acc ys
+    | <xs, [], acc> -> rev_onto acc xs
+    | <<kx, vx> :: xt, <ky, vy> :: yt, acc> ->
+        (cond
+        | kx == ky -> go (<xt, yt, <kx, combine kx vx vy> :: acc>)
+        | kx < ky  -> go (<xt, <ky, vy> :: yt, <kx, vx> :: acc>)
+        | _        -> go (< <kx, vx> :: xt, yt, <ky, vy> :: acc>))
+    | _ -> []
+  in
+  go (<a, b, []>)
+
+export def imap_add_iset k elem m =
+  let cur = imap_get_or k [] m in
+  imap_set k (iset_add elem cur) m

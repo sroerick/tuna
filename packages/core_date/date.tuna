@@ -1,0 +1,308 @@
+-- core/date: Pure-Tuna Proleptic Gregorian Calendar & Date Arithmetic (caps [])
+-- Uses Howard Hinnant civil calendar algorithms with epoch 1970-01-01 == 0.
+-- Date record shape: { year = y; month = m; day = d }.
+
+import "core/std" [
+  min_int, bytes_len, bytes_at, bytes_slice, bytes_trim, int_to_bytes, is_digit
+]
+
+spec core_date
+  "Proleptic Gregorian calendar math, ISO parsing/formatting, EOM month stepping, and epoch conversions."
+  status implemented
+  caps []
+  accept "leap years and month/year day counts handle 1900, 2000, 2024, negative years, and invalid months" =
+    is_leap_year 2024
+    && not (is_leap_year 1900)
+    && is_leap_year 2000
+    && is_leap_year 0
+    && is_leap_year (-4)
+    && not (is_leap_year (-100))
+    && is_leap_year (-400)
+    && days_in_year 2024 == 366
+    && days_in_year 1900 == 365
+    && days_in_month 2024 2 == 29
+    && days_in_month 1900 2 == 28
+    && days_in_month 2000 2 == 29
+    && days_in_month 2024 4 == 30
+    && days_in_month 2024 12 == 31
+    && days_in_month 2024 0 == 0
+    && days_in_month 2024 13 == 0
+  accept "epoch 1970-01-01 and proleptic/negative civil round-trips" =
+    let d0 = { year = 1970; month = 1; day = 1 } in
+    days_from_civil 1970 1 1 == 0
+    && civil_to_days 1970 1 1 == 0
+    && days_to_ymd 0 == <1970, 1, 1>
+    && date_to_epoch_days d0 == 0
+    && epoch_days_to_date 0 == d0
+    && days_from_civil 1969 12 31 == -1
+    && days_to_ymd (-1) == <1969, 12, 31>
+    && days_to_ymd (days_from_civil 2024 2 29) == <2024, 2, 29>
+    && days_to_ymd (days_from_civil 0 2 29) == <0, 2, 29>
+    && days_from_civil 0 3 1 - days_from_civil 0 2 29 == 1
+    && days_from_civil 0 1 1 - days_from_civil (-1) 12 31 == 1
+    && days_to_ymd (days_from_civil (-1) 12 31) == <-1, 12, 31>
+    && days_to_ymd (days_from_civil (-400) 2 29) == <-400, 2, 29>
+  accept "format_date, format_ymd, make_date, parse_date, and parse_date_compact" =
+    format_date { year = 1970; month = 1; day = 1 } == "1970-01-01"
+    && format_ymd 42 3 5 == "0042-03-05"
+    && format_ymd (-5) 1 9 == "-0005-01-09"
+    && is_valid_date 2024 2 29
+    && not (is_valid_date 2025 2 29)
+    && not (is_valid_date 2024 0 1)
+    && not (is_valid_date 2024 13 1)
+    && not (is_valid_date 2024 4 31)
+    && make_date 2024 2 29 == <"ok" | { year = 2024; month = 2; day = 29 }>
+    && make_date 2025 2 29 == <"err" | "invalid_date">
+    && parse_date "2024-02-29" == <"ok" | { year = 2024; month = 2; day = 29 }>
+    && parse_date "  1970-01-01 \n" == <"ok" | { year = 1970; month = 1; day = 1 }>
+    && parse_date "-0001-12-31" == <"ok" | { year = -1; month = 12; day = 31 }>
+    && parse_date_compact "20240229" == <"ok" | { year = 2024; month = 2; day = 29 }>
+    && (match parse_date "2025-02-29" with | <"err" | _> -> true | _ -> false)
+    && (match parse_date "2024/02/29" with | <"err" | _> -> true | _ -> false)
+    && (match parse_date "" with | <"err" | _> -> true | _ -> false)
+    && (match parse_date_compact "20250229" with | <"err" | _> -> true | _ -> false)
+  accept "weekdays, day_of_year, comparisons, add_days, add_months EOM, and epochs" =
+    let d1 = { year = 2024; month = 2; day = 29 } in
+    let d2 = { year = 2025; month = 2; day = 28 } in
+    day_of_week 0 == 4
+    && iso_weekday 0 == 4
+    && day_of_week (days_from_civil 2026 1 4) == 0
+    && iso_weekday (days_from_civil 2026 1 4) == 7
+    && day_of_year 2024 3 1 == 61
+    && day_of_year 2023 3 1 == 60
+    && is_end_of_month d1
+    && is_end_of_month d2
+    && not (is_end_of_month { year = 2024; month = 2; day = 28 })
+    && date_cmp d1 d2 == -1
+    && date_cmp d2 d1 == 1
+    && date_cmp d1 d1 == 0
+    && date_diff_days d1 d2 == 365
+    && date_add_days d1 1 == { year = 2024; month = 3; day = 1 }
+    && add_months d1 12 true == d2
+    && add_months d2 6 true == { year = 2025; month = 8; day = 31 }
+    && add_months d2 6 false == { year = 2025; month = 8; day = 28 }
+    && add_months { year = 2024; month = 3; day = 31 } (-1) true == d1
+    && nth_weekday_in_month 2026 11 4 4 == <"some" | 26>
+    && nth_weekday_in_month 2026 1 (-1) 5 == <"some" | 30>
+    && nth_weekday_in_month 2026 2 5 0 == <"none" |>
+    && dt_to_epoch 1970 1 1 0 0 0 == 0
+    && epoch_to_dt 0 == <"dt" | 1970, 1, 1, 0, 0, 0>
+    && dt_to_epoch 1969 12 31 23 59 59 == -1
+    && epoch_to_dt (-1) == <"dt" | 1969, 12, 31, 23, 59, 59>
+    && epoch_to_dt (dt_to_epoch 2024 2 29 14 30 45) == <"dt" | 2024, 2, 29, 14, 30, 45>
+
+-- --- 1. Internal Helpers ---
+
+def floor_div a b =
+  let q = a / b in
+  let r = a % b in
+  if r != 0 && ((r < 0) != (b < 0)) then q - 1 else q
+
+def floor_mod a b =
+  a - floor_div a b * b
+
+def pad2 n =
+  if n >= 0 && n < 10 then "0" ++ int_to_bytes n
+  else int_to_bytes n
+
+def pad4 n =
+  cond
+  | n >= 0 && n < 10   -> "000" ++ int_to_bytes n
+  | n >= 0 && n < 100  -> "00" ++ int_to_bytes n
+  | n >= 0 && n < 1000 -> "0" ++ int_to_bytes n
+  | _                  -> int_to_bytes n
+
+def parse_uint_slice s start len =
+  let stop = start + len in
+  if start < 0 || len <= 0 || stop > bytes_len s then <"none" |>
+  else
+    let rec go st =
+      match st with
+      | <i, acc> ->
+          cond
+          | i >= stop               -> <"some" | acc>
+          | is_digit (bytes_at s i) -> go (<i + 1, acc * 10 + (bytes_at s i - 48)>)
+          | _                       -> <"none" |>
+      | _ -> <"none" |>
+    in
+    go (<start, 0>)
+
+def civil_from_doe era doe =
+  let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365 in
+  let doy = doe - (365 * yoe + yoe / 4 - yoe / 100) in
+  let mp = (5 * doy + 2) / 153 in
+  let d = doy - (153 * mp + 2) / 5 + 1 in
+  let m = if mp < 10 then mp + 3 else mp - 9 in
+  let y = yoe + era * 400 + (if m <= 2 then 1 else 0) in
+  <y, m, d>
+
+-- --- 2. Leap Years & Month/Year Bounds ---
+
+export def is_leap_year y =
+  y % 4 == 0 && (y % 100 != 0 || y % 400 == 0)
+
+export def days_in_year y =
+  if is_leap_year y then 366 else 365
+
+export def days_in_month y m =
+  match m with
+  | 1 | 3 | 5 | 7 | 8 | 10 | 12 -> 31
+  | 4 | 6 | 9 | 11              -> 30
+  | 2                           -> if is_leap_year y then 29 else 28
+  | _                           -> 0
+
+-- --- 3. Proleptic Gregorian Epoch Conversions ---
+
+export def days_from_civil y m d =
+  let y1 = if m <= 2 then y - 1 else y in
+  let era = floor_div y1 400 in
+  let yoe = y1 - era * 400 in
+  let m1 = if m > 2 then m - 3 else m + 9 in
+  let doy = (153 * m1 + 2) / 5 + d - 1 in
+  let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy in
+  era * 146097 + doe - 719468
+
+export def civil_to_days y m d =
+  days_from_civil y m d
+
+export def days_to_ymd z =
+  let z1 = z + 719468 in
+  let era = floor_div z1 146097 in
+  let doe = z1 - era * 146097 in
+  civil_from_doe era doe
+
+export def date_to_epoch_days dt =
+  days_from_civil dt.year dt.month dt.day
+
+export def epoch_days_to_date z =
+  match days_to_ymd z with
+  | <y, m, d> -> { year = y; month = m; day = d }
+  | _         -> { year = 1970; month = 1; day = 1 }
+
+-- --- 4. Construction, Validation, Parsing & Formatting ---
+
+export def is_valid_date y m d =
+  let dim = days_in_month y m in
+  m >= 1 && m <= 12 && d >= 1 && d <= dim
+
+export def make_date y m d =
+  if is_valid_date y m d then <"ok" | { year = y; month = m; day = d }>
+  else <"err" | "invalid_date">
+
+export def format_ymd y m d =
+  let y_str = if y < 0 then "-" ++ pad4 (0 - y) else pad4 y in
+  y_str ++ "-" ++ pad2 m ++ "-" ++ pad2 d
+
+export def format_date dt =
+  format_ymd dt.year dt.month dt.day
+
+def parse_iso_unsigned t off sign =
+  if bytes_at t (off + 4) != 45 || bytes_at t (off + 7) != 45 then
+    <"err" | "invalid_iso_date">
+  else
+    match <parse_uint_slice t off 4, parse_uint_slice t (off + 5) 2, parse_uint_slice t (off + 8) 2> with
+    | << "some" | y >, < "some" | m >, < "some" | d >> ->
+        let sy = sign * y in
+        if is_valid_date sy m d then <"ok" | { year = sy; month = m; day = d }>
+        else <"err" | "invalid_iso_date">
+    | _ -> <"err" | "invalid_iso_date">
+
+export def parse_date s =
+  let t = bytes_trim s in
+  let n = bytes_len t in
+  cond
+  | n == 10                      -> parse_iso_unsigned t 0 1
+  | n == 11 && bytes_at t 0 == 45 -> parse_iso_unsigned t 1 (-1)
+  | _                            -> <"err" | "invalid_iso_date">
+
+export def parse_date_compact s =
+  let t = bytes_trim s in
+  if bytes_len t != 8 then <"err" | "invalid_compact_date">
+  else
+    match <parse_uint_slice t 0 4, parse_uint_slice t 4 2, parse_uint_slice t 6 2> with
+    | << "some" | y >, < "some" | m >, < "some" | d >> ->
+        if is_valid_date y m d then <"ok" | { year = y; month = m; day = d }>
+        else <"err" | "invalid_compact_date">
+    | _ -> <"err" | "invalid_compact_date">
+
+-- --- 5. Calendar Arithmetic & Weekdays ---
+
+export def day_of_week z =
+  floor_mod (z + 4) 7
+
+export def iso_weekday z =
+  let dow = day_of_week z in
+  if dow == 0 then 7 else dow
+
+export def day_of_year y m d =
+  days_from_civil y m d - days_from_civil y 1 1 + 1
+
+export def is_end_of_month dt =
+  dt.day == days_in_month dt.year dt.month
+
+export def date_cmp d1 d2 =
+  cond
+  | d1.year < d2.year   -> -1
+  | d1.year > d2.year   -> 1
+  | d1.month < d2.month -> -1
+  | d1.month > d2.month -> 1
+  | d1.day < d2.day     -> -1
+  | d1.day > d2.day     -> 1
+  | _                   -> 0
+
+export def date_lt d1 d2 = date_cmp d1 d2 < 0
+export def date_le d1 d2 = date_cmp d1 d2 <= 0
+export def date_gt d1 d2 = date_cmp d1 d2 > 0
+export def date_ge d1 d2 = date_cmp d1 d2 >= 0
+export def date_eq d1 d2 = date_cmp d1 d2 == 0
+
+export def date_min d1 d2 = if date_le d1 d2 then d1 else d2
+export def date_max d1 d2 = if date_ge d1 d2 then d1 else d2
+
+export def date_add_days dt n =
+  epoch_days_to_date (date_to_epoch_days dt + n)
+
+export def date_diff_days d1 d2 =
+  date_to_epoch_days d2 - date_to_epoch_days d1
+
+export def add_months dt delta_m preserve_eom =
+  let total_m = dt.year * 12 + (dt.month - 1) + delta_m in
+  let ny = floor_div total_m 12 in
+  let nm = total_m - ny * 12 + 1 in
+  let dim = days_in_month ny nm in
+  let nd =
+    if preserve_eom && is_end_of_month dt then dim
+    else min_int dt.day dim
+  in
+  { year = ny; month = nm; day = nd }
+
+export def nth_weekday_in_month y m nth dow =
+  let dim = days_in_month y m in
+  cond
+  | dim == 0 || dow < 0 || dow > 6 || nth == 0 -> <"none" |>
+  | nth > 0 ->
+      let z1 = days_from_civil y m 1 in
+      let off = floor_mod (dow - day_of_week z1) 7 in
+      let day = 1 + off + (nth - 1) * 7 in
+      if day <= dim then <"some" | day> else <"none" |>
+  | _ ->
+      let zn = days_from_civil y m dim in
+      let back = floor_mod (day_of_week zn - dow) 7 in
+      let day = dim - back + (nth + 1) * 7 in
+      if day >= 1 then <"some" | day> else <"none" |>
+
+-- --- 6. Date-Time Epoch Helpers ---
+
+export def dt_to_epoch y m d hh mm ss =
+  days_from_civil y m d * 86400 + hh * 3600 + mm * 60 + ss
+
+export def epoch_to_dt sec =
+  let z = floor_div sec 86400 in
+  let rem = sec - z * 86400 in
+  let hh = rem / 3600 in
+  let rem2 = rem - hh * 3600 in
+  let mm = rem2 / 60 in
+  let ss = rem2 - mm * 60 in
+  match days_to_ymd z with
+  | <y, m, d> -> <"dt" | y, m, d, hh, mm, ss>
+  | _         -> <"dt" | 1970, 1, 1, 0, 0, 0>

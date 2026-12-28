@@ -1,0 +1,1636 @@
+-- core/deflate: Pure-Tuna RFC 1951 DEFLATE (LZ77 + Huffman) codec with
+-- RFC 1950 zlib and RFC 1952 gzip single-stream framing (caps []).
+-- Reuses crc32 and adler32 from core/hash and endian helpers from core/bytes.
+
+import "core/std" [
+  list_len, list_rev, list_append, list_map, list_filter, list_fold, list_all,
+  list_take, list_drop, list_set_nth, sort_by,
+  bytes_len, bytes_slice, bytes_at, bytes_join, bytes_repeat,
+  min_int, max_int, int_band, int_bxor, int_shl, int_shr
+]
+import "core/bytes" [
+  byte_of, u16_le, u32_le, u32_be, read_u16_le, read_u32_le, read_u32_be
+]
+import "core/hash" [
+  crc32, adler32
+]
+
+-- --- 0. Inline Specification & Conformance Vectors (under 25M-step budget) ---
+
+spec core_deflate
+  "Pure-Tuna RFC 1951 DEFLATE, RFC 1950 zlib, and RFC 1952 gzip codec with canonical Huffman tables and bounded-output inflation (caps [])."
+  status implemented
+  caps []
+  accept "RFC 1951 tables and lookup helpers match standard values" =
+    list_len cl_order == 19
+    && list_len len_bases == 29
+    && list_len len_extras == 29
+    && list_len dist_bases == 30
+    && list_len dist_extras == 30
+    && list_len fixed_litlen_lengths == 288
+    && list_len fixed_dist_lengths == 32
+    && len_base 0 == 3
+    && len_base 8 == 11
+    && len_base 28 == 258
+    && len_extra 8 == 1
+    && len_extra 28 == 0
+    && dist_base 0 == 1
+    && dist_base 29 == 24577
+    && dist_extra 4 == 1
+    && dist_extra 29 == 13
+  accept "canonical Huffman utilities and validation" =
+    canonical_codes [2; 1; 3; 3] == [2; 0; 6; 7]
+    && kraft_scaled [2; 1; 3; 3] == 32768
+    && validate_lengths [2; 1; 3; 3] 0 0 == <"ok" | [2; 1; 3; 3]>
+    && is_err (validate_lengths [1; 1; 1] 0 0)
+  accept "golden stored, fixed, and dynamic DEFLATE streams decode" =
+    inflate "\x03\x00" == <"ok" | "">
+    && inflate "\x01\x05\x00\xfa\xffhello" == <"ok" | "hello">
+    && inflate "\xf3\x48\xcd\xc9\xc9\xd7\x51\x28\xcf\x2f\xca\x49\x51\x04\x00" == <"ok" | "Hello, world!">
+    && inflate "\x2b\x49\x2d\x2e\x01\x00" == <"ok" | "test">
+  accept "golden zlib and gzip empty streams decode" =
+    zlib_decompress "\x78\x9c\x03\x00\x00\x00\x00\x01" 1024 == <"ok" | "">
+    && gzip_decompress "\x1f\x8b\x08\x00\x00\x00\x00\x00\x02\xff\x03\x00\x00\x00\x00\x00\x00\x00\x00\x00" 1024 == <"ok" | "">
+  accept "deflate and inflate round-trips at levels 0 and 1" =
+    roundtrip_ok "" 0
+    && roundtrip_ok "stored block payload 0123456789" 0
+    && roundtrip_ok (bytes_repeat 4 "abcd1234") 1
+  accept "deflate and inflate round-trips at levels 6 and 9" =
+    roundtrip_ok "" 6
+    && roundtrip_ok (bytes_repeat 40 "A") 6
+    && roundtrip_ok "Hello, DEFLATE! Repeated words repeat." 9
+  accept "zlib and gzip framing round-trips and optional gzip fields" =
+    (match zlib_compress "zlib framed payload for round trip" 6 with
+     | <"ok" | framed> -> zlib_decompress framed 4096 == <"ok" | "zlib framed payload for round trip">
+     | _ -> false)
+    && (match gzip_compress "gzip framed payload for round trip" 9 with
+        | <"ok" | framed> -> gzip_decompress framed 4096 == <"ok" | "gzip framed payload for round trip">
+        | _ -> false)
+    && gzip_fields_ok 0
+  accept "corrupt, truncated, invalid level, and bomb inputs are rejected" =
+    err_tag (inflate_max "\x06" 1024) == "invalid_btype"
+    && err_tag (inflate_max "\x01\x05\x00\x00\x00hello" 1024) == "stored_len_mismatch"
+    && err_tag (inflate_max "\x01\x05\x00\xfa\xffhe" 1024) == "eof"
+    && err_tag (inflate_max "\x03\x00\xff" 1024) == "trailing_bytes"
+    && err_tag (inflate_max (bad_distance_stream 0) 1024) == "invalid_distance"
+    && err_tag (zlib_decompress "\x78\x9d\x03\x00\x00\x00\x00\x01" 1024) == "invalid_zlib_header"
+    && err_tag (zlib_decompress "\x78\xbb\x03\x00\x00\x00\x00\x01" 1024) == "missing_dict"
+    && err_tag (gzip_decompress "\x1f\x8b\x08\x20\x00\x00\x00\x00\x02\xff\x03\x00\x00\x00\x00\x00\x00\x00\x00\x00" 1024) == "invalid_gzip_header"
+    && err_tag (deflate_level "x" 99) == "invalid_level"
+    && (match deflate (bytes_repeat 200 "A") with
+        | <"ok" | c> -> err_tag (inflate_max c 10) == "output_limit_exceeded"
+        | _ -> false)
+    && (match gzip_compress "hello crc" 6 with
+        | <"ok" | f> -> is_err (gzip_decompress (splice_byte f (bytes_len f - 5) 85) 4096)
+        | _ -> false)
+    && (match zlib_compress "hello adler" 6 with
+        | <"ok" | f> -> is_err (zlib_decompress (splice_byte f (bytes_len f - 1) 85) 4096)
+        | _ -> false)
+
+-- --- 1. Limits, Errors, Bitwise & List Helpers ---
+
+def default_max_out = 16777216
+
+def pow2_int n = int_shl 1 n
+
+def low_bits val n = int_band val (pow2_int n - 1)
+
+def mkerr tag pos = <"err" | <tag, pos, "deflate error">>
+
+def is_err r =
+  match r with
+  | <"err" | _> -> true
+  | _ -> false
+
+def err_tag r =
+  match r with
+  | <"err" | <tag, _, _>> -> tag
+  | _ -> "none"
+
+def level_ok lvl = lvl >= 0 && lvl <= 9
+
+def mod31_ok cmf flg = (cmf * 256 + flg) % 31 == 0
+
+def splice_byte bs i v =
+  bytes_slice bs 0 i ++ byte_of v ++ bytes_slice bs (i + 1) (bytes_len bs - i - 1)
+
+def nth_or xs i dflt =
+  if i < 0 then dflt
+  else
+    let rec go st =
+      match st with
+      | <[], _> -> dflt
+      | <h :: t, j> -> if j == 0 then h else go (<t, j - 1>)
+      | _ -> dflt
+    in
+    go (<xs, i>)
+
+def range_from count start =
+  let rec go st =
+    match st with
+    | <c, s, acc> ->
+        if c <= 0 then list_rev acc
+        else go (<c - 1, s + 1, s :: acc>)
+    | _ -> []
+  in
+  go (<count, start, []>)
+
+def range_n count = range_from count 0
+
+def zeros_bytes n = bytes_repeat n "\x00"
+
+def zero_bytes16 = "\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+
+-- --- 2. RFC 1951 Tables & Lookup Functions ---
+
+export def cl_order =
+  [16; 17; 18; 0; 8; 7; 9; 6; 10; 5; 11; 4; 12; 3; 13; 2; 14; 1; 15]
+
+export def len_bases =
+  [3; 4; 5; 6; 7; 8; 9; 10; 11; 13; 15; 17; 19; 23; 27; 31; 35; 43; 51; 59; 67; 83; 99; 115; 131; 163; 195; 227; 258]
+
+export def len_extras =
+  [0; 0; 0; 0; 0; 0; 0; 0; 1; 1; 1; 1; 2; 2; 2; 2; 3; 3; 3; 3; 4; 4; 4; 4; 5; 5; 5; 5; 0]
+
+export def dist_bases =
+  [1; 2; 3; 4; 5; 7; 9; 13; 17; 25; 33; 49; 65; 97; 129; 193; 257; 385; 513; 769; 1025; 1537; 2049; 3073; 4097; 6145; 8193; 12289; 16385; 24577]
+
+export def dist_extras =
+  [0; 0; 0; 0; 1; 1; 2; 2; 3; 3; 4; 4; 5; 5; 6; 6; 7; 7; 8; 8; 9; 9; 10; 10; 11; 11; 12; 12; 13; 13]
+
+export def len_base idx =
+  cond
+  | idx < 8 -> 3 + idx
+  | idx < 12 -> 11 + (idx - 8) * 2
+  | idx < 16 -> 19 + (idx - 12) * 4
+  | idx < 20 -> 35 + (idx - 16) * 8
+  | idx < 24 -> 67 + (idx - 20) * 16
+  | idx < 28 -> 131 + (idx - 24) * 32
+  | _ -> 258
+
+export def len_extra idx =
+  cond
+  | idx < 8 -> 0
+  | idx < 12 -> 1
+  | idx < 16 -> 2
+  | idx < 20 -> 3
+  | idx < 24 -> 4
+  | idx < 28 -> 5
+  | _ -> 0
+
+export def dist_base idx =
+  cond
+  | idx < 4 -> 1 + idx
+  | idx < 6 -> 5 + (idx - 4) * 2
+  | idx < 8 -> 9 + (idx - 6) * 4
+  | idx < 10 -> 17 + (idx - 8) * 8
+  | idx < 12 -> 33 + (idx - 10) * 16
+  | idx < 14 -> 65 + (idx - 12) * 32
+  | idx < 16 -> 129 + (idx - 14) * 64
+  | idx < 18 -> 257 + (idx - 16) * 128
+  | idx < 20 -> 513 + (idx - 18) * 256
+  | idx < 22 -> 1025 + (idx - 20) * 512
+  | idx < 24 -> 2049 + (idx - 22) * 1024
+  | idx < 26 -> 4097 + (idx - 24) * 2048
+  | idx < 28 -> 8193 + (idx - 26) * 4096
+  | _ -> 16385 + (idx - 28) * 8192
+
+export def dist_extra idx =
+  if idx < 4 then 0 else idx / 2 - 1
+
+def fixed_litlen_len sym =
+  cond
+  | sym < 144 -> 8
+  | sym < 256 -> 9
+  | sym < 280 -> 7
+  | _ -> 8
+
+export def fixed_litlen_lengths =
+  list_map fixed_litlen_len (range_n 288)
+
+export def fixed_dist_lengths =
+  list_map (fn _ -> 5) (range_n 32)
+
+def len_code_for len =
+  cond
+  | len >= 258 -> 285
+  | len >= 131 -> 281 + (len - 131) / 32
+  | len >= 67 -> 277 + (len - 67) / 16
+  | len >= 35 -> 273 + (len - 35) / 8
+  | len >= 19 -> 269 + (len - 19) / 4
+  | len >= 11 -> 265 + (len - 11) / 2
+  | _ -> 254 + len
+
+def dist_code_for dist =
+  cond
+  | dist >= 16385 -> 28 + (dist - 16385) / 8192
+  | dist >= 8193 -> 26 + (dist - 8193) / 4096
+  | dist >= 4097 -> 24 + (dist - 4097) / 2048
+  | dist >= 2049 -> 22 + (dist - 2049) / 1024
+  | dist >= 1025 -> 20 + (dist - 1025) / 512
+  | dist >= 513 -> 18 + (dist - 513) / 256
+  | dist >= 257 -> 16 + (dist - 257) / 128
+  | dist >= 129 -> 14 + (dist - 129) / 64
+  | dist >= 65 -> 12 + (dist - 65) / 32
+  | dist >= 33 -> 10 + (dist - 33) / 16
+  | dist >= 17 -> 8 + (dist - 17) / 8
+  | dist >= 9 -> 6 + (dist - 9) / 4
+  | dist >= 5 -> 4 + (dist - 5) / 2
+  | _ -> dist - 1
+
+-- --- 3. LSB-First Bit Reader and Bit Writer ---
+
+def bitr_new bs start = <bs, start, 0, 0>
+
+def bitr_pos st =
+  match st with
+  | <_, byte_pos, _, bit_cnt> -> byte_pos - bit_cnt / 8
+  | _ -> 0
+
+def bitr_fill1 st need =
+  match st with
+  | <bs, byte_pos, bit_buf, bit_cnt> ->
+      if bit_cnt >= need || byte_pos >= bytes_len bs then st
+      else
+        let b = bytes_at bs byte_pos in
+        <bs, byte_pos + 1, bit_buf + int_shl b bit_cnt, bit_cnt + 8>
+  | _ -> st
+
+def bitr_take st n =
+  match st with
+  | <bs, byte_pos, _, _> ->
+      let s1 = bitr_fill1 st n in
+      let s2 = bitr_fill1 s1 n in
+      let s3 = bitr_fill1 s2 n in
+      (match s3 with
+       | <_, pos2, buf2, cnt2> ->
+           if cnt2 < n then mkerr "eof" byte_pos
+           else
+             let val = int_band buf2 (pow2_int n - 1) in
+             <"ok" | <val, <bs, pos2, int_shr buf2 n, cnt2 - n>>>
+       | _ -> mkerr "eof" byte_pos)
+  | _ -> mkerr "eof" 0
+
+def bitr_align st =
+  match st with
+  | <bs, byte_pos, bit_buf, bit_cnt> ->
+      let drop = bit_cnt % 8 in
+      <bs, byte_pos, int_shr bit_buf drop, bit_cnt - drop>
+  | _ -> st
+
+def bitr_remaining st =
+  match st with
+  | <bs, byte_pos, _, bit_cnt> -> bytes_len bs - (byte_pos - bit_cnt / 8)
+  | _ -> 0
+
+def bitw_new _ = <[], 0, 0>
+
+def bitw_insert_go st val n =
+  match st with
+  | <c0, b0, k0> ->
+      let rec go cur =
+        match cur with
+        | <chunks, curb, cnt, v, m> ->
+            let merged = curb + int_shl v cnt in
+            let total = cnt + m in
+            if total >= 8 then
+              go (<byte_of (int_band merged 255) :: chunks, 0, 0, int_shr merged 8, total - 8>)
+            else <chunks, merged, total>
+        | _ -> st
+      in
+      go (<c0, b0, k0, val, n>)
+  | _ -> st
+
+def bitw_write st val n =
+  if n <= 0 then st
+  else bitw_insert_go st (low_bits val n) n
+
+def bitw_align st =
+  match st with
+  | <chunks, cur, cnt> ->
+      if cnt > 0 then <byte_of (int_band cur 255) :: chunks, 0, 0>
+      else st
+  | _ -> st
+
+def bitw_write_bytes st bs =
+  let aligned = bitw_align st in
+  match aligned with
+  | <chunks2, _, _> -> <bs :: chunks2, 0, 0>
+  | _ -> aligned
+
+def bitw_finish st =
+  match bitw_align st with
+  | <chunks, _, _> -> bytes_join "" (list_rev chunks)
+  | _ -> ""
+
+-- --- 4. Canonical Huffman Utilities & Table Builders ---
+
+def bl_counts lens =
+  let init = list_map (fn _ -> 0) (range_n 16) in
+  list_fold (fn acc h ->
+    if h >= 1 && h <= 15 then list_set_nth acc h (nth_or acc h 0 + 1)
+    else acc) init lens
+
+def kraft_from_bl bl =
+  list_fold (fn acc b -> acc + nth_or bl b 0 * pow2_int (15 - b)) 0 (range_from 15 1)
+
+export def kraft_scaled lens =
+  kraft_from_bl (bl_counts lens)
+
+def nonzero_count lens =
+  list_len (list_filter (fn x -> x > 0) lens)
+
+def rec single_len lens =
+  match lens with
+  | [] -> 0
+  | h :: t -> if h > 0 then h else single_len t
+
+def next_codes bl =
+  let rec go st =
+    match st with
+    | <bits, code, acc> ->
+        if bits > 15 then list_rev acc
+        else go (<bits + 1, (code + nth_or bl bits 0) * 2, code :: acc>)
+    | _ -> []
+  in
+  go (<1, 0, [0]>)
+
+def canonical_go lens first =
+  let rec go st =
+    match st with
+    | <[], _, acc> -> list_rev acc
+    | <h :: t, byl, acc> ->
+        if h == 0 then go (<t, byl, 0 :: acc>)
+        else
+          let code = nth_or byl h 0 in
+          go (<t, list_set_nth byl h (code + 1), code :: acc>)
+    | _ -> []
+  in
+  go (<lens, first, []>)
+
+export def canonical_codes lens =
+  let first = next_codes (bl_counts lens) in
+  canonical_go lens first
+
+def kraft_term h =
+  if h == 0 then 0 else pow2_int (15 - h)
+
+def lens_stats lens =
+  list_fold (fn acc h ->
+    match acc with
+    | <k, t, m, bad> ->
+        let b2 = bad || h < 0 || h > 15 in
+        let t2 = if h > 0 then t + 1 else t in
+        let k2 = if h >= 1 && h <= 15 then k + kraft_term h else k in
+        <k2, t2, max_int m h, b2>
+    | _ -> acc) (<0, 0, 0, false>) lens
+
+export def validate_lengths lens mode pos =
+  let <kraft, total, _, bad> = lens_stats lens in
+  let slen = single_len lens in
+  cond
+  | bad || kraft > 32768 -> mkerr "invalid_huffman" pos
+  | total == 0 -> if mode >= 1 then <"ok" | lens> else mkerr "invalid_huffman" pos
+  | kraft < 32768 ->
+      if total == 1 && (slen == 1 || mode >= 1) then <"ok" | lens>
+      else mkerr "invalid_huffman" pos
+  | _ -> <"ok" | lens>
+
+def bl_pack_word lens =
+  list_fold (fn acc h ->
+    match acc with
+    | <a, b, c> ->
+        cond
+        | h >= 1 && h <= 7 -> <a + pow2_int ((h - 1) * 9), b, c>
+        | h >= 8 && h <= 14 -> <a, b + pow2_int ((h - 8) * 9), c>
+        | h == 15 -> <a, b, c + 1>
+        | _ -> <a, b, c>
+    | _ -> acc) (<0, 0, 0>) lens
+
+def bl_pack_cnt packed b =
+  match packed with
+  | <a, bb, c> ->
+      cond
+      | b <= 7 -> (a / pow2_int ((b - 1) * 9)) % 512
+      | b <= 14 -> (bb / pow2_int ((b - 8) * 9)) % 512
+      | _ -> c
+  | _ -> 0
+
+def bl_bytes lens =
+  let packed = bl_pack_word lens in
+  let rec go st =
+    match st with
+    | <b, lo, hi> ->
+        if b > 15 then <lo, hi>
+        else
+          let cnt = bl_pack_cnt packed b in
+          go (<b + 1, splice_byte lo b (cnt % 256), splice_byte hi b (cnt / 256)>)
+    | _ -> <"", "">
+  in
+  go (<1, zero_bytes16, zero_bytes16>)
+
+def bl_at blb b =
+  match blb with
+  | <lo, hi> -> bytes_at lo b + bytes_at hi b * 256
+  | _ -> 0
+
+def rec kraft_bl_go blb b acc =
+  if b > 15 then acc
+  else kraft_bl_go blb (b + 1) (acc + bl_at blb b * pow2_int (15 - b))
+
+def sorted_bytes lens blb =
+  let rec starts_go st =
+    match st with
+    | <b, cum, lo, hi> ->
+        if b > 15 then <lo, hi>
+        else
+          let nlo = splice_byte lo b (cum % 256) in
+          let nhi = splice_byte hi b (cum / 256) in
+          starts_go (<b + 1, cum + bl_at blb b, nlo, nhi>)
+    | _ -> <"", "">
+  in
+  let <slo0, shi0> = starts_go (<1, 0, zero_bytes16, zero_bytes16>) in
+  let init = zeros_bytes (list_len lens) in
+  let rec go st =
+    match st with
+    | <[], _, _, _, olo, ohi> -> <olo, ohi>
+    | <h :: t, sym, slo, shi, olo, ohi> ->
+        if h == 0 then go (<t, sym + 1, slo, shi, olo, ohi>)
+        else
+          let pos = bytes_at slo h + bytes_at shi h * 256 in
+          let nslo = splice_byte slo h ((pos + 1) % 256) in
+          let nshi = splice_byte shi h ((pos + 1) / 256) in
+          let nolo = splice_byte olo pos (sym % 256) in
+          let nohi = splice_byte ohi pos (sym / 256) in
+          go (<t, sym + 1, nslo, nshi, nolo, nohi>)
+    | _ -> <"", "">
+  in
+  go (<lens, 0, slo0, shi0, init, init>)
+
+def lens_bytes lens =
+  let rec go st =
+    match st with
+    | <[], acc> -> bytes_join "" (list_rev acc)
+    | <h :: t, acc> -> go (<t, byte_of h :: acc>)
+    | _ -> ""
+  in
+  go (<lens, []>)
+
+def first_bytes blb =
+  let rec go st =
+    match st with
+    | <b, code, lo, hi> ->
+        if b > 15 then <lo, hi>
+        else
+          let nlo = splice_byte lo b (code % 256) in
+          let nhi = splice_byte hi b (code / 256) in
+          go (<b + 1, (code + bl_at blb b) * 2, nlo, nhi>)
+    | _ -> <"", "">
+  in
+  go (<1, 0, zero_bytes16, zero_bytes16>)
+
+def canonical_codes_bytes lens =
+  let <flo0, fhi0> = first_bytes (bl_bytes lens) in
+  let rec go st =
+    match st with
+    | <[], _, _, clo, chi> ->
+        <bytes_join "" (list_rev clo), bytes_join "" (list_rev chi)>
+    | <h :: t, flo, fhi, clo, chi> ->
+        if h == 0 then go (<t, flo, fhi, "\x00" :: clo, "\x00" :: chi>)
+        else
+          let code = bytes_at flo h + bytes_at fhi h * 256 in
+          let nflo = splice_byte flo h ((code + 1) % 256) in
+          let nfhi = splice_byte fhi h ((code + 1) / 256) in
+          go (<t, nflo, nfhi, byte_of (code % 256) :: clo, byte_of (code / 256) :: chi>)
+    | _ -> <"", "">
+  in
+  go (<lens, flo0, fhi0, [], []>)
+
+def code_at codesb sym =
+  match codesb with
+  | <clo, chi> -> bytes_at clo sym + bytes_at chi sym * 256
+  | _ -> 0
+
+def rev8tab =
+  "\x00\x80\x40\xc0\x20\xa0\x60\xe0\x10\x90\x50\xd0\x30\xb0\x70\xf0"
+  ++ "\x08\x88\x48\xc8\x28\xa8\x68\xe8\x18\x98\x58\xd8\x38\xb8\x78\xf8"
+  ++ "\x04\x84\x44\xc4\x24\xa4\x64\xe4\x14\x94\x54\xd4\x34\xb4\x74\xf4"
+  ++ "\x0c\x8c\x4c\xcc\x2c\xac\x6c\xec\x1c\x9c\x5c\xdc\x3c\xbc\x7c\xfc"
+  ++ "\x02\x82\x42\xc2\x22\xa2\x62\xe2\x12\x92\x52\xd2\x32\xb2\x72\xf2"
+  ++ "\x0a\x8a\x4a\xca\x2a\xaa\x6a\xea\x1a\x9a\x5a\xda\x3a\xba\x7a\xfa"
+  ++ "\x06\x86\x46\xc6\x26\xa6\x66\xe6\x16\x96\x56\xd6\x36\xb6\x76\xf6"
+  ++ "\x0e\x8e\x4e\xce\x2e\xae\x6e\xee\x1e\x9e\x5e\xde\x3e\xbe\x7e\xfe"
+  ++ "\x01\x81\x41\xc1\x21\xa1\x61\xe1\x11\x91\x51\xd1\x31\xb1\x71\xf1"
+  ++ "\x09\x89\x49\xc9\x29\xa9\x69\xe9\x19\x99\x59\xd9\x39\xb9\x79\xf9"
+  ++ "\x05\x85\x45\xc5\x25\xa5\x65\xe5\x15\x95\x55\xd5\x35\xb5\x75\xf5"
+  ++ "\x0d\x8d\x4d\xcd\x2d\xad\x6d\xed\x1d\x9d\x5d\xdd\x3d\xbd\x7d\xfd"
+  ++ "\x03\x83\x43\xc3\x23\xa3\x63\xe3\x13\x93\x53\xd3\x33\xb3\x73\xf3"
+  ++ "\x0b\x8b\x4b\xcb\x2b\xab\x6b\xeb\x1b\x9b\x5b\xdb\x3b\xbb\x7b\xfb"
+  ++ "\x07\x87\x47\xc7\x27\xa7\x67\xe7\x17\x97\x57\xd7\x37\xb7\x77\xf7"
+  ++ "\x0f\x8f\x4f\xcf\x2f\xaf\x6f\xef\x1f\x9f\x5f\xdf\x3f\xbf\x7f\xff"
+
+def rev_root v bits =
+  if bits == 9 then bytes_at rev8tab (v % 256) * 2 + v / 256
+  else bytes_at rev8tab (v * pow2_int (8 - bits))
+
+def place_entry ent idx entry16 =
+  match ent with
+  | <lo, hi, lenb> ->
+      <splice_byte lo idx (entry16 % 256), splice_byte hi idx (entry16 / 256), lenb>
+  | _ -> ent
+
+def build_root_c lens rootbits codesb =
+  let init = zeros_bytes (pow2_int rootbits) in
+  let rec go st =
+    match st with
+    | <[], _, _, ent> -> ent
+    | <h :: t, sym, extra, ent> ->
+        cond
+        | h == 0 -> go (<t, sym + 1, 0, ent>)
+        | h > rootbits ->
+            let idx = code_at codesb sym / pow2_int (h - rootbits) in
+            go (<t, sym + 1, 0, place_entry ent idx (1023 * 16 + rootbits)>)
+        | _ ->
+            let reps = pow2_int (rootbits - h) in
+            if extra >= reps then go (<t, sym + 1, 0, ent>)
+            else
+              let base = rev_root (code_at codesb sym * reps) rootbits in
+              let peek = base + extra * pow2_int h in
+              let idx = rev_root peek rootbits in
+              go (<h :: t, sym, extra + 1, place_entry ent idx ((sym + 1) * 16 + h)>)
+    | _ -> <"", "", "">
+  in
+  go (<lens, 0, 0, <init, init, init>>)
+
+def make_table_ok rootbits root blb sb =
+  match <root, blb, sb> with
+  | <<rlo, rhi, rlenb>, <lo, hi>, <slo, shi>> ->
+      <"ok" | <rootbits, rlo, rhi, rlenb, lo, hi, slo, shi>>
+  | _ -> mkerr "invalid_huffman" 0
+
+def fixed_bl_lit =
+  let z = zero_bytes16 in
+  <splice_byte (splice_byte (splice_byte z 7 24) 8 152) 9 112, z>
+
+def fixed_bl_dist =
+  let z = zero_bytes16 in
+  <splice_byte z 5 32, z>
+
+def build_decode lens mode pos =
+  let <kraft, total, maxlen, bad> = lens_stats lens in
+  let slen = single_len lens in
+  let rootbits = if list_len lens > 32 then 9 else 7 in
+  let needs_sorted = kraft != 32768 || maxlen > rootbits in
+  let blb = if needs_sorted then bl_bytes lens else <zero_bytes16, zero_bytes16> in
+  let sb = if needs_sorted then sorted_bytes lens blb else <"", ""> in
+  cond
+  | bad || kraft > 32768 -> mkerr "invalid_huffman" pos
+  | total == 0 ->
+      if mode >= 1 then make_table_ok rootbits (build_root_c lens rootbits (canonical_codes_bytes lens)) blb sb
+      else mkerr "invalid_huffman" pos
+  | kraft < 32768 && not (total == 1 && (slen == 1 || mode >= 1)) ->
+      mkerr "invalid_huffman" pos
+  | _ -> make_table_ok rootbits (build_root_c lens rootbits (canonical_codes_bytes lens)) blb sb
+
+def puff_next_bit cs =
+  match cs with
+  | <bs, byte_pos, bit_buf, bit_cnt> ->
+      if bit_cnt == 0 then
+        if byte_pos >= bytes_len bs then <-1, cs>
+        else
+          let byte0 = bytes_at bs byte_pos in
+          <int_band byte0 1, <bs, byte_pos + 1, int_shr byte0 1, 7>>
+      else <int_band bit_buf 1, <bs, byte_pos, int_shr bit_buf 1, bit_cnt - 1>>
+  | _ -> <-1, cs>
+
+def puff_step state bl_lo bl_hi s_lo s_hi =
+  match state with
+  | <"done" | _> -> state
+  | <"cont" | cs, len, code, first, idx> ->
+      let <bit, st2> = puff_next_bit cs in
+      if bit < 0 then <"done" | mkerr "eof" (bitr_pos cs)>
+      else
+        let code2 = code * 2 + bit in
+        let cnt = bytes_at bl_lo len + bytes_at bl_hi len * 256 in
+        let off = code2 - first in
+        if off >= 0 && off < cnt then
+          let pos = idx + off in
+          <"done" | <"ok" | <bytes_at s_lo pos + bytes_at s_hi pos * 256, st2>>>
+        else <"cont" | st2, len + 1, code2, (first + cnt) * 2, idx + cnt>
+  | _ -> state
+
+def puff5 state bl_lo bl_hi s_lo s_hi =
+  let p1 = puff_step state bl_lo bl_hi s_lo s_hi in
+  let p2 = puff_step p1 bl_lo bl_hi s_lo s_hi in
+  let p3 = puff_step p2 bl_lo bl_hi s_lo s_hi in
+  let p4 = puff_step p3 bl_lo bl_hi s_lo s_hi in
+  puff_step p4 bl_lo bl_hi s_lo s_hi
+
+def decode_puff s bl_lo bl_hi s_lo s_hi =
+  let init = <"cont" | s, 1, 0, 0, 0> in
+  let q1 = puff5 init bl_lo bl_hi s_lo s_hi in
+  let q2 = puff5 q1 bl_lo bl_hi s_lo s_hi in
+  let q3 = puff5 q2 bl_lo bl_hi s_lo s_hi in
+  match q3 with
+  | <"done" | res> -> res
+  | <"cont" | cs, _, _, _, _> -> mkerr "invalid_huffman" (bitr_pos cs)
+  | _ -> mkerr "invalid_huffman" 0
+
+def decode_symbol st table =
+  match table with
+  | <rootbits, rlo, rhi, _, bl_lo, bl_hi, s_lo, s_hi> ->
+      let s1 = bitr_fill1 st rootbits in
+      let filled = bitr_fill1 s1 rootbits in
+      (match filled with
+       | <_, _, bit_buf2, _> ->
+           let peek = int_band bit_buf2 (pow2_int rootbits - 1) in
+           let ridx = rev_root peek rootbits in
+           let entry16 = bytes_at rlo ridx + bytes_at rhi ridx * 256 in
+           let entry = entry16 / 16 in
+           if entry == 0 || entry == 1023 then decode_puff filled bl_lo bl_hi s_lo s_hi
+           else
+             let clen = entry16 % 16 in
+             let? pair = bitr_take filled clen in
+             let <_, st2> = pair in
+             <"ok" | <entry - 1, st2>>
+       | _ -> decode_puff filled bl_lo bl_hi s_lo s_hi)
+  | _ -> mkerr "invalid_huffman" 0
+
+def rev_fast code len =
+  if len <= 8 then bytes_at rev8tab (code * pow2_int (8 - len))
+  else
+    bytes_at rev8tab (code % 256) * pow2_int (len - 8)
+    + bytes_at rev8tab ((code / 256) * pow2_int (16 - len))
+
+def write_code w codesb lensb sym =
+  match codesb with
+  | <clo, chi> ->
+      let len = bytes_at lensb sym in
+      if len == 0 then w
+      else
+        let code = bytes_at clo sym + bytes_at chi sym * 256 in
+        bitw_write w (rev_fast code len) len
+  | _ -> w
+
+-- --- 5. Fixed Tables & Dynamic Huffman Header (RFC 1951 §3.2.6-3.2.7) ---
+
+def fixed_lit_code sym =
+  cond
+  | sym < 144 -> 48 + sym
+  | sym < 256 -> 400 + (sym - 144)
+  | sym < 280 -> sym - 256
+  | _ -> 192 + (sym - 280)
+
+def fixed_lit_codes_bytes =
+  let rec go st =
+    match st with
+    | <sym, lo, hi> ->
+        if sym >= 288 then <bytes_join "" (list_rev lo), bytes_join "" (list_rev hi)>
+        else
+          let code = fixed_lit_code sym in
+          go (<sym + 1, byte_of (code % 256) :: lo, byte_of (code / 256) :: hi>)
+    | _ -> <"", "">
+  in
+  go (<0, [], []>)
+
+def fixed_dist_codes_bytes =
+  let rec go st =
+    match st with
+    | <sym, lo> ->
+        if sym >= 32 then <bytes_join "" (list_rev lo), zeros_bytes 32>
+        else go (<sym + 1, byte_of sym :: lo>)
+    | _ -> <"", "">
+  in
+  go (<0, []>)
+
+def fixed_lit_lens_bytes =
+  let rec go st =
+    match st with
+    | <sym, acc> ->
+        if sym >= 288 then bytes_join "" (list_rev acc)
+        else go (<sym + 1, byte_of (fixed_litlen_len sym) :: acc>)
+    | _ -> ""
+  in
+  go (<0, []>)
+
+def fixed_dist_lens_bytes = bytes_repeat 32 "\x05"
+
+def build_root_fixed is_dist rootbits codesb =
+  let init = zeros_bytes (pow2_int rootbits) in
+  let n = if is_dist then 32 else 288 in
+  let rec go st =
+    match st with
+    | <sym, extra, ent> ->
+        if sym >= n then ent
+        else
+          let h = if is_dist then 5 else fixed_litlen_len sym in
+          if h > rootbits then
+            let idx = code_at codesb sym / pow2_int (h - rootbits) in
+            go (<sym + 1, 0, place_entry ent idx (1023 * 16 + rootbits)>)
+          else
+            let reps = pow2_int (rootbits - h) in
+            if extra >= reps then go (<sym + 1, 0, ent>)
+            else
+              let base = rev_root (code_at codesb sym * reps) rootbits in
+              let peek = base + extra * pow2_int h in
+              let idx = rev_root peek rootbits in
+              go (<sym, extra + 1, place_entry ent idx ((sym + 1) * 16 + h)>)
+    | _ -> <"", "", "">
+  in
+  go (<0, 0, <init, init, init>>)
+
+def build_decode_fixed is_dist rootbits codesb blb =
+  make_table_ok rootbits (build_root_fixed is_dist rootbits codesb) blb (<"", "">)
+
+def fixed_lit_table_res = build_decode_fixed false 9 fixed_lit_codes_bytes fixed_bl_lit
+
+def fixed_dist_table_res = build_decode_fixed true 5 fixed_dist_codes_bytes fixed_bl_dist
+
+def read_clcl st hclen =
+  let init = list_map (fn _ -> 0) (range_n 19) in
+  let rec go cur =
+    match cur with
+    | <cs, idx, acc> ->
+        if idx >= hclen then <"ok" | <acc, cs>>
+        else
+          let? pair = bitr_take cs 3 in
+          let <val, cs2> = pair in
+          let sym = nth_or cl_order idx 0 in
+          go (<cs2, idx + 1, list_set_nth acc sym val>)
+    | _ -> mkerr "eof" 0
+  in
+  go (<st, 0, init>)
+
+def push_rep_list acc val n =
+  let rec go st =
+    match st with
+    | <k, out> -> if k <= 0 then out else go (<k - 1, val :: out>)
+    | _ -> acc
+  in
+  go (<n, acc>)
+
+def dyn_rep_step st sym prev out_rev count total =
+  let bits = cond | sym == 16 -> 2 | sym == 17 -> 3 | _ -> 7 in
+  let base = if sym == 18 then 11 else 3 in
+  let val = if sym == 16 then prev else 0 in
+  let? pair = bitr_take st bits in
+  let <extra, st2> = pair in
+  let rep = base + extra in
+  if count + rep > total then mkerr "invalid_huffman" (bitr_pos st)
+  else <"ok" | <rep, val, push_rep_list out_rev val rep, st2>>
+
+def read_dyn_go st table total =
+  let rec go cur =
+    match cur with
+    | <cs, count, prev, out_rev> ->
+        if count >= total then <"ok" | <list_rev out_rev, cs>>
+        else
+          let? pair = decode_symbol cs table in
+          let <sym, st2> = pair in
+          cond
+          | sym <= 15 -> go (<st2, count + 1, sym, sym :: out_rev>)
+          | sym == 16 && count == 0 -> mkerr "invalid_huffman" (bitr_pos cs)
+          | sym >= 16 && sym <= 18 ->
+              let? r = dyn_rep_step st2 sym prev out_rev count total in
+              let <rep, nprev, nout, st3> = r in
+              go (<st3, count + rep, nprev, nout>)
+          | _ -> mkerr "invalid_huffman" (bitr_pos cs)
+    | _ -> mkerr "invalid_huffman" 0
+  in
+  go (<st, 0, 0, []>)
+
+def read_dynamic st =
+  let? p1 = bitr_take st 5 in
+  let <hlit_v, st1> = p1 in
+  let hlit = 257 + hlit_v in
+  if hlit > 286 then mkerr "invalid_huffman" (bitr_pos st)
+  else
+    let? p2 = bitr_take st1 5 in
+    let <hdist_v, st2> = p2 in
+    let hdist = 1 + hdist_v in
+    let? p3 = bitr_take st2 4 in
+    let <hclen_v, st3> = p3 in
+    let hclen = 4 + hclen_v in
+    let? cl_pair = read_clcl st3 hclen in
+    let <cl_lens, st4> = cl_pair in
+    let? cl_table = build_decode cl_lens 1 (bitr_pos st) in
+    let? lens_pair = read_dyn_go st4 cl_table (hlit + hdist) in
+    let <all_lens, st5> = lens_pair in
+    let lit_lens = list_take hlit all_lens in
+    let dist_lens = list_drop hlit all_lens in
+    let? lit_table = build_decode lit_lens 0 (bitr_pos st) in
+    let? dist_table = build_decode dist_lens 1 (bitr_pos st) in
+    <"ok" | <lit_table, dist_table, st5>>
+
+-- --- 6. Inflater (Stored, Fixed, Dynamic, Back-Reference & Output Guards) ---
+
+def out_new _ = <[], "", 0>
+
+def out_push_lit state b =
+  match state with
+  | <chunks, out, produced> -> <byte_of b :: chunks, out ++ byte_of b, produced + 1>
+  | _ -> state
+
+def repeat_pat pat mlen =
+  let plen = bytes_len pat in
+  if mlen <= 0 || plen <= 0 then ""
+  else
+    let copies = (mlen + plen - 1) / plen in
+    bytes_slice (bytes_repeat copies pat) 0 mlen
+
+def out_push_match state dist mlen =
+  match state with
+  | <chunks, out, produced> ->
+      let pat = bytes_slice out (produced - dist) dist in
+      let chunk = repeat_pat pat mlen in
+      <chunk :: chunks, out ++ chunk, produced + mlen>
+  | _ -> state
+
+def out_push_bytes state seg =
+  match state with
+  | <chunks, out, produced> -> <seg :: chunks, out ++ seg, produced + bytes_len seg>
+  | _ -> state
+
+def out_bytes state =
+  match state with
+  | <chunks, _, _> -> bytes_join "" (list_rev chunks)
+  | _ -> ""
+
+def out_len state =
+  match state with
+  | <_, _, produced> -> produced
+  | _ -> 0
+
+def read_extra st extra =
+  if extra <= 0 then <"ok" | <0, st>>
+  else bitr_take st extra
+
+def inflate_match_sym s st2 out lit_t_dist max_out sym =
+  let <lit_table, dist_table> = lit_t_dist in
+  let lidx = sym - 257 in
+  let? ep = read_extra st2 (len_extra lidx) in
+  let <lextra, st3> = ep in
+  let mlen = len_base lidx + lextra in
+  let? dp = decode_symbol st3 dist_table in
+  let <dsym, st4> = dp in
+  let? ep2 = read_extra st4 (dist_extra (min_int dsym 29)) in
+  let <dextra, st5> = ep2 in
+  let dist = dist_base dsym + dextra in
+  let produced = out_len out in
+  cond
+  | dsym > 29 -> mkerr "invalid_symbol" (bitr_pos s)
+  | dist > produced || dist > 32768 || dist <= 0 -> mkerr "invalid_distance" (bitr_pos s)
+  | produced + mlen > max_out -> mkerr "output_limit_exceeded" (bitr_pos s)
+  | _ -> <"ok" | <out_push_match out dist mlen, st5>>
+
+def inflate_syms_go st state lit_table dist_table max_out =
+  let tables = <lit_table, dist_table> in
+  let rec go cur =
+    match cur with
+    | <s, out> ->
+        let? pair = decode_symbol s lit_table in
+        let <sym, st2> = pair in
+        cond
+        | sym < 256 ->
+            if out_len out + 1 > max_out then mkerr "output_limit_exceeded" (bitr_pos s)
+            else go (<st2, out_push_lit out sym>)
+        | sym == 256 -> <"ok" | <out, st2>>
+        | sym > 285 -> mkerr "invalid_symbol" (bitr_pos s)
+        | _ ->
+            let? step = inflate_match_sym s st2 out tables max_out sym in
+            let <out2, st5> = step in
+            go (<st5, out2>)
+    | _ -> mkerr "invalid_symbol" 0
+  in
+  go (<st, state>)
+
+def inflate_stored bs st state max_out =
+  let st_aligned = bitr_align st in
+  let? p1 = bitr_take st_aligned 8 in
+  let <b0, st1> = p1 in
+  let? p2 = bitr_take st1 8 in
+  let <b1, st2> = p2 in
+  let? p3 = bitr_take st2 8 in
+  let <b2, st3> = p3 in
+  let? p4 = bitr_take st3 8 in
+  let <b3, st4> = p4 in
+  let len = b0 + b1 * 256 in
+  let nlen = b2 + b3 * 256 in
+  cond
+  | len + nlen != 65535 -> mkerr "stored_len_mismatch" (bitr_pos st)
+  | out_len state + len > max_out -> mkerr "output_limit_exceeded" (bitr_pos st)
+  | bitr_remaining st4 < len -> mkerr "eof" (bitr_pos st)
+  | _ ->
+      let pos4 = bitr_pos st4 in
+      let seg = bytes_slice bs pos4 len in
+      <"ok" | <out_push_bytes state seg, bitr_new bs (pos4 + len)>>
+
+def inflate_block bs s out btype fixed_lit fixed_dist max_out =
+  cond
+  | btype == 3 -> mkerr "invalid_btype" (bitr_pos s)
+  | btype == 0 -> inflate_stored bs s out max_out
+  | btype == 1 -> inflate_syms_go s out fixed_lit fixed_dist max_out
+  | _ ->
+      let? dp = read_dynamic s in
+      let <lit_table, dist_table, st3> = dp in
+      inflate_syms_go st3 out lit_table dist_table max_out
+
+def block_loop bs st state max_out fixed_lit fixed_dist =
+  let rec go cur =
+    match cur with
+    | <s, out> ->
+        let? p1 = bitr_take s 1 in
+        let <bfinal, st1> = p1 in
+        let? p2 = bitr_take st1 2 in
+        let <btype, st2> = p2 in
+        let? bp = inflate_block bs st2 out btype fixed_lit fixed_dist max_out in
+        let <state2, st3> = bp in
+        if bfinal == 1 then <"ok" | <state2, st3>>
+        else go (<st3, state2>)
+    | _ -> mkerr "eof" 0
+  in
+  go (<st, state>)
+
+def inflate_from bs start max_out =
+  if max_out < 0 then mkerr "invalid_max_out" 0
+  else
+    let? fixed_lit = fixed_lit_table_res in
+    let? fixed_dist = fixed_dist_table_res in
+    let st = bitr_new bs start in
+    let? result = block_loop bs st (out_new 0) max_out fixed_lit fixed_dist in
+    let <state, st_end> = result in
+    <"ok" | <out_bytes state, bitr_pos st_end>>
+
+export def inflate_max bs max_out =
+  let? pair = inflate_from bs 0 max_out in
+  let <out, end_pos> = pair in
+  if end_pos < bytes_len bs then mkerr "trailing_bytes" end_pos
+  else <"ok" | out>
+
+export def inflate bs =
+  inflate_max bs default_max_out
+
+-- --- 7. Huffman Code-Length Builder (O(N log N) Braun Queue + Explicit Stack) ---
+
+def braun_get tree i =
+  let rec go st =
+    match st with
+    | <<val, l, r>, idx> ->
+        cond
+        | idx == 0 -> val
+        | idx % 2 == 1 -> go (<l, (idx - 1) / 2>)
+        | _ -> go (<r, (idx - 2) / 2>)
+    | _ -> <0, <"leaf" | 0>>
+  in
+  go (<tree, i>)
+
+def braun_set tree i val =
+  let rec go st =
+    match st with
+    | <t, idx> ->
+        let <cur_v, l, r> =
+          match t with
+          | <cv, tl, tr> -> <cv, tl, tr>
+          | _ -> <<0, <"leaf" | 0>>, <>, <>>
+        in
+        cond
+        | idx == 0 -> <val, l, r>
+        | idx % 2 == 1 -> <cur_v, go (<l, (idx - 1) / 2>), r>
+        | _ -> <cur_v, l, go (<r, (idx - 2) / 2>)>
+  in
+  go (<tree, i>)
+
+def bq_empty _ = <0, 0, <>>
+
+def bq_is_empty q =
+  match q with
+  | <hd, tl, _> -> hd >= tl
+  | _ -> true
+
+def bq_peek q =
+  match q with
+  | <hd, _, tree> -> braun_get tree hd
+  | _ -> <0, <"leaf" | 0>>
+
+def bq_pop q =
+  match q with
+  | <hd, tl, tree> -> <hd + 1, tl, tree>
+  | _ -> q
+
+def bq_push q val =
+  match q with
+  | <hd, tl, tree> -> <hd, tl + 1, braun_set tree tl val>
+  | _ -> q
+
+def node_weight node =
+  match node with
+  | <w, _> -> w
+  | _ -> 0
+
+def node_tree node =
+  match node with
+  | <_, t> -> t
+  | _ -> <"leaf" | 0>
+
+def cmp_nodes a b =
+  let wa = node_weight a in
+  let wb = node_weight b in
+  cond
+  | wa < wb -> -1
+  | wa > wb -> 1
+  | _ -> 0
+
+def pop_min_node leaves q =
+  cond
+  | bq_is_empty q ->
+      (match leaves with
+       | h :: t -> <h, t, q>
+       | [] -> <<0, <"leaf" | 0>>, [], q>)
+  | _ ->
+      let qh = bq_peek q in
+      (match leaves with
+       | [] -> <qh, [], bq_pop q>
+       | h :: t ->
+           if node_weight h <= node_weight qh then <h, t, q>
+           else <qh, leaves, bq_pop q>)
+
+def merge_huffman_queue active =
+  let rec go st =
+    match st with
+    | <leaves, q> ->
+        let <n1, l1, q1> = pop_min_node leaves q in
+        if (match l1 with | [] -> bq_is_empty q1 | _ -> false) then node_tree n1
+        else
+          let <n2, l2, q2> = pop_min_node l1 q1 in
+          let merged = <node_weight n1 + node_weight n2, <"node" | node_tree n1, node_tree n2>> in
+          go (<l2, bq_push q2 merged>)
+    | _ -> <"leaf" | 0>
+  in
+  go (<active, bq_empty 0>)
+
+def freq_bump lo hi s =
+  let c = bytes_at lo s + bytes_at hi s * 256 + 1 in
+  <splice_byte lo s (c % 256), splice_byte hi s (c / 256)>
+
+def freq_list_from_bytes fb n =
+  match fb with
+  | <lo, hi> ->
+      let rec go st =
+        match st with
+        | <i, acc> ->
+            if i >= n then list_rev acc
+            else go (<i + 1, (bytes_at lo i + bytes_at hi i * 256) :: acc>)
+        | _ -> []
+      in
+      go (<0, []>)
+  | _ -> []
+
+def depths_bytes tree n =
+  let z = zeros_bytes n in
+  let rec go st =
+    match st with
+    | <[], lo, hi> -> <lo, hi>
+    | <<d, <"leaf" | sym>> :: rest, lo, hi> ->
+        go (<rest, splice_byte lo sym (d % 256), splice_byte hi sym (d / 256)>)
+    | <<d, <"node" | left, right>> :: rest, lo, hi> ->
+        go (< <d + 1, left> :: <d + 1, right> :: rest, lo, hi >)
+    | <_ :: rest, lo, hi> -> go (<rest, lo, hi>)
+    | _ -> <z, z>
+  in
+  go (<[<0, tree>], z, z>)
+
+def collect_active freqs =
+  let rec go st =
+    match st with
+    | <[], _, acc> -> list_rev acc
+    | <h :: t, sym, acc> ->
+        if h > 0 then go (<t, sym + 1, <h, <"leaf" | sym>> :: acc>)
+        else go (<t, sym + 1, acc>)
+    | _ -> []
+  in
+  go (<freqs, 0, []>)
+
+def zero_lens n = list_map (fn _ -> 0) (range_n n)
+
+def lengths_from_freqs freqs =
+  let n = list_len freqs in
+  let active = collect_active freqs in
+  match active with
+  | [] -> zero_lens n
+  | [only] ->
+      (match node_tree only with
+       | <"leaf" | sym> -> list_set_nth (zero_lens n) sym 1
+       | _ -> zero_lens n)
+  | _ ->
+      let sorted = sort_by cmp_nodes active in
+      let tree = merge_huffman_queue sorted in
+      freq_list_from_bytes (depths_bytes tree n) n
+
+def last_nonzero_from lens best =
+  let rec go st =
+    match st with
+    | <[], _, b> -> b
+    | <h :: t, idx, b> ->
+        if h > 0 then go (<t, idx + 1, idx>)
+        else go (<t, idx + 1, b>)
+    | _ -> best
+  in
+  go (<lens, 0, best>)
+
+def last_nonzero lens = last_nonzero_from lens 0
+
+def rle_flush_zero run ops =
+  cond
+  | run >= 11 -> <18, run - 11, 7> :: ops
+  | run >= 3 -> <17, run - 3, 3> :: ops
+  | run == 2 -> <0, 0, 0> :: <0, 0, 0> :: ops
+  | _ -> <0, 0, 0> :: ops
+
+def rle_flush_nz val run ops =
+  cond
+  | run >= 3 -> <16, run - 3, 2> :: ops
+  | run == 2 -> <val, 0, 0> :: <val, 0, 0> :: ops
+  | _ -> <val, 0, 0> :: ops
+
+def rle_flush_run val run ops =
+  if run <= 0 then ops
+  else if val == 0 then rle_flush_zero run ops
+  else rle_flush_nz val run ops
+
+def rle_ops lens =
+  let rec go st =
+    match st with
+    | <[], cv, cr, ops> -> list_rev (rle_flush_run cv cr ops)
+    | <h :: t, cv, cr, ops> ->
+        if h == 0 then
+          if cv == 0 then
+            if cr + 1 == 138 then go (<t, 0, 0, <18, 127, 7> :: ops>)
+            else go (<t, 0, cr + 1, ops>)
+          else go (<t, 0, 1, rle_flush_run cv cr ops>)
+        else if h == cv && cr > 0 then
+          if cr + 1 == 6 then go (<t, h, 0, <16, 3, 2> :: ops>)
+          else go (<t, h, cr + 1, ops>)
+        else if h == cv then
+          go (<t, h, 1, ops>)
+        else
+          go (<t, h, 0, <h, 0, 0> :: rle_flush_run cv cr ops>)
+    | _ -> []
+  in
+  go (<lens, -1, 0, []>)
+
+def rle_freqs ops =
+  let z = zeros_bytes 19 in
+  let rec go st =
+    match st with
+    | <[], lo, hi> -> <lo, hi>
+    | <<sym, _, _> :: t, lo, hi> ->
+        let <nlo, nhi> = freq_bump lo hi sym in
+        go (<t, nlo, nhi>)
+    | <_ :: t, lo, hi> -> go (<t, lo, hi>)
+    | _ -> <z, z>
+  in
+  freq_list_from_bytes (go (<ops, z, z>)) 19
+
+def ops_cost ops cl_lens =
+  list_fold (fn acc op ->
+    match op with
+    | <sym, _, ebits> -> acc + nth_or cl_lens sym 0 + ebits
+    | _ -> acc) 0 ops
+
+def cl_hclen cl_lens =
+  let reordered = list_map (fn idx -> nth_or cl_lens (nth_or cl_order idx 0) 0) (range_n 19) in
+  max_int 4 (last_nonzero_from reordered 0 + 1)
+
+-- --- 8. LZ77 Tokenizer (O(N log N) Hash Table + Binary-Search Match Length) ---
+
+def hash3 bs pos =
+  let b0 = bytes_at bs pos in
+  let b1 = bytes_at bs (pos + 1) in
+  let b2 = bytes_at bs (pos + 2) in
+  ((b0 * 257 + b1) * 257 + b2) % 256
+
+def match_len_go bs cand pos maxlen =
+  let rec go st =
+    match st with
+    | <lo, hi> ->
+        if lo >= hi then lo
+        else
+          let mid = (lo + hi + 1) / 2 in
+          if prim("bytes.eq", bytes_slice bs cand mid, bytes_slice bs pos mid) then go (<mid, hi>)
+          else go (<lo, mid - 1>)
+    | _ -> 0
+  in
+  go (<0, maxlen>)
+
+def check_candidate stored pos bs =
+  if stored == 0 then <0, 0>
+  else
+    let cand = stored - 1 in
+    let dist = pos - cand in
+    if dist <= 0 || dist > 32768 then <0, 0>
+    else
+      let ml = match_len_go bs cand pos (min_int 258 (bytes_len bs - pos)) in
+      <ml, dist>
+
+def tokenize bs level =
+  let n = bytes_len bs in
+  let z = zeros_bytes 256 in
+  let rec go cur =
+    match cur with
+    | <p, lo, hi, toks> ->
+        if p >= n then list_rev toks
+        else if level > 0 && p + 2 < n then
+          let h = hash3 bs p in
+          let stored = bytes_at lo h + bytes_at hi h * 256 in
+          let nlo = splice_byte lo h ((p + 1) % 256) in
+          let nhi = splice_byte hi h ((p + 1) / 256) in
+          let <blen, bdist> = check_candidate stored p bs in
+          if blen >= 3 then go (<p + blen, nlo, nhi, <"match" | blen, bdist> :: toks>)
+          else go (<p + 1, nlo, nhi, <"lit" | bytes_at bs p> :: toks>)
+        else go (<p + 1, lo, hi, <"lit" | bytes_at bs p> :: toks>)
+    | _ -> []
+  in
+  go (<0, z, z, []>)
+
+def tok_freq_sym tok =
+  match tok with
+  | <"lit" | b> -> b
+  | <"match" | len, _> -> len_code_for len
+  | _ -> 256
+
+def tok_dist_sym tok =
+  match tok with
+  | <"match" | _, dist> -> dist_code_for dist
+  | _ -> 0
+
+def lit_freqs tokens =
+  let z = zeros_bytes 288 in
+  let rec go st =
+    match st with
+    | <[], lo, hi> -> <lo, hi>
+    | <tok :: t, lo, hi> ->
+        let <nlo, nhi> = freq_bump lo hi (tok_freq_sym tok) in
+        go (<t, nlo, nhi>)
+    | _ -> <z, z>
+  in
+  freq_list_from_bytes (go (<tokens, z, z>)) 288
+
+def dist_freqs tokens =
+  let z = zeros_bytes 32 in
+  let rec go st =
+    match st with
+    | <[], lo, hi> -> <lo, hi>
+    | <tok :: t, lo, hi> ->
+        (match tok with
+         | <"match" | _, _> ->
+             let <nlo, nhi> = freq_bump lo hi (tok_dist_sym tok) in
+             go (<t, nlo, nhi>)
+         | _ -> go (<t, lo, hi>))
+    | _ -> <z, z>
+  in
+  freq_list_from_bytes (go (<tokens, z, z>)) 32
+
+def freqs_with_eob tokens =
+  let freqs = lit_freqs tokens in
+  list_set_nth freqs 256 (nth_or freqs 256 0 + 1)
+
+-- --- 9. Compressor Block Arbitration & Emission ---
+
+def token_fixed_cost tok =
+  match tok with
+  | <"lit" | b> -> fixed_litlen_len b
+  | <"match" | _, _> -> 24
+  | _ -> 7
+
+def tokens_cost tokens lit_lens dist_lens =
+  list_fold (fn acc tok ->
+    match tok with
+    | <"lit" | b> -> acc + bytes_at lit_lens b
+    | <"match" | len, dist> ->
+        let lsym = len_code_for len in
+        let dsym = dist_code_for dist in
+        acc + bytes_at lit_lens lsym + len_extra (lsym - 257) + bytes_at dist_lens dsym + dist_extra dsym
+    | _ -> acc) 0 tokens
+
+def write_token w tok lit_codes lit_lens dist_codes dist_lens =
+  match tok with
+  | <"lit" | b> -> write_code w lit_codes lit_lens b
+  | <"match" | len, dist> ->
+      let lsym = len_code_for len in
+      let dsym = dist_code_for dist in
+      let w1 = write_code w lit_codes lit_lens lsym in
+      let w2 = bitw_write w1 (len - len_base (lsym - 257)) (len_extra (lsym - 257)) in
+      let w3 = write_code w2 dist_codes dist_lens dsym in
+      bitw_write w3 (dist - dist_base dsym) (dist_extra dsym)
+  | _ -> w
+
+def write_tokens_go w tokens lit_codes lit_lens dist_codes dist_lens =
+  let rec go st =
+    match st with
+    | <cur_w, []> -> cur_w
+    | <cur_w, h :: t> ->
+        go (<write_token cur_w h lit_codes lit_lens dist_codes dist_lens, t>)
+    | _ -> w
+  in
+  go (<w, tokens>)
+
+def write_stored_block w bfinal seg =
+  let w1 = bitw_write w bfinal 1 in
+  let w2 = bitw_write w1 0 2 in
+  let w3 = bitw_align w2 in
+  let w4 = bitw_write_bytes w3 (u16_le (bytes_len seg)) in
+  let w5 = bitw_write_bytes w4 (u16_le (65535 - bytes_len seg)) in
+  bitw_write_bytes w5 seg
+
+def write_fixed_block w bfinal tokens bundle =
+  match bundle with
+  | <lit_codes, dist_codes, lit_lensb, dist_lensb> ->
+      let w1 = bitw_write w bfinal 1 in
+      let w2 = bitw_write w1 1 2 in
+      let w3 = write_tokens_go w2 tokens lit_codes lit_lensb dist_codes dist_lensb in
+      write_code w3 lit_codes lit_lensb 256
+  | _ -> w
+
+def fixed_bundle_val =
+  <fixed_lit_codes_bytes, fixed_dist_codes_bytes, fixed_lit_lens_bytes, fixed_dist_lens_bytes>
+
+def dyn_setup tokens =
+  let lit_lens_full = lengths_from_freqs (freqs_with_eob tokens) in
+  let dist_lens_full = lengths_from_freqs (dist_freqs tokens) in
+  let hlit = max_int 257 (last_nonzero lit_lens_full + 1) in
+  let hdist = if nonzero_count dist_lens_full == 0 then 1 else max_int 1 (last_nonzero dist_lens_full + 1) in
+  let all_lens = list_append (list_take hlit lit_lens_full) (list_take hdist dist_lens_full) in
+  let ops = rle_ops all_lens in
+  let cl_lens = lengths_from_freqs (rle_freqs ops) in
+  <lit_lens_full, dist_lens_full, hlit, hdist, ops, cl_lens>
+
+def lens_valid_b lens limit =
+  let <kraft, total, maxlen, bad> = lens_stats lens in
+  not bad && maxlen <= limit && (kraft == 32768 || total <= 1)
+
+def dyn_valid setup =
+  match setup with
+  | <lit_lens, dist_lens, _, _, _, cl_lens> ->
+      lens_valid_b lit_lens 15
+      && lens_valid_b dist_lens 15
+      && lens_valid_b cl_lens 7
+      && nonzero_count cl_lens >= 2
+  | _ -> false
+
+def dyn_cost setup tokens =
+  match setup with
+  | <lit_lens, dist_lens, _, _, ops, cl_lens> ->
+      14 + cl_hclen cl_lens * 3 + ops_cost ops cl_lens
+      + tokens_cost tokens (lens_bytes lit_lens) (lens_bytes dist_lens)
+      + nth_or lit_lens 256 0
+  | _ -> 1000000000
+
+def write_clcl_go w hclen cl_lensb =
+  let rec go st =
+    match st with
+    | <cur_w, idx> ->
+        if idx >= hclen then cur_w
+        else
+          let sym = nth_or cl_order idx 0 in
+          go (<bitw_write cur_w (bytes_at cl_lensb sym) 3, idx + 1>)
+    | _ -> w
+  in
+  go (<w, 0>)
+
+def write_ops_go w ops cl_codes cl_lensb =
+  let rec go st =
+    match st with
+    | <cur_w, []> -> cur_w
+    | <cur_w, <sym, ev, eb> :: t> ->
+        let w1 = write_code cur_w cl_codes cl_lensb sym in
+        go (<bitw_write w1 ev eb, t>)
+    | <cur_w, _ :: t> -> go (<cur_w, t>)
+    | _ -> w
+  in
+  go (<w, ops>)
+
+def write_dynamic_block w bfinal tokens setup =
+  match setup with
+  | <lit_lens, dist_lens, hlit, hdist, ops, cl_lens> ->
+      let lit_codes = canonical_codes_bytes lit_lens in
+      let dist_codes = canonical_codes_bytes dist_lens in
+      let cl_codes = canonical_codes_bytes cl_lens in
+      let lit_lensb = lens_bytes lit_lens in
+      let dist_lensb = lens_bytes dist_lens in
+      let cl_lensb = lens_bytes cl_lens in
+      let hclen = cl_hclen cl_lens in
+      let w1 = bitw_write w bfinal 1 in
+      let w2 = bitw_write w1 2 2 in
+      let w3 = bitw_write w2 (hlit - 257) 5 in
+      let w4 = bitw_write w3 (hdist - 1) 5 in
+      let w5 = bitw_write w4 (hclen - 4) 4 in
+      let w6 = write_clcl_go w5 hclen cl_lensb in
+      let w7 = write_ops_go w6 ops cl_codes cl_lensb in
+      let w8 = write_tokens_go w7 tokens lit_codes lit_lensb dist_codes dist_lensb in
+      write_code w8 lit_codes lit_lensb 256
+  | _ -> w
+
+def stored_cost w clen =
+  match w with
+  | <_, _, cnt> ->
+      let pad = (8 - ((cnt + 3) % 8)) % 8 in
+      3 + pad + 32 + clen * 8
+  | _ -> 0
+
+def fixed_cost tokens =
+  3 + list_fold (fn acc tok -> acc + token_fixed_cost tok) 0 tokens + 7
+
+def dyn_candidate seg tokens =
+  if bytes_len seg >= 4096 && list_len tokens > 512 then
+    let setup = dyn_setup tokens in
+    if dyn_valid setup then <dyn_cost setup tokens, setup>
+    else <1000000000, <>>
+  else <1000000000, <>>
+
+def choose_and_write writer bfinal seg tokens level bundle =
+  let stored = stored_cost writer (bytes_len seg) in
+  let fixed = fixed_cost tokens in
+  if level == 0 then write_stored_block writer bfinal seg
+  else
+    let <dyn, setup> = dyn_candidate seg tokens in
+    cond
+    | stored <= fixed && stored <= dyn -> write_stored_block writer bfinal seg
+    | fixed <= dyn -> write_fixed_block writer bfinal tokens bundle
+    | _ -> write_dynamic_block writer bfinal tokens setup
+
+def compress_blocks_go bs level w bundle =
+  let n = bytes_len bs in
+  let rec go cur =
+    match cur with
+    | <p, writer> ->
+        let clen = min_int 32768 (n - p) in
+        let seg = if clen > 0 then bytes_slice bs p clen else "" in
+        let bfinal = if p + clen >= n then 1 else 0 in
+        let tokens = tokenize seg level in
+        let w2 = choose_and_write writer bfinal seg tokens level bundle in
+        if bfinal == 1 then w2 else go (<p + clen, w2>)
+    | _ -> w
+  in
+  go (<0, w>)
+
+export def deflate_level bs level =
+  if not (level_ok level) then mkerr "invalid_level" 0
+  else
+    let w = compress_blocks_go bs level (bitw_new 0) fixed_bundle_val in
+    <"ok" | bitw_finish w>
+
+export def deflate bs =
+  deflate_level bs 6
+
+-- --- 10. zlib (RFC 1950) and gzip (RFC 1952) Framing ---
+
+def zlib_flg level =
+  cond
+  | level <= 2 -> 1
+  | level >= 9 -> 218
+  | _ -> 156
+
+def zlib_header_ok bs =
+  if bytes_len bs < 2 then false
+  else
+    let cmf = bytes_at bs 0 in
+    let flg = bytes_at bs 1 in
+    cmf % 16 == 8 && cmf / 16 <= 7 && mod31_ok cmf flg
+
+def zlib_fdict bs =
+  bytes_len bs >= 2 && int_band (bytes_at bs 1) 32 != 0
+
+export def zlib_compress bs level =
+  let? raw = deflate_level bs level in
+  <"ok" | "\x78" ++ byte_of (zlib_flg level) ++ raw ++ u32_be (adler32 bs)>
+
+def zlib_check_trailer bs out end_pos =
+  let want_end = bytes_len bs - 4 in
+  if end_pos != want_end then mkerr "trailing_bytes" end_pos
+  else
+    match read_u32_be bs end_pos with
+    | <"ok" | want_adler> ->
+        if want_adler != adler32 out then mkerr "checksum_mismatch" end_pos
+        else <"ok" | out>
+    | _ -> mkerr "eof" end_pos
+
+export def zlib_decompress bs max_out =
+  cond
+  | bytes_len bs < 6 || not (zlib_header_ok bs) -> mkerr "invalid_zlib_header" 0
+  | zlib_fdict bs -> mkerr "missing_dict" 1
+  | _ ->
+      let? pair = inflate_from bs 2 max_out in
+      let <out, end_pos> = pair in
+      zlib_check_trailer bs out end_pos
+
+def gzip_xfl level =
+  cond
+  | level >= 9 -> 2
+  | level <= 1 -> 4
+  | _ -> 0
+
+def gzip_header level =
+  "\x1f\x8b\x08\x00\x00\x00\x00\x00" ++ byte_of (gzip_xfl level) ++ "\xff"
+
+export def gzip_compress bs level =
+  let? raw = deflate_level bs level in
+  let isize = (bytes_len bs) % 4294967296 in
+  <"ok" | gzip_header level ++ raw ++ u32_le (crc32 bs) ++ u32_le isize>
+
+def find_zero bs pos =
+  let n = bytes_len bs in
+  let rec go i =
+    cond
+    | i >= n -> -1
+    | bytes_at bs i == 0 -> i
+    | _ -> go (i + 1)
+  in
+  go pos
+
+def gzip_skip_extra bs pos =
+  match read_u16_le bs pos with
+  | <"ok" | xlen> ->
+      if pos + 2 + xlen > bytes_len bs then mkerr "eof" pos
+      else <"ok" | pos + 2 + xlen>
+  | _ -> mkerr "eof" pos
+
+def gzip_skip_cstr bs pos =
+  let zpos = find_zero bs pos in
+  if zpos < 0 then mkerr "eof" pos
+  else <"ok" | zpos + 1>
+
+def gzip_skip_fhcrc bs pos =
+  match read_u16_le bs pos with
+  | <"ok" | stored> ->
+      let actual = int_band (crc32 (bytes_slice bs 0 pos)) 65535 in
+      if stored != actual then mkerr "checksum_mismatch" pos
+      else <"ok" | pos + 2>
+  | _ -> mkerr "eof" pos
+
+def gzip_after_comment bs pos flg =
+  if int_band flg 2 != 0 then gzip_skip_fhcrc bs pos
+  else <"ok" | pos>
+
+def gzip_after_name bs pos flg =
+  if int_band flg 16 != 0 then
+    let? next = gzip_skip_cstr bs pos in
+    gzip_after_comment bs next flg
+  else gzip_after_comment bs pos flg
+
+def gzip_check_trailer bs out end_pos =
+  if end_pos + 8 != bytes_len bs then mkerr "trailing_bytes" end_pos
+  else
+    match <read_u32_le bs end_pos, read_u32_le bs (end_pos + 4)> with
+    | << "ok" | want_crc >, < "ok" | want_isize >> ->
+        cond
+        | want_crc != crc32 out -> mkerr "checksum_mismatch" end_pos
+        | want_isize != (bytes_len out) % 4294967296 -> mkerr "isize_mismatch" end_pos
+        | _ -> <"ok" | out>
+    | _ -> mkerr "eof" end_pos
+
+def gzip_payload bs flg max_out =
+  let? p1 = if int_band flg 4 != 0 then gzip_skip_extra bs 10 else <"ok" | 10> in
+  let? p2 = if int_band flg 8 != 0 then gzip_skip_cstr bs p1 else <"ok" | p1> in
+  let? p3 = gzip_after_name bs p2 flg in
+  let? pair = inflate_from bs p3 max_out in
+  let <out, end_pos> = pair in
+  gzip_check_trailer bs out end_pos
+
+def gzip_header_ok bs =
+  bytes_len bs >= 10
+  && bytes_at bs 0 == 31
+  && bytes_at bs 1 == 139
+  && bytes_at bs 2 == 8
+  && bytes_at bs 3 / 32 == 0
+
+export def gzip_decompress bs max_out =
+  if bytes_len bs < 18 || not (gzip_header_ok bs) then mkerr "invalid_gzip_header" 0
+  else gzip_payload bs (bytes_at bs 3) max_out
+
+-- --- 11. Spec Helpers ---
+
+def roundtrip_ok bs level =
+  match deflate_level bs level with
+  | <"ok" | compressed> -> inflate compressed == <"ok" | bs>
+  | _ -> false
+
+def gzip_fields_ok _ =
+  let payload = "gzip fields payload" in
+  let head1 = "\x1f\x8b\x08\x1e\x00\x00\x00\x00\x00\xff" ++ u16_le 3 ++ "abc" ++ "file.txt\x00" ++ "note\x00" in
+  let head2 = head1 ++ u16_le (int_band (crc32 head1) 65535) in
+  match deflate payload with
+  | <"ok" | raw> ->
+      let framed = head2 ++ raw ++ u32_le (crc32 payload) ++ u32_le (bytes_len payload) in
+      gzip_decompress framed 4096 == <"ok" | payload>
+  | _ -> false
+
+def bad_distance_stream _ =
+  let lit_codes = fixed_lit_codes_bytes in
+  let dist_codes = fixed_dist_codes_bytes in
+  let lit_lensb = fixed_lit_lens_bytes in
+  let dist_lensb = fixed_dist_lens_bytes in
+  let w1 = bitw_write (bitw_new 0) 1 1 in
+  let w2 = bitw_write w1 1 2 in
+  let w3 = write_code w2 lit_codes lit_lensb 65 in
+  let w4 = write_token w3 (<"match" | 3, 5>) lit_codes lit_lensb dist_codes dist_lensb in
+  bitw_finish (write_code w4 lit_codes lit_lensb 256)

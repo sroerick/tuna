@@ -1,6 +1,6 @@
 -- core/source_check_sigs: Hindley-Milner signatures for core/* stdlib packages and primitives.
 import "core/typing" [
-  ty_bool, ty_nat, ty_string, ty_tree, ty_unit, ty_var, ty_list, ty_fun
+  ty_bool, ty_nat, ty_string, ty_tree, ty_unit, ty_var, ty_list, ty_fun, ty_record
 ]
 
 -- Quantified negative type variables (never collide with fresh inference vars >= 0).
@@ -53,7 +53,11 @@ def std_list_sigs = [
   <"sort_by", poly1 (fn2 (fn2 ta ta ty_nat) (ty_list ta) (ty_list ta))>;
   <"sort_bytes", mono (fn1 (ty_list ty_string) (ty_list ty_string))>;
   <"dedup", poly1 (fn1 (ty_list ta) (ty_list ta))>;
-  <"has_dups", poly1 (fn1 (ty_list ta) ty_bool)>
+  <"has_dups", poly1 (fn1 (ty_list ta) ty_bool)>;
+  <"list_set_nth", poly1 (fn3 (ty_list ta) ty_nat ta (ty_list ta))>;
+  <"list_sum", mono (fn1 (ty_list ty_nat) ty_nat)>;
+  <"unique_order", poly1 (fn1 (ty_list ta) (ty_list ta))>;
+  <"list_insert", poly1 (fn3 (fn2 ta ta ty_nat) ta (ty_list ta) (ty_list ta))>
 ]
 
 def std_opt_kv_sigs = [
@@ -127,7 +131,11 @@ def std_bytes_int_sigs = [
   <"byte_lut", mono ty_string>;
   <"byte_str", mono (fn1 ty_nat ty_string)>;
   <"ascii_lower", mono (fn1 ty_string ty_string)>;
-  <"pow2", mono (fn1 ty_nat ty_nat)>
+  <"pow2", mono (fn1 ty_nat ty_nat)>;
+  <"abs_int", mono (fn1 ty_nat ty_nat)>;
+  <"bytes_find_byte_from", mono (fn3 ty_string ty_nat ty_nat ty_nat)>;
+  <"has_byte", mono (fn2 ty_string ty_nat ty_bool)>;
+  <"skip_ws", mono (fn2 ty_string ty_nat ty_nat)>
 ]
 
 def utf8_sigs = [
@@ -173,12 +181,15 @@ def bytes_pkg_sigs = [
   <"u16_le", mono (fn1 ty_nat ty_string)>;
   <"u32_le", mono (fn1 ty_nat ty_string)>;
   <"u64_le", mono (fn1 ty_nat ty_string)>;
+  <"u64_be", mono (fn1 ty_nat ty_string)>;
   <"read_u8", mono (fn2 ty_string ty_nat ty_tree)>;
   <"read_u16_be", mono (fn2 ty_string ty_nat ty_tree)>;
   <"read_u24_be", mono (fn2 ty_string ty_nat ty_tree)>;
   <"read_u32_be", mono (fn2 ty_string ty_nat ty_tree)>;
   <"read_u16_le", mono (fn2 ty_string ty_nat ty_tree)>;
   <"read_u32_le", mono (fn2 ty_string ty_nat ty_tree)>;
+  <"read_u64_le", mono (fn2 ty_string ty_nat ty_tree)>;
+  <"read_u64_be", mono (fn2 ty_string ty_nat ty_tree)>;
   <"vlq_encode", mono (fn1 ty_nat ty_string)>;
   <"vlq_decode", mono (fn2 ty_string ty_nat ty_tree)>;
   <"reader_new", mono (fn1 ty_string ty_tree)>;
@@ -191,6 +202,8 @@ def bytes_pkg_sigs = [
   <"reader_u32_be", mono (fn1 ty_tree ty_tree)>;
   <"reader_u16_le", mono (fn1 ty_tree ty_tree)>;
   <"reader_u32_le", mono (fn1 ty_tree ty_tree)>;
+  <"reader_u64_le", mono (fn1 ty_tree ty_tree)>;
+  <"reader_u64_be", mono (fn1 ty_tree ty_tree)>;
   <"reader_vlq", mono (fn1 ty_tree ty_tree)>;
   <"writer_new", mono (ty_list ty_string)>;
   <"writer_push", mono (fn2 ty_string (ty_list ty_string) (ty_list ty_string))>;
@@ -200,10 +213,14 @@ def bytes_pkg_sigs = [
   <"writer_u32_be", mono (fn2 ty_nat (ty_list ty_string) (ty_list ty_string))>;
   <"writer_u16_le", mono (fn2 ty_nat (ty_list ty_string) (ty_list ty_string))>;
   <"writer_u32_le", mono (fn2 ty_nat (ty_list ty_string) (ty_list ty_string))>;
+  <"writer_u64_le", mono (fn2 ty_nat (ty_list ty_string) (ty_list ty_string))>;
+  <"writer_u64_be", mono (fn2 ty_nat (ty_list ty_string) (ty_list ty_string))>;
   <"writer_vlq", mono (fn2 ty_nat (ty_list ty_string) (ty_list ty_string))>;
   <"writer_finish", mono (fn1 (ty_list ty_string) ty_string)>;
+  <"hex_nibble", mono (fn1 ty_nat ty_nat)>;
   <"hex_encode", mono (fn1 ty_string ty_string)>;
   <"hex_decode", mono (fn1 ty_string ty_tree)>;
+  <"b64_val", mono (fn1 ty_nat ty_nat)>;
   <"base64_encode", mono (fn1 ty_string ty_string)>;
   <"base64_decode", mono (fn1 ty_string ty_tree)>;
   <"data_uri", mono (fn2 ty_string ty_string ty_string)>
@@ -947,6 +964,315 @@ def source_check_parse_sigs = [
   <"parse_source_items", mono (fn1 ty_string ty_tree)>
 ]
 
+def ty_date = ty_record [ <"year", ty_nat>; <"month", ty_nat>; <"day", ty_nat> ]
+
+def date_sigs = [
+  <"is_leap_year", mono (fn1 ty_nat ty_bool)>;
+  <"days_in_year", mono (fn1 ty_nat ty_nat)>;
+  <"days_in_month", mono (fn2 ty_nat ty_nat ty_nat)>;
+  <"days_from_civil", mono (fn3 ty_nat ty_nat ty_nat ty_nat)>;
+  <"civil_to_days", mono (fn3 ty_nat ty_nat ty_nat ty_nat)>;
+  <"days_to_ymd", mono (fn1 ty_nat ty_tree)>;
+  <"date_to_epoch_days", mono (fn1 ty_date ty_nat)>;
+  <"epoch_days_to_date", mono (fn1 ty_nat ty_date)>;
+  <"is_valid_date", mono (fn3 ty_nat ty_nat ty_nat ty_bool)>;
+  <"make_date", mono (fn3 ty_nat ty_nat ty_nat ty_tree)>;
+  <"format_ymd", mono (fn3 ty_nat ty_nat ty_nat ty_string)>;
+  <"format_date", mono (fn1 ty_date ty_string)>;
+  <"parse_date", mono (fn1 ty_string ty_tree)>;
+  <"parse_date_compact", mono (fn1 ty_string ty_tree)>;
+  <"day_of_week", mono (fn1 ty_nat ty_nat)>;
+  <"iso_weekday", mono (fn1 ty_nat ty_nat)>;
+  <"day_of_year", mono (fn3 ty_nat ty_nat ty_nat ty_nat)>;
+  <"is_end_of_month", mono (fn1 ty_date ty_bool)>;
+  <"date_cmp", mono (fn2 ty_date ty_date ty_nat)>;
+  <"date_lt", mono (fn2 ty_date ty_date ty_bool)>;
+  <"date_le", mono (fn2 ty_date ty_date ty_bool)>;
+  <"date_gt", mono (fn2 ty_date ty_date ty_bool)>;
+  <"date_ge", mono (fn2 ty_date ty_date ty_bool)>;
+  <"date_eq", mono (fn2 ty_date ty_date ty_bool)>;
+  <"date_min", mono (fn2 ty_date ty_date ty_date)>;
+  <"date_max", mono (fn2 ty_date ty_date ty_date)>;
+  <"date_add_days", mono (fn2 ty_date ty_nat ty_date)>;
+  <"date_diff_days", mono (fn2 ty_date ty_date ty_nat)>;
+  <"add_months", mono (fn3 ty_date ty_nat ty_bool ty_date)>;
+  <"nth_weekday_in_month", mono (fn4 ty_nat ty_nat ty_nat ty_nat ty_tree)>;
+  <"dt_to_epoch", mono (fn6 ty_nat ty_nat ty_nat ty_nat ty_nat ty_nat ty_nat)>;
+  <"epoch_to_dt", mono (fn1 ty_nat ty_tree)>
+]
+
+def decimal_sigs = [
+  <"pow10_int", mono (fn1 ty_nat ty_nat)>;
+  <"md_add", mono (fn5 ty_nat ty_nat ty_nat ty_nat ty_nat ty_tree)>;
+  <"md_dub", mono (fn3 ty_nat ty_nat ty_nat ty_tree)>;
+  <"mul_div_step", mono (fn2 ty_tree ty_nat ty_tree)>;
+  <"mul_div_slow", mono (fn3 ty_nat ty_nat ty_nat ty_tree)>;
+  <"mul_div_u", mono (fn3 ty_nat ty_nat ty_nat ty_nat)>;
+  <"mul_div", mono (fn3 ty_nat ty_nat ty_nat ty_tree)>;
+  <"mul_div_round", mono (fn4 ty_nat ty_nat ty_nat ty_string ty_tree)>;
+  <"parse_sign", mono (fn1 ty_string ty_tree)>;
+  <"find_dot", mono (fn1 ty_string ty_tree)>;
+  <"parse_body", mono (fn3 ty_bool ty_string ty_nat ty_tree)>;
+  <"dec_make", mono (fn2 ty_nat ty_nat ty_tree)>;
+  <"dec_from_int", mono (fn1 ty_nat ty_tree)>;
+  <"dec_coeff", mono (fn1 ty_tree ty_nat)>;
+  <"dec_scale", mono (fn1 ty_tree ty_nat)>;
+  <"dec_parse", mono (fn1 ty_string ty_tree)>;
+  <"dec_to_string", mono (fn1 ty_tree ty_string)>;
+  <"dec_rescale", mono (fn2 ty_tree ty_nat ty_tree)>;
+  <"dec_neg", mono (fn1 ty_tree ty_tree)>;
+  <"dec_abs", mono (fn1 ty_tree ty_tree)>;
+  <"dec_cmp", mono (fn2 ty_tree ty_tree ty_nat)>;
+  <"dec_add", mono (fn2 ty_tree ty_tree ty_tree)>;
+  <"dec_sub", mono (fn2 ty_tree ty_tree ty_tree)>;
+  <"dec_mul", mono (fn2 ty_tree ty_tree ty_tree)>;
+  <"dec_div", mono (fn3 ty_tree ty_tree ty_nat ty_tree)>
+]
+
+def fp_sigs = [
+  <"fp_scale", mono ty_nat>;
+  <"fp15_scale", mono ty_nat>;
+  <"bps_scale", mono ty_nat>;
+  <"pct_scale", mono ty_nat>;
+  <"fp_from_int", mono (fn1 ty_nat ty_nat)>;
+  <"fp_from_bps", mono (fn1 ty_nat ty_nat)>;
+  <"fp_from_pct", mono (fn1 ty_nat ty_nat)>;
+  <"fp_from_parts", mono (fn3 ty_bool ty_nat ty_nat ty_nat)>;
+  <"fp_parse", mono (fn1 ty_string ty_tree)>;
+  <"fp_format", mono (fn2 ty_nat ty_nat ty_string)>;
+  <"fp_add", mono (fn2 ty_nat ty_nat ty_nat)>;
+  <"fp_sub", mono (fn2 ty_nat ty_nat ty_nat)>;
+  <"fp_neg", mono (fn1 ty_nat ty_nat)>;
+  <"fp_abs", mono (fn1 ty_nat ty_nat)>;
+  <"fp_clamp", mono (fn3 ty_nat ty_nat ty_nat ty_nat)>;
+  <"fp_min", mono (fn2 ty_nat ty_nat ty_nat)>;
+  <"fp_max", mono (fn2 ty_nat ty_nat ty_nat)>;
+  <"fp_mul", mono (fn2 ty_nat ty_nat ty_nat)>;
+  <"fp_div", mono (fn2 ty_nat ty_nat ty_tree)>;
+  <"fp_mul_div", mono (fn3 ty_nat ty_nat ty_nat ty_tree)>;
+  <"fp15_mul", mono (fn2 ty_nat ty_nat ty_nat)>;
+  <"fp15_div", mono (fn2 ty_nat ty_nat ty_tree)>;
+  <"fp_lerp", mono (fn3 ty_nat ty_nat ty_nat ty_nat)>;
+  <"fp_pow_int", mono (fn2 ty_nat ty_nat ty_tree)>;
+  <"fp_sqrt", mono (fn1 ty_nat ty_tree)>;
+  <"ln_series", mono (fn1 ty_nat ty_nat)>;
+  <"fp_ln", mono (fn1 ty_nat ty_tree)>;
+  <"fp_exp", mono (fn1 ty_nat ty_tree)>;
+  <"fp_pow", mono (fn2 ty_nat ty_nat ty_tree)>
+]
+
+def float_sigs = [
+  <"f64_zero", mono ty_nat>;
+  <"f64_neg_zero", mono ty_nat>;
+  <"f64_one", mono ty_nat>;
+  <"f64_neg_one", mono ty_nat>;
+  <"f64_half", mono ty_nat>;
+  <"f64_pos_inf", mono ty_nat>;
+  <"f64_neg_inf", mono ty_nat>;
+  <"f64_nan", mono ty_nat>;
+  <"f64_pi", mono ty_nat>;
+  <"f64_ln2", mono ty_nat>;
+  <"f64_sqrt2", mono ty_nat>;
+  <"f64_sign_bit", mono (fn1 ty_nat ty_nat)>;
+  <"f64_is_finite", mono (fn1 ty_nat ty_bool)>;
+  <"f64_is_nan", mono (fn1 ty_nat ty_bool)>;
+  <"f64_is_inf", mono (fn1 ty_nat ty_bool)>;
+  <"f64_is_zero", mono (fn1 ty_nat ty_bool)>;
+  <"f64_pack", mono (fn3 ty_nat ty_nat ty_nat ty_nat)>;
+  <"f64_unpack", mono (fn1 ty_nat ty_tree)>;
+  <"align_shift", mono (fn2 ty_nat ty_nat ty_tree)>;
+  <"add_core", mono (fn6 ty_nat ty_nat ty_nat ty_nat ty_nat ty_nat ty_nat)>;
+  <"f64_neg", mono (fn1 ty_nat ty_nat)>;
+  <"f64_abs", mono (fn1 ty_nat ty_nat)>;
+  <"f64_add", mono (fn2 ty_nat ty_nat ty_nat)>;
+  <"f64_sub", mono (fn2 ty_nat ty_nat ty_nat)>;
+  <"f64_mul", mono (fn2 ty_nat ty_nat ty_nat)>;
+  <"f64_div", mono (fn2 ty_nat ty_nat ty_nat)>;
+  <"f64_sqrt", mono (fn1 ty_nat ty_nat)>;
+  <"f64_poly", mono (fn2 (ty_list ty_nat) ty_nat ty_nat)>;
+  <"f64_from_int", mono (fn1 ty_nat ty_nat)>;
+  <"f64_trunc_int", mono (fn1 ty_nat ty_nat)>;
+  <"f64_round_int", mono (fn1 ty_nat ty_nat)>;
+  <"f64_from_rational", mono (fn2 ty_nat ty_nat ty_nat)>;
+  <"f64_ldexp", mono (fn2 ty_nat ty_nat ty_nat)>;
+  <"f64_cmp", mono (fn2 ty_nat ty_nat ty_nat)>;
+  <"f64_eq", mono (fn2 ty_nat ty_nat ty_bool)>;
+  <"f64_lt", mono (fn2 ty_nat ty_nat ty_bool)>;
+  <"f64_le", mono (fn2 ty_nat ty_nat ty_bool)>;
+  <"f64_gt", mono (fn2 ty_nat ty_nat ty_bool)>;
+  <"f64_ge", mono (fn2 ty_nat ty_nat ty_bool)>;
+  <"f64_min", mono (fn2 ty_nat ty_nat ty_nat)>;
+  <"f64_max", mono (fn2 ty_nat ty_nat ty_nat)>;
+  <"f64_abs_diff", mono (fn2 ty_nat ty_nat ty_nat)>;
+  <"f64_close", mono (fn3 ty_nat ty_nat ty_nat ty_bool)>;
+  <"f64_exp", mono (fn1 ty_nat ty_nat)>;
+  <"f64_to_le_bytes", mono (fn1 ty_nat ty_string)>;
+  <"f64_from_le_bytes", mono (fn2 ty_string ty_nat ty_tree)>;
+  <"f64_to_be_bytes", mono (fn1 ty_nat ty_string)>;
+  <"f64_from_be_bytes", mono (fn2 ty_string ty_nat ty_tree)>
+]
+
+def intmap_sigs = [
+  <"iset_empty", poly1 (fn1 ta (ty_list ty_nat))>;
+  <"iset_singleton", mono (fn1 ty_nat (ty_list ty_nat))>;
+  <"iset_mem", mono (fn2 ty_nat (ty_list ty_nat) ty_bool)>;
+  <"iset_has", mono (fn2 ty_nat (ty_list ty_nat) ty_bool)>;
+  <"iset_add", mono (fn2 ty_nat (ty_list ty_nat) (ty_list ty_nat))>;
+  <"iset_del", mono (fn2 ty_nat (ty_list ty_nat) (ty_list ty_nat))>;
+  <"iset_from_list", mono (fn1 (ty_list ty_nat) (ty_list ty_nat))>;
+  <"iset_to_list", mono (fn1 (ty_list ty_nat) (ty_list ty_nat))>;
+  <"iset_union", mono (fn2 (ty_list ty_nat) (ty_list ty_nat) (ty_list ty_nat))>;
+  <"iset_inter", mono (fn2 (ty_list ty_nat) (ty_list ty_nat) (ty_list ty_nat))>;
+  <"iset_diff", mono (fn2 (ty_list ty_nat) (ty_list ty_nat) (ty_list ty_nat))>;
+  <"iset_subset", mono (fn2 (ty_list ty_nat) (ty_list ty_nat) ty_bool)>;
+  <"iset_eq", mono (fn2 (ty_list ty_nat) (ty_list ty_nat) ty_bool)>;
+  <"iset_size", mono (fn1 (ty_list ty_nat) ty_nat)>;
+  <"iset_is_empty", mono (fn1 (ty_list ty_nat) ty_bool)>;
+  <"iset_min", mono (fn1 (ty_list ty_nat) ty_tree)>;
+  <"iset_max", mono (fn1 (ty_list ty_nat) ty_tree)>;
+  <"iset_filter", mono (fn2 (fn1 ty_nat ty_bool) (ty_list ty_nat) (ty_list ty_nat))>;
+  <"iset_map", mono (fn2 (fn1 ty_nat ty_nat) (ty_list ty_nat) (ty_list ty_nat))>;
+  <"iset_fold", poly1 (fn3 (fn2 ta ty_nat ta) ta (ty_list ty_nat) ta)>;
+  <"imap_empty", poly1 (fn1 ta (ty_list ty_tree))>;
+  <"imap_get", mono (fn2 ty_nat (ty_list ty_tree) ty_tree)>;
+  <"imap_get_or", poly1 (fn3 ty_nat ta (ty_list ty_tree) ta)>;
+  <"imap_has", mono (fn2 ty_nat (ty_list ty_tree) ty_bool)>;
+  <"imap_set", poly1 (fn3 ty_nat ta (ty_list ty_tree) (ty_list ty_tree))>;
+  <"imap_del", mono (fn2 ty_nat (ty_list ty_tree) (ty_list ty_tree))>;
+  <"imap_from_list", mono (fn1 (ty_list ty_tree) (ty_list ty_tree))>;
+  <"imap_to_list", mono (fn1 (ty_list ty_tree) (ty_list ty_tree))>;
+  <"imap_keys", mono (fn1 (ty_list ty_tree) (ty_list ty_nat))>;
+  <"imap_vals", poly1 (fn1 (ty_list ty_tree) (ty_list ta))>;
+  <"imap_size", mono (fn1 (ty_list ty_tree) ty_nat)>;
+  <"imap_is_empty", mono (fn1 (ty_list ty_tree) ty_bool)>;
+  <"imap_map", poly2 (fn2 (fn2 ty_nat ta tb) (ty_list ty_tree) (ty_list ty_tree))>;
+  <"imap_filter", poly1 (fn2 (fn2 ty_nat ta ty_bool) (ty_list ty_tree) (ty_list ty_tree))>;
+  <"imap_fold", poly2 (fn3 (fn3 ta ty_nat tb ta) ta (ty_list ty_tree) ta)>;
+  <"imap_merge", poly3 (fn3 (fn3 ty_nat ta tb tc) (ty_list ty_tree) (ty_list ty_tree) (ty_list ty_tree))>;
+  <"imap_add_iset", mono (fn3 ty_nat ty_nat (ty_list ty_tree) (ty_list ty_tree))>
+]
+
+def hash_sigs = [
+  <"crc32_lut", mono ty_string>;
+  <"crc32", mono (fn1 ty_string ty_nat)>;
+  <"crc32_hex", mono (fn1 ty_string ty_string)>;
+  <"crc32c", mono (fn1 ty_string ty_nat)>;
+  <"crc32c_hex", mono (fn1 ty_string ty_string)>;
+  <"adler32", mono (fn1 ty_string ty_nat)>;
+  <"fnv1a64_pair", mono (fn1 ty_string ty_tree)>;
+  <"fnv1a64", mono (fn1 ty_string ty_nat)>;
+  <"fnv1a64_hex", mono (fn1 ty_string ty_string)>;
+  <"sha256_hex", mono (fn1 ty_string ty_string)>;
+  <"sha256_bytes", mono (fn1 ty_string ty_string)>;
+  <"sha1_hex", mono (fn1 ty_string ty_string)>;
+  <"sha1_bytes", mono (fn1 ty_string ty_string)>;
+  <"sha512_h0", mono (ty_list ty_tree)>;
+  <"sha512_k", mono (ty_list ty_tree)>;
+  <"sha512", mono (fn1 ty_string ty_string)>;
+  <"sha512_hex", mono (fn1 ty_string ty_string)>;
+  <"sha384", mono (fn1 ty_string ty_string)>;
+  <"sha384_hex", mono (fn1 ty_string ty_string)>;
+  <"ripemd160", mono (fn1 ty_string ty_string)>;
+  <"ripemd160_hex", mono (fn1 ty_string ty_string)>;
+  <"hash160", mono (fn1 ty_string ty_string)>;
+  <"hash160_hex", mono (fn1 ty_string ty_string)>;
+  <"keccak_theta", mono (fn1 (ty_list ty_nat) (ty_list ty_nat))>;
+  <"rho_pi", mono (fn1 (ty_list ty_nat) (ty_list ty_nat))>;
+  <"chi", mono (fn1 (ty_list ty_nat) (ty_list ty_nat))>;
+  <"keccak_iota", mono (fn2 (ty_list ty_nat) ty_nat (ty_list ty_nat))>;
+  <"keccak_round", mono (fn2 (ty_list ty_nat) ty_nat (ty_list ty_nat))>;
+  <"keccak_f1600", mono (fn1 (ty_list ty_nat) (ty_list ty_nat))>;
+  <"keccak_permute_bytes", mono (fn1 ty_string ty_string)>;
+  <"sha3_224", mono (fn1 ty_string ty_string)>;
+  <"sha3_224_hex", mono (fn1 ty_string ty_string)>;
+  <"sha3_256", mono (fn1 ty_string ty_string)>;
+  <"sha3_256_hex", mono (fn1 ty_string ty_string)>;
+  <"sha3_384", mono (fn1 ty_string ty_string)>;
+  <"sha3_384_hex", mono (fn1 ty_string ty_string)>;
+  <"sha3_512", mono (fn1 ty_string ty_string)>;
+  <"sha3_512_hex", mono (fn1 ty_string ty_string)>;
+  <"keccak256", mono (fn1 ty_string ty_string)>;
+  <"keccak256_hex", mono (fn1 ty_string ty_string)>;
+  <"shake128", mono (fn2 ty_string ty_nat ty_tree)>;
+  <"shake256", mono (fn2 ty_string ty_nat ty_tree)>;
+  <"sha3_init", mono (fn2 ty_nat ty_nat ty_tree)>;
+  <"sha3_update", mono (fn2 ty_tree ty_string ty_tree)>;
+  <"sha3_final", mono (fn2 ty_tree ty_nat ty_tree)>
+]
+
+def crypto_sigs = [
+  <"ct_eq", mono (fn2 ty_string ty_string ty_bool)>;
+  <"ct_hex_eq", mono (fn2 ty_string ty_string ty_bool)>;
+  <"hmac_sha256", mono (fn2 ty_string ty_string ty_string)>;
+  <"hmac_sha256_hex", mono (fn2 ty_string ty_string ty_string)>;
+  <"hmac_sha512", mono (fn2 ty_string ty_string ty_string)>;
+  <"hmac_sha512_hex", mono (fn2 ty_string ty_string ty_string)>;
+  <"hkdf_extract", mono (fn2 ty_string ty_string ty_string)>;
+  <"hkdf_expand", mono (fn3 ty_string ty_string ty_nat ty_tree)>;
+  <"hkdf_sha256", mono (fn4 ty_string ty_string ty_string ty_nat ty_tree)>;
+  <"pbkdf2_hmac_sha256", mono (fn4 ty_string ty_string ty_nat ty_nat ty_tree)>;
+  <"bn_zero", mono (ty_list ty_nat)>;
+  <"bn_one", mono (ty_list ty_nat)>;
+  <"bn_trim", mono (fn1 (ty_list ty_nat) (ty_list ty_nat))>;
+  <"bn_from_int", mono (fn1 ty_nat (ty_list ty_nat))>;
+  <"bn_to_int", mono (fn1 (ty_list ty_nat) ty_tree)>;
+  <"bn_cmp", mono (fn2 (ty_list ty_nat) (ty_list ty_nat) ty_nat)>;
+  <"bn_eq", mono (fn2 (ty_list ty_nat) (ty_list ty_nat) ty_bool)>;
+  <"bn_is_zero", mono (fn1 (ty_list ty_nat) ty_bool)>;
+  <"bn_bit_len", mono (fn1 (ty_list ty_nat) ty_nat)>;
+  <"bn_from_be_bytes", mono (fn1 ty_string (ty_list ty_nat))>;
+  <"bn_to_be_bytes", mono (fn1 (ty_list ty_nat) ty_string)>;
+  <"bn_from_le_bytes", mono (fn1 ty_string (ty_list ty_nat))>;
+  <"bn_to_le_bytes", mono (fn1 (ty_list ty_nat) ty_string)>;
+  <"bn_add", mono (fn2 (ty_list ty_nat) (ty_list ty_nat) (ty_list ty_nat))>;
+  <"bn_sub", mono (fn2 (ty_list ty_nat) (ty_list ty_nat) (ty_list ty_nat))>;
+  <"bn_mul", mono (fn2 (ty_list ty_nat) (ty_list ty_nat) (ty_list ty_nat))>;
+  <"bn_mul_small", mono (fn2 (ty_list ty_nat) ty_nat (ty_list ty_nat))>;
+  <"bn_div_mod", mono (fn2 (ty_list ty_nat) (ty_list ty_nat) ty_tree)>;
+  <"bn_mod", mono (fn2 (ty_list ty_nat) (ty_list ty_nat) (ty_list ty_nat))>;
+  <"bn_pow_mod", mono (fn3 (ty_list ty_nat) (ty_list ty_nat) (ty_list ty_nat) (ty_list ty_nat))>;
+  <"fe_zero", mono ty_tree>;
+  <"fe_one", mono ty_tree>;
+  <"fe_add", mono (fn2 ty_tree ty_tree ty_tree)>;
+  <"fe_sub", mono (fn2 ty_tree ty_tree ty_tree)>;
+  <"fe_neg", mono (fn1 ty_tree ty_tree)>;
+  <"fe_mul", mono (fn2 ty_tree ty_tree ty_tree)>;
+  <"fe_sq", mono (fn1 ty_tree ty_tree)>;
+  <"fe_mul_small", mono (fn2 ty_tree ty_nat ty_tree)>;
+  <"fe_invert", mono (fn1 ty_tree ty_tree)>;
+  <"fe_canon", mono (fn1 ty_tree ty_tree)>;
+  <"fe_cswap", mono (fn2 ty_nat ty_tree ty_tree)>;
+  <"fe_from_bytes", mono (fn1 ty_string ty_tree)>;
+  <"fe_to_bytes", mono (fn1 ty_tree ty_string)>;
+  <"x25519", mono (fn2 ty_string ty_string ty_tree)>;
+  <"x25519_base", mono (fn1 ty_string ty_tree)>
+]
+
+def deflate_sigs = [
+  <"cl_order", mono (ty_list ty_nat)>;
+  <"len_bases", mono (ty_list ty_nat)>;
+  <"len_extras", mono (ty_list ty_nat)>;
+  <"dist_bases", mono (ty_list ty_nat)>;
+  <"dist_extras", mono (ty_list ty_nat)>;
+  <"len_base", mono (fn1 ty_nat ty_nat)>;
+  <"len_extra", mono (fn1 ty_nat ty_nat)>;
+  <"dist_base", mono (fn1 ty_nat ty_nat)>;
+  <"dist_extra", mono (fn1 ty_nat ty_nat)>;
+  <"fixed_litlen_lengths", mono (ty_list ty_nat)>;
+  <"fixed_dist_lengths", mono (ty_list ty_nat)>;
+  <"kraft_scaled", mono (fn1 (ty_list ty_nat) ty_nat)>;
+  <"canonical_codes", mono (fn1 (ty_list ty_nat) (ty_list ty_nat))>;
+  <"validate_lengths", mono (fn3 (ty_list ty_nat) ty_nat ty_nat ty_tree)>;
+  <"inflate_max", mono (fn2 ty_string ty_nat ty_tree)>;
+  <"inflate", mono (fn1 ty_string ty_tree)>;
+  <"deflate_level", mono (fn2 ty_string ty_nat ty_tree)>;
+  <"deflate", mono (fn1 ty_string ty_tree)>;
+  <"zlib_compress", mono (fn2 ty_string ty_nat ty_tree)>;
+  <"zlib_decompress", mono (fn2 ty_string ty_nat ty_tree)>;
+  <"gzip_compress", mono (fn2 ty_string ty_nat ty_tree)>;
+  <"gzip_decompress", mono (fn2 ty_string ty_nat ty_tree)>
+]
+
 export def core_pkg_sigs pkg =
   match pkg with
   | "core/std" ->
@@ -954,6 +1280,14 @@ export def core_pkg_sigs pkg =
   | "core/utf8" -> <"some" | utf8_sigs>
   | "core/json" -> <"some" | json_sigs>
   | "core/bytes" -> <"some" | bytes_pkg_sigs>
+  | "core/date" -> <"some" | date_sigs>
+  | "core/decimal" -> <"some" | decimal_sigs>
+  | "core/fp" -> <"some" | fp_sigs>
+  | "core/float" -> <"some" | float_sigs>
+  | "core/intmap" -> <"some" | intmap_sigs>
+  | "core/hash" -> <"some" | hash_sigs>
+  | "core/crypto" -> <"some" | crypto_sigs>
+  | "core/deflate" -> <"some" | deflate_sigs>
   | "core/sexp" -> <"some" | sexp_sigs>
   | "core/path" -> <"some" | path_sigs>
   | "core/fs" -> <"some" | fs_sigs>
@@ -1100,10 +1434,18 @@ export def checker_internal_env = [
 spec core_pkg_sigs "Provides typed stdlib and primitive signatures for the native checker."
   status implemented
   caps []
-  accept "resolves core/std, core/json, and core/ui" =
+  accept "resolves core/std, core/json, core/ui, and new core/* packages" =
     (match core_pkg_sigs "core/std" with | <"some" | _> -> true | _ -> false)
     && (match core_pkg_sigs "core/json" with | <"some" | _> -> true | _ -> false)
     && (match core_pkg_sigs "core/ui" with | <"some" | _> -> true | _ -> false)
+    && (match core_pkg_sigs "core/date" with | <"some" | _> -> true | _ -> false)
+    && (match core_pkg_sigs "core/decimal" with | <"some" | _> -> true | _ -> false)
+    && (match core_pkg_sigs "core/fp" with | <"some" | _> -> true | _ -> false)
+    && (match core_pkg_sigs "core/float" with | <"some" | _> -> true | _ -> false)
+    && (match core_pkg_sigs "core/intmap" with | <"some" | _> -> true | _ -> false)
+    && (match core_pkg_sigs "core/hash" with | <"some" | _> -> true | _ -> false)
+    && (match core_pkg_sigs "core/crypto" with | <"some" | _> -> true | _ -> false)
+    && (match core_pkg_sigs "core/deflate" with | <"some" | _> -> true | _ -> false)
   accept "resolves bitwise, bytes, and image primitives" =
     (match prim_sig "int.band" with | <"some" | 2, _, _> -> true | _ -> false)
     && (match prim_sig "bytes.slice" with | <"some" | 3, _, _> -> true | _ -> false)

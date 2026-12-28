@@ -1,0 +1,501 @@
+-- core/float: Pure-Tuna software IEEE-754 binary64 arithmetic over 64-bit
+-- PackInt bit patterns (caps []).
+
+import "core/std" [int_band, int_bor, int_bxor, int_shl, int_shr]
+import "core/bytes" [u64_le, u64_be, read_u64_le, read_u64_be]
+
+spec core_float
+  "Pure-Tuna software IEEE-754 binary64 arithmetic, comparisons, conversions, and byte codecs (caps [])."
+  status implemented
+  caps []
+  accept "constants, predicates, pack/unpack, and align_shift" =
+    f64_is_zero f64_zero
+    && f64_is_zero f64_neg_zero
+    && f64_sign_bit f64_zero == 0
+    && f64_sign_bit f64_neg_zero == 1
+    && f64_is_nan f64_nan
+    && not (f64_is_finite f64_nan)
+    && f64_is_inf f64_pos_inf
+    && f64_is_inf f64_neg_inf
+    && not (f64_is_finite f64_pos_inf)
+    && f64_is_finite f64_one
+    && f64_unpack f64_neg_one == <1, 0, 4503599627370496>
+    && f64_pack 0 0 4503599627370496 == f64_one
+    && f64_unpack 1 == <0, -1074, 4503599627370496>
+    && align_shift 4503599627370496 1 == <2251799813685248, false, false>
+    && align_shift 4503599627370497 1 == <2251799813685248, true, false>
+    && align_shift 4503599627370496 60 == <0, false, true>
+  accept "arithmetic add, sub, mul, div, sqrt, exp, poly" =
+    let two = f64_from_int 2 in
+    let three = f64_from_int 3 in
+    let four = f64_from_int 4 in
+    let tol = f64_ldexp f64_one (-40) in
+    f64_add f64_one two == three
+    && f64_add f64_neg_one f64_one == f64_zero
+    && f64_sub three f64_one == two
+    && f64_mul three four == f64_from_int 12
+    && f64_div (f64_from_int 9) two == f64_from_rational 9 2
+    && f64_sqrt four == two
+    && f64_close (f64_sqrt two) f64_sqrt2 tol
+    && f64_exp f64_zero == f64_one
+    && f64_close (f64_exp f64_ln2) two tol
+    && f64_poly [two; three; f64_one] four == f64_from_int 45
+  accept "NaN, Inf, -0.0, and denormal edge cases" =
+    f64_is_nan (f64_add f64_pos_inf f64_neg_inf)
+    && f64_is_nan (f64_mul f64_zero f64_pos_inf)
+    && f64_is_nan (f64_div f64_zero f64_zero)
+    && f64_is_nan (f64_sqrt f64_neg_one)
+    && f64_div f64_one f64_zero == f64_pos_inf
+    && f64_div f64_neg_one f64_zero == f64_neg_inf
+    && f64_add f64_neg_zero f64_neg_zero == f64_neg_zero
+    && f64_add f64_neg_zero f64_zero == f64_zero
+    && f64_add 1 1 == 2
+    && f64_mul 2 f64_half == 1
+    && f64_abs f64_neg_one == f64_one
+    && f64_abs_diff f64_one f64_neg_one == f64_from_int 2
+  accept "IEEE-754 comparisons and min/max" =
+    f64_eq f64_zero f64_neg_zero
+    && f64_lt f64_neg_one f64_zero
+    && f64_le f64_one f64_one
+    && f64_gt f64_one f64_half
+    && f64_ge f64_pos_inf f64_one
+    && f64_cmp f64_one f64_half == 1
+    && f64_min f64_neg_zero f64_zero == f64_neg_zero
+    && f64_max f64_neg_zero f64_zero == f64_zero
+    && not (f64_eq f64_nan f64_nan)
+    && not (f64_lt f64_nan f64_zero)
+    && not (f64_le f64_zero f64_nan)
+    && not (f64_gt f64_nan f64_zero)
+    && not (f64_ge f64_zero f64_nan)
+  accept "int conversions and LE/BE byte round-trips" =
+    let neg_half = f64_neg f64_half in
+    let three_halves = f64_from_rational 3 2 in
+    let le_neg1 = f64_to_le_bytes f64_neg_one in
+    let be_neg1 = f64_to_be_bytes f64_neg_one in
+    f64_trunc_int three_halves == 1
+    && f64_trunc_int (f64_neg three_halves) == -1
+    && f64_round_int three_halves == 2
+    && f64_round_int neg_half == -1
+    && f64_from_int (-42) == f64_neg (f64_from_int 42)
+    && le_neg1 == "\x00\x00\x00\x00\x00\x00\xf0\xbf"
+    && be_neg1 == "\xbf\xf0\x00\x00\x00\x00\x00\x00"
+    && f64_from_le_bytes le_neg1 0 == <"ok" | f64_neg_one>
+    && f64_from_be_bytes be_neg1 0 == <"ok" | f64_neg_one>
+    && f64_from_le_bytes (f64_to_le_bytes f64_pi) 0 == <"ok" | f64_pi>
+    && f64_from_be_bytes (f64_to_be_bytes f64_pi) 0 == <"ok" | f64_pi>
+
+-- --- 1. Internal Bit Constants & Small Helpers ---
+
+def f64_m52 = 4503599627370496
+def f64_m53 = 9007199254740992
+def f64_sign_mask = int_shl 1 63
+def f64_abs_mask = 9223372036854775807
+def f64_mask_hi32 = -4294967296
+def f64_invln2 = 4609176140021203710
+def f64_exp_hi = 4649447645771726848
+def f64_exp_lo = -4573598935641227264
+
+def f64_exp_field bits = int_band (int_shr bits 52) 2047
+def f64_frac_bits bits = int_band bits (f64_m52 - 1)
+def f64_inf_signed s = int_bor (int_shl s 63) (int_shl 2047 52)
+
+def iabs_i n = if n < 0 then 0 - n else n
+
+def bitlen_i n =
+  let rec go st =
+    match st with
+    | <0, acc> -> acc
+    | <k, acc> -> go (<int_shr k 1, acc + 1>)
+    | _        -> 0
+  in
+  if n == 0 then 0 else go (<n, 0>)
+
+def round_inc mant rbit sticky =
+  if rbit && (sticky || mant % 2 == 1) then mant + 1 else mant
+
+-- --- 2. Exported IEEE-754 Constants ---
+
+export def f64_zero = 0
+export def f64_neg_zero = f64_sign_mask
+export def f64_one = int_shl 1023 52
+export def f64_neg_one = int_bor f64_sign_mask f64_one
+export def f64_half = int_shl 1022 52
+export def f64_pos_inf = int_shl 2047 52
+export def f64_neg_inf = int_bor f64_sign_mask f64_pos_inf
+export def f64_nan = int_bor f64_pos_inf (int_shl 1 51)
+export def f64_pi = 4614256656552045848
+export def f64_ln2 = 4604418534313441775
+export def f64_sqrt2 = 4609047870845172685
+
+-- --- 3. Predicates ---
+
+export def f64_sign_bit bits = int_shr bits 63
+
+export def f64_is_finite bits = f64_exp_field bits != 2047
+
+export def f64_is_nan bits =
+  f64_exp_field bits == 2047 && f64_frac_bits bits != 0
+
+export def f64_is_inf bits =
+  f64_exp_field bits == 2047 && f64_frac_bits bits == 0
+
+export def f64_is_zero bits =
+  int_band bits f64_abs_mask == 0
+
+-- --- 4. Pack / Unpack / Normalization / Alignment ---
+
+export def f64_pack sign expo mant =
+  int_bor
+    (int_bor (int_shl sign 63) (int_shl (expo + 1023) 52))
+    (mant - f64_m52)
+
+def norm_sub mant expo =
+  let rec go st =
+    match st with
+    | <m, e> ->
+        if m >= f64_m52 || m == 0 then <m, e>
+        else go (<m * 2, e - 1>)
+    | _ -> <0, -1022>
+  in
+  go (<mant, expo>)
+
+export def f64_unpack bits =
+  let ef = f64_exp_field bits in
+  let s = f64_sign_bit bits in
+  let fr = f64_frac_bits bits in
+  cond
+  | ef == 2047 ->
+      if fr == 0 then <s, 3000, f64_m52> else <s, 3001, f64_m52>
+  | ef == 0 && fr == 0 -> <s, -3000, 0>
+  | ef == 0 ->
+      let <m2, e2> = norm_sub fr (-1022) in
+      <s, e2, m2>
+  | _ -> <s, ef - 1023, fr + f64_m52>
+
+def normalize_pack sign expo mant =
+  let rec go st =
+    match st with
+    | <e, 0> -> int_shl sign 63
+    | <e, m> ->
+        cond
+        | m >= f64_m53 -> go (<e + 1, int_shr m 1>)
+        | e > 1023 -> f64_inf_signed sign
+        | m < f64_m52 && e > -1022 -> go (<e - 1, m * 2>)
+        | e < -1022 ->
+            let sh = -1022 - e in
+            if sh >= 53 then int_shl sign 63
+            else int_bor (int_shl sign 63) (int_shr m sh)
+        | m < f64_m52 -> int_bor (int_shl sign 63) m
+        | _ -> f64_pack sign e m
+    | _ -> int_shl sign 63
+  in
+  go (<expo, mant>)
+
+export def align_shift mb d =
+  cond
+  | d <= 0 -> <mb, false, false>
+  | d >= 54 -> <0, false, mb != 0>
+  | _ ->
+      let dropped = int_band mb (int_shl 1 d - 1) in
+      let half = int_shl 1 (d - 1) in
+      let rbit = dropped >= half in
+      let sticky = dropped > half in
+      <int_shr mb d, rbit, sticky>
+
+def add_same s e ma mb2 rbit sticky =
+  let m1 = round_inc (ma + mb2) rbit sticky in
+  normalize_pack s e m1
+
+def add_diff sa sb e ma mb2 =
+  cond
+  | ma == mb2 -> f64_zero
+  | ma > mb2 -> normalize_pack sa e (ma - mb2)
+  | _ -> normalize_pack sb e (mb2 - ma)
+
+export def add_core sa ea ma sb eb mb =
+  let <mb2, rbit, sticky> =
+    if ea == eb then <mb, false, false>
+    else align_shift mb (ea - eb)
+  in
+  if sa == sb then add_same sa ea ma mb2 rbit sticky
+  else add_diff sa sb ea ma mb2
+
+-- --- 5. Sign & Basic Arithmetic ---
+
+export def f64_neg bits =
+  if f64_is_nan bits then f64_nan
+  else int_bxor bits f64_sign_mask
+
+export def f64_abs bits = int_band bits f64_abs_mask
+
+def f64_add_zeros a b = int_band a b
+
+def f64_add_finite a b =
+  let <sa, ea, ma> = f64_unpack a in
+  let <sb, eb, mb> = f64_unpack b in
+  if ea >= eb then add_core sa ea ma sb eb mb
+  else add_core sb eb mb sa ea ma
+
+export def f64_add a b =
+  cond
+  | f64_is_nan a || f64_is_nan b -> f64_nan
+  | f64_is_inf a ->
+      if f64_is_inf b && f64_sign_bit a != f64_sign_bit b then f64_nan
+      else a
+  | f64_is_inf b -> b
+  | f64_is_zero a ->
+      if f64_is_zero b then f64_add_zeros a b else b
+  | f64_is_zero b -> a
+  | _ -> f64_add_finite a b
+
+export def f64_sub a b = f64_add a (f64_neg b)
+
+def mul_lowpart a1 a0 b1 b0 hi_lsb =
+  let cross = a1 * b0 + a0 * b1 in
+  let cshift = int_shr cross 27 in
+  let low = hi_lsb * f64_m52 + int_band cross 134217727 * 67108864 + a0 * b0 in
+  <cshift, low>
+
+def mul_finish s e q0 rem =
+  if q0 >= f64_m52 then
+    let q1 = round_inc q0 (rem >= f64_m52) (rem > f64_m52) in
+    normalize_pack s (e + 1) q1
+  else
+    let qn = q0 * 2 + int_shr rem 52 in
+    let r2 = int_band rem (f64_m52 - 1) in
+    let h51 = 2251799813685248 in
+    normalize_pack s e (round_inc qn (r2 >= h51) (r2 > h51))
+
+def mul_finite s a b =
+  let <_, ea, ma> = f64_unpack a in
+  let <_, eb, mb> = f64_unpack b in
+  let a1 = int_shr ma 26 in
+  let b1 = int_shr mb 26 in
+  let hi = a1 * b1 in
+  let <cshift, low> = mul_lowpart a1 (int_band ma 67108863) b1 (int_band mb 67108863) (int_band hi 1) in
+  let q0 = int_shr hi 1 + cshift + int_shr low 53 in
+  mul_finish s (ea + eb) q0 (int_band low (f64_m53 - 1))
+
+export def f64_mul a b =
+  if f64_is_nan a || f64_is_nan b then f64_nan
+  else
+    let s = int_bxor (f64_sign_bit a) (f64_sign_bit b) in
+    cond
+    | f64_is_inf a || f64_is_inf b ->
+        if f64_is_zero a || f64_is_zero b then f64_nan else f64_inf_signed s
+    | f64_is_zero a || f64_is_zero b -> int_shl s 63
+    | _ -> mul_finite s a b
+
+def div_step mb st =
+  match st with
+  | <k, rem, quot> ->
+      let r2 = rem * 2 in
+      if r2 >= mb then <k - 1, r2 - mb, quot * 2 + 1>
+      else <k - 1, r2, quot * 2>
+  | _ -> <0, 0, 0>
+
+def div_mant ma mb =
+  let rec go st =
+    match st with
+    | <0, rem, quot> -> <quot, rem>
+    | _ -> go (div_step mb st)
+  in
+  go (<52, ma - mb, 1>)
+
+def div_finite s a b =
+  let <_, ea, ma> = f64_unpack a in
+  let <_, eb, mb> = f64_unpack b in
+  let adj = ma < mb in
+  let ma2 = if adj then ma * 2 else ma in
+  let ea2 = if adj then ea - 1 else ea in
+  let <quot, rem> = div_mant ma2 mb in
+  let r2 = rem * 2 in
+  let rbit = r2 >= mb in
+  let r3 = if rbit then r2 - mb else r2 in
+  normalize_pack s (ea2 - eb) (round_inc quot rbit (r3 != 0))
+
+export def f64_div a b =
+  if f64_is_nan a || f64_is_nan b then f64_nan
+  else
+    let s = int_bxor (f64_sign_bit a) (f64_sign_bit b) in
+    cond
+    | f64_is_zero b ->
+        if f64_is_zero a then f64_nan else f64_inf_signed s
+    | f64_is_inf a ->
+        if f64_is_inf b then f64_nan else f64_inf_signed s
+    | f64_is_inf b || f64_is_zero a -> int_shl s 63
+    | _ -> div_finite s a b
+
+-- --- 6. Square Root, Polynomials, and Exponential ---
+
+def isqrt_i n =
+  let rec go st =
+    match st with
+    | <0, x> -> x
+    | <k, x> -> go (<k - 1, (x + n / x) / 2>)
+    | _      -> 0
+  in
+  if n <= 0 then 0 else go (<40, int_shl 1 27>)
+
+def sqrt_finite a =
+  let <_, e0, m0> = f64_unpack a in
+  let odd = e0 % 2 != 0 in
+  let m2 = if odd then m0 * 2 else m0 in
+  let e2 = if odd then e0 - 1 else e0 in
+  let guess = f64_pack 0 (e2 / 2) (int_shl (isqrt_i m2) 26) in
+  let rec go st =
+    match st with
+    | <0, g> -> g
+    | <k, g> -> go (<k - 1, f64_mul f64_half (f64_add g (f64_div a g))>)
+    | _      -> guess
+  in
+  go (<3, guess>)
+
+export def f64_sqrt a =
+  cond
+  | f64_is_nan a -> f64_nan
+  | f64_sign_bit a == 1 && not (f64_is_zero a) -> f64_nan
+  | f64_is_inf a -> a
+  | f64_is_zero a -> int_shl (f64_sign_bit a) 63
+  | _ -> sqrt_finite a
+
+export def f64_poly coeffs_desc x =
+  let rec go st =
+    match st with
+    | <[], acc>     -> acc
+    | <c :: t, acc> -> go (<t, f64_add (f64_mul acc x) c>)
+    | _             -> 0
+  in
+  match coeffs_desc with
+  | []     -> 0
+  | c :: t -> go (<t, c>)
+
+-- --- 7. Conversions & Scaling ---
+
+export def f64_from_int n =
+  if n == 0 then 0
+  else
+    let s = if n < 0 then 1 else 0 in
+    let a = if n < 0 then 0 - n else n in
+    let e = bitlen_i a - 1 in
+    let m = if e < 52 then int_shl a (52 - e) else int_shr a (e - 52) in
+    f64_pack s e m
+
+export def f64_trunc_int bits =
+  if f64_is_zero bits || not (f64_is_finite bits) then 0
+  else
+    let <s, e, m> = f64_unpack bits in
+    let mag =
+      cond
+      | e < 0 -> 0
+      | e <= 52 -> int_shr m (52 - e)
+      | _ -> int_shl m (e - 52)
+    in
+    if s == 1 then 0 - mag else mag
+
+export def f64_round_int bits =
+  let shifted = f64_add (f64_abs bits) f64_half in
+  let t = f64_trunc_int shifted in
+  if f64_sign_bit bits == 1 then 0 - t else t
+
+export def f64_from_rational num den =
+  f64_div (f64_from_int num) (f64_from_int den)
+
+export def f64_ldexp bits k =
+  if f64_is_zero bits || f64_is_inf bits || f64_is_nan bits then bits
+  else
+    let <s, e, m> = f64_unpack bits in
+    normalize_pack s (e + k) m
+
+-- --- 8. Comparisons, Min/Max, and Exponential ---
+
+def mag_cmp a b =
+  let <_, ea, ma> = f64_unpack a in
+  let <_, eb, mb> = f64_unpack b in
+  cond
+  | ea > eb -> 1
+  | ea < eb -> -1
+  | ma > mb -> 1
+  | ma < mb -> -1
+  | _       -> 0
+
+export def f64_cmp a b =
+  if f64_is_zero a && f64_is_zero b then 0
+  else
+    let sa = f64_sign_bit a in
+    let sb = f64_sign_bit b in
+    if sa == sb then
+      let c = mag_cmp a b in
+      if sa == 1 then 0 - c else c
+    else
+      if sa == 1 then -1 else 1
+
+export def f64_eq a b =
+  not (f64_is_nan a || f64_is_nan b) && f64_cmp a b == 0
+
+export def f64_lt a b =
+  not (f64_is_nan a || f64_is_nan b) && f64_cmp a b < 0
+
+export def f64_le a b =
+  not (f64_is_nan a || f64_is_nan b) && f64_cmp a b <= 0
+
+export def f64_gt a b =
+  not (f64_is_nan a || f64_is_nan b) && f64_cmp a b > 0
+
+export def f64_ge a b =
+  not (f64_is_nan a || f64_is_nan b) && f64_cmp a b >= 0
+
+export def f64_min a b =
+  cond
+  | f64_is_nan a || f64_is_nan b -> f64_nan
+  | f64_is_zero a && f64_is_zero b -> int_bor a b
+  | f64_lt a b -> a
+  | _ -> b
+
+export def f64_max a b =
+  cond
+  | f64_is_nan a || f64_is_nan b -> f64_nan
+  | f64_is_zero a && f64_is_zero b -> int_band a b
+  | f64_gt a b -> a
+  | _ -> b
+
+export def f64_abs_diff a b = f64_abs (f64_sub a b)
+
+export def f64_close a b tol = f64_lt (f64_abs_diff a b) tol
+
+def exp_coeffs =
+  [ 4370323941990432151; 4389130328383466826
+  ; 4407590220077447199; 4425604618586929183
+  ; 4443145680587881629; 4460272573143870729
+  ; 4477122120089393304; 4493156764026750180
+  ; 4508805057796939612; 4523617214285662004
+  ; 4537941361671905306; 4551452160554016794
+  ; 4564047942368979991; 4575957461383581969
+  ; 4586165620538955093; 4595172819793696085
+  ; 4602678819172646912; 4607182418800017408
+  ; 4607182418800017408 ]
+
+def exp_reduced x =
+  let k = f64_round_int (f64_mul x f64_invln2) in
+  let kf = f64_from_int k in
+  let ln2hi = int_band f64_ln2 f64_mask_hi32 in
+  let ln2lo = f64_sub f64_ln2 ln2hi in
+  let r = f64_sub (f64_sub x (f64_mul kf ln2hi)) (f64_mul kf ln2lo) in
+  f64_ldexp (f64_poly exp_coeffs r) k
+
+export def f64_exp x =
+  cond
+  | f64_is_nan x -> f64_nan
+  | f64_gt x f64_exp_hi -> f64_pos_inf
+  | f64_lt x f64_exp_lo -> f64_zero
+  | _ -> exp_reduced x
+
+-- --- 9. Byte Serialization ---
+
+export def f64_to_le_bytes bits = u64_le bits
+
+export def f64_from_le_bytes bs off = read_u64_le bs off
+
+export def f64_to_be_bytes bits = u64_be bits
+
+export def f64_from_be_bytes bs off = read_u64_be bs off

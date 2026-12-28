@@ -1,0 +1,546 @@
+-- core/decimal: Overflow-free 128-bit mul_div, decimal parsing, and arbitrary-scale decimals.
+-- Value representation: <"dec" | coeff, scale> where value = coeff / 10^scale (scale >= 0).
+-- Capabilities: caps [] (100% pure Tree Calculus).
+
+import "core/std" [
+  abs_int, min_int, max_int, clamp, safe_slice, is_digit,
+  bytes_len, bytes_slice, bytes_at, int_to_bytes, bytes_to_int,
+  bytes_trim, bytes_join
+]
+
+-- ============================================================================
+-- 1. Constants & Internal Byte Helpers
+-- ============================================================================
+
+def dec_fast_lim = 2000000000
+
+def dec_scale12 = 1000000000000
+
+def dec_scale15 = 1000000000000000
+
+def dec_max_int = 9223372036854775807
+
+def all_digits s =
+  let n = bytes_len s in
+  let rec go i =
+    if i >= n then true
+    else if is_digit (bytes_at s i) then go (i + 1)
+    else false
+  in
+  n > 0 && go 0
+
+def pad_right_zero s width =
+  let n = bytes_len s in
+  if n >= width then safe_slice s 0 width
+  else
+    let rec go st =
+      match st with
+      | <k, acc> ->
+          if k <= 0 then bytes_join "" (s :: acc)
+          else go (<k - 1, "0" :: acc>)
+      | _ -> s
+    in
+    go (<width - n, []>)
+
+def zeros_str n =
+  let rec go st =
+    match st with
+    | <k, acc> ->
+        if k <= 0 then bytes_join "" acc
+        else go (<k - 1, "0" :: acc>)
+    | _ -> ""
+  in
+  go (<n, []>)
+
+-- ============================================================================
+-- 2. Powers of 10 & 128-Bit Overflow-Free mul_div Primitives
+-- ============================================================================
+
+export def pow10_int k =
+  if k <= 0 then 1
+  else
+    let rec go st =
+      match st with
+      | <acc, n> ->
+          if n <= 0 then acc
+          else go (<acc * 10, n - 1>)
+      | _ -> 1
+    in
+    go (<1, k>)
+
+export def md_add qa ra qc rc d =
+  let rem_c = d - rc in
+  if ra >= rem_c then <qa + qc + 1, ra - rem_c>
+  else <qa + qc, ra + rc>
+
+export def md_dub qc rc d =
+  let rem_c = d - rc in
+  if rc >= rem_c then <qc + qc + 1, rc - rem_c>
+  else <qc + qc, rc + rc>
+
+def mul_div_step_join acc cur rem2 =
+  match <acc, cur> with
+  | <<qa2, ra2>, <qc2, rc2>> -> <"ms" | qa2, ra2, qc2, rc2, rem2>
+  | _ -> <"ms" | 0, 0, 0, 0, rem2>
+
+export def mul_div_step st d =
+  match st with
+  | <"ms" | qa, ra, qc, rc, rem> ->
+      let next_acc =
+        if rem % 2 == 1 then md_add qa ra qc rc d
+        else <qa, ra>
+      in
+      let next_cur = md_dub qc rc d in
+      mul_div_step_join next_acc next_cur (rem / 2)
+  | _ -> st
+
+def mul_div_slow_ordered a b d =
+  let qb = b / d in
+  let rb = b % d in
+  let rec go st =
+    match st with
+    | <"ms" | qa, ra, _, _, rem> when rem <= 0 -> <a * qb + qa, ra>
+    | _ -> go (mul_div_step st d)
+  in
+  go <"ms" | 0, 0, 0, rb, a>
+
+export def mul_div_slow a b d =
+  if a == 0 || b == 0 then <0, 0>
+  else if a <= b then mul_div_slow_ordered a b d
+  else mul_div_slow_ordered b a d
+
+def scale_div_chunks r d mult steps =
+  let rec go st =
+    match st with
+    | <"st" | q, rem, n> when n <= 0 -> <q, rem>
+    | <"st" | q, rem, n> ->
+        let num = rem * mult in
+        go <"st" | q * mult + num / d, num % d, n - 1>
+    | _ -> <0, 0>
+  in
+  go <"st" | 0, r, steps>
+
+def div_chunk d mult pair =
+  match pair with
+  | <q, r> ->
+      let num = r * mult in
+      <q * mult + num / d, num % d>
+  | _ -> <0, 0>
+
+def div12_2 a d =
+  <a / d, a % d>
+  |> div_chunk d 1000000
+  |> div_chunk d 1000000
+
+def div12_3 a d =
+  <a / d, a % d>
+  |> div_chunk d 10000
+  |> div_chunk d 10000
+  |> div_chunk d 10000
+
+def combine_q_r q0 scale qr =
+  match qr with
+  | <qf, rf> -> <q0 * scale + qf, rf>
+  | _ -> <0, 0>
+
+def div_10_12_u a d =
+  cond
+  | d <= 9000000000000 -> div12_2 a d
+  | d <= 900000000000000 -> div12_3 a d
+  | _ ->
+      let q0 = a / d in
+      let r0 = a % d in
+      let qr =
+        cond
+        | d <= 9000000000000000 -> scale_div_chunks r0 d 1000 4
+        | d <= 45000000000000000 -> scale_div_chunks r0 d 100 6
+        | d <= 450000000000000000 -> scale_div_chunks r0 d 10 12
+        | _ -> mul_div_slow r0 dec_scale12 d
+      in
+      combine_q_r q0 dec_scale12 qr
+
+def div15_fast_small a d =
+  let q0 = a / d in
+  let n1 = (a % d) * 1000000000 in
+  let q1 = n1 / d in
+  let n2 = (n1 % d) * 1000000 in
+  <(q0 * 1000000000 + q1) * 1000000 + n2 / d, n2 % d>
+
+def div15_5 a d =
+  <a / d, a % d>
+  |> div_chunk d 1000
+  |> div_chunk d 1000
+  |> div_chunk d 1000
+  |> div_chunk d 1000
+  |> div_chunk d 1000
+
+def div_10_15_u a d =
+  cond
+  | d <= 9000000000 -> div15_fast_small a d
+  | d <= 9000000000000000 -> div15_5 a d
+  | _ ->
+      let q0 = a / d in
+      let r0 = a % d in
+      let qr =
+        cond
+        | d <= 45000000000000000 ->
+            scale_div_chunks r0 d 100 7
+            |> div_chunk d 10
+        | d <= 450000000000000000 -> scale_div_chunks r0 d 10 15
+        | _ -> mul_div_slow r0 dec_scale15 d
+      in
+      combine_q_r q0 dec_scale15 qr
+
+def mul_div_rem_u a b d =
+  cond
+  | a == 0 || b == 0 -> <0, 0>
+  | b == 1 -> <a / d, a % d>
+  | a == 1 -> <b / d, b % d>
+  | a <= dec_fast_lim && b <= dec_fast_lim ->
+      let prod = a * b in
+      <prod / d, prod % d>
+  | b == dec_scale12 -> div_10_12_u a d
+  | a == dec_scale12 -> div_10_12_u b d
+  | b == dec_scale15 -> div_10_15_u a d
+  | a == dec_scale15 -> div_10_15_u b d
+  | _ -> mul_div_slow a b d
+
+def round_half_up_qr qr d =
+  match qr with
+  | <q, r> ->
+      if r == 0 then q
+      else if r >= d - r then q + 1
+      else q
+  | _ -> 0
+
+export def mul_div_u a b d =
+  if a == 0 || b == 0 then 0
+  else round_half_up_qr (mul_div_rem_u a b d) d
+
+export def mul_div a b d =
+  if d <= 0 then <"err" | "non_positive_denominator">
+  else
+    let neg = (a < 0 && b > 0) || (a > 0 && b < 0) in
+    let mag = mul_div_u (abs_int a) (abs_int b) d in
+    if neg then <"ok" | 0 - mag>
+    else <"ok" | mag>
+
+def apply_round_mag q r d neg mode =
+  if r == 0 then <"ok" | (if neg then 0 - q else q)>
+  else
+    let rem_c = d - r in
+    match mode with
+    | #trunc -> <"ok" | (if neg then 0 - q else q)>
+    | #floor ->
+        let mag = if neg then q + 1 else q in
+        <"ok" | (if neg then 0 - mag else mag)>
+    | #ceil ->
+        let mag = if neg then q else q + 1 in
+        <"ok" | (if neg then 0 - mag else mag)>
+    | #half_up ->
+        let mag = if r >= rem_c then q + 1 else q in
+        <"ok" | (if neg then 0 - mag else mag)>
+    | #half_even ->
+        let up = r > rem_c || (r == rem_c && q % 2 == 1) in
+        let mag = if up then q + 1 else q in
+        <"ok" | (if neg then 0 - mag else mag)>
+    | _ -> <"err" | "invalid_rounding_mode">
+
+export def mul_div_round a b d mode =
+  if d <= 0 then <"err" | "non_positive_denominator">
+  else
+    let neg = (a < 0 && b > 0) || (a > 0 && b < 0) in
+    let qr = mul_div_rem_u (abs_int a) (abs_int b) d in
+    match qr with
+    | <q, r> -> apply_round_mag q r d neg mode
+    | _ -> <"err" | "mul_div_internal">
+
+-- ============================================================================
+-- 3. Decimal String Parsing Helpers
+-- ============================================================================
+
+export def parse_sign s =
+  let t = bytes_trim s in
+  let n = bytes_len t in
+  if n == 0 then <"err" | "empty_number">
+  else
+    match bytes_at t 0 with
+    | 45 -> <"ok" | <true, safe_slice t 1 (n - 1)>>
+    | 43 -> <"ok" | <false, safe_slice t 1 (n - 1)>>
+    | _  -> <"ok" | <false, t>>
+
+export def find_dot s =
+  let n = bytes_len s in
+  let rec go i =
+    cond
+    | i >= n -> <"none" |>
+    | bytes_at s i == 46 -> <"some" | i>
+    | _ -> go (i + 1)
+  in
+  go 0
+
+def parse_uint_opt s =
+  if bytes_len s == 0 then <"ok" | 0>
+  else if not (all_digits s) then <"err" | "invalid_digit">
+  else
+    match bytes_to_int s with
+    | <"some" | v> -> <"ok" | v>
+    | _ -> <"err" | "int_overflow">
+
+def parse_frac_scaled s scale =
+  let slen = bytes_len s in
+  if slen == 0 then <"ok" | 0>
+  else if not (all_digits s) then <"err" | "invalid_fraction_digit">
+  else if scale == 0 then <"ok" | 0>
+  else
+    let padded = pad_right_zero s scale in
+    match bytes_to_int padded with
+    | <"some" | v> -> <"ok" | v>
+    | _ -> <"err" | "fraction_overflow">
+
+def combine_scaled neg whole frac scale =
+  let p = pow10_int scale in
+  if whole > (dec_max_int - frac) / p then <"err" | "int_overflow">
+  else
+    let raw = whole * p + frac in
+    if neg then <"ok" | 0 - raw>
+    else <"ok" | raw>
+
+def parse_body_split neg int_p frac_p scale =
+  if bytes_len int_p == 0 && bytes_len frac_p == 0 then <"err" | "lone_decimal_point">
+  else
+    let? whole = parse_uint_opt int_p in
+    let? frac = parse_frac_scaled frac_p scale in
+    combine_scaled neg whole frac scale
+
+export def parse_body neg body scale =
+  let blen = bytes_len body in
+  cond
+  | scale < 0 || scale > 18 -> <"err" | "invalid_scale">
+  | blen == 0 -> <"err" | "empty_digits">
+  | _ ->
+      match find_dot body with
+      | <"none" |> ->
+          let? whole = parse_uint_opt body in
+          combine_scaled neg whole 0 scale
+      | <"some" | idx> ->
+          let int_p = safe_slice body 0 idx in
+          let frac_p = safe_slice body (idx + 1) (blen - idx - 1) in
+          parse_body_split neg int_p frac_p scale
+
+-- ============================================================================
+-- 4. Arbitrary-Scale Decimals: <"dec" | coeff, scale>
+-- ============================================================================
+
+export def dec_make coeff scale =
+  if scale >= 0 then <"dec" | coeff, scale>
+  else <"dec" | coeff * pow10_int (0 - scale), 0>
+
+export def dec_from_int n = <"dec" | n, 0>
+
+export def dec_coeff d =
+  match d with
+  | <"dec" | c, _> -> c
+  | _ -> 0
+
+export def dec_scale d =
+  match d with
+  | <"dec" | _, s> -> s
+  | _ -> 0
+
+def dec_parse_split neg int_p frac_p =
+  let flen = bytes_len frac_p in
+  cond
+  | bytes_len int_p == 0 && flen == 0 -> <"err" | "lone_decimal_point">
+  | flen > 18 -> <"err" | "scale_overflow">
+  | flen > 0 && not (all_digits frac_p) -> <"err" | "invalid_fraction_digit">
+  | _ ->
+      let? whole = parse_uint_opt int_p in
+      let? frac = parse_uint_opt frac_p in
+      let? coeff = combine_scaled neg whole frac flen in
+      <"ok" | <"dec" | coeff, flen>>
+
+def dec_parse_body neg body =
+  let blen = bytes_len body in
+  if blen == 0 then <"err" | "empty_digits">
+  else
+    match find_dot body with
+    | <"none" |> ->
+        let? whole = parse_uint_opt body in
+        let raw = if neg then 0 - whole else whole in
+        <"ok" | <"dec" | raw, 0>>
+    | <"some" | idx> ->
+        let int_p = safe_slice body 0 idx in
+        let frac_p = safe_slice body (idx + 1) (blen - idx - 1) in
+        dec_parse_split neg int_p frac_p
+
+export def dec_parse s =
+  let? pair = parse_sign s in
+  match pair with
+  | <neg, body> -> dec_parse_body neg body
+  | _ -> <"err" | "parse_sign">
+
+export def dec_to_string d =
+  let c = dec_coeff d in
+  let s = max_int 0 (dec_scale d) in
+  let prefix = if c < 0 then "-" else "" in
+  let dg = int_to_bytes (abs_int c) in
+  let n = bytes_len dg in
+  cond
+  | s == 0 -> prefix ++ dg
+  | n <= s -> prefix ++ "0." ++ zeros_str (s - n) ++ dg
+  | _ ->
+      let split = n - s in
+      prefix ++ bytes_slice dg 0 split ++ "." ++ bytes_slice dg split s
+
+export def dec_rescale d new_scale =
+  let s = max_int 0 new_scale in
+  let c = dec_coeff d in
+  let cur_s = max_int 0 (dec_scale d) in
+  cond
+  | s == cur_s -> <"dec" | c, s>
+  | s > cur_s -> <"dec" | c * pow10_int (s - cur_s), s>
+  | _ ->
+      let factor = pow10_int (cur_s - s) in
+      let neg = c < 0 in
+      let mag = mul_div_u (abs_int c) 1 factor in
+      let rc = if neg then 0 - mag else mag in
+      <"dec" | rc, s>
+
+export def dec_neg d = <"dec" | 0 - dec_coeff d, dec_scale d>
+
+export def dec_abs d = <"dec" | abs_int (dec_coeff d), dec_scale d>
+
+export def dec_cmp a b =
+  let s = max_int (dec_scale a) (dec_scale b) in
+  let ca = dec_coeff (dec_rescale a s) in
+  let cb = dec_coeff (dec_rescale b s) in
+  cond
+  | ca < cb -> -1
+  | ca > cb -> 1
+  | _ -> 0
+
+export def dec_add a b =
+  let s = max_int (dec_scale a) (dec_scale b) in
+  let ca = dec_coeff (dec_rescale a s) in
+  let cb = dec_coeff (dec_rescale b s) in
+  <"dec" | ca + cb, s>
+
+export def dec_sub a b =
+  let s = max_int (dec_scale a) (dec_scale b) in
+  let ca = dec_coeff (dec_rescale a s) in
+  let cb = dec_coeff (dec_rescale b s) in
+  <"dec" | ca - cb, s>
+
+export def dec_mul a b =
+  <"dec" | dec_coeff a * dec_coeff b, max_int 0 (dec_scale a + dec_scale b)>
+
+def dec_div_neg_exp ua ub k =
+  if k > 18 then 0
+  else
+    let p = pow10_int k in
+    if ub > dec_max_int / p then 0
+    else mul_div_u ua 1 (ub * p)
+
+def dec_div_pos_exp ua ub k =
+  if k <= 18 then mul_div_u ua (pow10_int k) ub
+  else
+    let rec go st =
+      match st with
+      | <q, r, rem_k> ->
+          if rem_k <= 0 then round_half_up_qr (<q, r>) ub
+          else
+            let step_k = min_int 9 rem_k in
+            let mult = pow10_int step_k in
+            let qr = mul_div_rem_u r mult ub in
+            (match qr with
+             | <q2, r2> -> go (<q * mult + q2, r2, rem_k - step_k>)
+             | _ -> 0)
+      | _ -> 0
+    in
+    go (<ua / ub, ua % ub, k>)
+
+export def dec_div a b scale =
+  let cb = dec_coeff b in
+  if cb == 0 then <"err" | "div_by_zero">
+  else
+    let ca = dec_coeff a in
+    let s = max_int 0 scale in
+    if ca == 0 then <"ok" | <"dec" | 0, s>>
+    else
+      let neg = (ca < 0 && cb > 0) || (ca > 0 && cb < 0) in
+      let exp_diff = s + dec_scale b - dec_scale a in
+      let mag =
+        if exp_diff >= 0 then dec_div_pos_exp (abs_int ca) (abs_int cb) exp_diff
+        else dec_div_neg_exp (abs_int ca) (abs_int cb) (0 - exp_diff)
+      in
+      let rc = if neg then 0 - mag else mag in
+      <"ok" | <"dec" | rc, s>>
+
+-- ============================================================================
+-- 5. Specs (Pure, Lightweight Accept Clauses < 25M Steps)
+-- ============================================================================
+
+spec core_decimal
+  "Overflow-free 128-bit mul_div, decimal parsing, and arbitrary-scale decimals."
+  status implemented
+  caps []
+  accept "pow10_int computes exact powers of 10" =
+    pow10_int (-2) == 1
+    && pow10_int 0 == 1
+    && pow10_int 1 == 10
+    && pow10_int 6 == 1000000
+    && pow10_int 12 == 1000000000000
+  accept "128-bit mul_div avoids 64-bit overflow and handles signs" =
+    mul_div 1000000000000000 1000000000000000 1000000000000 == <"ok" | 1000000000000000000>
+    && mul_div 500000000000000000 600000000000000000 1000000000000000000 == <"ok" | 300000000000000000>
+    && mul_div (-7) 3 2 == <"ok" | (-11)>
+    && mul_div 7 (-3) 2 == <"ok" | (-11)>
+    && mul_div (-7) (-3) 2 == <"ok" | 11>
+    && mul_div 5 3 0 == <"err" | "non_positive_denominator">
+    && mul_div 5 3 (-2) == <"err" | "non_positive_denominator">
+    && mul_div_slow 500000000000000000 600000000000000000 1000000000000000000 == <300000000000000000, 0>
+    && mul_div_u 1000000000000000 3 2 == 1500000000000000
+  accept "mul_div_round supports all 5 rounding modes including negatives" =
+    mul_div_round 7 1 2 #half_up == <"ok" | 4>
+    && mul_div_round 7 1 2 #half_even == <"ok" | 4>
+    && mul_div_round 5 1 2 #half_even == <"ok" | 2>
+    && mul_div_round 7 1 2 #floor == <"ok" | 3>
+    && mul_div_round 7 1 2 #ceil == <"ok" | 4>
+    && mul_div_round 7 1 2 #trunc == <"ok" | 3>
+    && mul_div_round (-7) 1 2 #half_up == <"ok" | (-4)>
+    && mul_div_round (-7) 1 2 #half_even == <"ok" | (-4)>
+    && mul_div_round (-5) 1 2 #half_even == <"ok" | (-2)>
+    && mul_div_round (-7) 1 2 #floor == <"ok" | (-4)>
+    && mul_div_round (-7) 1 2 #ceil == <"ok" | (-3)>
+    && mul_div_round (-7) 1 2 #trunc == <"ok" | (-3)>
+  accept "parse_sign, find_dot, parse_body" =
+    parse_sign "  -42.5 " == <"ok" | <true, "42.5">>
+    && parse_sign "+7" == <"ok" | <false, "7">>
+    && parse_sign "   " == <"err" | "empty_number">
+    && find_dot "12.34" == <"some" | 2>
+    && find_dot "1234" == <"none" |>
+    && parse_body false "12.34" 4 == <"ok" | 123400>
+    && parse_body true ".5" 2 == <"ok" | (-50)>
+    && parse_body false "1.23456" 2 == <"ok" | 123>
+    && parse_body false "." 2 == <"err" | "lone_decimal_point">
+  accept "dec_parse, dec_to_string, dec_rescale, dec_cmp, dec_arith" =
+    (match <dec_parse "12.34", dec_parse "-0.040", dec_div (dec_from_int 1) (dec_from_int (-3)) 4> with
+     | << "ok" | a >, < "ok" | b >, < "ok" | q >> ->
+         let s1 = dec_add a b in
+         let s2 = dec_sub a b in
+         let p = dec_mul a b in
+         let r = dec_rescale (dec_make (-125) 2) 1 in
+         dec_to_string a == "12.34"
+         && dec_to_string b == "-0.040"
+         && dec_to_string s1 == "12.300"
+         && dec_to_string s2 == "12.380"
+         && dec_to_string p == "-0.49360"
+         && dec_to_string q == "-0.3333"
+         && dec_to_string r == "-1.3"
+         && dec_cmp (dec_make 15 1) (dec_make 150 2) == 0
+         && dec_cmp b a == -1
+         && dec_div (dec_from_int 1) (dec_from_int 0) 4 == <"err" | "div_by_zero">
+         && dec_coeff (dec_abs b) == 40
+         && dec_coeff (dec_neg a) == (-1234)
+     | _ -> false)
