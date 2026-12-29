@@ -372,7 +372,7 @@ def pure_prim_names = [
 ]
 
 def host_prim_names = [
-  "store.get"; "store.put"; "store.get_root"; "store.cas_root";
+  "store.get"; "store.get_raw"; "store.put"; "store.get_root"; "store.cas_root";
   "tcp.listen"; "tcp.accept"; "tcp.connect"; "tcp.read"; "tcp.write";
   "tcp.close"; "http.fetch"; "http.fetch_stream";
   "host.now_ns"; "host.random_bytes"; "host.rss_bytes"; "host.env_get";
@@ -428,6 +428,7 @@ def pack_prims = [
   <"int.shr", fn x -> prim("int.shr", x)>;
   <"int.ashr", fn x -> prim("int.ashr", x)>;
   <"store.get", fn x -> prim("store.get", x)>;
+  <"store.get_raw", prim_gate "store.get_raw">;
   <"store.put", fn x -> prim("store.put", x)>;
   <"store.get_root", fn x -> prim("store.get_root", x)>;
   <"store.cas_root", fn x -> prim("store.cas_root", x)>;

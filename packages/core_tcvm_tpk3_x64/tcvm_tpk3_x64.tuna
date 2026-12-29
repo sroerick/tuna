@@ -2232,6 +2232,96 @@ def tpk3_store_code = asm_pack_items [
   x_pop r14; x_pop r13; x_pop r12; x_pop rbp; x_pop rbx;
   x_ret;
 
+  -- _store_get_raw(rdi = store*, r15 = vm*, rsi = hex64_ptr) -> rax = bytes_h (>=0) | -2 (none) | -1 (err)
+  -- Reads raw canonical TPK3 chunk bytes directly from disk without TPK3 decode/re-encode.
+  x_label "_store_get_raw";
+  x_push rbx; x_push rbp; x_push r12; x_push r13; x_push r14;
+  x_sub_ri rsp 1536;                   -- [0..1023]=path, [1024..1279]=statbuf, [1280..1343]=hdr_hex64
+  x_mov_rr rbx rdi; x_mov_rr r12 rsi;
+
+  x_mov_rr rdi r12; x_call "_is_hex64";
+  x_test_rr rax rax; x_jz "_sgraw_err";
+
+  x_mov_rr rdi rsp; x_load_disp rsi rbx 0; x_load_disp rdx rbx 8; x_call "_append_bytes";
+  x_mov_rr rdi rax; x_mov_abs64 rsi "_tpk3_chunks"; x_mov_imm64 rdx 8; x_call "_append_bytes";
+  x_mov_rr rdi rax; x_mov_rr rsi r12; x_mov_imm64 rdx 2; x_call "_append_bytes";
+  x_mov_imm64 rcx 47; x_store_u8_disp rax 0 rcx; x_add_ri rax 1;
+  x_mov_rr rdi rax; x_mov_rr rsi r12; x_mov_imm64 rdx 64; x_call "_append_bytes";
+  x_mov_rr rdi rax; x_mov_abs64 rsi "_tpk3_ext_tpack"; x_mov_imm64 rdx 6; x_call "_append_bytes";
+  x_mov_imm64 rcx 0; x_store_u8_disp rax 0 rcx;
+
+  x_mov_imm64 rax nr_openat;
+  x_mov_imm64 rdi at_fdcwd; x_mov_rr rsi rsp; x_mov_imm64 rdx o_rdonly; x_mov_imm64 r10 0;
+  x_syscall;
+  x_cmp_ri rax 0; x_jge "_sgraw_opened";
+  x_cmp_ri rax (-2); x_jz "_sgraw_none";  -- ENOENT
+  x_jmp "_sgraw_err";
+
+  x_label "_sgraw_opened";
+  x_mov_rr r13 rax;                    -- fd
+  x_mov_imm64 rax nr_fstat; x_mov_rr rdi r13; x_mov_rr rsi rsp; x_add_ri rsi 1024; x_syscall;
+  x_test_rr rax rax; x_jnz "_sgraw_close_err";
+  x_load_disp r14 rsp 1072;            -- st_size at offset 48 (1024+48) on x86-64 Linux struct stat
+  x_cmp_ri r14 44; x_jl "_sgraw_close_err";
+  x_cmp_ri r14 33554432; x_jg "_sgraw_close_err";
+  x_mov_rr rdi r14; x_call "_mmap_anon";
+  x_mov_rr rbp rax;                    -- file buf
+
+  -- Read entire file
+  x_mov_imm64 rbx 0;                   -- got
+  x_label "_sgraw_rd";
+  x_cmp_rr rbx r14; x_jge "_sgraw_rd_done";
+  x_mov_imm64 rax nr_read;
+  x_mov_rr rdi r13; x_mov_rr rsi rbp; x_add_rr rsi rbx; x_mov_rr rdx r14; x_sub_rr rdx rbx;
+  x_syscall;
+  x_cmp_ri rax (-4); x_jz "_sgraw_rd";
+  x_cmp_ri rax 0; x_jle "_sgraw_rd_done";
+  x_add_rr rbx rax;
+  x_jmp "_sgraw_rd";
+  x_label "_sgraw_rd_done";
+  x_mov_imm64 rax nr_close; x_mov_rr rdi r13; x_syscall;
+  x_cmp_rr rbx r14; x_jnz "_sgraw_free_err";
+
+  -- Verify TPK3 magic and header hash match requested hex64
+  x_mov_rr rdi rbp; x_mov_abs64 rsi "_tpk3_magic"; x_mov_imm64 rdx 4;
+  x_call "_memeq_bytes";
+  x_test_rr rax rax; x_jz "_sgraw_free_err";
+
+  x_mov_rr rdi rbp; x_add_ri rdi 12;
+  x_mov_rr rsi rsp; x_add_ri rsi 1280;
+  x_call "_rt_sha256_to_hex";
+  x_mov_rr rdi r12;
+  x_mov_rr rsi rsp; x_add_ri rsi 1280;
+  x_mov_imm64 rdx 64;
+  x_call "_memeq_bytes";
+  x_test_rr rax rax; x_jz "_sgraw_free_err";
+
+  -- Copy raw TPK3 bytes directly onto VM heap and unmap temp buffer
+  x_mov_rr rdi rbp; x_mov_rr rsi r14;
+  x_call "_vm_alloc_bytes_copy";
+  x_mov_rr r13 rax;
+  x_mov_rr rdi rbp; x_mov_rr rsi r14; x_call "_munmap_anon";
+  x_mov_rr rax r13;
+  x_add_ri rsp 1536;
+  x_pop r14; x_pop r13; x_pop r12; x_pop rbp; x_pop rbx;
+  x_ret;
+
+  x_label "_sgraw_free_err";
+  x_mov_rr rdi rbp; x_mov_rr rsi r14; x_call "_munmap_anon";
+  x_jmp "_sgraw_err";
+  x_label "_sgraw_close_err";
+  x_mov_imm64 rax nr_close; x_mov_rr rdi r13; x_syscall;
+  x_label "_sgraw_err";
+  x_mov_imm64 rax (-1);
+  x_add_ri rsp 1536;
+  x_pop r14; x_pop r13; x_pop r12; x_pop rbp; x_pop rbx;
+  x_ret;
+  x_label "_sgraw_none";
+  x_mov_imm64 rax (-2);
+  x_add_ri rsp 1536;
+  x_pop r14; x_pop r13; x_pop r12; x_pop rbp; x_pop rbx;
+  x_ret;
+
   -- _encode_root_filename(rdi = name_ptr, rsi = name_len, rdx = out_buf, rcx = max_end) -> rax = end_ptr | 0
   x_label "_encode_root_filename";
   x_cmp_ri rsi 0; x_jle "_erf_fail";

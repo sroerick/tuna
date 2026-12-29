@@ -80,7 +80,7 @@ export def rim_file_cap          = 256
 def nr_rt_sigaction = 13
 def sigpipe_num     = 13
 
-export def cap_mask_store        = 15       -- bits 0..3
+export def cap_mask_store        = 140737488355343 -- bits 0..3 | bit 47 (store.get_raw)
 export def cap_mask_tcp          = 1008     -- bits 4..9
 export def cap_mask_http         = 3072     -- bits 10..11
 export def cap_mask_host         = 126976   -- bits 12..16
@@ -92,10 +92,10 @@ export def cap_mask_cli          = 34084860461056 -- bits 40..44 (0x1f << 40)
 export def cap_mask_image        = 105553116266496 -- bits 45..46 (image.resolve | image.defs)
 
 export def cap_mask_public       = 1008     -- tcp
-export def cap_mask_data         = 105553116410879 -- tcp | store | host.now_ns | host.random_bytes | compile | image
-export def cap_mask_admin        = 105557410967567 -- store | compile | host | fs | image
-export def cap_mask_worker       = 105553116404751 -- store | http | host.now_ns | compile | image
-export def cap_mask_all          = 140737488355327 -- all 47 host prims (bits 0..46)
+export def cap_mask_data         = 246290604766207 -- tcp | store | host.now_ns | host.random_bytes | compile | image
+export def cap_mask_admin        = 246294899322895 -- store | compile | host | fs | image
+export def cap_mask_worker       = 246290604760079 -- store | http | host.now_ns | compile | image
+export def cap_mask_all          = 281474976710655 -- all 48 host prims (bits 0..47)
 
 export def rim_out_ok            = 0
 export def rim_out_wait_read     = 1
@@ -106,6 +106,7 @@ export def rim_out_err           = (-1)
 
 def host_rodata = asm_pack_items [
   x_label "_op_store_get";     x_bytes "store.get";
+  x_label "_op_store_get_raw"; x_bytes "store.get_raw";
   x_label "_op_store_put";     x_bytes "store.put";
   x_label "_op_store_gr";      x_bytes "store.get_root";
   x_label "_op_store_cr";      x_bytes "store.cas_root";
@@ -883,11 +884,14 @@ def host_op_id_code = asm_pack_items [
   x_mov_rr rdi rbx; x_mov_abs64 rsi "_op_tuna_compile"; x_mov_imm64 rdx 12; x_call "_memeq_bytes";
   x_test_rr rax rax; x_jz "_ro_miss"; x_mov_imm64 rax 17; x_pop r12; x_pop rbx; x_ret;
 
-  -- length 13: image.resolve (45)
+  -- length 13: image.resolve (45), store.get_raw (47)
   x_label "_ro_n12";
   x_cmp_ri r12 13; x_jnz "_ro_n13";
   x_mov_rr rdi rbx; x_mov_abs64 rsi "_op_image_resolve"; x_mov_imm64 rdx 13; x_call "_memeq_bytes";
-  x_test_rr rax rax; x_jz "_ro_miss"; x_mov_imm64 rax 45; x_pop r12; x_pop rbx; x_ret;
+  x_test_rr rax rax; x_jz "_ro_t13b"; x_mov_imm64 rax 45; x_pop r12; x_pop rbx; x_ret;
+  x_label "_ro_t13b";
+  x_mov_rr rdi rbx; x_mov_abs64 rsi "_op_store_get_raw"; x_mov_imm64 rdx 13; x_call "_memeq_bytes";
+  x_test_rr rax rax; x_jz "_ro_miss"; x_mov_imm64 rax 47; x_pop r12; x_pop rbx; x_ret;
 
   -- length 14: store.get_root (2), store.cas_root (3), host.rss_bytes (14)
   x_label "_ro_n13";
@@ -1105,6 +1109,21 @@ def host_sys_handlers_code = asm_pack_items [
   x_load_disp rdi r14 rim_off_store;
   x_mov_rr rsi rax;
   x_call "_store_get";
+  x_cmp_ri rax (-1); x_jz "_rh_bad_arg";
+  x_cmp_ri rax (-2); x_jz "_rh_ret_leaf";
+  x_mov_rr rdi rax; x_call "_rim_ok_tree";
+  x_mov_rr rdx rax; x_mov_imm64 rax rim_out_ok; x_ret;
+
+  -- store.get_raw(arg = hex64) -> ok(raw_tpk3_bytes) | Leaf
+  x_label "_rh_store_get_raw";
+  x_load_disp rax r14 rim_off_store;
+  x_test_rr rax rax; x_jz "_rh_no_store";
+  x_mov_rr rdi r12; x_call "_rim_bytes_ptr_len";
+  x_test_rr rcx rcx; x_jz "_rh_bad_arg";
+  x_cmp_ri rdx 64; x_jnz "_rh_bad_arg";
+  x_load_disp rdi r14 rim_off_store;
+  x_mov_rr rsi rax;
+  x_call "_store_get_raw";
   x_cmp_ri rax (-1); x_jz "_rh_bad_arg";
   x_cmp_ri rax (-2); x_jz "_rh_ret_leaf";
   x_mov_rr rdi rax; x_call "_rim_ok_tree";
@@ -3471,8 +3490,9 @@ def host_compile_dispatch_code = asm_pack_items [
   x_mov_abs64 rdi "_pn_actor_spawn"; x_mov_imm64 rsi 11; x_call "_bpl_add_named";
   x_mov_abs64 rdi "_pn_actor_send";  x_mov_imm64 rsi 10; x_call "_bpl_add_named";
   x_mov_abs64 rdi "_pn_actor_recv";  x_mov_imm64 rsi 10; x_call "_bpl_add_named";
-  x_mov_abs64 rdi "_op_store_get";    x_mov_imm64 rsi 9;  x_call "_bpl_add_named";
-  x_mov_abs64 rdi "_op_store_put";    x_mov_imm64 rsi 9;  x_call "_bpl_add_named";
+  x_mov_abs64 rdi "_op_store_get";     x_mov_imm64 rsi 9;  x_call "_bpl_add_named";
+  x_mov_abs64 rdi "_op_store_get_raw"; x_mov_imm64 rsi 13; x_call "_bpl_add_named";
+  x_mov_abs64 rdi "_op_store_put";     x_mov_imm64 rsi 9;  x_call "_bpl_add_named";
   x_mov_abs64 rdi "_op_store_gr";     x_mov_imm64 rsi 14; x_call "_bpl_add_named";
   x_mov_abs64 rdi "_op_store_cr";     x_mov_imm64 rsi 14; x_call "_bpl_add_named";
   x_mov_abs64 rdi "_op_tcp_listen";   x_mov_imm64 rsi 10; x_call "_bpl_add_named";
@@ -3805,7 +3825,9 @@ def host_compile_dispatch_code = asm_pack_items [
   x_label "_rd_img";
   x_cmp_ri rax 45; x_jnz "_rd_n45"; x_call "_rh_image_resolve"; x_jmp "_rd_ret";
   x_label "_rd_n45";
-  x_cmp_ri rax 46; x_jnz "_rd_unknown"; x_call "_rh_image_defs";
+  x_cmp_ri rax 46; x_jnz "_rd_n46"; x_call "_rh_image_defs"; x_jmp "_rd_ret";
+  x_label "_rd_n46";
+  x_cmp_ri rax 47; x_jnz "_rd_unknown"; x_call "_rh_store_get_raw";
   x_label "_rd_ret";
   x_pop r14; x_pop r13; x_pop r12; x_pop rbx; x_ret;
 

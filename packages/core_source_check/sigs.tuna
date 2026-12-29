@@ -1425,6 +1425,7 @@ export def prim_sig name =
   | "tree.hash" -> <"some" | 1, "__prim_1_any_str", ty_string>
   | "tree.step" -> <"some" | 3, "__prim_3_step", ty_tree>
   | "store.get" -> <"some" | 1, "__prim_1_str_tree", ty_tree>
+  | "store.get_raw" -> <"some" | 1, "__prim_1_str_tree", ty_tree>
   | "store.put" -> <"some" | 1, "__prim_1_any_str", ty_string>
   | "store.get_root" -> <"some" | 1, "__prim_1_str_tree", ty_tree>
   | "store.cas_root" -> <"some" | 3, "__prim_3_cas_root", ty_bool>
