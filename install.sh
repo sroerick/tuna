@@ -5,6 +5,8 @@ REPO="${TUNA_REPO:-sroerick/tuna}"
 VERSION="${TUNA_VERSION:-latest}"
 INSTALL_DIR="${TUNA_HOME:-$HOME/.local/share/tuna}"
 BIN_DIR="${TUNA_BIN_DIR:-$HOME/.local/bin}"
+SKILL_DIR="${TUNA_SKILL_DIR:-$HOME/.agents/skills/tuna}"
+INSTALL_SKILL="${TUNA_INSTALL_SKILL:-1}"
 LOCAL_TARBALL=""
 
 while [ "$#" -gt 0 ]; do
@@ -12,14 +14,22 @@ while [ "$#" -gt 0 ]; do
     --version) VERSION="$2"; shift 2 ;;
     --prefix|--dir) INSTALL_DIR="$2"; shift 2 ;;
     --bin-dir) BIN_DIR="$2"; shift 2 ;;
+    --skill-dir) SKILL_DIR="$2"; shift 2 ;;
+    --no-skill) INSTALL_SKILL=0; shift ;;
     --from-tarball) LOCAL_TARBALL="$2"; shift 2 ;;
     -h|--help)
       cat <<'EOF'
 Install Tuna (Tree Calculus compiler & native x86-64 SDK).
 
 Usage:
-  curl -fsSL https://raw.githubusercontent.com/sroerick/tuna/main/install.sh | sh
-  sh install.sh [--version v0.3.0] [--dir ~/.local/share/tuna] [--bin-dir ~/.local/bin] [--from-tarball PATH]
+  curl -fsSL https://tuna.town/install.sh | sh
+  sh install.sh [--version v0.3.0] [--dir ~/.local/share/tuna] [--bin-dir ~/.local/bin] [--no-skill] [--from-tarball PATH]
+
+Notes:
+  - Installs tuna & tcvm into ~/.local/bin and the SDK into ~/.local/share/tuna.
+  - Also installs the Tuna coding-agent skill into ~/.agents/skills/tuna/SKILL.md (disable with --no-skill).
+  - On macOS / Windows, run Tuna inside Docker (linux/amd64):
+      docker run --rm -it --platform linux/amd64 -v "$PWD:/work" -w /work ghcr.io/sroerick/tuna:latest
 EOF
       exit 0
       ;;
@@ -30,8 +40,11 @@ done
 OS="$(uname -s)"
 ARCH="$(uname -m)"
 if [ "$OS" != "Linux" ] || [ "$ARCH" != "x86_64" ]; then
-  echo "Error: Tuna currently targets Linux x86_64 (detected ${OS} ${ARCH})." >&2
-  echo "Tip: On macOS/Windows, run inside a Linux x86_64 container (e.g. docker run --platform linux/amd64 ...)." >&2
+  echo "Error: Native Tuna binaries currently target Linux x86_64 (detected ${OS} ${ARCH})." >&2
+  echo "" >&2
+  echo "Run Tuna immediately on macOS (Rosetta) or Windows via Docker:" >&2
+  echo "  docker run --rm -it --platform linux/amd64 -v \"\$PWD:/work\" -w /work ghcr.io/sroerick/tuna:latest" >&2
+  echo "Or on Windows, install inside WSL2 (Ubuntu x86_64) using this same command." >&2
   exit 1
 fi
 
@@ -107,11 +120,22 @@ fi
 ln -sf "$INSTALL_DIR/bin/tuna" "$BIN_DIR/tuna"
 ln -sf "$INSTALL_DIR/bin/tcvm" "$BIN_DIR/tcvm"
 
+SKILL_INSTALLED=""
+if [ "$INSTALL_SKILL" = "1" ] && [ -f "$INSTALL_DIR/skills/tuna/SKILL.md" ]; then
+  mkdir -p "$SKILL_DIR"
+  cp -f "$INSTALL_DIR/skills/tuna/SKILL.md" "$SKILL_DIR/SKILL.md"
+  SKILL_INSTALLED="$SKILL_DIR/SKILL.md"
+fi
+
 echo ""
 echo "Installed Tuna into ${INSTALL_DIR}"
 echo "Symlinked:"
 echo "  ${BIN_DIR}/tuna -> ${INSTALL_DIR}/bin/tuna"
 echo "  ${BIN_DIR}/tcvm -> ${INSTALL_DIR}/bin/tcvm"
+if [ -n "$SKILL_INSTALLED" ]; then
+  echo "Agent skill installed:"
+  echo "  ${SKILL_INSTALLED}"
+fi
 
 case ":${PATH}:" in
   *":${BIN_DIR}:"*) ;;

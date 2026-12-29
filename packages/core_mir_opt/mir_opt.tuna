@@ -11,20 +11,43 @@
 import "core/std" [list_len, list_rev, list_concat]
 import "core/mir" [lower_source_to_mir, mir_verify]
 
--- ── 1. Small Integer Maps & Sets ────────────────────────────────────────────
+-- ── 1. O(log V) Binary Bit-Trie Int Maps & Sets ─────────────────────────────
+-- Node = <> | <val_opt, left, right>
 
-def rec imap_get k m =
-  match m with
-  | [] -> <"none" |>
-  | <k0, v> :: t -> if k0 == k then <"some" | v> else imap_get k t
-  | _ :: t -> imap_get k t
+def rec imap_get k t =
+  if k < 0 then <"none" |>
+  else
+    match t with
+    | <> -> <"none" |>
+    | <vo, l, r> ->
+        if k == 0 then vo
+        else if prim("int.band", k, 1) == 0 then imap_get (prim("int.shr", k, 1)) l
+        else imap_get (prim("int.shr", k, 1)) r
+    | _ -> <"none" |>
 
-def imap_put k v m = <k, v> :: m
+def rec imap_put k v t =
+  if k < 0 then t
+  else
+    match t with
+    | <> ->
+        if k == 0 then << "some" | v>, <>, <>>
+        else if prim("int.band", k, 1) == 0 then << "none" |>, imap_put (prim("int.shr", k, 1)) v (<>), <>>
+        else << "none" |>, <>, imap_put (prim("int.shr", k, 1)) v (<>)>
+    | <vo, l, r> ->
+        if k == 0 then << "some" | v>, l, r>
+        else if prim("int.band", k, 1) == 0 then <vo, imap_put (prim("int.shr", k, 1)) v l, r>
+        else <vo, l, imap_put (prim("int.shr", k, 1)) v r>
+    | _ -> t
 
 def rec int_mem k xs =
   match xs with
   | [] -> false
   | h :: t -> if h == k then true else int_mem k t
+
+def iset_has k s =
+  match imap_get k s with | <"some" | _> -> true | _ -> false
+
+def iset_add k s = imap_put k 1 s
 
 def rec resolve_copy copies v =
   match imap_get v copies with
@@ -64,8 +87,6 @@ def eval_const_cmp cc a b =
   if res then 1 else 0
 
 def opt_instr_cc ins copies consts boxes =
-  -- Returns <ins_opt, copies2, consts2, boxes2>
-  -- ins_opt = <"keep" | ins2> | <"drop" |>
   match ins with
   | <"i_const" | d, #i64, n> ->
       << "keep" | ins>, copies, imap_put d n consts, boxes>
@@ -76,12 +97,22 @@ def opt_instr_cc ins copies consts boxes =
       << "drop" |>, imap_put d s2 copies, consts, boxes>
   | <"i_box_int" | d, s> ->
       let s2 = resolve_copy copies s in
-      << "keep" | <"i_box_int" | d, s2>>, copies, consts, imap_put d s2 boxes>
+      << "keep" | <"i_box_int" | d, s2>>, copies, consts, imap_put d (<#i64, s2>) boxes>
   | <"i_unbox_int" | d, s> ->
       let s2 = resolve_copy copies s in
       (match imap_get s2 boxes with
-       | <"some" | orig> -> << "drop" |>, imap_put d orig copies, consts, boxes>
+       | <"some" | <#i64, orig>> -> << "drop" |>, imap_put d orig copies, consts, boxes>
        | _ -> << "keep" | <"i_unbox_int" | d, s2>>, copies, consts, boxes>)
+  | <"i_box_slice" | d, s> ->
+      let s2 = resolve_copy copies s in
+      << "keep" | <"i_box_slice" | d, s2>>, copies, consts, imap_put d (<#slice, s2>) boxes>
+  | <"i_unbox_slice" | d, s> ->
+      let s2 = resolve_copy copies s in
+      (match imap_get s2 boxes with
+       | <"some" | <#slice, orig>> -> << "drop" |>, imap_put d orig copies, consts, boxes>
+       | _ -> << "keep" | <"i_unbox_slice" | d, s2>>, copies, consts, boxes>)
+  | <"i_unbox_bool" | d, s> ->
+      << "keep" | <"i_unbox_bool" | d, resolve_copy copies s>>, copies, consts, boxes>
   | <"i_binop" | d, rep, op, a, b> ->
       let a2 = resolve_copy copies a in
       let b2 = resolve_copy copies b in
@@ -111,8 +142,7 @@ def opt_instr_cc ins copies consts boxes =
             | _ -> << "keep" | <"i_binop" | d, rep, op, a2, b2>>, copies, consts, boxes>)
        | _ -> << "keep" | <"i_binop" | d, rep, op, a2, b2>>, copies, consts, boxes>)
   | <"i_unop" | d, rep, op, a> ->
-      let a2 = resolve_copy copies a in
-      << "keep" | <"i_unop" | d, rep, op, a2>>, copies, consts, boxes>
+      << "keep" | <"i_unop" | d, rep, op, resolve_copy copies a>>, copies, consts, boxes>
   | <"i_cmp" | d, cc, a, b> ->
       let a2 = resolve_copy copies a in
       let b2 = resolve_copy copies b in
@@ -132,16 +162,22 @@ def opt_instr_cc ins copies consts boxes =
        | _ -> << "keep" | <"i_select" | d, rep, c2, t2, f2>>, copies, consts, boxes>)
   | <"i_alloc_fork" | d, strat, a, b> ->
       << "keep" | <"i_alloc_fork" | d, strat, resolve_copy copies a, resolve_copy copies b>>, copies, consts, boxes>
+  | <"i_reuse_fork" | d, old, a, b> ->
+      << "keep" | <"i_reuse_fork" | d, resolve_copy copies old, resolve_copy copies a, resolve_copy copies b>>, copies, consts, boxes>
   | <"i_alloc_stem" | d, strat, a> ->
       << "keep" | <"i_alloc_stem" | d, strat, resolve_copy copies a>>, copies, consts, boxes>
   | <"i_fork_fst" | d, rep, s> ->
       << "keep" | <"i_fork_fst" | d, rep, resolve_copy copies s>>, copies, consts, boxes>
   | <"i_fork_snd" | d, rep, s> ->
       << "keep" | <"i_fork_snd" | d, rep, resolve_copy copies s>>, copies, consts, boxes>
+  | <"i_stem_val" | d, rep, s> ->
+      << "keep" | <"i_stem_val" | d, rep, resolve_copy copies s>>, copies, consts, boxes>
   | <"i_is_leaf" | d, s> ->
       << "keep" | <"i_is_leaf" | d, resolve_copy copies s>>, copies, consts, boxes>
   | <"i_is_fork" | d, s> ->
       << "keep" | <"i_is_fork" | d, resolve_copy copies s>>, copies, consts, boxes>
+  | <"i_is_stem" | d, s> ->
+      << "keep" | <"i_is_stem" | d, resolve_copy copies s>>, copies, consts, boxes>
   | <"i_buf_ptr" | d, s> ->
       << "keep" | <"i_buf_ptr" | d, resolve_copy copies s>>, copies, consts, boxes>
   | <"i_buf_len" | d, s> ->
@@ -150,16 +186,42 @@ def opt_instr_cc ins copies consts boxes =
       << "keep" | <"i_buf_at" | d, resolve_copy copies s, resolve_copy copies i, chk>>, copies, consts, boxes>
   | <"i_load_u8" | d, p, i> ->
       << "keep" | <"i_load_u8" | d, resolve_copy copies p, resolve_copy copies i>>, copies, consts, boxes>
+  | <"i_buf_slice" | d, strat, s, o, l> ->
+      << "keep" | <"i_buf_slice" | d, strat, resolve_copy copies s, resolve_copy copies o, resolve_copy copies l>>, copies, consts, boxes>
   | <"i_buf_concat" | d, strat, a, b> ->
       << "keep" | <"i_buf_concat" | d, strat, resolve_copy copies a, resolve_copy copies b>>, copies, consts, boxes>
   | <"i_buf_repeat" | d, strat, n, s> ->
       << "keep" | <"i_buf_repeat" | d, strat, resolve_copy copies n, resolve_copy copies s>>, copies, consts, boxes>
+  | <"i_buf_eq" | d, a, b> ->
+      << "keep" | <"i_buf_eq" | d, resolve_copy copies a, resolve_copy copies b>>, copies, consts, boxes>
+  | <"i_buf_find" | d, a, b> ->
+      << "keep" | <"i_buf_find" | d, resolve_copy copies a, resolve_copy copies b>>, copies, consts, boxes>
+  | <"i_buf_to_int" | d, s> ->
+      << "keep" | <"i_buf_to_int" | d, resolve_copy copies s>>, copies, consts, boxes>
+  | <"i_tree_eq" | d, a, b> ->
+      << "keep" | <"i_tree_eq" | d, resolve_copy copies a, resolve_copy copies b>>, copies, consts, boxes>
+  | <"i_tree_size" | d, a> ->
+      << "keep" | <"i_tree_size" | d, resolve_copy copies a>>, copies, consts, boxes>
+  | <"i_field_get" | d, r, k> ->
+      << "keep" | <"i_field_get" | d, resolve_copy copies r, resolve_copy copies k>>, copies, consts, boxes>
+  | <"i_make_clo" | d, fid, e> ->
+      << "keep" | <"i_make_clo" | d, fid, resolve_copy copies e>>, copies, consts, boxes>
+  | <"i_host_stdin_read" | d, m> ->
+      << "keep" | <"i_host_stdin_read" | d, resolve_copy copies m>>, copies, consts, boxes>
+  | <"i_host_write_fd" | d, fd, s> ->
+      << "keep" | <"i_host_write_fd" | d, fd, resolve_copy copies s>>, copies, consts, boxes>
+  | <"i_host_exit" | d, c> ->
+      << "keep" | <"i_host_exit" | d, resolve_copy copies c>>, copies, consts, boxes>
+  | <"i_host_env_get" | d, k> ->
+      << "keep" | <"i_host_env_get" | d, resolve_copy copies k>>, copies, consts, boxes>
   | <"i_int_to_bytes" | d, a> ->
       << "keep" | <"i_int_to_bytes" | d, resolve_copy copies a>>, copies, consts, boxes>
   | <"i_region_exit" | m> ->
       << "keep" | <"i_region_exit" | resolve_copy copies m>>, copies, consts, boxes>
   | <"i_call" | d, rep, fid, args> ->
       << "keep" | <"i_call" | d, rep, fid, resolve_list copies args []>>, copies, consts, boxes>
+  | <"i_call_indirect" | d, rep, clo, args> ->
+      << "keep" | <"i_call_indirect" | d, rep, resolve_copy copies clo, resolve_list copies args []>>, copies, consts, boxes>
   | _ -> << "keep" | ins>, copies, consts, boxes>
 
 def opt_term_cc term copies consts =
@@ -195,46 +257,63 @@ def rec opt_bbs_cc bbs copies consts boxes acc =
 
 def opt_const_copy_fn f =
   let <"mir_fn" | fid, name, params, rty, fx, blocks> = f in
-  <"mir_fn" | fid, name, params, rty, fx, opt_bbs_cc blocks [] [] [] []>
+  <"mir_fn" | fid, name, params, rty, fx, opt_bbs_cc blocks (<>) (<>) (<>) []>
 
 -- ── 3. Pass 2: LICM + Induction-Variable Bounds-Check Elimination (IV-BCE) ──
--- Detects loops:
---   preheader bb_pre -> t_jmp(bb_hdr, init_args)
---   bb_hdr(bps): ... i_cmp(c, "ge", idx_v, len_v) -> t_br(c, exit_bb, [], body_bb, [])
---   body blocks: ... i_buf_at(s_v, idx_v, true) ... t_jmp(bb_hdr, back_args)
--- where s_v is loop-invariant, len_v = i_buf_len(s_v), init(idx_v) >= 0,
--- and back_arg(idx_v) = idx_v + k (k > 0).
--- Hoists `ptr_v = i_buf_ptr(s_v)` into bb_pre and rewrites `i_buf_at(s_v, idx_v, true)`
--- to unchecked 1-instruction `i_load_u8(ptr_v, idx_v)`!
+
+def ins_dst ins =
+  match ins with
+  | <"i_const" | d, _, _> -> d
+  | <"i_copy" | d, _, _> -> d
+  | <"i_binop" | d, _, _, _, _> -> d
+  | <"i_unop" | d, _, _, _> -> d
+  | <"i_cmp" | d, _, _, _> -> d
+  | <"i_select" | d, _, _, _, _> -> d
+  | <"i_alloc_fork" | d, _, _, _> -> d
+  | <"i_reuse_fork" | d, _, _, _> -> d
+  | <"i_alloc_stem" | d, _, _> -> d
+  | <"i_fork_fst" | d, _, _> -> d
+  | <"i_fork_snd" | d, _, _> -> d
+  | <"i_stem_val" | d, _, _> -> d
+  | <"i_is_leaf" | d, _> -> d
+  | <"i_is_fork" | d, _> -> d
+  | <"i_is_stem" | d, _> -> d
+  | <"i_box_int" | d, _> -> d
+  | <"i_unbox_int" | d, _> -> d
+  | <"i_box_slice" | d, _> -> d
+  | <"i_unbox_slice" | d, _> -> d
+  | <"i_unbox_bool" | d, _> -> d
+  | <"i_buf_ptr" | d, _> -> d
+  | <"i_buf_len" | d, _> -> d
+  | <"i_buf_at" | d, _, _, _> -> d
+  | <"i_load_u8" | d, _, _> -> d
+  | <"i_buf_slice" | d, _, _, _, _> -> d
+  | <"i_buf_concat" | d, _, _, _> -> d
+  | <"i_buf_repeat" | d, _, _, _> -> d
+  | <"i_buf_eq" | d, _, _> -> d
+  | <"i_buf_find" | d, _, _> -> d
+  | <"i_buf_to_int" | d, _> -> d
+  | <"i_tree_eq" | d, _, _> -> d
+  | <"i_tree_size" | d, _> -> d
+  | <"i_field_get" | d, _, _> -> d
+  | <"i_make_clo" | d, _, _> -> d
+  | <"i_host_cli_args" | d> -> d
+  | <"i_host_stdin_read" | d, _> -> d
+  | <"i_host_write_fd" | d, _, _> -> d
+  | <"i_host_exit" | d, _> -> d
+  | <"i_host_env_get" | d, _> -> d
+  | <"i_int_to_bytes" | d, _> -> d
+  | <"i_region_enter" | d> -> d
+  | <"i_call" | d, _, _, _> -> d
+  | <"i_call_indirect" | d, _, _, _> -> d
+  | _ -> (-1)
 
 def rec max_vreg_in_ins xs cur =
-  let upd d c = if d > c then d else c in
   match xs with
   | [] -> cur
-  | <"i_const" | d, _, _> :: r -> max_vreg_in_ins r (upd d cur)
-  | <"i_copy" | d, _, _> :: r -> max_vreg_in_ins r (upd d cur)
-  | <"i_binop" | d, _, _, _, _> :: r -> max_vreg_in_ins r (upd d cur)
-  | <"i_unop" | d, _, _, _> :: r -> max_vreg_in_ins r (upd d cur)
-  | <"i_cmp" | d, _, _, _> :: r -> max_vreg_in_ins r (upd d cur)
-  | <"i_select" | d, _, _, _, _> :: r -> max_vreg_in_ins r (upd d cur)
-  | <"i_alloc_fork" | d, _, _, _> :: r -> max_vreg_in_ins r (upd d cur)
-  | <"i_alloc_stem" | d, _, _> :: r -> max_vreg_in_ins r (upd d cur)
-  | <"i_fork_fst" | d, _, _> :: r -> max_vreg_in_ins r (upd d cur)
-  | <"i_fork_snd" | d, _, _> :: r -> max_vreg_in_ins r (upd d cur)
-  | <"i_is_leaf" | d, _> :: r -> max_vreg_in_ins r (upd d cur)
-  | <"i_is_fork" | d, _> :: r -> max_vreg_in_ins r (upd d cur)
-  | <"i_box_int" | d, _> :: r -> max_vreg_in_ins r (upd d cur)
-  | <"i_unbox_int" | d, _> :: r -> max_vreg_in_ins r (upd d cur)
-  | <"i_buf_ptr" | d, _> :: r -> max_vreg_in_ins r (upd d cur)
-  | <"i_buf_len" | d, _> :: r -> max_vreg_in_ins r (upd d cur)
-  | <"i_buf_at" | d, _, _, _> :: r -> max_vreg_in_ins r (upd d cur)
-  | <"i_load_u8" | d, _, _> :: r -> max_vreg_in_ins r (upd d cur)
-  | <"i_buf_concat" | d, _, _, _> :: r -> max_vreg_in_ins r (upd d cur)
-  | <"i_buf_repeat" | d, _, _, _> :: r -> max_vreg_in_ins r (upd d cur)
-  | <"i_int_to_bytes" | d, _> :: r -> max_vreg_in_ins r (upd d cur)
-  | <"i_region_enter" | d> :: r -> max_vreg_in_ins r (upd d cur)
-  | <"i_call" | d, _, _, _> :: r -> max_vreg_in_ins r (upd d cur)
-  | _ :: r -> max_vreg_in_ins r cur
+  | ins :: r ->
+      let d = ins_dst ins in
+      max_vreg_in_ins r (if d > cur then d else cur)
 
 def rec max_vreg_in_ps ps cur =
   match ps with
@@ -358,58 +437,51 @@ def rec apply_bce_to_bbs bbs pre_bb min_bb max_bb s_v idx_v ptr_v acc =
       apply_bce_to_bbs r pre_bb min_bb max_bb s_v idx_v ptr_v (<"bb" | bid, bps, ins2, term> :: acc)
   | x :: r -> apply_bce_to_bbs r pre_bb min_bb max_bb s_v idx_v ptr_v (x :: acc)
 
+def rec bce_try_hdrs xs cur_bbs blens consts incs nv =
+  match xs with
+  | [] -> cur_bbs
+  | <"bb" | hdr_id, bps, instrs, <"t_br" | c, tb, _, fb, _>> :: rest ->
+      let <pres, backs> = find_loop_edges cur_bbs hdr_id [] [] in
+      let matched =
+        if list_len pres == 1 && list_len backs >= 1 then
+          match find_hdr_guard instrs c with
+          | <"some" | cc, lhs, rhs> ->
+              let body_opt =
+                if cc == "ge" then <"some" | lhs, rhs, fb>
+                else if cc == "lt" then <"some" | lhs, rhs, tb>
+                else <"none" |>
+              in
+              (match body_opt with
+               | <"some" | idx_v, len_v, body_bb> ->
+                   let pos = find_param_pos idx_v bps 0 in
+                   (match imap_get len_v blens with
+                    | <"some" | s_v> when pos >= 0
+                        && check_all_inits_nonneg pres pos consts
+                        && check_all_backs_inc backs pos idx_v incs ->
+                        let pre_bb = match pres with | <pb, _> :: _ -> pb | _ -> (-1) in
+                        let max_bb = max_edge_bb backs body_bb in
+                        if pre_bb >= 0 && has_buf_at_in_bbs cur_bbs body_bb max_bb s_v idx_v then
+                          <"ok" | pre_bb, body_bb, max_bb, s_v, idx_v>
+                        else <"no" |>
+                    | _ -> <"no" |>)
+               | _ -> <"no" |>)
+          | _ -> <"no" |>
+        else <"no" |>
+      in
+      (match matched with
+       | <"ok" | pre_bb, body_bb, max_bb, s_v, idx_v> ->
+           let bbs2 = apply_bce_to_bbs cur_bbs pre_bb body_bb max_bb s_v idx_v nv [] in
+           bce_try_hdrs rest bbs2 blens consts incs (nv + 1)
+       | _ -> bce_try_hdrs rest cur_bbs blens consts incs nv)
+  | _ :: rest -> bce_try_hdrs rest cur_bbs blens consts incs nv
+
 def opt_licm_bce_fn f =
   let <"mir_fn" | fid, name, params, rty, fx, blocks> = f in
-  let <blens, consts, incs> = collect_fn_facts blocks [] [] [] in
+  let <blens, consts, incs> = collect_fn_facts blocks (<>) (<>) (<>) in
   let nv0 = max_vreg_in_bbs blocks (max_vreg_in_ps params 1) + 1 in
-  let rec try_hdrs xs cur_bbs nv =
-    match xs with
-    | [] -> cur_bbs
-    | <"bb" | hdr_id, bps, instrs, <"t_br" | c, tb, _, fb, _>> :: rest ->
-        let <pres, backs> = find_loop_edges cur_bbs hdr_id [] [] in
-        let matched =
-          if list_len pres == 1 && list_len backs >= 1 then
-            match find_hdr_guard instrs c with
-            | <"some" | cc, lhs, rhs> ->
-                -- Match `idx >= len_v` (body = fb) or `idx < len_v` (body = tb)
-                let body_opt =
-                  if cc == "ge" then <"some" | lhs, rhs, fb>
-                  else if cc == "lt" then <"some" | lhs, rhs, tb>
-                  else <"none" |>
-                in
-                (match body_opt with
-                 | <"some" | idx_v, len_v, body_bb> ->
-                     let pos = find_param_pos idx_v bps 0 in
-                     (match imap_get len_v blens with
-                      | <"some" | s_v> when pos >= 0
-                          && check_all_inits_nonneg pres pos consts
-                          && check_all_backs_inc backs pos idx_v incs ->
-                          let pre_bb = match pres with | <pb, _> :: _ -> pb | _ -> (-1) in
-                          let max_bb = max_edge_bb backs body_bb in
-                          if pre_bb >= 0 && has_buf_at_in_bbs cur_bbs body_bb max_bb s_v idx_v then
-                            <"ok" | pre_bb, body_bb, max_bb, s_v, idx_v>
-                          else <"no" |>
-                      | _ -> <"no" |>)
-                 | _ -> <"no" |>)
-            | _ -> <"no" |>
-          else <"no" |>
-        in
-        (match matched with
-         | <"ok" | pre_bb, body_bb, max_bb, s_v, idx_v> ->
-             let bbs2 = apply_bce_to_bbs cur_bbs pre_bb body_bb max_bb s_v idx_v nv [] in
-             try_hdrs rest bbs2 (nv + 1)
-         | _ -> try_hdrs rest cur_bbs nv)
-    | _ :: rest -> try_hdrs rest cur_bbs nv
-  in
-  let blocks2 = try_hdrs blocks blocks nv0 in
-  <"mir_fn" | fid, name, params, rty, fx, blocks2>
+  <"mir_fn" | fid, name, params, rty, fx, bce_try_hdrs blocks blocks blens consts incs nv0>
 
 -- ── 4. Pass 3: Tier 3 Loop Bump-Region Inference (`opt_regions_fn`) ─────────
--- If a loop header has ONLY scalar (#i64/#bool) block params, and its body
--- allocates heap memory (directly or via allocating callees like `make_tree`),
--- and the function's return rep is scalar (#i64/#bool), then ZERO heap pointers
--- escape any loop iteration! Insert `mark = i_region_enter` at loop header and
--- `i_region_exit(mark)` before every backedge jump -> O(1) arena reset!
 
 def rec all_scalar_params bps =
   match bps with
@@ -422,9 +494,17 @@ def rec ins_allocates alloc_fns xs =
   | [] -> false
   | <"i_alloc_fork" | _, _, _, _> :: _ -> true
   | <"i_alloc_stem" | _, _, _> :: _ -> true
+  | <"i_buf_slice" | _, _, _, _, _> :: _ -> true
   | <"i_buf_concat" | _, _, _, _> :: _ -> true
   | <"i_buf_repeat" | _, _, _, _> :: _ -> true
+  | <"i_buf_to_int" | _, _> :: _ -> true
+  | <"i_make_clo" | _, _, _> :: _ -> true
+  | <"i_host_cli_args" | _> :: _ -> true
+  | <"i_host_stdin_read" | _, _> :: _ -> true
+  | <"i_host_write_fd" | _, _, _> :: _ -> true
+  | <"i_host_env_get" | _, _> :: _ -> true
   | <"i_int_to_bytes" | _, _> :: _ -> true
+  | <"i_call_indirect" | _, _, _, _> :: _ -> true
   | <"i_call" | _, _, fid, _> :: r ->
       if int_mem fid alloc_fns then true else ins_allocates alloc_fns r
   | _ :: r -> ins_allocates alloc_fns r
@@ -456,26 +536,26 @@ def rec insert_region_in_bbs bbs hdr_id mark_v acc =
       insert_region_in_bbs r hdr_id mark_v (<"bb" | bid, bps, ins2, term> :: acc)
   | x :: r -> insert_region_in_bbs r hdr_id mark_v (x :: acc)
 
+def rec reg_try_hdrs xs cur_bbs alloc_fns nv =
+  match xs with
+  | [] -> cur_bbs
+  | <"bb" | hdr_id, bps, _, _> :: rest ->
+      let <pres, backs> = find_loop_edges cur_bbs hdr_id [] [] in
+      if list_len pres >= 1 && list_len backs >= 1 && all_scalar_params bps then
+        let max_bb = max_edge_bb backs hdr_id in
+        if range_allocates cur_bbs hdr_id max_bb alloc_fns then
+          let bbs2 = insert_region_in_bbs cur_bbs hdr_id nv [] in
+          reg_try_hdrs rest bbs2 alloc_fns (nv + 1)
+        else reg_try_hdrs rest cur_bbs alloc_fns nv
+      else reg_try_hdrs rest cur_bbs alloc_fns nv
+  | _ :: rest -> reg_try_hdrs rest cur_bbs alloc_fns nv
+
 def opt_regions_fn alloc_fns f =
   let <"mir_fn" | fid, name, params, rty, fx, blocks> = f in
   if rty != #i64 && rty != #bool then f
   else
     let nv0 = max_vreg_in_bbs blocks (max_vreg_in_ps params 1) + 1 in
-    let rec try_hdrs xs cur_bbs nv =
-      match xs with
-      | [] -> cur_bbs
-      | <"bb" | hdr_id, bps, _, _> :: rest ->
-          let <pres, backs> = find_loop_edges cur_bbs hdr_id [] [] in
-          if list_len pres >= 1 && list_len backs >= 1 && all_scalar_params bps then
-            let max_bb = max_edge_bb backs hdr_id in
-            if range_allocates cur_bbs hdr_id max_bb alloc_fns then
-              let bbs2 = insert_region_in_bbs cur_bbs hdr_id nv [] in
-              try_hdrs rest bbs2 (nv + 1)
-            else try_hdrs rest cur_bbs nv
-          else try_hdrs rest cur_bbs nv
-      | _ :: rest -> try_hdrs rest cur_bbs nv
-    in
-    <"mir_fn" | fid, name, params, rty, fx, try_hdrs blocks blocks nv0>
+    <"mir_fn" | fid, name, params, rty, fx, reg_try_hdrs blocks blocks alloc_fns nv0>
 
 -- ── 5. Pass 4: Dead Code Elimination & Unreachable Block Pruning ────────────
 
@@ -487,43 +567,29 @@ def ins_is_pure ins =
   | <"i_unop" | _, _, _, _> -> true
   | <"i_cmp" | _, _, _, _> -> true
   | <"i_select" | _, _, _, _, _> -> true
+  | <"i_alloc_fork" | _, _, _, _> -> true
+  | <"i_alloc_stem" | _, _, _> -> true
+  | <"i_make_clo" | _, _, _> -> true
   | <"i_fork_fst" | _, _, _> -> true
   | <"i_fork_snd" | _, _, _> -> true
+  | <"i_stem_val" | _, _, _> -> true
   | <"i_is_leaf" | _, _> -> true
   | <"i_is_fork" | _, _> -> true
+  | <"i_is_stem" | _, _> -> true
   | <"i_box_int" | _, _> -> true
   | <"i_unbox_int" | _, _> -> true
+  | <"i_box_slice" | _, _> -> true
+  | <"i_unbox_slice" | _, _> -> true
+  | <"i_unbox_bool" | _, _> -> true
   | <"i_buf_ptr" | _, _> -> true
   | <"i_buf_len" | _, _> -> true
   | <"i_load_u8" | _, _, _> -> true
+  | <"i_buf_eq" | _, _, _> -> true
+  | <"i_buf_find" | _, _, _> -> true
+  | <"i_tree_eq" | _, _, _> -> true
+  | <"i_tree_size" | _, _> -> true
+  | <"i_field_get" | _, _, _> -> true
   | _ -> false
-
-def ins_dst ins =
-  match ins with
-  | <"i_const" | d, _, _> -> d
-  | <"i_copy" | d, _, _> -> d
-  | <"i_binop" | d, _, _, _, _> -> d
-  | <"i_unop" | d, _, _, _> -> d
-  | <"i_cmp" | d, _, _, _> -> d
-  | <"i_select" | d, _, _, _, _> -> d
-  | <"i_alloc_fork" | d, _, _, _> -> d
-  | <"i_alloc_stem" | d, _, _> -> d
-  | <"i_fork_fst" | d, _, _> -> d
-  | <"i_fork_snd" | d, _, _> -> d
-  | <"i_is_leaf" | d, _> -> d
-  | <"i_is_fork" | d, _> -> d
-  | <"i_box_int" | d, _> -> d
-  | <"i_unbox_int" | d, _> -> d
-  | <"i_buf_ptr" | d, _> -> d
-  | <"i_buf_len" | d, _> -> d
-  | <"i_buf_at" | d, _, _, _> -> d
-  | <"i_load_u8" | d, _, _> -> d
-  | <"i_buf_concat" | d, _, _, _> -> d
-  | <"i_buf_repeat" | d, _, _, _> -> d
-  | <"i_int_to_bytes" | d, _> -> d
-  | <"i_region_enter" | d> -> d
-  | <"i_call" | d, _, _, _> -> d
-  | _ -> (-1)
 
 def ins_uses ins =
   match ins with
@@ -533,22 +599,41 @@ def ins_uses ins =
   | <"i_cmp" | _, _, a, b> -> [a; b]
   | <"i_select" | _, _, c, t, f> -> [c; t; f]
   | <"i_alloc_fork" | _, _, a, b> -> [a; b]
+  | <"i_reuse_fork" | _, old, a, b> -> [old; a; b]
   | <"i_alloc_stem" | _, _, a> -> [a]
   | <"i_fork_fst" | _, _, s> -> [s]
   | <"i_fork_snd" | _, _, s> -> [s]
+  | <"i_stem_val" | _, _, s> -> [s]
   | <"i_is_leaf" | _, s> -> [s]
   | <"i_is_fork" | _, s> -> [s]
+  | <"i_is_stem" | _, s> -> [s]
   | <"i_box_int" | _, s> -> [s]
   | <"i_unbox_int" | _, s> -> [s]
+  | <"i_box_slice" | _, s> -> [s]
+  | <"i_unbox_slice" | _, s> -> [s]
+  | <"i_unbox_bool" | _, s> -> [s]
   | <"i_buf_ptr" | _, s> -> [s]
   | <"i_buf_len" | _, s> -> [s]
   | <"i_buf_at" | _, s, i, _> -> [s; i]
   | <"i_load_u8" | _, p, i> -> [p; i]
+  | <"i_buf_slice" | _, _, s, o, l> -> [s; o; l]
   | <"i_buf_concat" | _, _, a, b> -> [a; b]
   | <"i_buf_repeat" | _, _, n, s> -> [n; s]
+  | <"i_buf_eq" | _, a, b> -> [a; b]
+  | <"i_buf_find" | _, a, b> -> [a; b]
+  | <"i_buf_to_int" | _, s> -> [s]
+  | <"i_tree_eq" | _, a, b> -> [a; b]
+  | <"i_tree_size" | _, a> -> [a]
+  | <"i_field_get" | _, r, k> -> [r; k]
+  | <"i_make_clo" | _, _, e> -> [e]
+  | <"i_host_stdin_read" | _, m> -> [m]
+  | <"i_host_write_fd" | _, _, s> -> [s]
+  | <"i_host_exit" | _, c> -> [c]
+  | <"i_host_env_get" | _, k> -> [k]
   | <"i_int_to_bytes" | _, a> -> [a]
   | <"i_region_exit" | m> -> [m]
   | <"i_call" | _, _, _, args> -> args
+  | <"i_call_indirect" | _, _, clo, args> -> clo :: args
   | _ -> []
 
 def term_uses term =
@@ -562,7 +647,7 @@ def term_uses term =
 def rec add_uses xs set =
   match xs with
   | [] -> set
-  | h :: t -> add_uses t (if int_mem h set then set else h :: set)
+  | h :: t -> add_uses t (iset_add h set)
 
 def rec collect_uses_ins xs set =
   match xs with | [] -> set | ins :: r -> collect_uses_ins r (add_uses (ins_uses ins) set)
@@ -579,7 +664,7 @@ def rec filter_dce_ins xs uses acc ch =
   | [] -> <list_rev acc, ch>
   | ins :: r ->
       let d = ins_dst ins in
-      if ins_is_pure ins && d >= 0 && not (int_mem d uses) then
+      if ins_is_pure ins && d >= 0 && not (iset_has d uses) then
         filter_dce_ins r uses acc true
       else
         filter_dce_ins r uses (ins :: acc) ch
@@ -628,7 +713,7 @@ def rec filter_reach_bbs bbs reach acc =
 def rec dce_loop iters bbs =
   if iters <= 0 then bbs
   else
-    let uses = collect_uses_bbs bbs [] in
+    let uses = collect_uses_bbs bbs (<>) in
     let <bbs2, ch> = filter_dce_bbs bbs uses [] false in
     if ch then dce_loop (iters - 1) bbs2 else bbs2
 
@@ -637,6 +722,276 @@ def opt_dce_fn f =
   let reach = reachable_bbs [0] blocks0 [] in
   let blocks1 = filter_reach_bbs blocks0 reach [] in
   <"mir_fn" | fid, name, params, rty, fx, dce_loop 3 blocks1>
+
+-- ── 5b. Pass 0: Loop-Carried Tuple Scalar Replacement (Loop SROA) ──────────
+-- Unpacks loop-carried wrapper tuples like `go (<i + 1, acc>)` into separate
+-- unboxed block parameters `(i : #i64, acc : ...)`, eliminating per-iteration
+-- heap Fork allocations and unlocking IV-BCE & Tier-3 Regions!
+
+def rec sroa_scan_ins xs fdefs bints bslices =
+  match xs with
+  | [] -> <fdefs, bints, bslices>
+  | <"i_alloc_fork" | d, _, a, b> :: r -> sroa_scan_ins r (imap_put d (<a, b>) fdefs) bints bslices
+  | <"i_box_int" | d, s> :: r -> sroa_scan_ins r fdefs (imap_put d s bints) bslices
+  | <"i_box_slice" | d, s> :: r -> sroa_scan_ins r fdefs bints (imap_put d s bslices)
+  | _ :: r -> sroa_scan_ins r fdefs bints bslices
+
+def rec sroa_collect_defs bbs fdefs bints bslices =
+  match bbs with
+  | [] -> <fdefs, bints, bslices>
+  | <"bb" | _, _, instrs, _> :: r ->
+      let <f2, bi2, bs2> = sroa_scan_ins instrs fdefs bints bslices in
+      sroa_collect_defs r f2 bi2 bs2
+  | _ :: r -> sroa_collect_defs r fdefs bints bslices
+
+def rec has_br_to_hdr bbs hdr_id =
+  match bbs with
+  | [] -> false
+  | <"bb" | _, _, _, <"t_br" | _, tb, _, fb, _>> :: r ->
+      if tb == hdr_id || fb == hdr_id then true else has_br_to_hdr r hdr_id
+  | _ :: r -> has_br_to_hdr r hdr_id
+
+def rec sroa_only_fork_uses_ins v xs =
+  match xs with
+  | [] -> true
+  | <"i_is_fork" | _, s> :: r when s == v -> sroa_only_fork_uses_ins v r
+  | <"i_fork_fst" | _, _, s> :: r when s == v -> sroa_only_fork_uses_ins v r
+  | <"i_fork_snd" | _, _, s> :: r when s == v -> sroa_only_fork_uses_ins v r
+  | ins :: r ->
+      if int_mem v (ins_uses ins) then false else sroa_only_fork_uses_ins v r
+
+def rec sroa_only_fork_uses_bbs v bbs =
+  match bbs with
+  | [] -> true
+  | <"bb" | _, _, instrs, term> :: r ->
+      if int_mem v (term_uses term) then false
+      else sroa_only_fork_uses_ins v instrs && sroa_only_fork_uses_bbs v r
+  | _ :: r -> sroa_only_fork_uses_bbs v r
+
+def rec sroa_edges_all_forks edges pos v_st fdefs =
+  match edges with
+  | [] -> true
+  | <_, args> :: r ->
+      let av = list_nth_int args pos in
+      (match imap_get av fdefs with
+       | <"some" | <fa, fb>> when fa != v_st && fb != v_st ->
+           sroa_edges_all_forks r pos v_st fdefs
+       | _ -> false)
+
+def rec sroa_edges_field_rep edges pos which fdefs bints bslices cur_rep =
+  match edges with
+  | [] -> cur_rep
+  | <_, args> :: r ->
+      let av = list_nth_int args pos in
+      let fv =
+        match imap_get av fdefs with
+        | <"some" | <fa, fb>> -> if which == 0 then fa else fb
+        | _ -> (-1)
+      in
+      let r1 =
+        match imap_get fv bints with
+        | <"some" | _> -> #i64
+        | _ ->
+            (match imap_get fv bslices with
+             | <"some" | _> -> #slice
+             | _ -> #tree)
+      in
+      let next_rep =
+        if cur_rep == #bot then r1
+        else if cur_rep == r1 then cur_rep
+        else #tree
+      in
+      sroa_edges_field_rep r pos which fdefs bints bslices next_rep
+
+def rec sroa_replace_bp_at bps pos p0 p1 idx acc =
+  match bps with
+  | [] -> list_rev acc
+  | h :: r ->
+      if idx == pos then sroa_replace_bp_at r pos p0 p1 (idx + 1) (p1 :: p0 :: acc)
+      else sroa_replace_bp_at r pos p0 p1 (idx + 1) (h :: acc)
+
+def sroa_unpack_val fv rep bints bslices =
+  if rep == #i64 then
+    match imap_get fv bints with | <"some" | raw> -> raw | _ -> fv
+  else if rep == #slice then
+    match imap_get fv bslices with | <"some" | raw> -> raw | _ -> fv
+  else fv
+
+def rec sroa_replace_args_at args pos r0 r1 fdefs bints bslices idx acc =
+  match args with
+  | [] -> list_rev acc
+  | av :: rest ->
+      if idx == pos then
+        let <fa, fb> = match imap_get av fdefs with | <"some" | p> -> p | _ -> <av, av> in
+        let a0 = sroa_unpack_val fa r0 bints bslices in
+        let a1 = sroa_unpack_val fb r1 bints bslices in
+        sroa_replace_args_at rest pos r0 r1 fdefs bints bslices (idx + 1) (a1 :: a0 :: acc)
+      else
+        sroa_replace_args_at rest pos r0 r1 fdefs bints bslices (idx + 1) (av :: acc)
+
+def rec sroa_rewrite_ins xs v_st vp0 r0 vp1 r1 acc =
+  match xs with
+  | [] -> list_rev acc
+  | <"i_is_fork" | d, s> :: r when s == v_st ->
+      sroa_rewrite_ins r v_st vp0 r0 vp1 r1 (<"i_const" | d, #bool, 1> :: acc)
+  | <"i_fork_fst" | d, rep, s> :: r when s == v_st ->
+      let ni =
+        if r0 == #i64 then <"i_box_int" | d, vp0>
+        else if r0 == #slice then <"i_box_slice" | d, vp0>
+        else <"i_copy" | d, rep, vp0>
+      in
+      sroa_rewrite_ins r v_st vp0 r0 vp1 r1 (ni :: acc)
+  | <"i_fork_snd" | d, rep, s> :: r when s == v_st ->
+      let ni =
+        if r1 == #i64 then <"i_box_int" | d, vp1>
+        else if r1 == #slice then <"i_box_slice" | d, vp1>
+        else <"i_copy" | d, rep, vp1>
+      in
+      sroa_rewrite_ins r v_st vp0 r0 vp1 r1 (ni :: acc)
+  | ins :: r -> sroa_rewrite_ins r v_st vp0 r0 vp1 r1 (ins :: acc)
+
+def rec sroa_apply_bbs bbs hdr_id pos v_st vp0 r0 vp1 r1 fdefs bints bslices acc =
+  match bbs with
+  | [] -> list_rev acc
+  | <"bb" | bid, bps, instrs, term> :: r ->
+      let bps2 =
+        if bid == hdr_id then sroa_replace_bp_at bps pos (<vp0, r0>) (<vp1, r1>) 0 []
+        else bps
+      in
+      let ins2 = sroa_rewrite_ins instrs v_st vp0 r0 vp1 r1 [] in
+      let term2 =
+        match term with
+        | <"t_jmp" | tgt, args> when tgt == hdr_id ->
+            <"t_jmp" | tgt, sroa_replace_args_at args pos r0 r1 fdefs bints bslices 0 []>
+        | _ -> term
+      in
+      sroa_apply_bbs r hdr_id pos v_st vp0 r0 vp1 r1 fdefs bints bslices (<"bb" | bid, bps2, ins2, term2> :: acc)
+  | x :: r -> sroa_apply_bbs r hdr_id pos v_st vp0 r0 vp1 r1 fdefs bints bslices (x :: acc)
+
+def rec sroa_try_bps bps pos hdr_id all_edges cur_bbs fdefs bints bslices nv =
+  match bps with
+  | [] -> <cur_bbs, nv, false>
+  | <v_st, #tree> :: rest ->
+      if sroa_edges_all_forks all_edges pos v_st fdefs && sroa_only_fork_uses_bbs v_st cur_bbs then
+        let r0 = sroa_edges_field_rep all_edges pos 0 fdefs bints bslices #bot in
+        let r1 = sroa_edges_field_rep all_edges pos 1 fdefs bints bslices #bot in
+        let r0f = if r0 == #bot then #tree else r0 in
+        let r1f = if r1 == #bot then #tree else r1 in
+        let bbs2 = sroa_apply_bbs cur_bbs hdr_id pos v_st nv r0f (nv + 1) r1f fdefs bints bslices [] in
+        <bbs2, nv + 2, true>
+      else
+        sroa_try_bps rest (pos + 1) hdr_id all_edges cur_bbs fdefs bints bslices nv
+  | _ :: rest -> sroa_try_bps rest (pos + 1) hdr_id all_edges cur_bbs fdefs bints bslices nv
+
+def rec sroa_scan_hdrs xs cur_bbs fdefs bints bslices nv changed =
+  match xs with
+  | [] -> <cur_bbs, changed>
+  | <"bb" | hdr_id, bps, _, _> :: rest ->
+      let <pres, backs> = find_loop_edges cur_bbs hdr_id [] [] in
+      if list_len pres >= 1 && list_len backs >= 1 && not (has_br_to_hdr cur_bbs hdr_id) then
+        let all_edges = list_concat [pres; backs] in
+        let <bbs2, nv2, ch> = sroa_try_bps bps 0 hdr_id all_edges cur_bbs fdefs bints bslices nv in
+        if ch then
+          let <fd2, bi2, bs2> = sroa_collect_defs bbs2 (<>) (<>) (<>) in
+          sroa_scan_hdrs rest bbs2 fd2 bi2 bs2 nv2 true
+        else
+          sroa_scan_hdrs rest cur_bbs fdefs bints bslices nv changed
+      else
+        sroa_scan_hdrs rest cur_bbs fdefs bints bslices nv changed
+  | _ :: rest -> sroa_scan_hdrs rest cur_bbs fdefs bints bslices nv changed
+
+def opt_loop_sroa_fn f =
+  let <"mir_fn" | fid, name, params, rty, fx, blocks> = f in
+  let <fdefs, bints, bslices> = sroa_collect_defs blocks (<>) (<>) (<>) in
+  let nv0 = max_vreg_in_bbs blocks (max_vreg_in_ps params 1) + 1 in
+  let <blocks2, ch> = sroa_scan_hdrs blocks blocks fdefs bints bslices nv0 false in
+  << "mir_fn" | fid, name, params, rty, fx, blocks2>, ch>
+
+-- ── 5c. Pass 4b: Tier-4 Static FBIP In-Place Fork Reuse (`opt_fbip_fn`) ─────
+
+def rec fbip_collect_ins xs set =
+  match xs with
+  | [] -> set
+  | <"i_alloc_fork" | d, _, _, _> :: t -> fbip_collect_ins t (iset_add d set)
+  | _ :: t -> fbip_collect_ins t set
+
+def rec fbip_collect_local_forks bbs set =
+  match bbs with
+  | [] -> set
+  | <"bb" | _, _, instrs, _> :: r -> fbip_collect_local_forks r (fbip_collect_ins instrs set)
+  | _ :: r -> fbip_collect_local_forks r set
+
+def rec fbip_mark_bad vs bad =
+  match vs with | [] -> bad | v :: r -> fbip_mark_bad r (iset_add v bad)
+
+def rec fbip_scan_use_ins bid xs bad owner_map cnt_map =
+  match xs with
+  | [] -> <bad, owner_map, cnt_map>
+  | <"i_fork_fst" | _, _, s> :: r ->
+      let bad2 = match imap_get s owner_map with | <"some" | ob> when ob != bid -> iset_add s bad | _ -> bad in
+      let om2 = imap_put s bid owner_map in
+      let c = match imap_get s cnt_map with | <"some" | n> -> n + 1 | _ -> 1 in
+      fbip_scan_use_ins bid r bad2 om2 (imap_put s c cnt_map)
+  | <"i_fork_snd" | _, _, s> :: r ->
+      let bad2 = match imap_get s owner_map with | <"some" | ob> when ob != bid -> iset_add s bad | _ -> bad in
+      let om2 = imap_put s bid owner_map in
+      let c = match imap_get s cnt_map with | <"some" | n> -> n + 1 | _ -> 1 in
+      fbip_scan_use_ins bid r bad2 om2 (imap_put s c cnt_map)
+  | ins :: r ->
+      fbip_scan_use_ins bid r (fbip_mark_bad (ins_uses ins) bad) owner_map cnt_map
+
+def rec fbip_scan_bbs bbs bad owner_map cnt_map =
+  match bbs with
+  | [] -> <bad, cnt_map>
+  | <"bb" | bid, _, instrs, term> :: r ->
+      let bad0 = fbip_mark_bad (term_uses term) bad in
+      let <bad1, om1, cm1> = fbip_scan_use_ins bid instrs bad0 owner_map cnt_map in
+      fbip_scan_bbs r bad1 om1 cm1
+  | _ :: r -> fbip_scan_bbs r bad owner_map cnt_map
+
+def rec fbip_rewrite_ins xs local_forks bad rem_cnt free_pool acc =
+  match xs with
+  | [] -> list_rev acc
+  | <"i_fork_fst" | d, rep, s> :: r ->
+      let <rc2, fp2> =
+        if iset_has s local_forks && not (iset_has s bad) then
+          let n = match imap_get s rem_cnt with | <"some" | k> -> k - 1 | _ -> 0 in
+          if n == 0 then <imap_put s 0 rem_cnt, s :: free_pool>
+          else <imap_put s n rem_cnt, free_pool>
+        else <rem_cnt, free_pool>
+      in
+      fbip_rewrite_ins r local_forks bad rc2 fp2 (<"i_fork_fst" | d, rep, s> :: acc)
+  | <"i_fork_snd" | d, rep, s> :: r ->
+      let <rc2, fp2> =
+        if iset_has s local_forks && not (iset_has s bad) then
+          let n = match imap_get s rem_cnt with | <"some" | k> -> k - 1 | _ -> 0 in
+          if n == 0 then <imap_put s 0 rem_cnt, s :: free_pool>
+          else <imap_put s n rem_cnt, free_pool>
+        else <rem_cnt, free_pool>
+      in
+      fbip_rewrite_ins r local_forks bad rc2 fp2 (<"i_fork_snd" | d, rep, s> :: acc)
+  | <"i_alloc_fork" | d, strat, a, b> :: r ->
+      (match free_pool with
+       | old_v :: fp_rest ->
+           fbip_rewrite_ins r local_forks bad rem_cnt fp_rest (<"i_reuse_fork" | d, old_v, a, b> :: acc)
+       | [] ->
+           fbip_rewrite_ins r local_forks bad rem_cnt free_pool (<"i_alloc_fork" | d, strat, a, b> :: acc))
+  | ins :: r ->
+      fbip_rewrite_ins r local_forks bad rem_cnt free_pool (ins :: acc)
+
+def rec fbip_rewrite_bbs bbs local_forks bad cnt_map acc =
+  match bbs with
+  | [] -> list_rev acc
+  | <"bb" | bid, bps, instrs, term> :: r ->
+      let ins2 = fbip_rewrite_ins instrs local_forks bad cnt_map [] [] in
+      fbip_rewrite_bbs r local_forks bad cnt_map (<"bb" | bid, bps, ins2, term> :: acc)
+  | x :: r -> fbip_rewrite_bbs r local_forks bad cnt_map (x :: acc)
+
+def opt_fbip_fn f =
+  let <"mir_fn" | fid, name, params, rty, fx, blocks> = f in
+  let local_forks = fbip_collect_local_forks blocks (<>) in
+  let <bad, cnt_map> = fbip_scan_bbs blocks (<>) (<>) (<>) in
+  <"mir_fn" | fid, name, params, rty, fx, fbip_rewrite_bbs blocks local_forks bad cnt_map []>
 
 -- ── 6. Whole-Module Optimization Driver ─────────────────────────────────────
 
@@ -647,11 +1002,37 @@ def rec collect_alloc_fns funcs acc =
       collect_alloc_fns r (if has_alloc then fid :: acc else acc)
   | _ :: r -> collect_alloc_fns r acc
 
+def rec merge_trivial_jmp_bbs xs all_bbs acc =
+  match xs with
+  | [] -> list_rev acc
+  | <"bb" | bid, bps, instrs, <"t_jmp" | tgt, []>> :: r when tgt != bid ->
+      (match find_bb tgt all_bbs with
+       | <"some" | <"bb" | _, [], tins, tterm>> ->
+           merge_trivial_jmp_bbs r all_bbs (<"bb" | bid, bps, list_concat [instrs; tins], tterm> :: acc)
+       | _ ->
+           merge_trivial_jmp_bbs r all_bbs (<"bb" | bid, bps, instrs, <"t_jmp" | tgt, []>> :: acc))
+  | b :: r -> merge_trivial_jmp_bbs r all_bbs (b :: acc)
+
+def opt_merge_jmp_fn f =
+  let <"mir_fn" | fid, name, params, rty, fx, blocks> = f in
+  let bbs1 = merge_trivial_jmp_bbs blocks blocks [] in
+  let reach = reachable_bbs [0] bbs1 [] in
+  <"mir_fn" | fid, name, params, rty, fx, filter_reach_bbs bbs1 reach []>
+
 def opt_one_fn alloc_fns f =
-  let f1 = opt_const_copy_fn f in
-  let f2 = opt_licm_bce_fn f1 in
-  let f3 = opt_regions_fn alloc_fns f2 in
-  opt_dce_fn f3
+  let f0 = opt_const_copy_fn f in
+  let <f1a, ch1> = opt_loop_sroa_fn f0 in
+  let f2 =
+    if ch1 then
+      let f1b = opt_merge_jmp_fn (opt_const_copy_fn f1a) in
+      let <f2a, ch2> = opt_loop_sroa_fn f1b in
+      if ch2 then opt_merge_jmp_fn (opt_const_copy_fn f2a) else f1b
+    else f0
+  in
+  let f3 = opt_licm_bce_fn f2 in
+  let f4 = opt_regions_fn alloc_fns f3 in
+  let f5 = opt_dce_fn f4 in
+  opt_fbip_fn f5
 
 def rec opt_all_fns alloc_fns xs acc =
   match xs with
@@ -682,8 +1063,16 @@ def rec bbs_have_region bbs =
       scan instrs || bbs_have_region r
   | _ :: r -> bbs_have_region r
 
+def rec bbs_have_alloc_fork bbs =
+  match bbs with
+  | [] -> false
+  | <"bb" | _, _, instrs, _> :: r ->
+      let rec scan xs = match xs with | [] -> false | <"i_alloc_fork" | _, _, _, _> :: _ -> true | _ :: t -> scan t in
+      scan instrs || bbs_have_alloc_fork r
+  | _ :: r -> bbs_have_alloc_fork r
+
 spec mir_optimize
-  "SSA MIR optimizer: constant/copy prop, LICM + IV bounds-check elimination, Tier-3 loop regions, and DCE."
+  "SSA MIR optimizer: Loop SROA, constant/copy prop, LICM + IV bounds-check elimination, Tier-3 loop regions, Tier-4 FBIP reuse, and DCE."
   status implemented
   caps []
   accept "IV-BCE hoists buf_ptr and replaces checked bytes.at with 1-insn i_load_u8" =
@@ -704,6 +1093,45 @@ spec mir_optimize
              mir_verify m2 && bbs_have_load_u8 bbs
          | _ -> false)
     | _ -> false
+  accept "Loop SROA unpacks tuple-state byte loops to zero heap allocs + 1-insn i_load_u8" =
+    let m =
+      <"mir_mod" | "test/sroa", <"profile" | #none, #closed, #single, true>, #mode_b, [], [
+        <"mir_fn" | 0, "m0$f", [<1, #slice>], #i64, <"fx" | true, true, false>, [
+          <"bb" | 0, [], [
+            <"i_buf_len" | 2, 1>;
+            <"i_const" | 3, #i64, 0>;
+            <"i_box_int" | 4, 3>;
+            <"i_alloc_fork" | 5, #heap, 4, 4>
+          ], <"t_jmp" | 1, [5]>>;
+          <"bb" | 1, [<6, #tree>], [
+            <"i_is_fork" | 7, 6>
+          ], <"t_br" | 7, 2, [], 5, []>>;
+          <"bb" | 2, [], [
+            <"i_fork_fst" | 8, #tree, 6>;
+            <"i_fork_snd" | 9, #tree, 6>;
+            <"i_unbox_int" | 10, 8>;
+            <"i_unbox_int" | 11, 9>;
+            <"i_cmp" | 12, "ge", 10, 2>
+          ], <"t_br" | 12, 3, [], 4, []>>;
+          <"bb" | 3, [], [], <"t_ret" | 11>>;
+          <"bb" | 4, [], [
+            <"i_buf_at" | 13, 1, 10, true>;
+            <"i_const" | 14, #i64, 1>;
+            <"i_binop" | 15, #i64, "+", 10, 14>;
+            <"i_binop" | 16, #i64, "+", 11, 13>;
+            <"i_box_int" | 17, 15>;
+            <"i_box_int" | 18, 16>;
+            <"i_alloc_fork" | 19, #heap, 17, 18>
+          ], <"t_jmp" | 1, [19]>>;
+          <"bb" | 5, [], [<"i_const" | 20, #i64, 0>], <"t_ret" | 20>>
+        ]>
+      ], 0>
+    in
+    let m2 = mir_optimize m in
+    (match m2 with
+     | <"mir_mod" | _, _, _, _, [<"mir_fn" | _, _, _, _, _, bbs>], _> ->
+         mir_verify m2 && not (bbs_have_alloc_fork bbs) && bbs_have_load_u8 bbs
+     | _ -> false)
   accept "Tier-3 region inference inserts O(1) region_enter/exit around non-escaping allocating loops" =
     let src =
       "def mk x = <x, <> >\n"

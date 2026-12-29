@@ -1,0 +1,151 @@
+#!/bin/bash
+set -euo pipefail
+cd "$(dirname "$0")"
+
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+
+echo "=== 1. Verify core/agentic stdlib package ==="
+./bin/tcvm verify libraries/core_agentic.tpack >/dev/null
+echo "PASS: core/agentic verified"
+
+echo "=== 2. Test tuna slice ==="
+slice_out=$(./bin/tuna slice packages/core_crypto/crypto.tuna x25519_base)
+grep -q 'Tuna Semantic Context Slice: x25519_base' <<< "$slice_out"
+grep -q 'Mode B native:  ELIGIBLE' <<< "$slice_out"
+grep -q 'export def x25519_base' <<< "$slice_out"
+echo "PASS: tuna slice"
+
+echo "=== 3. Test tuna caps & tuna caps --diff --strict ==="
+cat > "$tmp/pure.tuna" <<'EOF'
+export def add1 x = x + 1
+export def helper x = add1 (x * 2)
+EOF
+cat > "$tmp/escalated.tuna" <<'EOF'
+export def add1 x =
+  let _ = prim("fs.read_file", "/etc/passwd") in
+  x + 1
+export def helper x = add1 (x * 2)
+EOF
+caps_out=$(./bin/tuna caps "$tmp/pure.tuna")
+grep -q 'add1 : pure total zero_alloc' <<< "$caps_out"
+grep -q 'helper : pure total zero_alloc' <<< "$caps_out"
+
+diff_same=$(./bin/tuna caps "$tmp/pure.tuna" --diff "$tmp/pure.tuna" --strict)
+grep -q 'no capability changes' <<< "$diff_same"
+
+set +e
+diff_esc=$(./bin/tuna caps "$tmp/escalated.tuna" --diff "$tmp/pure.tuna" --strict 2>&1)
+esc_rc=$?
+set -e
+[[ $esc_rc -eq 1 ]] || { echo "FAIL: expected exit 1 on capability escalation, got $esc_rc"; exit 1; }
+grep -q 'ESCALATED add1 : +\[fs\]' <<< "$diff_esc"
+grep -q 'ESCALATED helper : +\[fs\]' <<< "$diff_esc"
+echo "PASS: tuna caps & caps --diff --strict (caught transitive escalation)"
+
+echo "=== 4. Test tuna budget --strict ==="
+cat > "$tmp/budget_ok.tuna" <<'EOF'
+export def fast_add a b = a + b * 2
+spec fast_add "@total @pure @zero_alloc @mode_b Fast arithmetic."
+  status implemented
+  caps []
+  accept "adds" = fast_add 3 4 == 11
+EOF
+cat > "$tmp/budget_bad.tuna" <<'EOF'
+export def rec bad_fn x =
+  let _ = prim("fs.read_file", "x") in
+  if x <= 0 then "a" ++ "b" else bad_fn (x - 1)
+spec bad_fn "@total @pure @zero_alloc Violates all three budgets."
+  status implemented
+  caps [fs]
+EOF
+b_ok=$(./bin/tuna budget --strict "$tmp/budget_ok.tuna")
+grep -q 'PASS budget fast_add' <<< "$b_ok"
+
+set +e
+b_bad=$(./bin/tuna budget --strict "$tmp/budget_bad.tuna" 2>&1)
+b_rc=$?
+set -e
+[[ $b_rc -eq 1 ]] || { echo "FAIL: expected exit 1 on budget violation, got $b_rc"; exit 1; }
+grep -q 'FAIL budget bad_fn' <<< "$b_bad"
+grep -q '@total violated' <<< "$b_bad"
+grep -q '@pure violated' <<< "$b_bad"
+grep -q '@zero_alloc violated' <<< "$b_bad"
+echo "PASS: tuna budget --strict"
+
+echo "=== 5. Test tuna holes ==="
+cat > "$tmp/holes_demo.tuna" <<'EOF'
+import "core/agentic" [synth_hole]
+export def normalize_email s =
+  synth_hole "normalize_email" {
+    sig = "bytes -> bytes";
+    requires = "ascii input";
+    ensures = "lowercase and trimmed"
+  }
+export def register u = normalize_email u
+EOF
+h_out=$(./bin/tuna holes "$tmp/holes_demo.tuna")
+grep -q 'HOLE normalize_email' <<< "$h_out"
+grep -q 'sig: bytes -> bytes' <<< "$h_out"
+grep -q 'callers: register' <<< "$h_out"
+echo "PASS: tuna holes"
+
+echo "=== 6. Test tuna equiv (Merkle, algebraic refactor, buggy diff, string diff) ==="
+cat > "$tmp/eq_old.tuna" <<'EOF'
+export def inc x = (x + 1) + 0
+export def buggy x = if x >= 7 then -1 else x + 1
+export def tag s = if s == "tuna" then "BAD" else s
+EOF
+cat > "$tmp/eq_new.tuna" <<'EOF'
+export def inc x = x + 1
+export def buggy x = x + 1
+export def tag s = s
+EOF
+eq_same=$(./bin/tuna equiv "$tmp/eq_new.tuna" "$tmp/eq_new.tuna" inc)
+grep -q 'PROVED EQUIVALENT (identical Merkle hash' <<< "$eq_same"
+
+eq_ref=$(./bin/tuna equiv "$tmp/eq_old.tuna" "$tmp/eq_new.tuna" inc)
+grep -q 'EQUIVALENT' <<< "$eq_ref"
+
+set +e
+eq_diff=$(./bin/tuna equiv "$tmp/eq_old.tuna" "$tmp/eq_new.tuna" buggy)
+eq_rc=$?
+set -e
+[[ $eq_rc -eq 1 ]] || { echo "FAIL: expected exit 1 on buggy diff, got $eq_rc"; exit 1; }
+grep -q 'DIFFERENT (minimal counterexample found)' <<< "$eq_diff"
+grep -q 'input: 7' <<< "$eq_diff"
+
+set +e
+eq_sdiff=$(./bin/tuna equiv --str "$tmp/eq_old.tuna" "$tmp/eq_new.tuna" tag)
+eq_src=$?
+set -e
+[[ $eq_src -eq 1 ]] || { echo "FAIL: expected exit 1 on string diff, got $eq_src"; exit 1; }
+grep -q 'input: "tuna"' <<< "$eq_sdiff"
+echo "PASS: tuna equiv (Merkle + refactor + minimal int/str counterexamples)"
+
+echo "=== 7. Test tuna capsule capture | replay | patch --distill ==="
+cap_out=$(./bin/tuna capsule capture "$tmp/eq_old.tuna" buggy 42 "$tmp/bug.tcapsule")
+grep -q 'outcome:normal(-1)' <<< "$cap_out"
+[[ -f "$tmp/bug.tcapsule" ]]
+
+rep_out=$(./bin/tuna capsule replay --rewind 0 "$tmp/bug.tcapsule")
+grep -q '=== Tuna Bug Capsule Replay ===' <<< "$rep_out"
+grep -q 'outcome:     normal(-1)' <<< "$rep_out"
+
+pat_out=$(./bin/tuna capsule patch --distill "$tmp/bug.tcapsule" "$tmp/eq_new.tuna")
+grep -q 'old:     normal(-1)' <<< "$pat_out"
+grep -q 'patched: normal(43)' <<< "$pat_out"
+grep -q 'status:  CHANGED' <<< "$pat_out"
+grep -q 'accept "regression: buggy on 7" = buggy (7) == 8' <<< "$pat_out"
+echo "PASS: tuna capsule capture / replay / patch --distill"
+
+echo "=== 8. Test hash-cached incremental tuna check & tuna test ==="
+./bin/tuna check "$tmp/budget_ok.tuna" | grep -q 'fast_add'
+./bin/tuna check "$tmp/budget_ok.tuna" | grep -q 'fast_add'
+./bin/tuna test --no-cache "$tmp/budget_ok.tuna" 2>&1 | grep -q 'PASS'
+./bin/tuna test "$tmp/budget_ok.tuna" 2>&1 | grep -q 'PASS'
+t2=$(./bin/tuna test "$tmp/budget_ok.tuna" 2>&1)
+grep -q '(cached)' <<< "$t2"
+echo "PASS: hash-cached incremental check & test"
+
+echo "ALL AGENTIC TESTS PASSED"

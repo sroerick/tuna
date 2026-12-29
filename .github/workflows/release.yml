@@ -41,6 +41,7 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      packages: write
     steps:
       - name: Checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -49,6 +50,26 @@ jobs:
         run: |
           chmod +x scripts/release.sh
           ./scripts/release.sh "${GITHUB_REF_NAME}"
+
+      - name: Log in to GHCR
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build & push portable Tuna SDK container (for macOS / Windows / CI)
+        run: |
+          OWNER_LOWER="$(printf '%s' "${GITHUB_REPOSITORY_OWNER}" | tr '[:upper:]' '[:lower:]')"
+          TAR="dist/tuna-${GITHUB_REF_NAME}-linux-x86_64.tar.gz"
+          docker build --platform linux/amd64 \
+            --build-arg "TUNA_TARBALL=${TAR}" \
+            -t "ghcr.io/${OWNER_LOWER}/tuna:${GITHUB_REF_NAME}" \
+            -t "ghcr.io/${OWNER_LOWER}/tuna:latest" .
+          docker run --rm --platform linux/amd64 "ghcr.io/${OWNER_LOWER}/tuna:${GITHUB_REF_NAME}" \
+            sh -c 'tuna build /opt/tuna/examples/hello.tuna /tmp/hello && test "$(/tmp/hello world)" = "hello, world"'
+          docker push "ghcr.io/${OWNER_LOWER}/tuna:${GITHUB_REF_NAME}"
+          docker push "ghcr.io/${OWNER_LOWER}/tuna:latest"
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2

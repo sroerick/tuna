@@ -1,18 +1,18 @@
 -- core/mir: Whole-Program Typed Block-Parameter SSA / Ownership MIR (caps [])
 --
--- Implements Phase 1 of COMPILER_ARCHITECTURE.md §3:
---   * Block-parameter SSA basic blocks (<"bb" | bb_id, params, instrs, term>)
---   * Orthogonal Rep (#i64, #bool, #slice, #tree) & AllocStrategy (#scalar, #region, #heap)
---   * AST -> MIR lowering via core/source_check_parse:
---       - Bottom-up #bot-initialized representation inference (no #tree poisoning, no 80-def cap)
---       - Contification of local `let rec`s into register-resident SSA loops
---       - Top-level self-tail-recursion -> SSA loops + true sibling/mutual tailcalls
---       - Structural pattern matching (leaf, fork/tuple, cons/list, num, bool)
---       - Static Profile(Program) & Mode B certification check (`mir_check_mode_b`)
+-- Implements COMPILER_ARCHITECTURE.md §3 for full pure Tuna & multi-module builds:
+--   * Lazy multi-module loading, namespace qualification & AST reachability tree-shaking
+--   * Full Tuna AST desugaring (rose trees, records, let?, when guards, cond, const ++ fold)
+--   * Contification of tail-recursive local `let rec`s into register-resident SSA loops
+--   * General lambda-lifting & closure conversion for non-tail local fns, `e_fn`,
+--     partial applications, and first-class function values
+--   * Bottom-up #bot-initialized representation inference (#i64, #bool, #slice, #tree)
+--   * Complete pattern matching (leaf, stem, fork, cons, list, rose, num, bool, str, kw, guards)
+--   * Static Profile(Program) & Mode B certification check (`mir_check_mode_b`)
 --   * Built-in SSA well-formedness verifier (`mir_verify`)
 
 import "core/std" [
-  list_len, list_rev, list_concat, kv_get, bytes_len
+  list_len, list_rev, list_concat, kv_get, bytes_len, int_to_bytes
 ]
 import "core/source_check_parse" [parse_source_items]
 
@@ -26,6 +26,18 @@ def rec int_map_get k m =
   | <k0, v> :: t -> if k0 == k then <"some" | v> else int_map_get k t
   | _ :: t -> int_map_get k t
 
+def rec str_mem s xs =
+  match xs with
+  | [] -> false
+  | h :: t -> if h == s then true else str_mem s t
+
+def rec list_take_n n xs acc =
+  if n <= 0 then <list_rev acc, xs>
+  else
+    match xs with
+    | [] -> <list_rev acc, []>
+    | h :: t -> list_take_n (n - 1) t (h :: acc)
+
 def collect_app expr =
   let rec go e acc =
     match e with
@@ -34,6 +46,11 @@ def collect_app expr =
     | _ -> <"app_other" | e, acc>
   in
   go expr []
+
+def rec rebuild_app f args =
+  match args with
+  | [] -> f
+  | a :: rest -> rebuild_app (<"e_app" | f, a>) rest
 
 export def rep_unify t1 t2 =
   if t1 == #bot then t2
@@ -53,34 +70,721 @@ def is_int_prim2 p =
   || p == "int.band" || p == "int.bor" || p == "int.bxor"
   || p == "int.shl" || p == "int.shr" || p == "int.ashr" || p == "int.cmp"
 
-def std_sig cname =
+-- 1-line core/std primitive wrappers that inline directly to MIR ops when called at full arity
+def std_prim_inline orig =
   cond
-  | cname == "int_to_bytes" -> <"some" | [#i64], #slice>
-  | cname == "bytes_len"    -> <"some" | [#slice], #i64>
-  | cname == "bytes_at"     -> <"some" | [#slice; #i64], #i64>
-  | cname == "bytes_slice"  -> <"some" | [#slice; #i64; #i64], #slice>
-  | cname == "bytes_repeat" -> <"some" | [#i64; #slice], #slice>
-  | cname == "bytes_eq"     -> <"some" | [#slice; #slice], #bool>
-  | cname == "int_add" || cname == "int_sub" || cname == "int_mul"
-    || cname == "int_band" || cname == "int_bor" || cname == "int_bxor"
-    || cname == "int_shl" || cname == "int_shr" || cname == "int_ashr" ->
-      <"some" | [#i64; #i64], #i64>
-  | cname == "int_bnot"     -> <"some" | [#i64], #i64>
+  | orig == "bytes_len"    -> <"some" | "bytes.len", 1>
+  | orig == "bytes_at"     -> <"some" | "bytes.at", 2>
+  | orig == "bytes_slice"  -> <"some" | "bytes.slice", 3>
+  | orig == "bytes_find"   -> <"some" | "bytes.find", 2>
+  | orig == "bytes_eq"     -> <"some" | "bytes.eq", 2>
+  | orig == "bytes_repeat" -> <"some" | "bytes.repeat", 2>
+  | orig == "int_to_bytes" -> <"some" | "int.to_bytes", 1>
+  | orig == "int_add"      -> <"some" | "int.add", 2>
+  | orig == "int_sub"      -> <"some" | "int.sub", 2>
+  | orig == "int_mul"      -> <"some" | "int.mul", 2>
+  | orig == "int_band"     -> <"some" | "int.band", 2>
+  | orig == "int_bor"      -> <"some" | "int.bor", 2>
+  | orig == "int_bxor"     -> <"some" | "int.bxor", 2>
+  | orig == "int_bnot"     -> <"some" | "int.bnot", 1>
+  | orig == "int_shl"      -> <"some" | "int.shl", 2>
+  | orig == "int_shr"      -> <"some" | "int.shr", 2>
+  | orig == "int_ashr"     -> <"some" | "int.ashr", 2>
   | _ -> <"none" |>
 
-def rec add_imps imps acc =
+def rec fold_pat_list ps =
+  match ps with | [] -> <"p_leaf" |> | h :: t -> <"p_fork" | h, fold_pat_list t>
+
+def rec fold_expr_list xs =
+  match xs with | [] -> <"e_leaf" |> | h :: t -> <"e_fork" | h, fold_expr_list t>
+
+def rec fold_record_expr fs =
+  match fs with
+  | [] -> <"e_leaf" |>
+  | <k, v> :: rest -> <"e_fork" | <"e_fork" | <"e_str" | k>, v>, fold_record_expr rest>
+  | _ :: rest -> fold_record_expr rest
+
+def rec fold_tuple_vars vs =
+  match vs with
+  | [] -> <"e_leaf" |>
+  | [x] -> <"e_var" | x>
+  | x :: rest -> <"e_fork" | <"e_var" | x>, fold_tuple_vars rest>
+
+def rec fold_tuple_pats vs =
+  match vs with
+  | [] -> <"p_wild" |>
+  | [x] -> <"p_var" | x>
+  | x :: rest -> <"p_fork" | <"p_var" | x>, fold_tuple_pats rest>
+
+def rec pat_bind_list f ps acc =
+  match ps with
+  | [] -> acc
+  | h :: t -> pat_bind_list f t (f h acc)
+
+def rec pat_bind_vars pat acc =
+  match pat with
+  | <"p_var" | v> -> v :: acc
+  | <"p_fork" | a, b> -> pat_bind_vars b (pat_bind_vars a acc)
+  | <"p_cons" | a, b> -> pat_bind_vars b (pat_bind_vars a acc)
+  | <"p_stem" | a> -> pat_bind_vars a acc
+  | <"p_list" | ps> -> pat_bind_list pat_bind_vars ps acc
+  | <"p_rose" | _, ps> -> pat_bind_list pat_bind_vars ps acc
+  | _ -> acc
+
+-- ── 2. Lazy Multi-Module Loading, Qualification & Reachability Tree-Shaking ─
+
+def rec add_mod_imps pkg imps acc =
   match imps with
   | [] -> acc
-  | <orig, loc> :: rest -> add_imps rest (map_put loc orig acc)
-  | _ :: rest -> add_imps rest acc
+  | <orig, loc> :: rest -> add_mod_imps pkg rest (map_put loc (<pkg, orig>) acc)
+  | _ :: rest -> add_mod_imps pkg rest acc
 
-def rec extract_std_map items acc =
+def rec build_mod_tables items imps defs =
   match items with
-  | [] -> acc
-  | <"import" | "core/std", imps> :: rest -> extract_std_map rest (add_imps imps acc)
-  | _ :: rest -> extract_std_map rest acc
+  | [] -> <imps, defs>
+  | <"import" | pkg, xs> :: rest -> build_mod_tables rest (add_mod_imps pkg xs imps) defs
+  | <"def" | nm, ex, ir, ps, body> :: rest ->
+      build_mod_tables rest imps (map_put nm (<"def" | nm, ex, ir, ps, body>) defs)
+  | _ :: rest -> build_mod_tables rest imps defs
 
--- ── 2. Static Mode-B Profile & Certification Check ──────────────────────────
+def rec qual_list f xs deps acc =
+  match xs with
+  | [] -> <list_rev acc, deps>
+  | h :: t ->
+      let <h2, d2> = f h deps in
+      qual_list f t d2 (h2 :: acc)
+
+def rec qual_fields f fs deps acc =
+  match fs with
+  | [] -> <list_rev acc, deps>
+  | <k, v> :: t ->
+      let <v2, d2> = f v deps in
+      qual_fields f t d2 (<k, v2> :: acc)
+  | _ :: t -> qual_fields f t deps acc
+
+def rec qual_arms qe bound arms deps acc =
+  match arms with
+  | [] -> <list_rev acc, deps>
+  | <"arm" | pat, g, body> :: rest ->
+      let b2 = pat_bind_vars pat bound in
+      let <g2, d1> =
+        match g with
+        | <ge> -> let <ge2, d0> = qe b2 ge deps in <<ge2>, d0>
+        | _ -> <<>, deps>
+      in
+      let <body2, d2> = qe b2 body d1 in
+      qual_arms qe bound rest d2 (<"arm" | pat, g2, body2> :: acc)
+  | _ :: rest -> qual_arms qe bound rest deps acc
+
+def qual_name mod_name mod_id mod_defs imp_map mod_ids name deps =
+  match kv_get name mod_defs with
+  | <"some" | _> ->
+      let q = "m" ++ int_to_bytes mod_id ++ "$" ++ name in
+      <q, <mod_name, name> :: deps>
+  | _ ->
+      (match kv_get name imp_map with
+       | <"some" | <pkg, orig>> ->
+           (match kv_get pkg mod_ids with
+            | <"some" | tid> ->
+                let q = "m" ++ int_to_bytes tid ++ "$" ++ orig in
+                <q, <pkg, orig> :: deps>
+            | _ -> <name, deps>)
+       | _ -> <name, deps>)
+
+def rec qual_expr qctx bound expr deps =
+  let <mod_name, mod_id, mod_defs, imp_map, mod_ids> = qctx in
+  let qe = qual_expr qctx in
+  match expr with
+  | <"e_num" | _> -> <expr, deps>
+  | <"e_bool" | _> -> <expr, deps>
+  | <"e_leaf" |> -> <expr, deps>
+  | <"e_str" | _> -> <expr, deps>
+  | <"e_kw" | _> -> <expr, deps>
+  | <"e_var" | v> ->
+      if str_mem v bound then <expr, deps>
+      else
+        let <q, d2> = qual_name mod_name mod_id mod_defs imp_map mod_ids v deps in
+        << "e_var" | q>, d2>
+  | <"e_neg" | e> ->
+      let <e2, d2> = qe bound e deps in
+      << "e_neg" | e2>, d2>
+  | <"e_not" | e> ->
+      let <e2, d2> = qe bound e deps in
+      << "e_not" | e2>, d2>
+  | <"e_stem" | e> ->
+      let <e2, d2> = qe bound e deps in
+      << "e_stem" | e2>, d2>
+  | <"e_fork" | a, b> ->
+      let <a2, d1> = qe bound a deps in
+      let <b2, d2> = qe bound b d1 in
+      << "e_fork" | a2, b2>, d2>
+  | <"e_cons" | a, b> ->
+      let <a2, d1> = qe bound a deps in
+      let <b2, d2> = qe bound b d1 in
+      << "e_cons" | a2, b2>, d2>
+  | <"e_list" | xs> ->
+      let <xs2, d2> = qual_list (qe bound) xs deps [] in
+      << "e_list" | xs2>, d2>
+  | <"e_rose" | tag, xs> ->
+      let <xs2, d2> = qual_list (qe bound) xs deps [] in
+      << "e_rose" | tag, xs2>, d2>
+  | <"e_record" | fs> ->
+      let <fs2, d2> = qual_fields (qe bound) fs deps [] in
+      << "e_record" | fs2>, d2>
+  | <"e_field" | lhs, fname> ->
+      let <l2, d2> = qe bound lhs deps in
+      << "e_field" | l2, fname>, d2>
+  | <"e_binop" | op, a, b> ->
+      let <a2, d1> = qe bound a deps in
+      let <b2, d2> = qe bound b d1 in
+      -- Compile-time constant string concatenation folding (folds byte_table, crc32_lut, etc.!)
+      (match <op, a2, b2> with
+       | <"++", <"e_str" | sa>, <"e_str" | sb>> -> << "e_str" | sa ++ sb>, d2>
+       | _ -> << "e_binop" | op, a2, b2>, d2>)
+  | <"e_prim" | pname, args> ->
+      let <args2, d2> = qual_list (qe bound) args deps [] in
+      << "e_prim" | pname, args2>, d2>
+  | <"e_app" | _, _> ->
+      (match collect_app expr with
+       | <"call" | nm, args> ->
+           -- Inline 1-line core/std prim wrappers directly at full arity!
+           let std_hit =
+             if str_mem nm bound || kv_get nm mod_defs != <"none" |> then <"none" |>
+             else
+               match kv_get nm imp_map with
+               | <"some" | <"core/std", orig>> ->
+                   (match std_prim_inline orig with
+                    | <"some" | pname, ar> when list_len args == ar -> <"some" | pname>
+                    | _ -> <"none" |>)
+               | _ -> <"none" |>
+           in
+           (match std_hit with
+            | <"some" | pname> ->
+                let <args2, d2> = qual_list (qe bound) args deps [] in
+                << "e_prim" | pname, args2>, d2>
+            | _ ->
+                let <head2, d1> =
+                  if str_mem nm bound then << "e_var" | nm>, deps>
+                  else
+                    let <q, d0> = qual_name mod_name mod_id mod_defs imp_map mod_ids nm deps in
+                    << "e_var" | q>, d0>
+                in
+                let <args2, d2> = qual_list (qe bound) args d1 [] in
+                <rebuild_app head2 args2, d2>)
+       | <"app_other" | fe, args> ->
+           let <fe2, d1> = qe bound fe deps in
+           let <args2, d2> = qual_list (qe bound) args d1 [] in
+           <rebuild_app fe2 args2, d2>)
+  | <"e_fn" | ps, b> ->
+      let <b2, d2> = qe (list_concat [ps; bound]) b deps in
+      << "e_fn" | ps, b2>, d2>
+  | <"e_let" | nm, is_rec, ps, v, b> ->
+      let vb = if is_rec then nm :: list_concat [ps; bound] else list_concat [ps; bound] in
+      let <v2, d1> = qe vb v deps in
+      let <b2, d2> = qe (nm :: bound) b d1 in
+      << "e_let" | nm, is_rec, ps, v2, b2>, d2>
+  | <"e_let_pat" | pat, v, b> ->
+      let <v2, d1> = qe bound v deps in
+      let <b2, d2> = qe (pat_bind_vars pat bound) b d1 in
+      << "e_let_pat" | pat, v2, b2>, d2>
+  | <"e_let_try" | pat, v, b> ->
+      -- Desugar `let? pat = v in b` directly during qualification
+      let <v2, d1> = qe bound v deps in
+      let <b2, d2> = qe (pat_bind_vars pat bound) b d1 in
+      let desug =
+        <"e_match" | v2, [
+          <"arm" | <"p_rose" | "ok", [pat]>, <>, b2>;
+          <"arm" | <"p_var" | "__ltq">, <>, <"e_var" | "__ltq">>
+        ]>
+      in
+      <desug, d2>
+  | <"e_match" | s, arms> ->
+      let <s2, d1> = qe bound s deps in
+      let <arms2, d2> = qual_arms qe bound arms d1 [] in
+      << "e_match" | s2, arms2>, d2>
+  | _ -> <expr, deps>
+
+def rec assign_mod_ids mods id acc =
+  match mods with
+  | [] -> acc
+  | <mname, _> :: rest -> assign_mod_ids rest (id + 1) (map_put mname id acc)
+  | _ :: rest -> assign_mod_ids rest id acc
+
+def load_module mod_name mod_sources mod_ids parsed_cache =
+  match kv_get mod_name parsed_cache with
+  | <"some" | entry> -> <"ok" | entry, parsed_cache>
+  | _ ->
+      (match kv_get mod_name mod_sources with
+       | <"some" | src> ->
+           (match parse_source_items src with
+            | <"ok" | items> ->
+                let <imps, defs> = build_mod_tables items [] [] in
+                let mid = match kv_get mod_name mod_ids with | <"some" | i> -> i | _ -> 0 in
+                let entry = <mid, imps, defs> in
+                <"ok" | entry, map_put mod_name entry parsed_cache>
+            | <"err" | msg> -> <"err" | mod_name ++ ": " ++ msg>
+            | _ -> <"err" | mod_name ++ ": parse failed">)
+       | _ -> <"none" |>)
+
+def rec reach_bfs work mod_sources mod_ids parsed_cache seen collected =
+  match work with
+  | [] -> <"ok" | list_rev collected>
+  | <mname, fname> :: rest ->
+      let key = mname ++ "::" ++ fname in
+      if str_mem key seen then
+        reach_bfs rest mod_sources mod_ids parsed_cache seen collected
+      else
+        let seen2 = key :: seen in
+        (match load_module mname mod_sources mod_ids parsed_cache with
+         | <"err" | msg> -> <"err" | msg>
+         | <"none" |> ->
+             reach_bfs rest mod_sources mod_ids parsed_cache seen2 collected
+         | <"ok" | <mid, imps, defs>, pc2> ->
+             (match kv_get fname defs with
+              | <"some" | <"def" | _, ex, ir, ps, body>> ->
+                  let qctx = <mname, mid, defs, imps, mod_ids> in
+                  let <body2, deps> = qual_expr qctx ps body [] in
+                  let qname = "m" ++ int_to_bytes mid ++ "$" ++ fname in
+                  let qdef = <"def" | qname, ex, ir, ps, body2> in
+                  reach_bfs (list_concat [deps; rest]) mod_sources mod_ids pc2 seen2 (qdef :: collected)
+              | _ ->
+                  reach_bfs rest mod_sources mod_ids pc2 seen2 collected))
+  | _ :: rest -> reach_bfs rest mod_sources mod_ids parsed_cache seen collected
+
+-- ── 3. Contifiability Check, Free Variables & Lambda-Lifting / Closure Conv ─
+
+def rec expr_refs_list f xs =
+  match xs with | [] -> false | h :: t -> f h || expr_refs_list f t
+
+def rec expr_refs_fields f fs =
+  match fs with
+  | [] -> false
+  | <_, v> :: t -> f v || expr_refs_fields f t
+  | _ :: t -> expr_refs_fields f t
+
+def rec expr_refs_arms f nm arms =
+  match arms with
+  | [] -> false
+  | <"arm" | pat, g, body> :: r ->
+      let g_hit = match g with | <ge> -> f ge | _ -> false in
+      let b_hit = if str_mem nm (pat_bind_vars pat []) then false else f body in
+      g_hit || b_hit || expr_refs_arms f nm r
+  | _ :: r -> expr_refs_arms f nm r
+
+def rec expr_refs_var nm expr =
+  let f = expr_refs_var nm in
+  match expr with
+  | <"e_var" | v> -> v == nm
+  | <"e_neg" | e> -> f e
+  | <"e_not" | e> -> f e
+  | <"e_stem" | e> -> f e
+  | <"e_fork" | a, b> -> f a || f b
+  | <"e_cons" | a, b> -> f a || f b
+  | <"e_list" | xs> -> expr_refs_list f xs
+  | <"e_rose" | _, xs> -> expr_refs_list f xs
+  | <"e_record" | fs> -> expr_refs_fields f fs
+  | <"e_field" | l, _> -> f l
+  | <"e_binop" | _, a, b> -> f a || f b
+  | <"e_prim" | _, args> -> expr_refs_list f args
+  | <"e_app" | fa, a> -> f fa || f a
+  | <"e_fn" | ps, b> -> if str_mem nm ps then false else f b
+  | <"e_let" | ln, ir, ps, v, b> ->
+      let vh = if (ir && ln == nm) || str_mem nm ps then false else f v in
+      let bh = if ln == nm then false else f b in
+      vh || bh
+  | <"e_let_pat" | pat, v, b> ->
+      f v || (if str_mem nm (pat_bind_vars pat []) then false else f b)
+  | <"e_match" | s, arms> -> f s || expr_refs_arms f nm arms
+  | _ -> false
+
+def rec check_tail_arms f nm arms =
+  match arms with
+  | [] -> true
+  | <"arm" | pat, g, body> :: r ->
+      let g_ok = match g with | <ge> -> not (expr_refs_var nm ge) | _ -> true in
+      let b_ok = if str_mem nm (pat_bind_vars pat []) then true else f body in
+      g_ok && b_ok && check_tail_arms f nm r
+  | _ :: r -> check_tail_arms f nm r
+
+def rec check_only_tail_calls nm arity expr =
+  let f = check_only_tail_calls nm arity in
+  match expr with
+  | <"e_app" | _, _> ->
+      (match collect_app expr with
+       | <"call" | fc, args> when fc == nm ->
+           list_len args == arity && not (expr_refs_list (expr_refs_var nm) args)
+       | _ -> not (expr_refs_var nm expr))
+  | <"e_let" | ln, ir, ps, v, b> ->
+      let v_ok = if (ir && ln == nm) || str_mem nm ps then true else not (expr_refs_var nm v) in
+      let b_ok = if ln == nm then true else f b in
+      v_ok && b_ok
+  | <"e_let_pat" | pat, v, b> ->
+      let b_ok = if str_mem nm (pat_bind_vars pat []) then true else f b in
+      not (expr_refs_var nm v) && b_ok
+  | <"e_match" | s, arms> ->
+      not (expr_refs_var nm s) && check_tail_arms f nm arms
+  | _ -> not (expr_refs_var nm expr)
+
+def rec check_full_list f xs =
+  match xs with | [] -> true | h :: t -> f h && check_full_list f t
+
+def rec check_full_fields f fs =
+  match fs with | [] -> true | <_, v> :: t -> f v && check_full_fields f t | _ :: t -> check_full_fields f t
+
+def rec check_full_arms f nm arms =
+  match arms with
+  | [] -> true
+  | <"arm" | pat, g, body> :: r ->
+      let g_ok = match g with | <ge> -> f ge | _ -> true in
+      let b_ok = if str_mem nm (pat_bind_vars pat []) then true else f body in
+      g_ok && b_ok && check_full_arms f nm r
+  | _ :: r -> check_full_arms f nm r
+
+def rec check_only_full_calls nm arity expr =
+  let f = check_only_full_calls nm arity in
+  match expr with
+  | <"e_var" | v> -> v != nm
+  | <"e_neg" | e> -> f e
+  | <"e_not" | e> -> f e
+  | <"e_stem" | e> -> f e
+  | <"e_fork" | a, b> -> f a && f b
+  | <"e_cons" | a, b> -> f a && f b
+  | <"e_list" | xs> -> check_full_list f xs
+  | <"e_rose" | _, xs> -> check_full_list f xs
+  | <"e_record" | fs> -> check_full_fields f fs
+  | <"e_field" | l, _> -> f l
+  | <"e_binop" | _, a, b> -> f a && f b
+  | <"e_prim" | _, args> -> check_full_list f args
+  | <"e_app" | _, _> ->
+      (match collect_app expr with
+       | <"call" | fc, args> when fc == nm ->
+           list_len args == arity && check_full_list f args
+       | <"call" | _, args> -> check_full_list f args
+       | <"app_other" | fe, args> -> f fe && check_full_list f args)
+  | <"e_fn" | ps, b> ->
+      if str_mem nm ps then true else not (expr_refs_var nm b)
+  | <"e_let" | ln, ir, ps, v, b> ->
+      let v_ok =
+        if (ir && ln == nm) || str_mem nm ps then true
+        else if list_len ps > 0 then not (expr_refs_var nm v)
+        else f v
+      in
+      let b_ok = if ln == nm then true else f b in
+      v_ok && b_ok
+  | <"e_let_pat" | pat, v, b> ->
+      let b_ok = if str_mem nm (pat_bind_vars pat []) then true else f b in
+      f v && b_ok
+  | <"e_match" | s, arms> ->
+      f s && check_full_arms f nm arms
+  | _ -> true
+
+def is_contifiable_lrec nm arity val_e body_e =
+  check_only_tail_calls nm arity val_e && check_only_full_calls nm arity body_e
+
+-- Free variable collection over already-lifted or unlifted expressions
+def rec add_fv_unique v acc =
+  if str_mem v acc then acc else v :: acc
+
+def rec add_fvs_list vs scope bound acc =
+  match vs with
+  | [] -> acc
+  | v :: r ->
+      let a2 = if str_mem v scope && not (str_mem v bound) then add_fv_unique v acc else acc in
+      add_fvs_list r scope bound a2
+
+def rec fvs_list f xs acc =
+  match xs with | [] -> acc | h :: t -> fvs_list f t (f h acc)
+
+def rec fvs_fields f fs acc =
+  match fs with | [] -> acc | <_, v> :: t -> fvs_fields f t (f v acc) | _ :: t -> fvs_fields f t acc
+
+def rec fvs_arms cfv scope bound arms acc =
+  match arms with
+  | [] -> acc
+  | <"arm" | pat, g, body> :: r ->
+      let b2 = pat_bind_vars pat bound in
+      let a1 = match g with | <ge> -> cfv scope b2 ge acc | _ -> acc in
+      fvs_arms cfv scope bound r (cfv scope b2 body a1)
+  | _ :: r -> fvs_arms cfv scope bound r acc
+
+def rec collect_fvs lenv scope bound expr acc =
+  let cfv = collect_fvs lenv in
+  match expr with
+  | <"e_var" | v> ->
+      if str_mem v bound then acc
+      else
+        (match kv_get v lenv with
+         | <"some" | <_, cap_vars, _>> -> add_fvs_list cap_vars scope bound acc
+         | _ -> if str_mem v scope then add_fv_unique v acc else acc)
+  | <"e_neg" | e> -> cfv scope bound e acc
+  | <"e_not" | e> -> cfv scope bound e acc
+  | <"e_stem" | e> -> cfv scope bound e acc
+  | <"e_fork" | a, b> -> cfv scope bound b (cfv scope bound a acc)
+  | <"e_cons" | a, b> -> cfv scope bound b (cfv scope bound a acc)
+  | <"e_list" | xs> -> fvs_list (cfv scope bound) xs acc
+  | <"e_rose" | _, xs> -> fvs_list (cfv scope bound) xs acc
+  | <"e_record" | fs> -> fvs_fields (cfv scope bound) fs acc
+  | <"e_field" | l, _> -> cfv scope bound l acc
+  | <"e_binop" | _, a, b> -> cfv scope bound b (cfv scope bound a acc)
+  | <"e_prim" | _, args> -> fvs_list (cfv scope bound) args acc
+  | <"e_make_clo" | _, env_e> -> cfv scope bound env_e acc
+  | <"e_app_ind" | fe, args> -> fvs_list (cfv scope bound) args (cfv scope bound fe acc)
+  | <"e_app" | f, a> -> cfv scope bound a (cfv scope bound f acc)
+  | <"e_fn" | ps, b> -> cfv scope (list_concat [ps; bound]) b acc
+  | <"e_let" | nm, ir, ps, v, b> ->
+      let vb = if ir then nm :: list_concat [ps; bound] else list_concat [ps; bound] in
+      let a1 = cfv scope vb v acc in
+      cfv scope (nm :: bound) b a1
+  | <"e_let_pat" | pat, v, b> ->
+      let a1 = cfv scope bound v acc in
+      cfv scope (pat_bind_vars pat bound) b a1
+  | <"e_match" | s, arms> ->
+      fvs_arms cfv scope bound arms (cfv scope bound s acc)
+  | _ -> acc
+
+def rec mk_synth_params pfx n idx acc =
+  if idx >= n then list_rev acc
+  else mk_synth_params pfx n (idx + 1) ((pfx ++ int_to_bytes idx) :: acc)
+
+def rec vars_to_exprs vs acc =
+  match vs with | [] -> list_rev acc | v :: r -> vars_to_exprs r (<"e_var" | v> :: acc)
+
+def rec wrap_pa_lets names exprs body =
+  match <names, exprs> with
+  | <n :: nr, e :: er> -> <"e_let" | n, false, [], e, wrap_pa_lets nr er body>
+  | _ -> body
+
+def rec lift_expr_list f xs lst acc =
+  match xs with
+  | [] -> <list_rev acc, lst>
+  | h :: t ->
+      let <h2, lst2> = f h lst in
+      lift_expr_list f t lst2 (h2 :: acc)
+
+def rec lift_arms le scope lenv arms lst acc =
+  match arms with
+  | [] -> <list_rev acc, lst>
+  | <"arm" | pat, g, body> :: r ->
+      let sc2 = pat_bind_vars pat scope in
+      let <g2, lst1> =
+        match g with
+        | <ge> -> let <ge2, l0> = le sc2 lenv ge lst in <<ge2>, l0>
+        | _ -> <<>, lst>
+      in
+      let <b2, lst2> = le sc2 lenv body lst1 in
+      lift_arms le scope lenv r lst2 (<"arm" | pat, g2, b2> :: acc)
+  | _ :: r -> lift_arms le scope lenv r lst acc
+
+def rec lenv_shadow_one nm lenv acc =
+  match lenv with
+  | [] -> list_rev acc
+  | <k, v> :: r ->
+      if k == nm then lenv_shadow_one nm r acc
+      else lenv_shadow_one nm r (<k, v> :: acc)
+  | x :: r -> lenv_shadow_one nm r (x :: acc)
+
+def rec lenv_shadow_list nms lenv =
+  match nms with | [] -> lenv | nm :: r -> lenv_shadow_list r (lenv_shadow_one nm lenv [])
+
+def make_closure_from_fn le scope lenv params body lst =
+  let lenv_in = lenv_shadow_list params lenv in
+  let sc_in = list_concat [params; scope] in
+  let <body2, lst1> = le sc_in lenv_in body lst in
+  let fvs = list_rev (collect_fvs [] scope params body2 []) in
+  let <nid, ex_defs, tar> = lst1 in
+  let cname = "__clo_" ++ int_to_bytes nid in
+  let cparams = "__env" :: params in
+  let cbody =
+    match fvs with
+    | [] -> body2
+    | [x] -> <"e_let" | x, false, [], <"e_var" | "__env">, body2>
+    | _ -> <"e_let_pat" | fold_tuple_pats fvs, <"e_var" | "__env">, body2>
+  in
+  let cdef = <"clo_def" | cname, cparams, cbody> in
+  let lst2 = <nid + 1, cdef :: ex_defs, tar> in
+  << "e_make_clo" | cname, fold_tuple_vars fvs>, lst2>
+
+def lift_partial_app le scope lenv fname arity args lst =
+  let n_given = list_len args in
+  let n_miss = arity - n_given in
+  let <nid, ex_defs, tar> = lst in
+  let pfx_a = "__pa_" ++ int_to_bytes nid ++ "_" in
+  let pfx_p = "__pp_" ++ int_to_bytes nid ++ "_" in
+  let lst0 = <nid + 1, ex_defs, tar> in
+  let a_names = mk_synth_params pfx_a n_given 0 [] in
+  let p_names = mk_synth_params pfx_p n_miss 0 [] in
+  let full_call =
+    rebuild_app (<"e_var" | fname>) (list_concat [vars_to_exprs a_names []; vars_to_exprs p_names []])
+  in
+  let fn_e = <"e_fn" | p_names, full_call> in
+  let wrapped = wrap_pa_lets a_names args fn_e in
+  le scope lenv wrapped lst0
+
+def rec lift_expr scope lenv expr lst =
+  let le = lift_expr in
+  match expr with
+  | <"e_num" | _> -> <expr, lst>
+  | <"e_bool" | _> -> <expr, lst>
+  | <"e_leaf" |> -> <expr, lst>
+  | <"e_str" | _> -> <expr, lst>
+  | <"e_kw" | _> -> <expr, lst>
+  | <"e_var" | v> ->
+      (match kv_get v lenv with
+       | <"some" | <lname, cap_vars, _>> ->
+           let <_, _, tar> = lst in
+           let ar = match kv_get lname tar with | <"some" | k> -> k | _ -> 0 in
+           let cap_es = if list_len cap_vars > 4 then [fold_tuple_vars cap_vars] else vars_to_exprs cap_vars [] in
+           lift_partial_app le scope lenv lname ar cap_es lst
+       | _ ->
+           let <_, _, tar> = lst in
+           (match kv_get v tar with
+            | <"some" | k> when k > 0 ->
+                lift_partial_app le scope lenv v k [] lst
+            | _ -> <expr, lst>))
+  | <"e_neg" | e> ->
+      let <e2, l1> = le scope lenv e lst in << "e_neg" | e2>, l1>
+  | <"e_not" | e> ->
+      let <e2, l1> = le scope lenv e lst in << "e_not" | e2>, l1>
+  | <"e_stem" | e> ->
+      let <e2, l1> = le scope lenv e lst in << "e_stem" | e2>, l1>
+  | <"e_fork" | a, b> ->
+      let <a2, l1> = le scope lenv a lst in
+      let <b2, l2> = le scope lenv b l1 in
+      << "e_fork" | a2, b2>, l2>
+  | <"e_cons" | a, b> ->
+      let <a2, l1> = le scope lenv a lst in
+      let <b2, l2> = le scope lenv b l1 in
+      << "e_fork" | a2, b2>, l2>
+  | <"e_list" | xs> ->
+      le scope lenv (fold_expr_list xs) lst
+  | <"e_rose" | tag, xs> ->
+      le scope lenv (<"e_fork" | <"e_str" | tag>, fold_expr_list xs>) lst
+  | <"e_record" | fs> ->
+      le scope lenv (fold_record_expr fs) lst
+  | <"e_field" | lhs, fname> ->
+      let <l2, l1> = le scope lenv lhs lst in
+      << "e_field" | l2, fname>, l1>
+  | <"e_binop" | op, a, b> ->
+      let <a2, l1> = le scope lenv a lst in
+      let <b2, l2> = le scope lenv b l1 in
+      << "e_binop" | op, a2, b2>, l2>
+  | <"e_prim" | pname, args> ->
+      let <args2, l1> = lift_expr_list (le scope lenv) args lst [] in
+      << "e_prim" | pname, args2>, l1>
+  | <"e_make_clo" | cn, env_e> ->
+      let <e2, l1> = le scope lenv env_e lst in
+      << "e_make_clo" | cn, e2>, l1>
+  | <"e_fn" | params, body> ->
+      make_closure_from_fn le scope lenv params body lst
+  | <"e_let" | nm, is_rec, params, v, b> ->
+      if list_len params == 0 then
+        let <v2, l1> = le scope lenv v lst in
+        let lenv_b = lenv_shadow_one nm lenv [] in
+        let <b2, l2> = le (nm :: scope) lenv_b b l1 in
+        << "e_let" | nm, false, [], v2, b2>, l2>
+      else if is_rec && is_contifiable_lrec nm (list_len params) v b then
+        let lenv_v = lenv_shadow_list (nm :: params) lenv in
+        let lenv_b = lenv_shadow_one nm lenv [] in
+        let <v2, l1> = le (list_concat [params; scope]) lenv_v v lst in
+        let <b2, l2> = le scope lenv_b b l1 in
+        << "e_let" | nm, true, params, v2, b2>, l2>
+      else
+        -- Lift local fn (non-tail rec, non-rec, or escaping) to a top-level def!
+        let fvs = list_rev (collect_fvs lenv scope (if is_rec then nm :: params else params) v []) in
+        let <nid, ex_defs, tar> = lst in
+        let lname = "__lf_" ++ int_to_bytes nid in
+        let pack_env = list_len fvs + list_len params > 6 || list_len fvs > 4 in
+        let <lparams, v_wrapped> =
+          if pack_env then
+            let ep = "__fenv" in
+            let vw = <"e_let_pat" | fold_tuple_pats fvs, <"e_var" | ep>, v> in
+            <ep :: params, vw>
+          else
+            <list_concat [fvs; params], v>
+        in
+        let larity = list_len lparams in
+        let tar1 = map_put lname larity tar in
+        let lst1 = <nid + 1, ex_defs, tar1> in
+        let lentry = <lname, fvs, list_len params> in
+        let lenv_b = map_put nm lentry (lenv_shadow_one nm lenv []) in
+        let lenv_v =
+          if is_rec then map_put nm lentry (lenv_shadow_list params lenv)
+          else lenv_shadow_list params lenv
+        in
+        let sc_v = list_concat [lparams; fvs] in
+        let <v2, lst2> = le sc_v lenv_v v_wrapped lst1 in
+        let <nid2, ex2, tar2> = lst2 in
+        let ldef = <"def" | lname, false, is_rec, lparams, v2> in
+        let lst3 = <nid2, ldef :: ex2, tar2> in
+        le scope lenv_b b lst3
+  | <"e_let_pat" | pat, v, b> ->
+      let <v2, l1> = le scope lenv v lst in
+      let bvars = pat_bind_vars pat [] in
+      let <b2, l2> = le (list_concat [bvars; scope]) (lenv_shadow_list bvars lenv) b l1 in
+      << "e_let_pat" | pat, v2, b2>, l2>
+  | <"e_match" | s, arms> ->
+      let <s2, l1> = le scope lenv s lst in
+      let <arms2, l2> = lift_arms le scope lenv arms l1 [] in
+      << "e_match" | s2, arms2>, l2>
+  | <"e_app" | _, _> ->
+      (match collect_app expr with
+       | <"call" | fname, args> ->
+           let <eff_name, eff_args> =
+             match kv_get fname lenv with
+             | <"some" | <lname, cap_vars, _>> ->
+                 let cap_es =
+                   if list_len cap_vars > 4 || list_len cap_vars + list_len args > 6 then
+                     -- Match pack_env decision of lname
+                     let <_, _, tar> = lst in
+                     let lar = match kv_get lname tar with | <"some" | k> -> k | _ -> 0 in
+                     if lar == 1 + (match kv_get fname lenv with | <"some" | <_, _, ok>> -> ok | _ -> 0) && list_len cap_vars != 1 then
+                       [fold_tuple_vars cap_vars]
+                     else vars_to_exprs cap_vars []
+                   else vars_to_exprs cap_vars []
+                 in
+                 <lname, list_concat [cap_es; args]>
+             | _ -> <fname, args>
+           in
+           let <_, _, tar> = lst in
+           (match kv_get eff_name tar with
+            | <"some" | k> ->
+                let n = list_len eff_args in
+                if n == k then
+                  let <args2, l1> = lift_expr_list (le scope lenv) eff_args lst [] in
+                  <rebuild_app (<"e_var" | eff_name>) args2, l1>
+                else if n < k then
+                  lift_partial_app le scope lenv eff_name k eff_args lst
+                else
+                  let <first_k, rest_a> = list_take_n k eff_args [] in
+                  let <fk2, l1> = lift_expr_list (le scope lenv) first_k lst [] in
+                  let <ra2, l2> = lift_expr_list (le scope lenv) rest_a l1 [] in
+                  << "e_app_ind" | rebuild_app (<"e_var" | eff_name>) fk2, ra2>, l2>
+            | _ ->
+                let <args2, l1> = lift_expr_list (le scope lenv) eff_args lst [] in
+                <rebuild_app (<"e_var" | eff_name>) args2, l1>)
+       | <"app_other" | fe, args> ->
+           let <fe2, l1> = le scope lenv fe lst in
+           let <args2, l2> = lift_expr_list (le scope lenv) args l1 [] in
+           << "e_app_ind" | fe2, args2>, l2>)
+  | _ -> <expr, lst>
+
+def rec build_top_arities defs acc =
+  match defs with
+  | [] -> acc
+  | <"def" | nm, _, _, ps, _> :: r -> build_top_arities r (map_put nm (list_len ps) acc)
+  | _ :: r -> build_top_arities r acc
+
+def rec lift_all_defs defs lst acc =
+  match defs with
+  | [] ->
+      let <_, ex_defs, _> = lst in
+      list_concat [list_rev acc; list_rev ex_defs]
+  | <"def" | nm, ex, ir, ps, body> :: rest ->
+      let <body2, lst2> = lift_expr ps [] body lst in
+      lift_all_defs rest lst2 (<"def" | nm, ex, ir, ps, body2> :: acc)
+  | x :: rest -> lift_all_defs rest lst (x :: acc)
+
+-- ── 4. Static Mode-B Profile & Certification Check ──────────────────────────
 
 def prof_or a b =
   let <i1, d1, c1, a1> = a in
@@ -90,9 +794,7 @@ def prof_or a b =
 def prof_zero = <false, false, false, false>
 
 def rec scan_list_prof f xs acc =
-  match xs with
-  | [] -> acc
-  | h :: t -> scan_list_prof f t (prof_or acc (f h))
+  match xs with | [] -> acc | h :: t -> scan_list_prof f t (prof_or acc (f h))
 
 def rec scan_arms_prof f arms acc =
   match arms with
@@ -102,8 +804,8 @@ def rec scan_arms_prof f arms acc =
       scan_arms_prof f rest (prof_or acc (prof_or ag (f b)))
   | _ :: rest -> scan_arms_prof f rest acc
 
-def rec scan_expr_profile std_map expr =
-  let f = scan_expr_profile std_map in
+def rec scan_expr_profile expr =
+  let f = scan_expr_profile in
   match expr with
   | <"e_num" | _> -> prof_zero
   | <"e_bool" | _> -> prof_zero
@@ -115,11 +817,9 @@ def rec scan_expr_profile std_map expr =
   | <"e_not" | e> -> f e
   | <"e_stem" | e> -> prof_or (<false, false, false, true>) (f e)
   | <"e_fork" | a, b> -> prof_or (<false, false, false, true>) (prof_or (f a) (f b))
-  | <"e_cons" | a, b> -> prof_or (<false, false, false, true>) (prof_or (f a) (f b))
-  | <"e_list" | xs> ->
-      let al = list_len xs > 0 in
-      scan_list_prof f xs (<false, false, false, al>)
-  | <"e_rose" | _, xs> -> scan_list_prof f xs (<false, false, false, true>)
+  | <"e_field" | l, _> -> f l
+  | <"e_make_clo" | _, env_e> -> prof_or (<false, false, false, true>) (f env_e)
+  | <"e_app_ind" | fe, args> -> scan_list_prof f args (prof_or (<false, false, false, true>) (f fe))
   | <"e_binop" | op, a, b> ->
       let al = op == "++" in
       prof_or (<false, false, false, al>) (prof_or (f a) (f b))
@@ -127,44 +827,30 @@ def rec scan_expr_profile std_map expr =
       let ic = pname == "tree.step" in
       let dw = pname == "image.resolve" || pname == "image.defs" || pname == "tuna.compile" || pname == "jit.exec" in
       let ac = bytes_len pname >= 6 && prim("bytes.slice", pname, 0, 6) == "actor." in
-      let al = pname == "bytes.concat" || pname == "int.to_bytes" in
+      let al = pname == "bytes.concat" || pname == "bytes.slice" || pname == "bytes.repeat" || pname == "bytes.to_int" || pname == "int.to_bytes"
+        || pname == "cli.args" || pname == "cli.stdin_read" || pname == "cli.stdout_write" || pname == "cli.stderr_write" || pname == "cli.exit" || pname == "host.env_get" in
       scan_list_prof f args (<ic, dw, ac, al>)
-  | <"e_app" | _, _> ->
-      (match collect_app expr with
-       | <"call" | nm, args> ->
-           let al =
-             match kv_get nm std_map with
-             | <"some" | "int_to_bytes"> -> true
-             | <"some" | "bytes_repeat"> -> true
-             | _ -> false
-           in
-           scan_list_prof f args (<false, false, false, al>)
-       | <"app_other" | fn_e, args> -> scan_list_prof f args (f fn_e))
-  | <"e_fn" | _, b> -> f b
+  | <"e_app" | f0, a0> -> prof_or (f f0) (f a0)
   | <"e_let" | _, _, _, v, b> -> prof_or (f v) (f b)
   | <"e_let_pat" | _, v, b> -> prof_or (f v) (f b)
   | <"e_match" | s, arms> -> scan_arms_prof f arms (f s)
   | _ -> <false, false, false, true>
 
-def compute_module_profile std_map items =
-  let rec go xs acc =
-    match xs with
-    | [] -> acc
-    | <"def" | _, _, _, _, body> :: rest -> go rest (prof_or acc (scan_expr_profile std_map body))
-    | _ :: rest -> go rest acc
-  in
-  let <ic, dw, ac, al> = go items prof_zero in
-  let ic_tag = if ic then #step else #none in
-  let dw_tag = if dw then #open_image else #closed in
-  let cc_tag = if ac then #actors else #single in
-  <"profile" | ic_tag, dw_tag, cc_tag, al>
+def rec compute_defs_profile defs acc =
+  match defs with
+  | [] ->
+      let <ic, dw, ac, al> = acc in
+      <"profile" | (if ic then #step else #none), (if dw then #open_image else #closed), (if ac then #actors else #single), al>
+  | <"def" | _, _, _, _, body> :: rest -> compute_defs_profile rest (prof_or acc (scan_expr_profile body))
+  | <"clo_def" | _, _, body> :: rest -> compute_defs_profile rest (prof_or acc (prof_or (<false, false, false, true>) (scan_expr_profile body)))
+  | _ :: rest -> compute_defs_profile rest acc
 
 export def mir_check_mode_b profile =
   match profile with
   | <"profile" | #none, #closed, #single, _> -> true
   | _ -> false
 
--- ── 3. Bottom-Up #bot Representation Inference ──────────────────────────────
+-- ── 5. Bottom-Up #bot Representation Inference ──────────────────────────────
 
 def hint_merge name rep hints =
   match kv_get name hints with
@@ -192,9 +878,6 @@ def rec ch_args f ptys args h =
       ch_args f pr ar (f a h1)
   | _ -> ch_list f args h
 
-def rec mk_sig_ps ps acc =
-  match ps with | [] -> list_rev acc | t :: r -> mk_sig_ps r (<"_", t> :: acc)
-
 def rec mk_lps_from_hints params hv acc =
   match params with
   | [] -> list_rev acc
@@ -202,11 +885,14 @@ def rec mk_lps_from_hints params hv acc =
       let t = match kv_get p hv with | <"some" | ty> -> ty | _ -> #bot in
       mk_lps_from_hints r hv (<p, t> :: acc)
 
-def rec collect_hints std_map sigs expr hints =
-  let f = collect_hints std_map sigs in
+def rec collect_hints sigs expr hints =
+  let f = collect_hints sigs in
   match expr with
   | <"e_neg" | e> -> f e (hint_var e #i64 hints)
   | <"e_not" | e> -> f e (hint_var e #bool hints)
+  | <"e_field" | l, _> -> f l (hint_var l #tree hints)
+  | <"e_make_clo" | _, env_e> -> f env_e hints
+  | <"e_app_ind" | fe, args> -> ch_list f args (f fe (hint_var fe #tree hints))
   | <"e_binop" | op, a, b> ->
       if is_int_arith_op op || is_int_cmp_op op then
         f b (f a (hint_var b #i64 (hint_var a #i64 hints)))
@@ -221,6 +907,8 @@ def rec collect_hints std_map sigs expr hints =
           | << "e_num" | _>, _> -> hint_var b #i64 hints
           | <<_, _>, <"e_bool" | _>> -> hint_var a #bool hints
           | << "e_bool" | _>, _> -> hint_var b #bool hints
+          | <<_, _>, <"e_str" | _>> -> hint_var a #slice hints
+          | << "e_str" | _>, _> -> hint_var b #slice hints
           | _ -> hints
         in
         f b (f a h0)
@@ -230,9 +918,9 @@ def rec collect_hints std_map sigs expr hints =
            (match args with
             | [a; b] -> f b (f a (hint_var b #i64 (hint_var a #i64 hints)))
             | _ -> ch_list f args hints)
-       | pname == "int.bnot" || pname == "int.to_bytes" ->
+       | pname == "int.bnot" || pname == "int.to_bytes" || pname == "cli.stdin_read" || pname == "cli.exit" ->
            (match args with | [a] -> f a (hint_var a #i64 hints) | _ -> ch_list f args hints)
-       | pname == "bytes.len" ->
+       | pname == "bytes.len" || pname == "bytes.to_int" || pname == "cli.stdout_write" || pname == "cli.stderr_write" || pname == "host.env_get" ->
            (match args with | [s] -> f s (hint_var s #slice hints) | _ -> ch_list f args hints)
        | pname == "bytes.at" ->
            (match args with
@@ -242,7 +930,11 @@ def rec collect_hints std_map sigs expr hints =
            (match args with
             | [s; o; l] -> ch_list f args (hint_var l #i64 (hint_var o #i64 (hint_var s #slice hints)))
             | _ -> ch_list f args hints)
-       | pname == "bytes.concat" || pname == "bytes.eq" ->
+       | pname == "bytes.repeat" ->
+           (match args with
+            | [n; s] -> ch_list f args (hint_var s #slice (hint_var n #i64 hints))
+            | _ -> ch_list f args hints)
+       | pname == "bytes.concat" || pname == "bytes.eq" || pname == "bytes.find" ->
            (match args with
             | [a; b] -> ch_list f args (hint_var b #slice (hint_var a #slice hints))
             | _ -> ch_list f args hints)
@@ -252,38 +944,40 @@ def rec collect_hints std_map sigs expr hints =
        | <"call" | nm, args> ->
            (match kv_get nm sigs with
             | <"some" | <"sig" | ptys, _>> -> ch_args f ptys args hints
-            | _ ->
-                (match kv_get nm std_map with
-                 | <"some" | cn> ->
-                     (match std_sig cn with
-                      | <"some" | sptys, _> -> ch_args f (mk_sig_ps sptys []) args hints
-                      | _ -> ch_list f args hints)
-                 | _ -> ch_list f args hints))
+            | _ -> ch_list f args (hint_merge nm #tree hints))
        | <"app_other" | fn_e, args> -> ch_list f args (f fn_e hints))
   | <"e_let" | nm, _, params, v, b> ->
       if list_len params == 0 then f b (f v hints)
       else
-        let hv = collect_hints std_map sigs v [] in
+        let hv = collect_hints sigs v [] in
         let lps = mk_lps_from_hints params hv [] in
         let sigs2 = map_put nm (<"sig" | lps, #bot>) sigs in
-        collect_hints std_map sigs2 b (collect_hints std_map sigs2 v hints)
-  | <"e_let_pat" | _, v, b> -> f b (f v hints)
+        collect_hints sigs2 b (collect_hints sigs2 v hints)
+  | <"e_let_pat" | pat, v, b> ->
+      let h0 =
+        match pat with
+        | <"p_fork" | _, _> -> hint_var v #tree hints
+        | <"p_cons" | _, _> -> hint_var v #tree hints
+        | <"p_rose" | _, _> -> hint_var v #tree hints
+        | _ -> hints
+      in
+      f b (f v h0)
   | <"e_match" | s, arms> ->
       let h0 =
         match arms with
         | <"arm" | <"p_leaf" |>, _, _> :: _ -> hint_var s #tree hints
         | <"arm" | <"p_fork" | _, _>, _, _> :: _ -> hint_var s #tree hints
         | <"arm" | <"p_cons" | _, _>, _, _> :: _ -> hint_var s #tree hints
+        | <"arm" | <"p_rose" | _, _>, _, _> :: _ -> hint_var s #tree hints
+        | <"arm" | <"p_stem" | _>, _, _> :: _ -> hint_var s #tree hints
+        | <"arm" | <"p_list" | _>, _, _> :: _ -> hint_var s #tree hints
         | <"arm" | <"p_bool" | _>, _, _> :: _ -> hint_var s #bool hints
         | <"arm" | <"p_num" | _>, _, _> :: _ -> hint_var s #i64 hints
         | _ -> hints
       in
       ch_arms f arms (f s h0)
   | <"e_fork" | a, b> -> f b (f a hints)
-  | <"e_cons" | a, b> -> f b (f a hints)
   | <"e_stem" | a> -> f a hints
-  | <"e_list" | xs> -> ch_list f xs hints
-  | <"e_rose" | _, xs> -> ch_list f xs hints
   | _ -> hints
 
 def rec bind_pat_list f ps env =
@@ -299,10 +993,10 @@ def rec bind_pat_types pat sty env =
   | <"p_rose" | _, ps> -> bind_pat_list bind_pat_types ps env
   | _ -> env
 
-def rec finalize_lps_i64 ps acc =
+def rec finalize_lps_bot ps acc =
   match ps with
   | [] -> list_rev acc
-  | <p, t> :: r -> finalize_lps_i64 r (<p, if t == #bot then #i64 else t> :: acc)
+  | <p, t> :: r -> finalize_lps_bot r (<p, if t == #bot then #tree else t> :: acc)
 
 def rec ext_env_ptypes ps env =
   match ps with | [] -> env | <p, t> :: r -> ext_env_ptypes r (map_put p t env)
@@ -315,7 +1009,7 @@ def rec infer_arms_rep f ts env arms acc =
       infer_arms_rep f ts env rest (rep_unify acc (f e2 b))
   | _ :: rest -> infer_arms_rep f ts env rest acc
 
-def rec infer_expr_rep std_map sigs env expr =
+def rec infer_expr_rep sigs env expr =
   match expr with
   | <"e_num" | _> -> #i64
   | <"e_bool" | _> -> #bool
@@ -326,9 +1020,9 @@ def rec infer_expr_rep std_map sigs env expr =
   | <"e_not" | _> -> #bool
   | <"e_stem" | _> -> #tree
   | <"e_fork" | _, _> -> #tree
-  | <"e_cons" | _, _> -> #tree
-  | <"e_list" | _> -> #tree
-  | <"e_rose" | _, _> -> #tree
+  | <"e_field" | _, _> -> #tree
+  | <"e_make_clo" | _, _> -> #tree
+  | <"e_app_ind" | _, _> -> #tree
   | <"e_var" | v> ->
       (match kv_get v env with
        | <"some" | t> -> t
@@ -342,38 +1036,34 @@ def rec infer_expr_rep std_map sigs env expr =
       else if op == "++" then #slice
       else #tree
   | <"e_prim" | pname, _> ->
-      if is_int_prim2 pname || pname == "int.bnot" || pname == "bytes.len" || pname == "bytes.at" then #i64
+      if is_int_prim2 pname || pname == "int.bnot" || pname == "bytes.len" || pname == "bytes.at" || pname == "bytes.find" || pname == "tree.size" then #i64
       else if pname == "bytes.eq" || pname == "tree.eq" then #bool
-      else if pname == "bytes.slice" || pname == "bytes.concat" || pname == "int.to_bytes" then #slice
+      else if pname == "bytes.slice" || pname == "bytes.concat" || pname == "bytes.repeat" || pname == "int.to_bytes" then #slice
       else #tree
   | <"e_app" | _, _> ->
       (match collect_app expr with
        | <"call" | nm, _> ->
            (match kv_get nm sigs with
             | <"some" | <"sig" | _, rt>> -> rt
-            | _ ->
-                (match kv_get nm std_map with
-                 | <"some" | cn> ->
-                     (match std_sig cn with | <"some" | _, rt> -> rt | _ -> #tree)
-                 | _ -> #tree))
+            | _ -> #tree)
        | _ -> #tree)
   | <"e_let" | nm, is_rec, params, v, b> ->
       if list_len params == 0 then
-        let tv = infer_expr_rep std_map sigs env v in
-        infer_expr_rep std_map sigs (map_put nm tv env) b
+        let tv = infer_expr_rep sigs env v in
+        infer_expr_rep sigs (map_put nm tv env) b
       else
-        let hv = collect_hints std_map sigs v [] in
-        let lps = finalize_lps_i64 (mk_lps_from_hints params hv []) [] in
+        let hv = collect_hints sigs v [] in
+        let lps = finalize_lps_bot (mk_lps_from_hints params hv []) [] in
         let sigs1 = if is_rec then map_put nm (<"sig" | lps, #bot>) sigs else sigs in
-        let rv = infer_expr_rep std_map sigs1 (ext_env_ptypes lps env) v in
+        let rv = infer_expr_rep sigs1 (ext_env_ptypes lps env) v in
         let rv2 = if rv == #bot then #tree else rv in
-        infer_expr_rep std_map (map_put nm (<"sig" | lps, rv2>) sigs) env b
+        infer_expr_rep (map_put nm (<"sig" | lps, rv2>) sigs) env b
   | <"e_let_pat" | pat, v, b> ->
-      let tv = infer_expr_rep std_map sigs env v in
-      infer_expr_rep std_map sigs (bind_pat_types pat tv env) b
+      let tv = infer_expr_rep sigs env v in
+      infer_expr_rep sigs (bind_pat_types pat tv env) b
   | <"e_match" | s, arms> ->
-      let ts = infer_expr_rep std_map sigs env s in
-      infer_arms_rep (infer_expr_rep std_map sigs) ts env arms #bot
+      let ts = infer_expr_rep sigs env s in
+      infer_arms_rep (infer_expr_rep sigs) ts env arms #bot
   | _ -> #tree
 
 def rec ps_to_env ps env =
@@ -381,33 +1071,93 @@ def rec ps_to_env ps env =
   | [] -> env
   | <p, t> :: r -> ps_to_env r (map_put p (if t == #bot then #tree else t) env)
 
-def rec init_def_ps name params h idx acc =
+def rec init_def_ps entry_cname name params h idx acc =
   match params with
   | [] -> list_rev acc
   | p :: pr ->
       let pt =
-        if name == "main" && idx == 0 then #slice
+        if name == entry_cname && idx == 0 then #slice
         else match kv_get p h with | <"some" | t> -> t | _ -> #bot
       in
-      init_def_ps name pr h (idx + 1) (<p, pt> :: acc)
+      init_def_ps entry_cname name pr h (idx + 1) (<p, pt> :: acc)
 
-def rec upd_def_ps name ps h idx acc ch =
+def rec upd_def_ps entry_cname name ps h idx acc ch =
   match ps with
   | [] -> <list_rev acc, ch>
   | <p, old_t> :: pr ->
       let nt =
-        if name == "main" && idx == 0 then #slice
+        if name == entry_cname && idx == 0 then #slice
         else match kv_get p h with | <"some" | ht> -> rep_unify old_t ht | _ -> old_t
       in
-      upd_def_ps name pr h (idx + 1) (<p, nt> :: acc) (ch || nt != old_t)
+      upd_def_ps entry_cname name pr h (idx + 1) (<p, nt> :: acc) (ch || nt != old_t)
 
-def rec zip_call_arg_hints std_map sigs env nm ps args cur =
+-- Bounded-depth fast rep estimate (never explodes O(2^D) on deep nested if/match!)
+def rec fast_arms_rep f d sigs env arms acc =
+  match arms with
+  | [] -> acc
+  | <"arm" | pat, _, b> :: r ->
+      let t = f (d - 1) sigs (bind_pat_types pat #tree env) b in
+      let u = rep_unify acc t in
+      if u == #tree then #tree else fast_arms_rep f d sigs env r u
+  | _ :: r -> fast_arms_rep f d sigs env r acc
+
+def rec fast_expr_rep_d d sigs env expr =
+  if d <= 0 then #tree
+  else
+    match expr with
+    | <"e_num" | _> -> #i64
+    | <"e_bool" | _> -> #bool
+    | <"e_leaf" |> -> #tree
+    | <"e_str" | _> -> #slice
+    | <"e_kw" | _> -> #slice
+    | <"e_neg" | _> -> #i64
+    | <"e_not" | _> -> #bool
+    | <"e_stem" | _> -> #tree
+    | <"e_fork" | _, _> -> #tree
+    | <"e_field" | _, _> -> #tree
+    | <"e_make_clo" | _, _> -> #tree
+    | <"e_app_ind" | _, _> -> #tree
+    | <"e_var" | v> ->
+        (match kv_get v env with
+         | <"some" | t> -> t
+         | _ ->
+             (match kv_get v sigs with
+              | <"some" | <"sig" | [], rt>> -> rt
+              | _ -> #tree))
+    | <"e_binop" | op, _, _> ->
+        if is_int_arith_op op then #i64
+        else if is_int_cmp_op op || op == "==" || op == "!=" || op == "&&" || op == "||" then #bool
+        else if op == "++" then #slice
+        else #tree
+    | <"e_prim" | pname, _> ->
+        if is_int_prim2 pname || pname == "int.bnot" || pname == "bytes.len" || pname == "bytes.at" || pname == "bytes.find" || pname == "tree.size" then #i64
+        else if pname == "bytes.eq" || pname == "tree.eq" then #bool
+        else if pname == "bytes.slice" || pname == "bytes.concat" || pname == "bytes.repeat" || pname == "int.to_bytes" then #slice
+        else #tree
+    | <"e_app" | _, _> ->
+        (match collect_app expr with
+         | <"call" | nm, _> ->
+             (match kv_get nm sigs with
+              | <"some" | <"sig" | _, rt>> -> rt
+              | _ -> #tree)
+         | _ -> #tree)
+    | <"e_let" | nm, _, [], v, b> ->
+        let tv = fast_expr_rep_d (d - 1) sigs env v in
+        fast_expr_rep_d (d - 1) sigs (map_put nm tv env) b
+    | <"e_let" | _, _, _, _, b> -> fast_expr_rep_d (d - 1) sigs env b
+    | <"e_let_pat" | pat, _, b> -> fast_expr_rep_d (d - 1) sigs (bind_pat_types pat #tree env) b
+    | <"e_match" | _, arms> -> fast_arms_rep fast_expr_rep_d d sigs env arms #bot
+    | _ -> #tree
+
+def fast_expr_rep sigs env expr = fast_expr_rep_d 3 sigs env expr
+
+def rec zip_call_arg_hints sigs env nm ps args cur =
   match <ps, args> with
   | <<pn, _> :: pr, arg :: ar> ->
-      let ta = infer_expr_rep std_map sigs env arg in
+      let ta = fast_expr_rep sigs env arg in
       let key = nm ++ ":" ++ pn in
       let cur2 = if ta != #bot then hint_merge key ta cur else cur in
-      zip_call_arg_hints std_map sigs env nm pr ar cur2
+      zip_call_arg_hints sigs env nm pr ar cur2
   | _ -> cur
 
 def rec call_arg_hints_list f env xs acc =
@@ -422,37 +1172,36 @@ def rec call_arg_hints_arms f env arms acc =
       call_arg_hints_arms f env r (f e2 b a1)
   | _ :: r -> call_arg_hints_arms f env r acc
 
-def rec call_arg_hints std_map sigs env expr acc =
-  let f = call_arg_hints std_map sigs in
+def rec call_arg_hints sigs env expr acc =
+  let f = call_arg_hints sigs in
   match expr with
   | <"e_app" | _, _> ->
       (match collect_app expr with
        | <"call" | nm, args> ->
            let a1 =
              match kv_get nm sigs with
-             | <"some" | <"sig" | ps, _>> -> zip_call_arg_hints std_map sigs env nm ps args acc
+             | <"some" | <"sig" | ps, _>> -> zip_call_arg_hints sigs env nm ps args acc
              | _ -> acc
            in
            call_arg_hints_list f env args a1
        | <"app_other" | fn_e, args> ->
            call_arg_hints_list f env args (f env fn_e acc))
-  | <"e_binop" | _, a, b> ->
-      f env b (f env a acc)
+  | <"e_app_ind" | fe, args> -> call_arg_hints_list f env args (f env fe acc)
+  | <"e_make_clo" | _, env_e> -> f env env_e acc
+  | <"e_binop" | _, a, b> -> f env b (f env a acc)
   | <"e_prim" | _, args> -> call_arg_hints_list f env args acc
   | <"e_let" | nm, _, params, v, b> ->
       if list_len params == 0 then
-        let tv = infer_expr_rep std_map sigs env v in
+        let tv = fast_expr_rep sigs env v in
         f (map_put nm tv env) b (f env v acc)
-      else
-        f env b (f env v acc)
+      else f env b (f env v acc)
   | <"e_let_pat" | pat, v, b> ->
-      let tv = infer_expr_rep std_map sigs env v in
+      let tv = fast_expr_rep sigs env v in
       f (bind_pat_types pat tv env) b (f env v acc)
-  | <"e_match" | s, arms> ->
-      call_arg_hints_arms f env arms (f env s acc)
+  | <"e_match" | s, arms> -> call_arg_hints_arms f env arms (f env s acc)
   | <"e_fork" | a, b> -> f env b (f env a acc)
-  | <"e_cons" | a, b> -> f env b (f env a acc)
   | <"e_stem" | a> -> f env a acc
+  | <"e_field" | a, _> -> f env a acc
   | <"e_neg" | a> -> f env a acc
   | <"e_not" | a> -> f env a acc
   | _ -> acc
@@ -472,66 +1221,82 @@ def rec fin_ps_tree ps acc =
   | [] -> list_rev acc
   | <pn, pt> :: pr -> fin_ps_tree pr (<pn, if pt == #bot then #tree else pt> :: acc)
 
-def solve_fn_sigs std_map defs =
-  let rec init_sigs xs acc =
-    match xs with
-    | [] -> list_rev acc
-    | <"def" | name, _, _, params, body> :: rest ->
-        let h = collect_hints std_map [] body [] in
-        init_sigs rest (map_put name (<"sig" | init_def_ps name params h 0 [], #bot>) acc)
-    | _ :: rest -> init_sigs rest acc
-  in
-  let rec refine_once xs sigs cur_acc ch =
-    match xs with
-    | [] -> <list_rev cur_acc, ch>
-    | <"def" | name, _, _, _, body> :: rest ->
-        let <old_ps, old_rt> =
-          match kv_get name sigs with | <"some" | <"sig" | ps, rt>> -> <ps, rt> | _ -> <[], #bot>
-        in
-        let h = collect_hints std_map sigs body [] in
-        let <new_ps, u1> = upd_def_ps name old_ps h 0 [] false in
-        let env = ps_to_env new_ps [] in
-        let new_rt = infer_expr_rep std_map sigs env body in
-        let sig2 = <"sig" | new_ps, new_rt> in
-        refine_once rest (map_put name sig2 sigs) (<name, sig2> :: cur_acc) (ch || u1 || new_rt != old_rt)
-    | _ :: rest -> refine_once rest sigs cur_acc ch
-  in
-  let rec collect_all_ch xs sigs acc =
-    match xs with
-    | [] -> acc
-    | <"def" | name, _, _, _, body> :: rest ->
-        let ps = match kv_get name sigs with | <"some" | <"sig" | p, _>> -> p | _ -> [] in
-        collect_all_ch rest sigs (call_arg_hints std_map sigs (ps_to_env ps []) body acc)
-    | _ :: rest -> collect_all_ch rest sigs acc
-  in
-  let rec apply_ch xs chints acc ch =
-    match xs with
-    | [] -> <list_rev acc, ch>
-    | <name, <"sig" | ps, rt>> :: rest ->
-        let <ps2, u> = upd_ps_chints name ps chints [] false in
-        apply_ch rest chints (<name, <"sig" | ps2, rt>> :: acc) (ch || u)
-    | x :: rest -> apply_ch rest chints (x :: acc) ch
-  in
-  let rec fix iters sigs =
-    if iters <= 0 then sigs
-    else
-      let <s1, ch1> = refine_once defs sigs [] false in
-      let chints = collect_all_ch defs s1 [] in
-      let <s2, ch2> = apply_ch s1 chints [] false in
-      if ch1 || ch2 then fix (iters - 1) s2 else s2
-  in
-  let rec finalize xs acc =
-    match xs with
-    | [] -> list_rev acc
-    | <name, <"sig" | ps, rt>> :: rest ->
-        let rt2 = if rt == #bot then #tree else rt in
-        finalize rest (<name, <"sig" | fin_ps_tree ps [], rt2>> :: acc)
-    | x :: rest -> finalize rest (x :: acc)
-  in
-  finalize (fix 6 (init_sigs defs [])) []
+def rec mk_all_tree_ps ps acc =
+  match ps with | [] -> list_rev acc | p :: r -> mk_all_tree_ps r (<p, #tree> :: acc)
 
--- ── 4. Block-Parameter SSA Builder ──────────────────────────────────────────
--- <"bld" | next_v, next_bb, cur_bb, cur_params, cur_ins_rev, done_bbs_rev, rodata_rev, next_ro>
+def rec init_sigs_defs entry_cname xs acc =
+  match xs with
+  | [] -> list_rev acc
+  | <"def" | name, _, _, params, body> :: rest ->
+      let h = collect_hints [] body [] in
+      init_sigs_defs entry_cname rest (map_put name (<"sig" | init_def_ps entry_cname name params h 0 [], #bot>) acc)
+  | <"clo_def" | name, params, _> :: rest ->
+      init_sigs_defs entry_cname rest (map_put name (<"sig" | mk_all_tree_ps params [], #tree>) acc)
+  | _ :: rest -> init_sigs_defs entry_cname rest acc
+
+def rec ps_has_bot ps =
+  match ps with | [] -> false | <_, t> :: r -> t == #bot || ps_has_bot r | _ :: r -> ps_has_bot r
+
+def rec refine_sigs_once entry_cname xs sigs cur_acc ch =
+  match xs with
+  | [] -> <list_rev cur_acc, ch>
+  | <"def" | name, _, _, _, body> :: rest ->
+      let <old_ps, old_rt> =
+        match kv_get name sigs with | <"some" | <"sig" | ps, rt>> -> <ps, rt> | _ -> <[], #bot>
+      in
+      let <new_ps, u1> =
+        if ps_has_bot old_ps then
+          let h = collect_hints sigs body [] in
+          upd_def_ps entry_cname name old_ps h 0 [] false
+        else <old_ps, false>
+      in
+      let env = ps_to_env new_ps [] in
+      let new_rt = infer_expr_rep sigs env body in
+      let sig2 = <"sig" | new_ps, new_rt> in
+      refine_sigs_once entry_cname rest (map_put name sig2 sigs) (<name, sig2> :: cur_acc) (ch || u1 || new_rt != old_rt)
+  | <"clo_def" | name, params, _> :: rest ->
+      let sig2 = <"sig" | mk_all_tree_ps params [], #tree> in
+      refine_sigs_once entry_cname rest sigs (<name, sig2> :: cur_acc) ch
+  | _ :: rest -> refine_sigs_once entry_cname rest sigs cur_acc ch
+
+def rec collect_all_ch_defs xs sigs acc =
+  match xs with
+  | [] -> acc
+  | <"def" | name, _, _, _, body> :: rest ->
+      let ps = match kv_get name sigs with | <"some" | <"sig" | p, _>> -> p | _ -> [] in
+      collect_all_ch_defs rest sigs (call_arg_hints sigs (ps_to_env ps []) body acc)
+  | <"clo_def" | _, params, body> :: rest ->
+      collect_all_ch_defs rest sigs (call_arg_hints sigs (ps_to_env (mk_all_tree_ps params []) []) body acc)
+  | _ :: rest -> collect_all_ch_defs rest sigs acc
+
+def rec apply_ch_sigs xs chints acc ch =
+  match xs with
+  | [] -> <list_rev acc, ch>
+  | <name, <"sig" | ps, rt>> :: rest ->
+      let <ps2, u> = upd_ps_chints name ps chints [] false in
+      apply_ch_sigs rest chints (<name, <"sig" | ps2, rt>> :: acc) (ch || u)
+  | x :: rest -> apply_ch_sigs rest chints (x :: acc) ch
+
+def rec fix_sigs entry_cname defs iters sigs =
+  if iters <= 0 then sigs
+  else
+    let <s1, ch1> = refine_sigs_once entry_cname defs sigs [] false in
+    let chints = collect_all_ch_defs defs s1 [] in
+    let <s2, ch2> = apply_ch_sigs s1 chints [] false in
+    if ch1 || ch2 then fix_sigs entry_cname defs (iters - 1) s2 else s2
+
+def rec finalize_sigs xs acc =
+  match xs with
+  | [] -> list_rev acc
+  | <name, <"sig" | ps, rt>> :: rest ->
+      let rt2 = if rt == #bot then #tree else rt in
+      finalize_sigs rest (<name, <"sig" | fin_ps_tree ps [], rt2>> :: acc)
+  | x :: rest -> finalize_sigs rest (x :: acc)
+
+def solve_fn_sigs entry_cname defs =
+  finalize_sigs (fix_sigs entry_cname defs 3 (init_sigs_defs entry_cname defs [])) []
+
+-- ── 6. Block-Parameter SSA Builder ──────────────────────────────────────────
 
 def bld_fresh_v st =
   let <"bld" | nv, nb, cb, cp, ci, dbs, ro, nro> = st in
@@ -574,6 +1339,12 @@ def emit_mir_coerce v from_rep to_rep st =
   else if from_rep == #tree && to_rep == #i64 then
     let <d, st1> = bld_fresh_v st in
     <d, bld_emit (<"i_unbox_int" | d, v>) st1>
+  else if from_rep == #slice && to_rep == #tree then
+    let <d, st1> = bld_fresh_v st in
+    <d, bld_emit (<"i_box_slice" | d, v>) st1>
+  else if from_rep == #tree && to_rep == #slice then
+    let <d, st1> = bld_fresh_v st in
+    <d, bld_emit (<"i_unbox_slice" | d, v>) st1>
   else if from_rep == #bool && to_rep == #i64 then
     <v, st>
   else if from_rep == #bool && to_rep == #tree then
@@ -581,6 +1352,9 @@ def emit_mir_coerce v from_rep to_rep st =
     let <c1, st2> = bld_fresh_v st1 in
     let st3 = bld_emit (<"i_const" | c1, #i64, 1>) st2 in
     <d, bld_emit (<"i_binop" | d, #tree, "shl", v, c1>) st3>
+  else if from_rep == #tree && to_rep == #bool then
+    let <d, st1> = bld_fresh_v st in
+    <d, bld_emit (<"i_unbox_bool" | d, v>) st1>
   else <v, st>
 
 def finish_val tail_dest v rep st =
@@ -610,48 +1384,93 @@ def rec env_to_tys e acc =
   | <k, <_, t>> :: r -> env_to_tys r (map_put k t acc)
   | _ :: r -> env_to_tys r acc
 
-def rec fold_pat_list ps =
-  match ps with | [] -> <"p_leaf" |> | h :: t -> <"p_fork" | h, fold_pat_list t>
-
-def rec fold_expr_list xs =
-  match xs with | [] -> <"e_leaf" |> | h :: t -> <"e_fork" | h, fold_expr_list t>
-
--- ── 5. Pattern & Expression SSA Lowering (Modular Small Helpers) ────────────
+-- ── 7. Pattern & Expression SSA Lowering ────────────────────────────────────
 
 def rec lower_pat pat scrut_v scrut_rep env fail_bb st =
   match pat with
   | <"p_wild" |> -> <env, st>
   | <"p_var" | v> -> <map_put v (<scrut_v, scrut_rep>) env, st>
   | <"p_leaf" |> ->
-      let <c, st1> = bld_fresh_v st in
-      let st2 = bld_emit (<"i_is_leaf" | c, scrut_v>) st1 in
+      let <sv, st0> = emit_mir_coerce scrut_v scrut_rep #tree st in
+      let <c, st1> = bld_fresh_v st0 in
+      let st2 = bld_emit (<"i_is_leaf" | c, sv>) st1 in
       let <ok_bb, st3> = bld_fresh_bb st2 in
       <env, bld_finish_bb (<"t_br" | c, ok_bb, [], fail_bb, []>) ok_bb [] st3>
   | <"p_num" | n> ->
-      let <sv, st0> = emit_mir_coerce scrut_v scrut_rep #i64 st in
-      let <cn, st1> = bld_fresh_v st0 in
-      let st2 = bld_emit (<"i_const" | cn, #i64, n>) st1 in
-      let <c, st3> = bld_fresh_v st2 in
-      let st4 = bld_emit (<"i_cmp" | c, "eq", sv, cn>) st3 in
-      let <ok_bb, st5> = bld_fresh_bb st4 in
-      <env, bld_finish_bb (<"t_br" | c, ok_bb, [], fail_bb, []>) ok_bb [] st5>
+      if scrut_rep == #i64 then
+        let <cn, st1> = bld_fresh_v st in
+        let st2 = bld_emit (<"i_const" | cn, #i64, n>) st1 in
+        let <c, st3> = bld_fresh_v st2 in
+        let st4 = bld_emit (<"i_cmp" | c, "eq", scrut_v, cn>) st3 in
+        let <ok_bb, st5> = bld_fresh_bb st4 in
+        <env, bld_finish_bb (<"t_br" | c, ok_bb, [], fail_bb, []>) ok_bb [] st5>
+      else
+        -- On #tree: check exact tagged i63 representation `(n << 1) | 1`!
+        let <sv, st0> = emit_mir_coerce scrut_v scrut_rep #tree st in
+        let tagged = prim("int.bor", prim("int.shl", n, 1), 1) in
+        let <cn, st1> = bld_fresh_v st0 in
+        let st2 = bld_emit (<"i_const" | cn, #i64, tagged>) st1 in
+        let <c, st3> = bld_fresh_v st2 in
+        let st4 = bld_emit (<"i_cmp" | c, "eq", sv, cn>) st3 in
+        let <ok_bb, st5> = bld_fresh_bb st4 in
+        <env, bld_finish_bb (<"t_br" | c, ok_bb, [], fail_bb, []>) ok_bb [] st5>
   | <"p_bool" | b> ->
-      let <ok_bb, st1> = bld_fresh_bb st in
-      let term = if b then <"t_br" | scrut_v, ok_bb, [], fail_bb, []> else <"t_br" | scrut_v, fail_bb, [], ok_bb, []> in
-      <env, bld_finish_bb term ok_bb [] st1>
+      if scrut_rep == #bool then
+        let <ok_bb, st1> = bld_fresh_bb st in
+        let term = if b then <"t_br" | scrut_v, ok_bb, [], fail_bb, []> else <"t_br" | scrut_v, fail_bb, [], ok_bb, []> in
+        <env, bld_finish_bb term ok_bb [] st1>
+      else
+        let <sv, st0> = emit_mir_coerce scrut_v scrut_rep #tree st in
+        let expected = if b then 2 else 0 in
+        let <cn, st1> = bld_fresh_v st0 in
+        let st2 = bld_emit (<"i_const" | cn, #i64, expected>) st1 in
+        let <c, st3> = bld_fresh_v st2 in
+        let st4 = bld_emit (<"i_cmp" | c, "eq", sv, cn>) st3 in
+        let <ok_bb, st5> = bld_fresh_bb st4 in
+        <env, bld_finish_bb (<"t_br" | c, ok_bb, [], fail_bb, []>) ok_bb [] st5>
+  | <"p_str" | s> ->
+      let <ro_id, st0> = bld_add_ro s st in
+      let <cs, st1> = bld_fresh_v st0 in
+      let st2 = bld_emit (<"i_const" | cs, #slice, ro_id>) st1 in
+      let <c, st5> =
+        if scrut_rep == #slice then
+          let <cc, s3> = bld_fresh_v st2 in
+          <cc, bld_emit (<"i_buf_eq" | cc, scrut_v, cs>) s3>
+        else
+          let <sv, s3> = emit_mir_coerce scrut_v scrut_rep #tree st2 in
+          let <cst, s4> = bld_fresh_v s3 in
+          let s4b = bld_emit (<"i_box_slice" | cst, cs>) s4 in
+          let <cc, s5> = bld_fresh_v s4b in
+          <cc, bld_emit (<"i_tree_eq" | cc, sv, cst>) s5>
+      in
+      let <ok_bb, st6> = bld_fresh_bb st5 in
+      <env, bld_finish_bb (<"t_br" | c, ok_bb, [], fail_bb, []>) ok_bb [] st6>
+  | <"p_kw" | s> -> lower_pat (<"p_str" | s>) scrut_v scrut_rep env fail_bb st
+  | <"p_stem" | pa> ->
+      let <sv, st0> = emit_mir_coerce scrut_v scrut_rep #tree st in
+      let <cs, st1> = bld_fresh_v st0 in
+      let st2 = bld_emit (<"i_is_stem" | cs, sv>) st1 in
+      let <ok_bb, st3> = bld_fresh_bb st2 in
+      let st4 = bld_finish_bb (<"t_br" | cs, ok_bb, [], fail_bb, []>) ok_bb [] st3 in
+      let <va, st5> = bld_fresh_v st4 in
+      let st6 = bld_emit (<"i_stem_val" | va, #tree, sv>) st5 in
+      lower_pat pa va #tree env fail_bb st6
   | <"p_fork" | pa, pb> ->
-      let <cf, st1> = bld_fresh_v st in
-      let st2 = bld_emit (<"i_is_fork" | cf, scrut_v>) st1 in
+      let <sv, st0> = emit_mir_coerce scrut_v scrut_rep #tree st in
+      let <cf, st1> = bld_fresh_v st0 in
+      let st2 = bld_emit (<"i_is_fork" | cf, sv>) st1 in
       let <ok_bb, st3> = bld_fresh_bb st2 in
       let st4 = bld_finish_bb (<"t_br" | cf, ok_bb, [], fail_bb, []>) ok_bb [] st3 in
       let <va, st5> = bld_fresh_v st4 in
       let <vb, st6> = bld_fresh_v st5 in
-      let st7 = bld_emit (<"i_fork_fst" | va, #tree, scrut_v>) st6 in
-      let st8 = bld_emit (<"i_fork_snd" | vb, #tree, scrut_v>) st7 in
+      let st7 = bld_emit (<"i_fork_fst" | va, #tree, sv>) st6 in
+      let st8 = bld_emit (<"i_fork_snd" | vb, #tree, sv>) st7 in
       let <e1, st9> = lower_pat pa va #tree env fail_bb st8 in
       lower_pat pb vb #tree e1 fail_bb st9
   | <"p_cons" | pa, pb> -> lower_pat (<"p_fork" | pa, pb>) scrut_v scrut_rep env fail_bb st
   | <"p_list" | ps> -> lower_pat (fold_pat_list ps) scrut_v scrut_rep env fail_bb st
+  | <"p_rose" | tag, ps> ->
+      lower_pat (<"p_fork" | <"p_str" | tag>, fold_pat_list ps>) scrut_v scrut_rep env fail_bb st
   | _ ->
       let <dead_bb, st1> = bld_fresh_bb st in
       <env, bld_finish_bb (<"t_jmp" | fail_bb, []>) dead_bb [] st1>
@@ -664,8 +1483,9 @@ def rec eval_call_args le ctx env lfns args ptys st acc =
       let <vc, st2> = emit_mir_coerce va ta pt st1 in
       eval_call_args le ctx env lfns ar pr st2 (vc :: acc)
   | <a :: ar, []> ->
-      let <va, _, st1> = le ctx env lfns (<"val" |>) a st in
-      eval_call_args le ctx env lfns ar [] st1 (va :: acc)
+      let <va, ta, st1> = le ctx env lfns (<"val" |>) a st in
+      let <vc, st2> = emit_mir_coerce va ta #tree st1 in
+      eval_call_args le ctx env lfns ar [] st2 (vc :: acc)
   | _ -> <list_rev acc, st>
 
 def rec alloc_loop_params ps env st acc_p =
@@ -707,10 +1527,12 @@ def lower_binop le ctx env lfns tail_dest op lhs rhs st =
     let st13 = bld_finish_bb (<"t_jmp" | j_bb, [vb2c]>) j_bb [<vr, #bool>] st12 in
     finish_val tail_dest vr #bool st13
   else if op == "++" then
-    let <va, _, st1> = le ctx env lfns (<"val" |>) lhs st in
-    let <vb, _, st2> = le ctx env lfns (<"val" |>) rhs st1 in
-    let <d, st3> = bld_fresh_v st2 in
-    finish_val tail_dest d #slice (bld_emit (<"i_buf_concat" | d, #heap, va, vb>) st3)
+    let <va, ta, st1> = le ctx env lfns (<"val" |>) lhs st in
+    let <vas, st1b> = emit_mir_coerce va ta #slice st1 in
+    let <vb, tb, st2> = le ctx env lfns (<"val" |>) rhs st1b in
+    let <vbs, st2b> = emit_mir_coerce vb tb #slice st2 in
+    let <d, st3> = bld_fresh_v st2b in
+    finish_val tail_dest d #slice (bld_emit (<"i_buf_concat" | d, #heap, vas, vbs>) st3)
   else if is_int_arith_op op then
     let <va, ta, st1> = le ctx env lfns (<"val" |>) lhs st in
     let <vai, st2> = emit_mir_coerce va ta #i64 st1 in
@@ -718,50 +1540,179 @@ def lower_binop le ctx env lfns tail_dest op lhs rhs st =
     let <vbi, st4> = emit_mir_coerce vb tb #i64 st3 in
     let <d, st5> = bld_fresh_v st4 in
     finish_val tail_dest d #i64 (bld_emit (<"i_binop" | d, #i64, op, vai, vbi>) st5)
+  else if op == "==" || op == "!=" then
+    let <va, ta, st1> = le ctx env lfns (<"val" |>) lhs st in
+    let <vb, tb, st2> = le ctx env lfns (<"val" |>) rhs st1 in
+    if (ta == #i64 && tb == #i64) || (ta == #bool && tb == #bool) then
+      let cc = if op == "==" then "eq" else "ne" in
+      let <d, st3> = bld_fresh_v st2 in
+      finish_val tail_dest d #bool (bld_emit (<"i_cmp" | d, cc, va, vb>) st3)
+    else if ta == #slice && tb == #slice then
+      let <eq_v, st3> = bld_fresh_v st2 in
+      let st4 = bld_emit (<"i_buf_eq" | eq_v, va, vb>) st3 in
+      if op == "==" then finish_val tail_dest eq_v #bool st4
+      else
+        let <d, st5> = bld_fresh_v st4 in
+        finish_val tail_dest d #bool (bld_emit (<"i_unop" | d, #bool, "not", eq_v>) st5)
+    else
+      let <vat, s1> = emit_mir_coerce va ta #tree st2 in
+      let <vbt, s2> = emit_mir_coerce vb tb #tree s1 in
+      let <eq_v, s3> = bld_fresh_v s2 in
+      let s4 = bld_emit (<"i_tree_eq" | eq_v, vat, vbt>) s3 in
+      if op == "==" then finish_val tail_dest eq_v #bool s4
+      else
+        let <d, s5> = bld_fresh_v s4 in
+        finish_val tail_dest d #bool (bld_emit (<"i_unop" | d, #bool, "not", eq_v>) s5)
   else
     let <va, ta, st1> = le ctx env lfns (<"val" |>) lhs st in
     let <vb, tb, st2> = le ctx env lfns (<"val" |>) rhs st1 in
-    let <va2, vb2, st3> =
-      if is_int_cmp_op op || ta == #i64 || tb == #i64 then
-        let <x1, s1> = emit_mir_coerce va ta #i64 st2 in
-        let <x2, s2> = emit_mir_coerce vb tb #i64 s1 in
-        <x1, x2, s2>
-      else <va, vb, st2>
-    in
+    let <x1, s1> = emit_mir_coerce va ta #i64 st2 in
+    let <x2, s2> = emit_mir_coerce vb tb #i64 s1 in
     let cc =
       cond
-      | op == "==" -> "eq"
-      | op == "!=" -> "ne"
       | op == "<"  -> "lt"
       | op == "<=" -> "le"
       | op == ">"  -> "gt"
       | _          -> "ge"
     in
-    let <d, st4> = bld_fresh_v st3 in
-    finish_val tail_dest d #bool (bld_emit (<"i_cmp" | d, cc, va2, vb2>) st4)
+    let <d, st4> = bld_fresh_v s2 in
+    finish_val tail_dest d #bool (bld_emit (<"i_cmp" | d, cc, x1, x2>) st4)
 
 def lower_prim le ctx env lfns tail_dest pname args st =
   cond
   | pname == "bytes.len" ->
       (match args with
        | [s] ->
-           let <vs, _, st1> = le ctx env lfns (<"val" |>) s st in
-           let <d, st2> = bld_fresh_v st1 in
-           finish_val tail_dest d #i64 (bld_emit (<"i_buf_len" | d, vs>) st2)
+           let <vs, ts, st1> = le ctx env lfns (<"val" |>) s st in
+           let <vsc, st1b> = emit_mir_coerce vs ts #slice st1 in
+           let <d, st2> = bld_fresh_v st1b in
+           finish_val tail_dest d #i64 (bld_emit (<"i_buf_len" | d, vsc>) st2)
        | _ -> finish_val tail_dest 0 #i64 st)
   | pname == "bytes.at" ->
       (match args with
        | [s; idx] ->
-           let <vs, _, st1> = le ctx env lfns (<"val" |>) s st in
-           let <vi, ti, st2> = le ctx env lfns (<"val" |>) idx st1 in
+           let <vs, ts, st1> = le ctx env lfns (<"val" |>) s st in
+           let <vsc, st1b> = emit_mir_coerce vs ts #slice st1 in
+           let <vi, ti, st2> = le ctx env lfns (<"val" |>) idx st1b in
            let <vic, st3> = emit_mir_coerce vi ti #i64 st2 in
            let <d, st4> = bld_fresh_v st3 in
-           finish_val tail_dest d #i64 (bld_emit (<"i_buf_at" | d, vs, vic, true>) st4)
+           finish_val tail_dest d #i64 (bld_emit (<"i_buf_at" | d, vsc, vic, true>) st4)
        | _ -> finish_val tail_dest 0 #i64 st)
+  | pname == "bytes.slice" ->
+      (match args with
+       | [s; off; len] ->
+           let <vs, ts, st1> = le ctx env lfns (<"val" |>) s st in
+           let <vsc, st1b> = emit_mir_coerce vs ts #slice st1 in
+           let <vo, to0, st2> = le ctx env lfns (<"val" |>) off st1b in
+           let <voc, st2b> = emit_mir_coerce vo to0 #i64 st2 in
+           let <vl, tl, st3> = le ctx env lfns (<"val" |>) len st2b in
+           let <vlc, st3b> = emit_mir_coerce vl tl #i64 st3 in
+           let <d, st4> = bld_fresh_v st3b in
+           finish_val tail_dest d #slice (bld_emit (<"i_buf_slice" | d, #heap, vsc, voc, vlc>) st4)
+       | _ -> finish_val tail_dest 0 #slice st)
   | pname == "bytes.concat" ->
       (match args with
        | [a; b] -> lower_binop le ctx env lfns tail_dest "++" a b st
        | _ -> finish_val tail_dest 0 #slice st)
+  | pname == "bytes.repeat" ->
+      (match args with
+       | [n_e; s_e] ->
+           let <vn, tn, st1> = le ctx env lfns (<"val" |>) n_e st in
+           let <vni, st2> = emit_mir_coerce vn tn #i64 st1 in
+           let <vs, ts, st3> = le ctx env lfns (<"val" |>) s_e st2 in
+           let <vsc, st3b> = emit_mir_coerce vs ts #slice st3 in
+           let <d, st4> = bld_fresh_v st3b in
+           finish_val tail_dest d #slice (bld_emit (<"i_buf_repeat" | d, #heap, vni, vsc>) st4)
+       | _ -> finish_val tail_dest 0 #slice st)
+  | pname == "bytes.eq" ->
+      (match args with
+       | [a; b] ->
+           let <va, ta, st1> = le ctx env lfns (<"val" |>) a st in
+           let <vas, st1b> = emit_mir_coerce va ta #slice st1 in
+           let <vb, tb, st2> = le ctx env lfns (<"val" |>) b st1b in
+           let <vbs, st2b> = emit_mir_coerce vb tb #slice st2 in
+           let <d, st3> = bld_fresh_v st2b in
+           finish_val tail_dest d #bool (bld_emit (<"i_buf_eq" | d, vas, vbs>) st3)
+       | _ -> finish_val tail_dest 0 #bool st)
+  | pname == "bytes.find" ->
+      (match args with
+       | [a; b] ->
+           let <va, ta, st1> = le ctx env lfns (<"val" |>) a st in
+           let <vas, st1b> = emit_mir_coerce va ta #slice st1 in
+           let <vb, tb, st2> = le ctx env lfns (<"val" |>) b st1b in
+           let <vbs, st2b> = emit_mir_coerce vb tb #slice st2 in
+           let <d, st3> = bld_fresh_v st2b in
+           finish_val tail_dest d #i64 (bld_emit (<"i_buf_find" | d, vas, vbs>) st3)
+       | _ -> finish_val tail_dest 0 #i64 st)
+  | pname == "bytes.to_int" ->
+      (match args with
+       | [s] ->
+           let <vs, ts, st1> = le ctx env lfns (<"val" |>) s st in
+           let <vsc, st1b> = emit_mir_coerce vs ts #slice st1 in
+           let <d, st2> = bld_fresh_v st1b in
+           finish_val tail_dest d #tree (bld_emit (<"i_buf_to_int" | d, vsc>) st2)
+       | _ -> finish_val tail_dest 0 #tree st)
+  | pname == "tree.eq" ->
+      (match args with
+       | [a; b] ->
+           let <va, ta, st1> = le ctx env lfns (<"val" |>) a st in
+           let <vat, st1b> = emit_mir_coerce va ta #tree st1 in
+           let <vb, tb, st2> = le ctx env lfns (<"val" |>) b st1b in
+           let <vbt, st2b> = emit_mir_coerce vb tb #tree st2 in
+           let <d, st3> = bld_fresh_v st2b in
+           finish_val tail_dest d #bool (bld_emit (<"i_tree_eq" | d, vat, vbt>) st3)
+       | _ -> finish_val tail_dest 0 #bool st)
+  | pname == "tree.size" ->
+      (match args with
+       | [a] ->
+           let <va, ta, st1> = le ctx env lfns (<"val" |>) a st in
+           let <vat, st1b> = emit_mir_coerce va ta #tree st1 in
+           let <d, st2> = bld_fresh_v st1b in
+           finish_val tail_dest d #i64 (bld_emit (<"i_tree_size" | d, vat>) st2)
+       | _ -> finish_val tail_dest 0 #i64 st)
+  | pname == "cli.args" ->
+      let <d, st1> = bld_fresh_v st in
+      finish_val tail_dest d #tree (bld_emit (<"i_host_cli_args" | d>) st1)
+  | pname == "cli.stdin_read" ->
+      (match args with
+       | [m] ->
+           let <vm, tm, st1> = le ctx env lfns (<"val" |>) m st in
+           let <vmi, st2> = emit_mir_coerce vm tm #i64 st1 in
+           let <d, st3> = bld_fresh_v st2 in
+           finish_val tail_dest d #tree (bld_emit (<"i_host_stdin_read" | d, vmi>) st3)
+       | _ -> finish_val tail_dest 0 #tree st)
+  | pname == "cli.stdout_write" ->
+      (match args with
+       | [s] ->
+           let <vs, ts, st1> = le ctx env lfns (<"val" |>) s st in
+           let <vsc, st2> = emit_mir_coerce vs ts #slice st1 in
+           let <d, st3> = bld_fresh_v st2 in
+           finish_val tail_dest d #tree (bld_emit (<"i_host_write_fd" | d, 1, vsc>) st3)
+       | _ -> finish_val tail_dest 0 #tree st)
+  | pname == "cli.stderr_write" ->
+      (match args with
+       | [s] ->
+           let <vs, ts, st1> = le ctx env lfns (<"val" |>) s st in
+           let <vsc, st2> = emit_mir_coerce vs ts #slice st1 in
+           let <d, st3> = bld_fresh_v st2 in
+           finish_val tail_dest d #tree (bld_emit (<"i_host_write_fd" | d, 2, vsc>) st3)
+       | _ -> finish_val tail_dest 0 #tree st)
+  | pname == "cli.exit" ->
+      (match args with
+       | [c] ->
+           let <vc, tc, st1> = le ctx env lfns (<"val" |>) c st in
+           let <vci, st2> = emit_mir_coerce vc tc #i64 st1 in
+           let <d, st3> = bld_fresh_v st2 in
+           finish_val tail_dest d #tree (bld_emit (<"i_host_exit" | d, vci>) st3)
+       | _ -> finish_val tail_dest 0 #tree st)
+  | pname == "host.env_get" ->
+      (match args with
+       | [k] ->
+           let <vk, tk, st1> = le ctx env lfns (<"val" |>) k st in
+           let <vkc, st2> = emit_mir_coerce vk tk #slice st1 in
+           let <d, st3> = bld_fresh_v st2 in
+           finish_val tail_dest d #tree (bld_emit (<"i_host_env_get" | d, vkc>) st3)
+       | _ -> finish_val tail_dest 0 #tree st)
   | pname == "int.to_bytes" ->
       (match args with
        | [a] ->
@@ -777,6 +1728,20 @@ def lower_prim le ctx env lfns tail_dest pname args st =
            let <vai, st2> = emit_mir_coerce va ta #i64 st1 in
            let <d, st3> = bld_fresh_v st2 in
            finish_val tail_dest d #i64 (bld_emit (<"i_unop" | d, #i64, "bnot", vai>) st3)
+       | _ -> finish_val tail_dest 0 #i64 st)
+  | pname == "int.cmp" ->
+      (match args with
+       | [a; b] ->
+           let <va, ta, st1> = le ctx env lfns (<"val" |>) a st in
+           let <vai, st2> = emit_mir_coerce va ta #i64 st1 in
+           let <vb, tb, st3> = le ctx env lfns (<"val" |>) b st2 in
+           let <vbi, st4> = emit_mir_coerce vb tb #i64 st3 in
+           let <clt, st5> = bld_fresh_v st4 in
+           let st6 = bld_emit (<"i_cmp" | clt, "lt", vai, vbi>) st5 in
+           let <cgt, st7> = bld_fresh_v st6 in
+           let st8 = bld_emit (<"i_cmp" | cgt, "gt", vai, vbi>) st7 in
+           let <d, st9> = bld_fresh_v st8 in
+           finish_val tail_dest d #i64 (bld_emit (<"i_binop" | d, #i64, "-", cgt, clt>) st9)
        | _ -> finish_val tail_dest 0 #i64 st)
   | is_int_prim2 pname ->
       (match args with
@@ -813,8 +1778,12 @@ def rec lower_match_arms le ctx env lfns vs ts arm_dest jrep arms st =
       let s2 = bld_emit (<"i_const" | d, jrep, 0>) s1 in
       let <_, _, s3> = finish_val arm_dest d jrep s2 in
       s3
-  | <"arm" | pat, _, body> :: rest ->
-      let is_irref = match pat with | <"p_wild" |> -> true | <"p_var" | _> -> true | _ -> false in
+  | <"arm" | pat, guard, body> :: rest ->
+      let has_guard = match guard with | <_> -> true | _ -> false in
+      let is_irref =
+        (not has_guard)
+        && (match pat with | <"p_wild" |> -> true | <"p_var" | _> -> true | _ -> false)
+      in
       if is_irref then
         let <env2, s1> = lower_pat pat vs ts env 0 st in
         let <_, _, s2> = le ctx env2 lfns arm_dest body s1 in
@@ -822,12 +1791,21 @@ def rec lower_match_arms le ctx env lfns vs ts arm_dest jrep arms st =
       else
         let <next_bb, s1> = bld_fresh_bb st in
         let <env2, s2> = lower_pat pat vs ts env next_bb s1 in
-        let <_, _, s3> = le ctx env2 lfns arm_dest body s2 in
+        let s2b =
+          match guard with
+          | <ge> ->
+              let <vg, tg, sg1> = le ctx env2 lfns (<"val" |>) ge s2 in
+              let <vgb, sg2> = emit_mir_coerce vg tg #bool sg1 in
+              let <body_bb, sg3> = bld_fresh_bb sg2 in
+              bld_finish_bb (<"t_br" | vgb, body_bb, [], next_bb, []>) body_bb [] sg3
+          | _ -> s2
+        in
+        let <_, _, s3> = le ctx env2 lfns arm_dest body s2b in
         lower_match_arms le ctx env lfns vs ts arm_dest jrep rest (bld_set_bb next_bb [] s3)
   | _ :: rest -> lower_match_arms le ctx env lfns vs ts arm_dest jrep rest st
 
 def lower_match le ctx env lfns tail_dest scrut arms st =
-  let <_, _, sigs, std_map, _, _> = ctx in
+  let <_, _, sigs, _, _> = ctx in
   match bool_if_shape arms with
   | <"some" | tb, fb> ->
       let <vc, tc, st1> = le ctx env lfns (<"val" |>) scrut st in
@@ -839,10 +1817,14 @@ def lower_match le ctx env lfns tail_dest scrut arms st =
            let <j_bb, st5> = bld_fresh_bb st4 in
            let st6 = bld_finish_bb (<"t_br" | vbc, t_bb, [], f_bb, []>) t_bb [] st5 in
            let <vt, tt, st7> = le ctx env lfns (<"val" |>) tb st6 in
-           let et = env_to_tys env [] in
-           let tf_est = infer_expr_rep std_map sigs et fb in
-           let jrep0 = rep_unify tt tf_est in
-           let jrep = if jrep0 == #bot then tt else jrep0 in
+           let jrep =
+             if tt == #tree then #tree
+             else
+               let et = env_to_tys env [] in
+               let tf_est = fast_expr_rep sigs et fb in
+               let jrep0 = rep_unify tt tf_est in
+               if jrep0 == #bot then tt else jrep0
+           in
            let <vtc, st8> = emit_mir_coerce vt tt jrep st7 in
            let st9 = bld_finish_bb (<"t_jmp" | j_bb, [vtc]>) f_bb [] st8 in
            let <vf, tf, st10> = le ctx env lfns (<"val" |>) fb st9 in
@@ -862,7 +1844,7 @@ def lower_match le ctx env lfns tail_dest scrut arms st =
         | <"ret" | er> -> er
         | <"join" | _, er> -> er
         | _ ->
-            let r0 = infer_expr_rep std_map sigs et (<"e_match" | scrut, arms>) in
+            let r0 = fast_expr_rep sigs et (<"e_match" | scrut, arms>) in
             if r0 == #bot then #tree else r0
       in
       let <j_bb, st2> =
@@ -878,8 +1860,22 @@ def lower_match le ctx env lfns tail_dest scrut arms st =
           <vj, jrep, bld_set_bb j_bb [<vj, jrep>] st4>
       | _ -> <0, jrep, st3>
 
+def rec infer_lrec_ps sigs env params v_body args =
+  let hv = collect_hints sigs v_body [] in
+  let lps0 = mk_lps_from_hints params hv [] in
+  let rec fill_from_args ps as0 acc =
+    match <ps, as0> with
+    | <<pn, pt> :: pr, a :: ar> ->
+        let nt = if pt != #bot then pt else infer_expr_rep sigs env a in
+        fill_from_args pr ar (<pn, if nt == #bot then #tree else nt> :: acc)
+    | <<pn, pt> :: pr, []> ->
+        fill_from_args pr [] (<pn, if pt == #bot then #tree else pt> :: acc)
+    | _ -> list_rev acc
+  in
+  fill_from_args lps0 args []
+
 def lower_app le ctx env lfns tail_dest expr st =
-  let <cur_fn, fn_ids, sigs, std_map, self_loop_opt, _> = ctx in
+  let <cur_fn, fn_ids, sigs, self_loop_opt, _> = ctx in
   match collect_app expr with
   | <"call" | fname, args> ->
       (match kv_get fname lfns with
@@ -887,7 +1883,12 @@ def lower_app le ctx env lfns tail_dest expr st =
            let <arg_vs, st1> = eval_call_args le ctx env lfns args lptypes st [] in
            let <dead_bb, st2> = bld_fresh_bb st1 in
            <0, lrty, bld_finish_bb (<"t_jmp" | lbb, arg_vs>) dead_bb [] st2>
-       | <"some" | <"lrec" | _, lptypes, lrty, lbody>> ->
+       | <"some" | <"lrec" | lparams, lbody>> ->
+           -- Infer loop param reps using both body hints AND actual init arg types!
+           let et = env_to_tys env [] in
+           let lptypes = infer_lrec_ps sigs et lparams lbody args in
+           let l_rty0 = infer_expr_rep (map_put fname (<"sig" | lptypes, #bot>) sigs) (ext_env_ptypes lptypes et) lbody in
+           let lrty = if l_rty0 == #bot then #tree else l_rty0 in
            let <arg_vs, st1> = eval_call_args le ctx env lfns args lptypes st [] in
            let <loop_bb, st2> = bld_fresh_bb st1 in
            let <bb_ps, lenv, st3> = alloc_loop_params lptypes env st2 [] in
@@ -911,26 +1912,20 @@ def lower_app le ctx env lfns tail_dest expr st =
                  | << "ret" | _>, <"some" | lbb>> when fname == cur_fn ->
                      let <dead_bb, st2> = bld_fresh_bb st1 in
                      <0, rty, bld_finish_bb (<"t_jmp" | lbb, arg_vs>) dead_bb [] st2>
-                 | << "ret" | exp_rep>, _> when rty == exp_rep ->
+                 | << "ret" | exp_rep>, _> when rty == exp_rep && list_len arg_vs <= 6 ->
                      let <dead_bb, st2> = bld_fresh_bb st1 in
                      <0, rty, bld_finish_bb (<"t_tailcall" | fid, arg_vs>) dead_bb [] st2>
                  | _ ->
                      let <d, st2> = bld_fresh_v st1 in
                      finish_val tail_dest d rty (bld_emit (<"i_call" | d, rty, fid, arg_vs>) st2))
             | _ ->
-                (match kv_get fname std_map with
-                 | <"some" | "int_to_bytes"> -> lower_prim le ctx env lfns tail_dest "int.to_bytes" args st
-                 | <"some" | "bytes_len">    -> lower_prim le ctx env lfns tail_dest "bytes.len" args st
-                 | <"some" | "bytes_at">     -> lower_prim le ctx env lfns tail_dest "bytes.at" args st
-                 | <"some" | "bytes_repeat"> ->
-                     (match args with
-                      | [n_e; s_e] ->
-                          let <vn, tn, st1> = le ctx env lfns (<"val" |>) n_e st in
-                          let <vni, st2> = emit_mir_coerce vn tn #i64 st1 in
-                          let <vs, _, st3> = le ctx env lfns (<"val" |>) s_e st2 in
-                          let <d, st4> = bld_fresh_v st3 in
-                          finish_val tail_dest d #slice (bld_emit (<"i_buf_repeat" | d, #heap, vni, vs>) st4)
-                      | _ -> finish_val tail_dest 0 #slice st)
+                -- Indirect closure call through local variable `fname`!
+                (match kv_get fname env with
+                 | <"some" | <vf, tf>> ->
+                     let <vft, st0> = emit_mir_coerce vf tf #tree st in
+                     let <arg_vs, st1> = eval_call_args le ctx env lfns args [] st0 [] in
+                     let <d, st2> = bld_fresh_v st1 in
+                     finish_val tail_dest d #tree (bld_emit (<"i_call_indirect" | d, #tree, vft, arg_vs>) st2)
                  | _ ->
                      let <d, st1> = bld_fresh_v st in
                      finish_val tail_dest d #tree (bld_emit (<"i_const" | d, #tree, 0>) st1))))
@@ -939,7 +1934,7 @@ def lower_app le ctx env lfns tail_dest expr st =
       finish_val tail_dest d #tree (bld_emit (<"i_const" | d, #tree, 0>) st1)
 
 def rec lower_expr ctx env lfns tail_dest expr st =
-  let <_, fn_ids, sigs, std_map, _, _> = ctx in
+  let <_, fn_ids, sigs, _, _> = ctx in
   match expr with
   | <"e_num" | n> ->
       let <d, st1> = bld_fresh_v st in
@@ -992,31 +1987,42 @@ def rec lower_expr ctx env lfns tail_dest expr st =
       let <vbt, st4> = emit_mir_coerce vb tb #tree st3 in
       let <d, st5> = bld_fresh_v st4 in
       finish_val tail_dest d #tree (bld_emit (<"i_alloc_fork" | d, #heap, vat, vbt>) st5)
-  | <"e_cons" | a, b> -> lower_expr ctx env lfns tail_dest (<"e_fork" | a, b>) st
-  | <"e_list" | xs> -> lower_expr ctx env lfns tail_dest (fold_expr_list xs) st
+  | <"e_field" | lhs, fname> ->
+      let <vl, tl, st1> = lower_expr ctx env lfns (<"val" |>) lhs st in
+      let <vlt, st2> = emit_mir_coerce vl tl #tree st1 in
+      let <ro_id, st3> = bld_add_ro fname st2 in
+      let <vk, st4> = bld_fresh_v st3 in
+      let st5 = bld_emit (<"i_const" | vk, #slice, ro_id>) st4 in
+      let <d, st6> = bld_fresh_v st5 in
+      finish_val tail_dest d #tree (bld_emit (<"i_field_get" | d, vlt, vk>) st6)
+  | <"e_make_clo" | cname, env_e> ->
+      let <ve, te, st1> = lower_expr ctx env lfns (<"val" |>) env_e st in
+      let <vet, st2> = emit_mir_coerce ve te #tree st1 in
+      let cfid = match kv_get cname fn_ids with | <"some" | i> -> i | _ -> 0 in
+      let <d, st3> = bld_fresh_v st2 in
+      finish_val tail_dest d #tree (bld_emit (<"i_make_clo" | d, cfid, vet>) st3)
+  | <"e_app_ind" | fe, args> ->
+      let <vf, tf, st1> = lower_expr ctx env lfns (<"val" |>) fe st in
+      let <vft, st2> = emit_mir_coerce vf tf #tree st1 in
+      let <arg_vs, st3> = eval_call_args lower_expr ctx env lfns args [] st2 [] in
+      let <d, st4> = bld_fresh_v st3 in
+      finish_val tail_dest d #tree (bld_emit (<"i_call_indirect" | d, #tree, vft, arg_vs>) st4)
   | <"e_binop" | op, lhs, rhs> -> lower_binop lower_expr ctx env lfns tail_dest op lhs rhs st
   | <"e_prim" | pname, args> -> lower_prim lower_expr ctx env lfns tail_dest pname args st
   | <"e_let" | nm, false, [], v, b> ->
       let <vv, tv, st1> = lower_expr ctx env lfns (<"val" |>) v st in
       lower_expr ctx (map_put nm (<vv, tv>) env) lfns tail_dest b st1
   | <"e_let" | nm, true, params, v, b> ->
-      let hv = collect_hints std_map sigs v [] in
-      let lptypes = finalize_lps_i64 (mk_lps_from_hints params hv []) [] in
-      let l_rty0 = infer_expr_rep std_map (map_put nm (<"sig" | lptypes, #bot>) sigs) (ext_env_ptypes lptypes (env_to_tys env [])) v in
-      let l_rty = if l_rty0 == #bot then #i64 else l_rty0 in
-      lower_expr ctx env (map_put nm (<"lrec" | params, lptypes, l_rty, v>) lfns) tail_dest b st
+      lower_expr ctx env (map_put nm (<"lrec" | params, v>) lfns) tail_dest b st
   | <"e_let_pat" | pat, v, b> ->
-      let <vv, tv, st1> = lower_expr ctx env lfns (<"val" |>) v st in
-      let <fail_bb, st2> = bld_fresh_bb st1 in
-      let <env2, st3> = lower_pat pat vv tv env fail_bb st2 in
-      lower_expr ctx env2 lfns tail_dest b st3
+      lower_match lower_expr ctx env lfns tail_dest v [<"arm" | pat, <>, b>] st
   | <"e_match" | scrut, arms> -> lower_match lower_expr ctx env lfns tail_dest scrut arms st
   | <"e_app" | _, _> -> lower_app lower_expr ctx env lfns tail_dest expr st
   | _ ->
       let <d, st1> = bld_fresh_v st in
       finish_val tail_dest d #tree (bld_emit (<"i_const" | d, #tree, 0>) st1)
 
--- ── 6. Module Lowering & SSA Verifier ───────────────────────────────────────
+-- ── 8. Module Lowering & SSA Verifier ───────────────────────────────────────
 
 def rec has_self_tail_arms f arms =
   match arms with
@@ -1036,59 +2042,84 @@ def rec has_self_tail name expr =
 def rec param_vregs ps acc =
   match ps with | [] -> list_rev acc | <v, _> :: r -> param_vregs r (v :: acc)
 
-def lower_def fid def_item fn_ids sigs std_map ro0 nro0 =
-  let <"def" | name, _, _, _, body> = def_item in
+def def_name_body item =
+  match item with
+  | <"def" | name, _, _, _, body> -> <name, body, false>
+  | <"clo_def" | name, _, body> -> <name, body, true>
+  | _ -> <"", <"e_leaf" |>, false>
+
+def lower_def fid def_item fn_ids sigs ro0 nro0 =
+  let <name, body, is_clo> = def_name_body def_item in
   let <ptypes, rty> =
     match kv_get name sigs with | <"some" | <"sig" | ps, rt>> -> <ps, rt> | _ -> <[], #tree>
   in
   let st0 = <"bld" | 1, 1, 0, [], [], [], ro0, nro0> in
   let <fn_params, env0, st1> = alloc_loop_params ptypes [] st0 [] in
-  let self_tail = has_self_tail name body in
+  let self_tail = (not is_clo) && has_self_tail name body in
   let <ctx, env_body, st_body> =
     if self_tail then
       let <loop_bb, s1> = bld_fresh_bb st1 in
       let <lp_params, lenv, s2> = alloc_loop_params ptypes [] s1 [] in
       let s3 = bld_finish_bb (<"t_jmp" | loop_bb, param_vregs fn_params []>) loop_bb lp_params s2 in
-      <<name, fn_ids, sigs, std_map, <"some" | loop_bb>, ptypes>, lenv, s3>
+      <<name, fn_ids, sigs, <"some" | loop_bb>, ptypes>, lenv, s3>
     else
-      <<name, fn_ids, sigs, std_map, <"none" |>, ptypes>, env0, st1>
+      <<name, fn_ids, sigs, <"none" |>, ptypes>, env0, st1>
   in
   let <_, _, st_end> = lower_expr ctx env_body [] (<"ret" | rty>) body st_body in
   let <"bld" | _, _, _, _, _, dbs_rev, ro_end, nro_end> = st_end in
   let blocks = list_rev dbs_rev in
-  let <_, _, _, has_alloc> = scan_expr_profile std_map body in
+  let <_, _, _, has_alloc> = scan_expr_profile body in
   let fx = <"fx" | true, has_alloc, self_tail> in
   << "mir_fn" | fid, name, fn_params, rty, fx, blocks>, ro_end, nro_end>
-
-def rec filter_defs xs acc =
-  match xs with
-  | [] -> list_rev acc
-  | <"def" | n, ex, ir, ps, b> :: rest -> filter_defs rest (<"def" | n, ex, ir, ps, b> :: acc)
-  | _ :: rest -> filter_defs rest acc
 
 def rec assign_fn_ids xs id acc =
   match xs with
   | [] -> acc
   | <"def" | name, _, _, _, _> :: rest -> assign_fn_ids rest (id + 1) (map_put name id acc)
+  | <"clo_def" | name, _, _> :: rest -> assign_fn_ids rest (id + 1) (map_put name id acc)
   | _ :: rest -> assign_fn_ids rest id acc
 
-def rec lower_all_defs xs id fn_ids sigs std_map ro nro acc =
+def rec lower_all_defs xs id fn_ids sigs ro nro acc =
   match xs with
   | [] -> <list_rev acc, list_rev ro>
   | d :: rest ->
-      let <mf, ro2, nro2> = lower_def id d fn_ids sigs std_map ro nro in
-      lower_all_defs rest (id + 1) fn_ids sigs std_map ro2 nro2 (mf :: acc)
+      let <mf, ro2, nro2> = lower_def id d fn_ids sigs ro nro in
+      lower_all_defs rest (id + 1) fn_ids sigs ro2 nro2 (mf :: acc)
+
+def lower_prepared_defs mod_name entry_cname defs0 =
+  let tar0 = build_top_arities defs0 [] in
+  let defs = lift_all_defs defs0 (<0, [], tar0>) [] in
+  let profile = compute_defs_profile defs (<false, false, false, false>) in
+  let mode = if mir_check_mode_b profile then #mode_b else #mode_a in
+  let sigs = solve_fn_sigs entry_cname defs in
+  let fn_ids = assign_fn_ids defs 0 [] in
+  let <funcs, rodata> = lower_all_defs defs 0 fn_ids sigs [] 0 [] in
+  let entry_id = match kv_get entry_cname fn_ids with | <"some" | i> -> i | _ -> 0 in
+  <"mir_mod" | mod_name, profile, mode, rodata, funcs, entry_id>
+
+export def lower_modules_to_mir entry_mod entry_fn mods =
+  let mod_ids = assign_mod_ids mods 0 [] in
+  match reach_bfs [<entry_mod, entry_fn>] mods mod_ids [] [] [] with
+  | <"err" | msg> -> <"err" | msg>
+  | <"ok" | defs0> ->
+      let entry_mid = match kv_get entry_mod mod_ids with | <"some" | i> -> i | _ -> 0 in
+      let entry_cname = "m" ++ int_to_bytes entry_mid ++ "$" ++ entry_fn in
+      <"ok" | lower_prepared_defs entry_mod entry_cname defs0>
+
+def rec filter_defs_all_qual mod_name mid imps defs items acc =
+  match items with
+  | [] -> list_rev acc
+  | <"def" | nm, ex, ir, ps, body> :: rest ->
+      let qctx = <mod_name, mid, defs, imps, map_put mod_name mid []> in
+      let <body2, _> = qual_expr qctx ps body [] in
+      let qname = "m" ++ int_to_bytes mid ++ "$" ++ nm in
+      filter_defs_all_qual mod_name mid imps defs rest (<"def" | qname, ex, ir, ps, body2> :: acc)
+  | _ :: rest -> filter_defs_all_qual mod_name mid imps defs rest acc
 
 export def lower_items_to_mir mod_name items =
-  let std_map = extract_std_map items [] in
-  let profile = compute_module_profile std_map items in
-  let mode = if mir_check_mode_b profile then #mode_b else #mode_a in
-  let defs = filter_defs items [] in
-  let sigs = solve_fn_sigs std_map defs in
-  let fn_ids = assign_fn_ids defs 0 [] in
-  let <funcs, rodata> = lower_all_defs defs 0 fn_ids sigs std_map [] 0 [] in
-  let entry_id = match kv_get "main" fn_ids with | <"some" | i> -> i | _ -> 0 in
-  <"mir_mod" | mod_name, profile, mode, rodata, funcs, entry_id>
+  let <imps, defs_map> = build_mod_tables items [] [] in
+  let defs0 = filter_defs_all_qual mod_name 0 imps defs_map items [] in
+  lower_prepared_defs mod_name "m0$main" defs0
 
 export def lower_source_to_mir mod_name source =
   match parse_source_items source with
@@ -1137,10 +2168,10 @@ export def mir_verify mod =
   | <"mir_mod" | _, _, _, _, funcs, _> -> check_mir_fns funcs
   | _ -> false
 
--- ── 7. Specs ────────────────────────────────────────────────────────────────
+-- ── 9. Specs ────────────────────────────────────────────────────────────────
 
 spec lower_source_to_mir
-  "Lowers pure Tuna source into verified block-parameter SSA MIR with #bot type inference and Mode B profiling."
+  "Lowers pure Tuna source and multi-module graphs into verified block-parameter SSA MIR with lambda-lifting, closures, and Mode B profiling."
   status implemented
   caps []
   accept "Lowers recursive fib and contified let-rec loop to verified Mode B SSA MIR" =
@@ -1154,5 +2185,24 @@ spec lower_source_to_mir
     | <"ok" | m> ->
         (match m with
          | <"mir_mod" | _, _, #mode_b, _, funcs, _> -> list_len funcs == 2 && mir_verify m
+         | _ -> false)
+    | _ -> false
+  accept "Lowers multi-module rose trees, guards, closures, and tree-shaken imports" =
+    let lib =
+      "export def unused x = x + 1\n"
+      ++ "export def apply f x = f x\n"
+    in
+    let app =
+      "import \"m/lib\" [apply]\n"
+      ++ "export def main arg =\n"
+      ++ "  let r = apply (fn n -> if n > 0 then <\"ok\" | n + 1> else <\"err\" | \"no\">) 41 in\n"
+      ++ "  match r with\n"
+      ++ "  | <\"ok\" | v> when v == 42 -> \"yes\"\n"
+      ++ "  | _ -> \"no\"\n"
+    in
+    match lower_modules_to_mir "m/app" "main" [<"m/app", app>; <"m/lib", lib>] with
+    | <"ok" | m> ->
+        (match m with
+         | <"mir_mod" | _, _, #mode_b, _, funcs, _> -> list_len funcs == 3 && mir_verify m
          | _ -> false)
     | _ -> false

@@ -1,0 +1,558 @@
+-- core/agentic: Agent-First Verification, Contracts, Sandboxed Execution,
+-- Multiverse Search, and Replayable Bug Capsules (pure Tree Calculus, caps []).
+--
+-- Provides:
+--   1. Property-based `forall_*` testing with automatic minimal counterexample shrinking
+--   2. Inline checked contracts (`require`, `ensure`, `contract`) & `synth_hole` markers
+--   3. Zero-container `run_sandboxed` (static audit via core/audit -> bounded core/step run)
+--   4. Speculative `fork_best` multiverse search (via core/step `multiverse_fork`)
+--   5. Replayable bug capsules (`capsule_capture`, `capsule_replay`, `capsule_test_patch`,
+--      `capsule_distill_int_spec`, `capsule_distill_str_spec`)
+
+import "core/std" [
+  list_len, list_rev, list_concat, bytes_len, bytes_slice, int_to_bytes, byte_str
+]
+import "core/step" [
+  step_init, step_once, step_is_normal, step_is_pending, step_value, step_pending_op,
+  step_patch_run, trace_checkpoints, rewind_checkpoint, multiverse_fork
+]
+import "core/audit" [
+  admit_tree, format_audit_report
+]
+import "core/superopt" [
+  superopt_with_cert
+]
+import "core/egraph_opt" [
+  evolve_tree
+]
+
+-- ── 1. Deterministic PRNG (64-bit LCG, pure) ────────────────────────────────
+
+def prng_next seed =
+  prim("int.band", seed * 6364136223846793005 + 1442695040888963407, 4611686018427387903)
+
+def prng_range seed lo hi =
+  if hi <= lo then <lo, seed>
+  else
+    let s2 = prng_next seed in
+    let span = hi - lo + 1 in
+    let r = s2 % span in
+    let r2 = if r < 0 then r + span else r in
+    <lo + r2, s2>
+
+-- ── 2. Automatic Counterexample Shrinking ───────────────────────────────────
+
+def rec shrink_int_go lo target cur prop steps =
+  if steps <= 0 || cur == target then cur
+  else
+    let mid = target + (cur - target) / 2 in
+    if mid == cur then cur
+    else if mid >= lo && not (prop mid) then
+      shrink_int_go lo target mid prop (steps - 1)
+    else
+      let toward = if cur > target then cur - 1 else cur + 1 in
+      if toward >= lo && not (prop toward) then
+        shrink_int_go lo target toward prop (steps - 1)
+      else cur
+
+def shrink_int lo x prop =
+  let target = if lo <= 0 then 0 else lo in
+  if target >= lo && not (prop target) then target
+  else shrink_int_go lo target x prop 24
+
+def rec shrink_bytes_go s prop steps =
+  let n = bytes_len s in
+  if steps <= 0 || n <= 0 then s
+  else if not (prop "") then ""
+  else
+    let half = n / 2 in
+    let left = bytes_slice s 0 half in
+    let right = bytes_slice s half (n - half) in
+    if half > 0 && not (prop left) then shrink_bytes_go left prop (steps - 1)
+    else if n - half > 0 && not (prop right) then shrink_bytes_go right prop (steps - 1)
+    else if n > 1 && not (prop (bytes_slice s 0 (n - 1))) then
+      shrink_bytes_go (bytes_slice s 0 (n - 1)) prop (steps - 1)
+    else if n > 1 && not (prop (bytes_slice s 1 (n - 1))) then
+      shrink_bytes_go (bytes_slice s 1 (n - 1)) prop (steps - 1)
+    else s
+
+def rec shrink_list_go xs prop steps =
+  if steps <= 0 then xs
+  else
+    match xs with
+    | [] -> []
+    | _ :: t ->
+        if not (prop []) then []
+        else if not (prop t) then shrink_list_go t prop (steps - 1)
+        else xs
+
+-- ── 3. Property-Based `forall_*` Verification ───────────────────────────────
+
+export def forall_ok res =
+  match res with
+  | <"ok" | _> -> true
+  | _ -> false
+
+def rec check_int_corpus xs lo hi prop checked =
+  match xs with
+  | [] -> <"ok" | checked>
+  | x :: r ->
+      if x < lo || x > hi then check_int_corpus r lo hi prop checked
+      else if prop x then check_int_corpus r lo hi prop (checked + 1)
+      else <"counterexample" | shrink_int lo x prop>
+
+def rec check_int_rand rem seed lo hi prop checked =
+  if rem <= 0 then <"ok" | checked>
+  else
+    let <x, s2> = prng_range seed lo hi in
+    if prop x then check_int_rand (rem - 1) s2 lo hi prop (checked + 1)
+    else <"counterexample" | shrink_int lo x prop>
+
+export def forall_int lo hi trials prop =
+  let corpus = [lo; lo + 1; 0; 1; -1; 2; -2; hi - 1; hi] in
+  match check_int_corpus corpus lo hi prop 0 with
+  | <"ok" | n> -> check_int_rand trials 1337 lo hi prop n
+  | ce -> ce
+
+export def forall_nat max_v trials prop =
+  forall_int 0 max_v trials prop
+
+def rec check_pair_rand rem seed lo hi prop checked =
+  if rem <= 0 then <"ok" | checked>
+  else
+    let <a, s1> = prng_range seed lo hi in
+    let <b, s2> = prng_range s1 lo hi in
+    if prop (<a, b>) then check_pair_rand (rem - 1) s2 lo hi prop (checked + 1)
+    else
+      let a2 = shrink_int lo a (fn x -> prop (<x, b>)) in
+      let b2 = shrink_int lo b (fn y -> prop (<a2, y>)) in
+      <"counterexample" | <a2, b2>>
+
+export def forall_pair lo hi trials prop =
+  let edge_ok =
+    prop (<lo, lo>) && prop (<lo, hi>) && prop (<hi, lo>) && prop (<hi, hi>)
+    && (if lo <= 0 && hi >= 0 then prop (<0, 0>) else true)
+  in
+  if not edge_ok then
+    if not (prop (<lo, lo>)) then <"counterexample" | <lo, lo>>
+    else if not (prop (<lo, hi>)) then <"counterexample" | <lo, hi>>
+    else if not (prop (<hi, lo>)) then <"counterexample" | <hi, lo>>
+    else if not (prop (<hi, hi>)) then <"counterexample" | <hi, hi>>
+    else <"counterexample" | <0, 0>>
+  else check_pair_rand trials 7331 lo hi prop 5
+
+def rec gen_rand_bytes len seed acc =
+  if len <= 0 then acc
+  else
+    let <b, s2> = prng_range seed 32 126 in
+    gen_rand_bytes (len - 1) s2 (acc ++ byte_str b)
+
+def rec check_bytes_corpus xs prop checked =
+  match xs with
+  | [] -> <"ok" | checked>
+  | s :: r ->
+      if prop s then check_bytes_corpus r prop (checked + 1)
+      else <"counterexample" | shrink_bytes_go s prop 24>
+
+def rec check_bytes_rand rem seed max_len prop checked =
+  if rem <= 0 then <"ok" | checked>
+  else
+    let <ln, s1> = prng_range seed 0 max_len in
+    let s = gen_rand_bytes ln s1 "" in
+    let s2 = prng_next s1 in
+    if prop s then check_bytes_rand (rem - 1) s2 max_len prop (checked + 1)
+    else <"counterexample" | shrink_bytes_go s prop 24>
+
+export def forall_bytes max_len trials prop =
+  let corpus = [""; "a"; "0"; " "; "\x00"; "abc"; "tuna"] in
+  match check_bytes_corpus corpus prop 0 with
+  | <"ok" | n> -> check_bytes_rand trials 4242 max_len prop n
+  | ce -> ce
+
+def rec gen_rand_int_list len seed lo hi acc =
+  if len <= 0 then <acc, seed>
+  else
+    let <x, s2> = prng_range seed lo hi in
+    gen_rand_int_list (len - 1) s2 lo hi (x :: acc)
+
+def rec check_list_rand rem seed max_len lo hi prop checked =
+  if rem <= 0 then <"ok" | checked>
+  else
+    let <ln, s1> = prng_range seed 0 max_len in
+    let <xs, s2> = gen_rand_int_list ln s1 lo hi [] in
+    if prop xs then check_list_rand (rem - 1) s2 max_len lo hi prop (checked + 1)
+    else <"counterexample" | shrink_list_go xs prop 16>
+
+export def forall_list_int max_len lo hi trials prop =
+  if not (prop []) then <"counterexample" | []>
+  else if not (prop [lo]) then <"counterexample" | [lo]>
+  else if not (prop [lo; hi]) then <"counterexample" | [lo; hi]>
+  else check_list_rand trials 9001 max_len lo hi prop 3
+
+-- ── 4. Inline Checked Contracts & First-Class `synth_hole` ──────────────────
+
+export def require cond_ok msg body_fn =
+  if cond_ok then body_fn <>
+  else <"contract_err" | "requires", msg>
+
+export def ensure post_pred msg val =
+  if post_pred val then val
+  else <"contract_err" | "ensures", msg>
+
+export def contract pre_ok pre_msg post_pred post_msg body_fn =
+  if not pre_ok then <"contract_err" | "requires", pre_msg>
+  else
+    let res = body_fn <> in
+    if post_pred res then res
+    else <"contract_err" | "ensures", post_msg>
+
+export def synth_hole name spec_rec =
+  <"synth_hole" | name, spec_rec>
+
+-- ── 5. Zero-Container Proof-Carrying Sandbox (`run_sandboxed`) ──────────────
+
+export def run_sandboxed require_total max_size allowed_caps fuel fn_tree arg =
+  match admit_tree require_total max_size allowed_caps fn_tree with
+  | <"err" | reason, detail> -> <"rejected" | reason, detail>
+  | <"ok" | sz, tot> ->
+      let st0 = step_init fn_tree arg in
+      let st1 = step_once fuel st0 in
+      cond
+      | step_is_normal st1 ->
+          (match step_value st1 with
+           | <"some" | v> -> <"ok" | v, <sz, tot>>
+           | _ -> <"err" | "no_value", 0>)
+      | step_is_pending st1 -> <"effect_blocked" | step_pending_op st1>
+      | _ -> <"timeout" | st1>
+  | _ -> <"rejected" | "audit_failed", 0>
+
+-- ── 6. Speculative Multiverse Best-World Search (`fork_best`) ───────────────
+
+def rec pick_best_world worlds score_fn best =
+  match worlds with
+  | [] -> best
+  | <"universe" | ans, st> :: wr ->
+      let best2 =
+        if step_is_normal st then
+          match step_value st with
+          | <"some" | v> ->
+              let sc = score_fn v in
+              (match best with
+               | <"none" |> -> <"some" | ans, v, sc>
+               | <"some" | _, _, old_sc> ->
+                   if sc > old_sc then <"some" | ans, v, sc> else best
+               | _ -> best)
+          | _ -> best
+        else best
+      in
+      pick_best_world wr score_fn best2
+  | _ :: wr -> pick_best_world wr score_fn best
+
+export def fork_best fuel paused_state candidates score_fn =
+  let worlds = multiverse_fork fuel paused_state candidates in
+  pick_best_world worlds score_fn (<"none" |>)
+
+-- ── 7. Replayable Bug Capsules (`.tcapsule`) & Auto-Distillation ────────────
+
+export def capsule_capture fn_name fn_tree arg slice_fuel max_slices =
+  let st0 = step_init fn_tree arg in
+  let <cps, final_st> =
+    match trace_checkpoints slice_fuel max_slices st0 with
+    | <"trace" | ckpts, fst, _> -> <ckpts, fst>
+    | _ -> <[], st0>
+  in
+  let outcome =
+    cond
+    | step_is_normal final_st ->
+        (match step_value final_st with | <"some" | v> -> <"normal" | v> | _ -> <"normal" | <>>)
+    | step_is_pending final_st -> <"pending" | step_pending_op final_st>
+    | _ -> <"timeout" |>
+  in
+  <"tcapsule" | fn_name, arg, cps, outcome>
+
+export def capsule_rewind cap idx =
+  match cap with
+  | <"tcapsule" | _, _, cps, _> -> rewind_checkpoint cps idx
+  | _ -> <"none" |>
+
+export def capsule_test_patch cap new_fn_tree fuel =
+  match cap with
+  | <"tcapsule" | _, arg, cps, _> ->
+      let base_st =
+        match rewind_checkpoint cps 0 with
+        | <"some" | st> -> st
+        | _ -> step_init new_fn_tree arg
+      in
+      let patched = step_patch_run new_fn_tree arg base_st in
+      let done_st = step_once fuel patched in
+      if step_is_normal done_st then
+        match step_value done_st with | <"some" | v> -> <"ok" | v> | _ -> <"ok" | <>>
+      else if step_is_pending done_st then <"pending" | step_pending_op done_st>
+      else <"timeout" |>
+  | _ -> <"err" | "invalid_capsule">
+
+export def capsule_distill_int_spec fn_name cap bad_pred =
+  match cap with
+  | <"tcapsule" | _, arg, _, _> ->
+      let min_arg = shrink_int (-1000000) arg (fn x -> not (bad_pred x)) in
+      "accept \"regression: " ++ fn_name ++ " on " ++ int_to_bytes min_arg ++ "\" = "
+      ++ fn_name ++ " (" ++ int_to_bytes min_arg ++ ")"
+  | _ -> ""
+
+export def capsule_distill_str_spec fn_name cap bad_pred =
+  match cap with
+  | <"tcapsule" | _, arg, _, _> ->
+      let min_arg = shrink_bytes_go arg (fn s -> not (bad_pred s)) 24 in
+      "accept \"regression: " ++ fn_name ++ "\" = " ++ fn_name ++ " \"" ++ min_arg ++ "\""
+  | _ -> ""
+
+-- ── 7b. Semantic Equivalence & CLI Capsule Reports ──────────────────────────
+
+def short_hash v = prim("bytes.slice", prim("tree.hash", v), 0, 16)
+
+def rec is_bit_list t depth =
+  if depth > 64 then false
+  else
+    match t with
+    | <> -> true
+    | <<>, r> -> is_bit_list r (depth + 1)
+    | <<<>>, r> -> is_bit_list r (depth + 1)
+    | _ -> false
+
+def is_int_tree v =
+  match v with
+  | <> -> true
+  | <<>, bits> -> is_bit_list bits 0
+  | <<<>>, bits> -> is_bit_list bits 0
+  | _ -> false
+
+def format_val v =
+  if is_int_tree v then int_to_bytes v
+  else "tree#" ++ short_hash v
+
+def eval_fn fuel fn_val arg =
+  let st = step_once fuel (step_init fn_val arg) in
+  cond
+  | step_is_normal st ->
+      (match step_value st with | <"some" | v> -> <"normal" | v> | _ -> <"normal" | <>>)
+  | step_is_pending st -> <"pending" | step_pending_op st>
+  | _ -> <"timeout" |>
+
+def format_outcome out =
+  match out with
+  | <"normal" | v> -> "normal(" ++ format_val v ++ ")"
+  | <"pending" | op> -> "pending(" ++ format_val op ++ ")"
+  | <"timeout" |> -> "timeout"
+  | _ -> "unknown"
+
+def state_status st =
+  cond
+  | step_is_normal st ->
+      (match step_value st with | <"some" | v> -> "normal(" ++ format_val v ++ ")" | _ -> "normal(<>)")
+  | step_is_pending st -> "pending(" ++ format_val (step_pending_op st) ++ ")"
+  | _ -> "in_progress(stepping)"
+
+def rec shrink_diverge_int f1 f2 target cur steps =
+  if steps <= 0 || cur == target then cur
+  else
+    let mid = target + (cur - target) / 2 in
+    if mid != cur && eval_fn 30000 f1 mid != eval_fn 30000 f2 mid then
+      shrink_diverge_int f1 f2 target mid (steps - 1)
+    else
+      let toward = if cur > target then cur - 1 else cur + 1 in
+      if toward != cur && eval_fn 30000 f1 toward != eval_fn 30000 f2 toward then
+        shrink_diverge_int f1 f2 target toward (steps - 1)
+      else cur
+
+def rec shrink_diverge_str f1 f2 s steps =
+  let n = bytes_len s in
+  if steps <= 0 || n <= 0 then s
+  else if eval_fn 30000 f1 "" != eval_fn 30000 f2 "" then ""
+  else
+    let half = n / 2 in
+    let l = bytes_slice s 0 half in
+    let r = bytes_slice s half (n - half) in
+    if half > 0 && eval_fn 30000 f1 l != eval_fn 30000 f2 l then shrink_diverge_str f1 f2 l (steps - 1)
+    else if n - half > 0 && eval_fn 30000 f1 r != eval_fn 30000 f2 r then shrink_diverge_str f1 f2 r (steps - 1)
+    else if n > 1 && eval_fn 30000 f1 (bytes_slice s 0 (n - 1)) != eval_fn 30000 f2 (bytes_slice s 0 (n - 1)) then
+      shrink_diverge_str f1 f2 (bytes_slice s 0 (n - 1)) (steps - 1)
+    else s
+
+def rec diff_int_corpus f1 f2 xs checked =
+  match xs with
+  | [] -> <"ok" | checked>
+  | x :: r ->
+      if eval_fn 30000 f1 x == eval_fn 30000 f2 x then diff_int_corpus f1 f2 r (checked + 1)
+      else
+        let min_x = shrink_diverge_int f1 f2 0 x 24 in
+        <"diff" | int_to_bytes min_x, eval_fn 30000 f1 min_x, eval_fn 30000 f2 min_x>
+
+def rec diff_int_rand f1 f2 rem seed checked =
+  if rem <= 0 then <"ok" | checked>
+  else
+    let <x, s2> = prng_range seed (-200) 200 in
+    if eval_fn 30000 f1 x == eval_fn 30000 f2 x then diff_int_rand f1 f2 (rem - 1) s2 (checked + 1)
+    else
+      let min_x = shrink_diverge_int f1 f2 0 x 24 in
+      <"diff" | int_to_bytes min_x, eval_fn 30000 f1 min_x, eval_fn 30000 f2 min_x>
+
+def rec diff_str_corpus f1 f2 xs checked =
+  match xs with
+  | [] -> <"ok" | checked>
+  | s :: r ->
+      let o1 = eval_fn 30000 f1 s in
+      let o2 = eval_fn 30000 f2 s in
+      if o1 == o2 then diff_str_corpus f1 f2 r (checked + 1)
+      else
+        let min_s = shrink_diverge_str f1 f2 s 24 in
+        <"diff" | "\"" ++ min_s ++ "\"", eval_fn 30000 f1 min_s, eval_fn 30000 f2 min_s>
+
+def equiv_check_core fn_name is_str f1 f2 =
+  if prim("tree.hash", f1) == prim("tree.hash", f2) then
+    "OK\nPROVED EQUIVALENT (identical Merkle hash: " ++ short_hash f1 ++ ")"
+  else
+    let diff_res =
+      if is_str then
+        diff_str_corpus f1 f2 [""; "a"; "0"; " "; "abc"; "tuna"; "hello world"; "  hi  "] 0
+      else
+        match diff_int_corpus f1 f2 [0; 1; -1; 2; -2; 5; 10; 42; -42; 100] 0 with
+        | <"ok" | n> -> diff_int_rand f1 f2 16 1337 n
+        | d -> d
+    in
+    match diff_res with
+    | <"diff" | inp, o1, o2> ->
+        "DIFF\nDIFFERENT (minimal counterexample found)\n  fn:    " ++ fn_name
+        ++ "\n  input: " ++ inp
+        ++ "\n  old:   " ++ format_outcome o1
+        ++ "\n  new:   " ++ format_outcome o2
+    | <"ok" | n> ->
+        let s1 = match superopt_with_cert f1 with | <"opt" | o, _, _> -> o | _ -> f1 in
+        let s2 = match superopt_with_cert f2 with | <"opt" | o, _, _> -> o | _ -> f2 in
+        if prim("tree.hash", s1) == prim("tree.hash", s2) then
+          "OK\nPROVED EQUIVALENT (superopt canonical match: " ++ short_hash s1 ++ ")"
+        else
+          let e1 = match evolve_tree 1 s1 with | <"evolved" | o, _, _, _, _> -> o | _ -> s1 in
+          let e2 = match evolve_tree 1 s2 with | <"evolved" | o, _, _, _, _> -> o | _ -> s2 in
+          if prim("tree.hash", e1) == prim("tree.hash", e2) then
+            "OK\nPROVED EQUIVALENT (e-graph canonical match: " ++ short_hash e1 ++ ")"
+          else
+            "OK\nEQUIVALENT (differential testing passed " ++ int_to_bytes n ++ "/" ++ int_to_bytes n
+            ++ " inputs; raw hashes differ " ++ short_hash f1 ++ " vs " ++ short_hash f2 ++ ")"
+    | _ -> "ERR\nequiv check failed"
+
+export def equiv_check_int fn_name f1 f2 = equiv_check_core fn_name false f1 f2
+export def equiv_check_str fn_name f1 f2 = equiv_check_core fn_name true f1 f2
+
+export def capsule_report_capture fn_name kind arg_s fn_val arg_val =
+  let cap = capsule_capture fn_name fn_val arg_val 500 12 in
+  let <cps_n, out_s> =
+    match cap with
+    | <"tcapsule" | _, _, cps, out> -> <list_len cps, format_outcome out>
+    | _ -> <0, "unknown">
+  in
+  "TCAP1\nfn:" ++ fn_name
+  ++ "\nkind:" ++ kind
+  ++ "\narg:" ++ arg_s
+  ++ "\ncheckpoints:" ++ int_to_bytes cps_n
+  ++ "\noutcome:" ++ out_s
+
+export def capsule_report_replay fn_name kind arg_s ridx fn_val arg_val =
+  let cap = capsule_capture fn_name fn_val arg_val 500 12 in
+  let <cps_n, out_s> =
+    match cap with
+    | <"tcapsule" | _, _, cps, out> -> <list_len cps, format_outcome out>
+    | _ -> <0, "unknown">
+  in
+  let rew_s =
+    match capsule_rewind cap ridx with
+    | <"some" | st> -> state_status st
+    | _ -> "out_of_range"
+  in
+  "=== Tuna Bug Capsule Replay ===\n"
+  ++ "fn:          " ++ fn_name ++ "\n"
+  ++ "input:       " ++ arg_s ++ " (" ++ kind ++ ")\n"
+  ++ "checkpoints: " ++ int_to_bytes cps_n ++ "\n"
+  ++ "outcome:     " ++ out_s ++ "\n"
+  ++ "rewind[" ++ int_to_bytes ridx ++ "]:   " ++ rew_s
+
+export def capsule_report_patch fn_name kind arg_s distill old_fn new_fn arg_val =
+  let cap = capsule_capture fn_name old_fn arg_val 500 12 in
+  let old_out = match cap with | <"tcapsule" | _, _, _, o> -> o | _ -> <"timeout" |> in
+  let patch_res = capsule_test_patch cap new_fn 50000 in
+  let new_out =
+    match patch_res with
+    | <"ok" | v> -> <"normal" | v>
+    | <"pending" | op> -> <"pending" | op>
+    | _ -> <"timeout" |>
+  in
+  let status = if old_out == new_out then "UNCHANGED" else "CHANGED" in
+  let base =
+    "=== Tuna Capsule Hot-Patch Verification ===\n"
+    ++ "fn:      " ++ fn_name ++ "\n"
+    ++ "input:   " ++ arg_s ++ " (" ++ kind ++ ")\n"
+    ++ "old:     " ++ format_outcome old_out ++ "\n"
+    ++ "patched: " ++ format_outcome new_out ++ "\n"
+    ++ "status:  " ++ status
+  in
+  if not distill || old_out == new_out then base
+  else if kind == "int" then
+    let min_x = shrink_diverge_int old_fn new_fn 0 arg_val 24 in
+    let exp_s =
+      match eval_fn 30000 new_fn min_x with
+      | <"normal" | v> -> " == " ++ format_val v
+      | _ -> ""
+    in
+    base ++ "\ndistilled_spec:\n  accept \"regression: " ++ fn_name ++ " on " ++ int_to_bytes min_x
+    ++ "\" = " ++ fn_name ++ " (" ++ int_to_bytes min_x ++ ")" ++ exp_s
+  else
+    let min_s = shrink_diverge_str old_fn new_fn arg_val 24 in
+    let exp_s =
+      match eval_fn 30000 new_fn min_s with
+      | <"normal" | v> -> " == " ++ format_val v
+      | _ -> ""
+    in
+    base ++ "\ndistilled_spec:\n  accept \"regression: " ++ fn_name ++ "\" = "
+    ++ fn_name ++ " \"" ++ min_s ++ "\"" ++ exp_s
+
+-- ── 8. Inline Specs ─────────────────────────────────────────────────────────
+
+spec forall_int
+  "Agent-first verification library: forall property testing with shrinking, contracts, sandboxes, multiverse search, and bug capsules."
+  status implemented
+  caps []
+  accept "forall_int verifies valid arithmetic laws and shrinks counterexamples to minimal value" =
+    forall_ok (forall_int (-50) 50 32 (fn x -> x + 0 == x))
+    && forall_int 0 100 32 (fn x -> x < 10) == <"counterexample" | 10>
+    && forall_ok (forall_pair (-20) 20 24 (fn p -> let <a, b> = p in a + b == b + a))
+    && forall_bytes 8 16 (fn s -> bytes_len s < 3) == <"counterexample" | "abc">
+  accept "contract enforces requires and ensures predicates" =
+    contract (5 > 0) "pos" (fn r -> r >= 10) "ge10" (fn _ -> 12) == 12
+    && contract (0 > 0) "pos" (fn r -> r >= 0) "ge0" (fn _ -> 0) == <"contract_err" | "requires", "pos">
+    && contract true "ok" (fn r -> r > 10) "gt10" (fn _ -> 5) == <"contract_err" | "ensures", "gt10">
+  accept "run_sandboxed admits pure total function and runs it safely" =
+    let f = (fn x -> x * 2 + 1) in
+    match run_sandboxed true 50000 [] 10000 f 20 with
+    | <"ok" | 41, _> -> true
+    | _ -> false
+  accept "fork_best picks highest-scoring candidate across forked worlds" =
+    let prog = (fn _ -> prim("host.env_get", "CHOICE") + 10) in
+    let paused = step_once 5000 (step_init prog <>) in
+    match fork_best 5000 paused [3; 9; 5] (fn v -> v) with
+    | <"some" | 9, 19, 19> -> true
+    | _ -> false
+  accept "capsule_capture captures failing execution, tests hot patch, and distills minimal regression" =
+    let buggy = (fn x -> if x >= 7 then -1 else x + 1) in
+    let fixed = (fn x -> x + 1) in
+    let cap = capsule_capture "inc" buggy 42 500 8 in
+    capsule_test_patch cap fixed 5000 == <"ok" | 43>
+    && capsule_distill_int_spec "inc" cap (fn x -> buggy x < 0) == "accept \"regression: inc on 7\" = inc (7)"
+
+spec equiv_check_int
+  "Semantic equivalence checking via Merkle hash, e-graph normalization, and differential shrinking."
+  status implemented
+  caps []
+  accept "proves identical function via Merkle hash and catches divergent refactor" =
+    let f1 = (fn x -> x + 1) in
+    let f2 = (fn x -> if x >= 7 then -1 else x + 1) in
+    prim("bytes.slice", equiv_check_int "f" f1 f1, 0, 3) == "OK\n"
+    && prim("bytes.slice", equiv_check_int "f" f2 f1, 0, 5) == "DIFF\n"

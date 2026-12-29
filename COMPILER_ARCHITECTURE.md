@@ -110,9 +110,9 @@ flowchart TD
   SRC -. "Canonical Tree Semantics & .tpf Verification" .-> TPK["Canonical .tpack + .tpf Proof Obligations (core_proof_kernel)"]
   CERTS -. "Refinement Obligations alpha(eval_M) = eval_TC" .-> TPK
 
-  CERTS --> DISPATCH{"Verified Mode & Profile"}
-  DISPATCH -->|"Mode B: Auto-Promoted or --native / --release"| BACKB["Mode B Backend (SysV Reg ABI, Flat Structs/ADTs, Direct core/linux_sys, Modular rt_*)"]
-  DISPATCH -->|"Mode A: Intensional Reachable or --intensional"| BACKA["Mode A Backend (Flat Hot Path + Info Tables + Cold .rodata.intensional + Reifiers + Lazy tree.step)"]
+  CERTS --> DISPATCH{"Execution Mode Policy"}
+  DISPATCH -->|"Default (tuna build / --intensional):<br/>Keep runtime inspectability & crash snapshots"| BACKA["Mode A Backend (Flat Hot Path + Info Tables + Cold .rodata.intensional + Reifiers + Lazy tree.step)"]
+  DISPATCH -->|"Opt-in (--native / --release) + verified ModeCert:<br/>Strip runtime inspectability for max raw perf"| BACKB["Mode B Backend (SysV Reg ABI, Flat Structs/ADTs, Direct core/linux_sys, Modular rt_*)"]
 
   BACKB --> RA["Linear-Scan RegAlloc + Branch/Flag Fusion + PC Stack Maps (core_x64_backend)"]
   BACKA --> RA
@@ -563,19 +563,31 @@ Profile(Program) ::=
 | `dynamic_world` | `#closed` $\sqsubset$ `#open_image` (`image.resolve`, `tuna.compile`, dynamic plugin load) | Reachable capability primitives (`caps [...]` + `pprims`) |
 | `concurrency` | `#single` $\sqsubset$ `#actors` (`actor.*` reachable) | Reachable capability primitives |
 
-**Automatic Promotion Decision Rules:**
+**Default Mode & Opt-In Raw Perf Policy:**
 
-- **Promotion Tier 0 (Pure Mode B):** `intensional_code == #none` AND
-  `dynamic_world == #closed` → **Auto-promote to Mode B** (zero intensional
-  tables, zero VM, minimal runtime slices matching `host_caps` + `concurrency`).
-- **Promotion Tier 1 (Data-Intensional Mode B):** `intensional_code == #data_only`
-  AND `dynamic_world == #closed` → **Auto-promote to Mode B + generated cold
-  `hash_T`/`eq_T` data helpers** (no function info tables, no `.rodata.intensional`
-  TPK3 slices, no VM!).
-- **Promotion Tier 2 (Full Mode A):** `intensional_code >= #code_inspect` OR
-  `dynamic_world == #open_image` → **Compile in Mode A** (cold-materialized
-  intensional native; link `tree.step` only if `#step`, link TPK3 compiler/VM
-  only if `#open_image`).
+For general OS work (where shipping a frozen Tree Calculus runtime snapshot as a
+reproducible bug report is a first-class feature), **Mode A (Inspectable Native)
+is the default** for `tuna build`. Raw stripped performance mode (**Mode B**) is
+explicitly **opt-in** via `--native` / `--release` (ideal for compilers,
+parsers, linters, perfers, and hot batch utilities), and is verified fail-closed
+by `core_mode_cert` using the static `Profile(Program)` lattice:
+
+- **Default (`tuna build` / `--intensional`):** Always compiles in **Mode A**
+  (fast compiled x86-64 hot path + cold `.rodata.intensional` info tables &
+  reifiers so crash snapshots, `tree.step` debugging, and `core_audit` remain
+  available). Links `tree.step` / TPK3 runtime slices lazily on demand.
+- **Opt-In Raw Perf (`tuna build --native` / `--release`):**
+  - **Tier 0 (`intensional_code == #none && dynamic_world == #closed`):**
+    Certified by `core_mode_cert` → compiles in pure **Mode B** (zero
+    intensional tables, zero VM, minimal runtime slices matching `host_caps` +
+    `concurrency`, ~1–30 KiB W^X static ELF).
+  - **Tier 1 (`intensional_code == #data_only && dynamic_world == #closed`):**
+    Certified by `core_mode_cert` → compiles in **Mode B + generated cold
+    `hash_T`/`eq_T` data helpers** (no function info tables, no VM).
+  - **Tier 2 (`intensional_code >= #code_inspect || dynamic_world == #open_image`):**
+    **Rejected fail-closed at compile time** with exact source-span diagnostics
+    naming the offending expression/capability, instructing the user to use
+    default Mode A (`tuna build`).
 
 ### 5.4 Proof-Carrying `core_mode_cert` & `core_layout_cert`
 
@@ -625,11 +637,11 @@ LayoutCert ::=
 
 | CLI Command / Flag | Behavior |
 |---|---|
-| `tuna build app.tuna out` | Default: runs whole-program MIR + `core_mode_cert`. **Auto-promotes** Tier 0/1 programs to Mode B; automatically uses Mode A for Tier 2 programs. |
-| `tuna build --native app.tuna out` (alias `--release`) | **Fail-closed Mode B.** Requires `core_mode_cert` to certify Mode B; if `intensional_code >= #code_inspect` or `dynamic_world == #open_image`, **fails at compile time** with exact source-span diagnostics naming the offending expression/capability. |
-| `tuna build --intensional app.tuna out` | Forces **Mode A** (emits info tables and `.rodata.intensional` even if the program is Tier 0/1, e.g. for external `core_audit` inspection of the output binary). |
-| `tuna build --explain-mode app.tuna` | Prints the computed `Profile(Program)`, selected mode, linked runtime slices, and any blockers preventing Mode B promotion. |
-| `tuna build --aot` (legacy transition) | Retained as an alias during Phases 0–2 so existing `./test-aot*` and scripts pass unchanged; deprecated once the MIR backend replaces `core_aot_x64`. |
+| `tuna build app.tuna out` | **Default: Mode A (Inspectable Native).** Keeps full runtime intensionality and crash-snapshot / `core_step` debuggability while compiling hot code natively. |
+| `tuna build --native app.tuna out` (alias `--release`) | **Opt-in fail-closed Mode B (Raw Perf).** Requires `core_mode_cert` to certify Tier 0/1; strips all tree-inspection side-tables and VM for tiny (~1–30 KiB) C/Rust-speed binaries. Fails at compile time if runtime code-reflection/`tree.step` is used. |
+| `tuna build --intensional app.tuna out` | Explicit alias for **Mode A** (default), guaranteeing cold info tables and `.rodata.intensional` are emitted. |
+| `tuna build --explain-mode app.tuna` | Prints the computed `Profile(Program)`, Mode B eligibility, linked runtime slices, and any blockers if `--native` were requested. |
+| `tuna build --aot` (legacy transition) | Retained as an alias during Phases 0–2 so existing `./test-aot*` and scripts pass unchanged; deprecated once Mode A MIR replaces `core_aot_x64`. |
 
 **Modular Runtime Slices (splitting `packages/core_tcvm_rim_x64/tcvm_rim_x64.tuna`):**
 
@@ -834,3 +846,37 @@ Every phase preserves green `./bootstrap` (deterministic fixed-point
 | `packages/core_tcvm_jets_x64` & `core_tcvm_aot_jets_x64` | Frozen (**zero new jets added**) | Removed from Mode B entirely; retained only if needed by legacy interpreter |
 | `packages/core_tcvm_rim_x64/tcvm_rim_x64.tuna` | Unchanged for seed VM compatibility | Split into modular `rt_*` slices; `rim` composes all slices for the `tcvm` driver |
 | `bin/tuna` `awk` source merger | Replaced in Phase 0 by `core_module_graph` | Deleted |
+
+---
+
+## 8. Shipped Implementation Status (Pure-Tuna Mode B + Agentic Tooling)
+
+The core Mode B pipeline and opt-in dual-mode CLI contract are live in pure Tuna
+(zero host compilers, zero new VM jets):
+
+- **Pure-Tuna SSA MIR & Optimizer** (`packages/core_mir/mir.tuna`,
+  `packages/core_mir_opt/mir_opt.tuna`): multi-module `"MIR1"` lazy lowering +
+  reachability tree-shaking, records/`.field`, rose trees, `when` guards, `cond`,
+  `let?`, closures & partial application, Loop-Carried Tuple Scalar Replacement
+  (`opt_loop_sroa_fn`), IV bounds-check elimination, Tier-3 loop bump-regions,
+  Tier-4 static single-block FBIP reuse (`i_reuse_fork`), trivial jump-block
+  merging, and DCE using O(log V) bit-trie maps.
+- **Register-Allocating x86-64 Backend** (`packages/core_x64_backend/x64_backend.tuna`,
+  `packages/core_x64_backend/cli.tuna`): linear-scan register allocation,
+  unlimited (>6) stack argument passing, stripped `W^X` static ELFs, demand-paged
+  O(N) persistent monotonic byte buffers (`_rt_bytes_concat`/`_rt_bytes_repeat`),
+  direct Linux syscalls (`cli.*`, `host.env_get`), and static `--explain-mode`
+  reporting.
+- **Opt-In Mode B CLI (`bin/tuna`):** `tuna build` defaults to inspectable Mode A;
+  `tuna build --native` (alias `--release`), `tuna run --native`, and
+  `tuna build --explain-mode` invoke cached `bin/.cache/tuna-mir-cc`.
+- **Verified Mode B Benchmark Speedups (vs canonical VM, zero jets):**
+  - `core/deflate` 54 KB gzip round-trip: **1,976×** (2.60 ms)
+  - `core/crypto` 50× X25519: **486×** (52.7 ms)
+  - `core/json` 1,000× parse + serialize: **249×** (8.1 ms)
+  - `core/source_check_parse` on 5,500-line `aot_x64.tuna`: **136×** (17.16 ms)
+  - `core/hash` CRC32: **171 MB/s**; 100K sequential `++` concats: **1.25 ms**
+- **Verification Suites:** `./test-mir` (Mode B compiler parity, W^X, syscalls,
+  RFC 7748 X25519, JSON Unicode, `--explain-mode`), `./test-agentic` (`core/agentic`,
+  `slice`, `caps --diff --strict`, `budget`, `holes`, `equiv`, `capsule`,
+  hash-cached incremental `check`/`test`), and `./test` (full regression suite).

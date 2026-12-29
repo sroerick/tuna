@@ -94,4 +94,115 @@ if bin/tuna build --native "$tmp/intensional.tuna" "$tmp/intensional" >/dev/null
   exit 1
 fi
 
-echo "Mode B MIR + linear-scan regalloc + W^X ELF parity tests passed (out=$out_native)"
+# 5. Full language features: rose trees, records (.field), guards, cond, let?, closures & partial apps
+cat > "$tmp/full_lang.tuna" <<'TUNA'
+import "core/std" [list_map, list_fold, int_to_bytes]
+
+def add_k k x = k + x
+
+def check_pos n =
+  cond
+  | n > 0 -> <"ok" | n * 2>
+  | _ -> <"err" | "nonpos">
+
+def pipe_try n =
+  let? a = check_pos n in
+  let? b = check_pos (a - 1) in
+  <"ok" | b>
+
+export def main arg =
+  let rec_v = { name = "tuna"; count = 7 } in
+  let xs = list_map (add_k 10) [1; 2; 3] in
+  let sum = list_fold (fn a b -> a + b) 0 xs in
+  let res =
+    match pipe_try 5 with
+    | <"ok" | v> when v > 10 -> v
+    | _ -> 0
+  in
+  rec_v.name ++ ":" ++ int_to_bytes (rec_v.count + sum + res)
+TUNA
+bin/tuna build --native "$tmp/full_lang.tuna" "$tmp/full_lang_native" >/dev/null
+bin/tuna build "$tmp/full_lang.tuna" "$tmp/full_lang_vm" >/dev/null
+out_fl_n=$("$tmp/full_lang_native")
+out_fl_v=$("$tmp/full_lang_vm")
+if [[ "$out_fl_n" != "$out_fl_v" || "$out_fl_n" != "tuna:61" ]]; then
+  echo "FAIL: full_lang parity mismatch: native=$out_fl_n vm=$out_fl_v" >&2
+  exit 1
+fi
+
+# 6. Multi-module real stdlib builds: core/crypto (RFC 7748 X25519) + core/json (Unicode parse/encode)
+cat > "$tmp/x25519.tuna" <<'TUNA'
+import "core/crypto" [x25519_base]
+import "core/bytes" [hex_encode]
+
+export def main arg =
+  let scalar = "\x77\x07\x6d\x0a\x73\x18\xa5\x7d\x3c\x16\xc1\x72\x51\xb2\x66\x45\xdf\x4c\x2f\x87\xeb\xc0\x99\x2a\xb1\x77\xfb\xa5\x1d\xb9\x2c\x2a" in
+  match x25519_base scalar with
+  | <"ok" | pub> -> hex_encode pub
+  | <"err" | e> -> "err:" ++ e
+TUNA
+bin/tuna build --native "$tmp/x25519.tuna" "$tmp/x25519_native" >/dev/null
+out_x=$("$tmp/x25519_native")
+if [[ "$out_x" != "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a" ]]; then
+  echo "FAIL: x25519 RFC 7748 mismatch: $out_x" >&2
+  exit 1
+fi
+
+cat > "$tmp/json_rt.tuna" <<'TUNA'
+import "core/json" [json_parse, json_encode, jget_str, jget_int]
+import "core/std" [int_to_bytes]
+
+export def main arg =
+  let raw = "{\"engine\":\"tcvm\",\"ver\":2,\"uni\":\"hi\\u0020\\u0041\\u2014ok\",\"items\":[true,false,null,42,-7]}" in
+  match json_parse raw with
+  | <"ok" | obj> ->
+      let eng = match jget_str "engine" obj with | <"some" | s> -> s | _ -> "?" in
+      let ver = match jget_int "ver" obj with | <"some" | n> -> int_to_bytes n | _ -> "?" in
+      eng ++ ":" ++ ver ++ ":" ++ json_encode obj
+  | <"err" | e> -> "err:" ++ e
+TUNA
+bin/tuna build --native "$tmp/json_rt.tuna" "$tmp/json_rt_native" >/dev/null
+bin/tuna build "$tmp/json_rt.tuna" "$tmp/json_rt_vm" >/dev/null
+out_jn=$("$tmp/json_rt_native")
+out_jv=$("$tmp/json_rt_vm")
+if [[ "$out_jn" != "$out_jv" ]]; then
+  echo "FAIL: json_rt parity mismatch: native=$out_jn vm=$out_jv" >&2
+  exit 1
+fi
+
+# 7. O(N) monotonic concat persistence + >6 param stack args + CLI/env syscalls + --explain-mode
+cat > "$tmp/adv_mode_b.tuna" <<'TUNA'
+import "core/cli" [cli_args, cli_stdin_read_all, cli_println, cli_exit]
+import "core/std" [bytes_join, bytes_len, int_to_bytes]
+
+def sum8 a b c d e f g h = a + b + c + d + e + f + g + h
+
+export def main _ =
+  let rec build i acc =
+    if i <= 0 then
+      let b1 = acc ++ "A" in
+      let b2 = acc ++ "B" in
+      int_to_bytes (bytes_len acc) ++ ":"
+      ++ prim("bytes.slice", b1, bytes_len b1 - 1, 1)
+      ++ prim("bytes.slice", b2, bytes_len b2 - 1, 1)
+    else build (i - 1) (acc ++ "x")
+  in
+  let s = build 2000 "" in
+  let env_v = match prim("host.env_get", "TUNA_MIR_ENV") with | <true, v> -> v | _ -> "no" in
+  let stdin_s = match cli_stdin_read_all 1024 with | <"ok" | st> -> st | _ -> "err" in
+  let args = cli_args <> in
+  let _ = cli_println (s ++ "|" ++ int_to_bytes (sum8 1 2 3 4 5 6 7 8) ++ "|" ++ env_v ++ "|" ++ bytes_join "," args ++ "|" ++ stdin_s) in
+  cli_exit 0
+TUNA
+bin/tuna build --native "$tmp/adv_mode_b.tuna" "$tmp/adv_mode_b" >/dev/null
+out_adv=$(printf 'in42' | TUNA_MIR_ENV=ok42 "$tmp/adv_mode_b" f1 f2)
+if [[ "$out_adv" != "2000:AB|36|ok42|f1,f2|in42" ]]; then
+  echo "FAIL: adv_mode_b mismatch: $out_adv" >&2
+  exit 1
+fi
+explain_ok=$(bin/tuna build --explain-mode "$tmp/parity.tuna")
+echo "$explain_ok" | grep -q "Mode B (--native) ELIGIBLE"
+explain_no=$(bin/tuna build --explain-mode "$tmp/intensional.tuna")
+echo "$explain_no" | grep -q "Mode A (inspectable) REQUIRED"
+
+echo "Mode B MIR + linear-scan regalloc + SROA + O(N) buffers + CLI/env + stdlib parity tests passed (out=$out_native, fl=$out_fl_n)"

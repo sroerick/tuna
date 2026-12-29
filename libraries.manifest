@@ -35,3 +35,4 @@ core/intmap       0.1.0 packages/core_intmap/intmap.tuna  core/std
 core/hash         0.1.0 packages/core_hash/hash.tuna      core/std,core/bytes
 core/crypto       0.1.0 packages/core_crypto/crypto.tuna  core/std,core/bytes,core/hash
 core/deflate      0.1.0 packages/core_deflate/deflate.tuna core/std,core/bytes,core/hash
+core/agentic      0.1.0 packages/core_agentic/agentic.tuna core/std,core/step,core/audit,core/superopt,core/egraph_opt

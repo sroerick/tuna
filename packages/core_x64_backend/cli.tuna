@@ -1,0 +1,37 @@
+-- core/x64_backend CLI driver (`tuna-mir-cc`):
+-- Reads a single .tuna source or multi-module "MIR1" bundle from stdin,
+-- compiles to a standalone Mode B W^X ELF64 binary (or prints --explain report)
+-- on stdout, with zero 5B-step VM build cap!
+
+import "core/cli" [cli_args, cli_stdin_read_all, cli_stdout_write, cli_stderr_write, cli_exit]
+import "core/x64_backend" [compile_tuna_exe, explain_mode_b]
+
+def parse_mode_entry args =
+  match args with
+  | "--explain" :: ef :: _ -> <true, ef>
+  | ["--explain"] -> <true, "main">
+  | ef :: _ -> <false, ef>
+  | [] -> <false, "main">
+
+export def main _ =
+  let <is_explain, entry_fn> = parse_mode_entry (cli_args <>) in
+  match cli_stdin_read_all 67108864 with
+  | <"ok" | payload> ->
+      let res =
+        if is_explain then explain_mode_b (<payload, entry_fn>)
+        else compile_tuna_exe (<payload, entry_fn>)
+      in
+      (match res with
+       | <"ok" | out_bytes> ->
+           let _ = cli_stdout_write out_bytes in
+           cli_exit 0
+       | <"err" | msg> ->
+           let _ = cli_stderr_write (msg ++ "\n") in
+           cli_exit 1
+       | _ ->
+           let _ = cli_stderr_write "tuna-mir-cc: compilation failed\n" in
+           cli_exit 1)
+  | <"err" | e> ->
+      let _ = cli_stderr_write ("tuna-mir-cc: stdin read error: " ++ e ++ "\n") in
+      cli_exit 1
+  | _ -> cli_exit 1

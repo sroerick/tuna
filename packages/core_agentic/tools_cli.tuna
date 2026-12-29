@@ -1,0 +1,485 @@
+-- core/agentic_tools: Pure-Tuna CLI for Agent-First Code Analysis (caps [cli]):
+--   * slice  <symbol> : Minimal semantic context slice (exact reachable defs + specs + caps)
+--   * caps            : Transitive per-def capability & totality audit
+--   * caps-diff       : Compare capabilities between OLD and NEW source (flags added caps!)
+--   * budget          : Enforce @total / @pure / @zero_alloc / @mode_b budgets in spec docstrings
+--   * holes           : Discover `synth_hole` definitions & emit focused agent task bundles
+
+import "core/std" [
+  list_len, list_rev, list_concat, list_mem, kv_get,
+  bytes_len, bytes_slice, bytes_slice_from, bytes_find, bytes_starts_with,
+  bytes_contains, bytes_join, bytes_split, int_to_bytes
+]
+import "core/cli" [cli_args, cli_stdin_read_all, cli_stdout_write, cli_stderr_write, cli_exit]
+import "core/source_check_parse" [parse_source_items]
+
+-- ── 1. Helpers ──────────────────────────────────────────────────────────────
+
+def map_put k v m = <k, v> :: m
+
+def rec str_mem s xs =
+  match xs with | [] -> false | h :: t -> if h == s then true else str_mem s t
+
+def rec str_add_uniq s xs =
+  if str_mem s xs then xs else s :: xs
+
+def rec str_union a b =
+  match a with | [] -> b | h :: t -> str_union t (str_add_uniq h b)
+
+def rec pat_vars_list f ps acc =
+  match ps with | [] -> acc | h :: t -> pat_vars_list f t (f h acc)
+
+def rec pat_vars pat acc =
+  match pat with
+  | <"p_var" | v> -> v :: acc
+  | <"p_fork" | a, b> -> pat_vars b (pat_vars a acc)
+  | <"p_cons" | a, b> -> pat_vars b (pat_vars a acc)
+  | <"p_stem" | a> -> pat_vars a acc
+  | <"p_list" | ps> -> pat_vars_list pat_vars ps acc
+  | <"p_rose" | _, ps> -> pat_vars_list pat_vars ps acc
+  | _ -> acc
+
+-- ── 2. AST Reference, Capability, Recursion & Hole Extraction ───────────────
+
+def prim_cap_group pname =
+  cond
+  | bytes_starts_with "fs." pname -> <"some" | "fs">
+  | bytes_starts_with "net." pname || bytes_starts_with "http." pname || bytes_starts_with "tcp." pname -> <"some" | "net">
+  | bytes_starts_with "cli." pname -> <"some" | "cli">
+  | bytes_starts_with "host." pname -> <"some" | "host">
+  | bytes_starts_with "actor." pname -> <"some" | "actor">
+  | pname == "tree.step" -> <"some" | "step">
+  | bytes_starts_with "image." pname || pname == "tuna.compile" || pname == "jit.exec" -> <"some" | "image">
+  | bytes_starts_with "gpu." pname -> <"some" | "gpu">
+  | _ -> <"none" |>
+
+def expr_is_alloc_op expr =
+  match expr with
+  | <"e_fork" | _, _> -> true
+  | <"e_cons" | _, _> -> true
+  | <"e_stem" | _> -> true
+  | <"e_rose" | _, _> -> true
+  | <"e_record" | fs> -> list_len fs > 0
+  | <"e_list" | xs> -> list_len xs > 0
+  | <"e_binop" | "++", _, _> -> true
+  | <"e_prim" | p, _> -> p == "bytes.concat" || p == "bytes.slice" || p == "int.to_bytes" || p == "bytes.to_int"
+  | _ -> false
+
+def rec scan_list f xs acc =
+  match xs with | [] -> acc | h :: t -> scan_list f t (f h acc)
+
+def rec scan_fields f fs acc =
+  match fs with | [] -> acc | <_, v> :: t -> scan_fields f t (f v acc) | _ :: t -> scan_fields f t acc
+
+def rec scan_arms sf bound arms acc =
+  match arms with
+  | [] -> acc
+  | <"arm" | pat, g, body> :: r ->
+      let b2 = pat_vars pat bound in
+      let a1 = match g with | <ge> -> sf b2 ge acc | _ -> acc in
+      scan_arms sf bound r (sf b2 body a1)
+  | _ :: r -> scan_arms sf bound r acc
+
+-- Returns <refs, caps, has_alloc, has_lrec>
+def rec scan_ast bound expr st =
+  let <refs, caps, al, lr> = st in
+  let al2 = al || expr_is_alloc_op expr in
+  let st0 = <refs, caps, al2, lr> in
+  match expr with
+  | <"e_var" | v> ->
+      if str_mem v bound then st0
+      else <str_add_uniq v refs, caps, al2, lr>
+  | <"e_neg" | e> -> scan_ast bound e st0
+  | <"e_not" | e> -> scan_ast bound e st0
+  | <"e_stem" | e> -> scan_ast bound e st0
+  | <"e_fork" | a, b> -> scan_ast bound b (scan_ast bound a st0)
+  | <"e_cons" | a, b> -> scan_ast bound b (scan_ast bound a st0)
+  | <"e_list" | xs> -> scan_list (scan_ast bound) xs st0
+  | <"e_rose" | _, xs> -> scan_list (scan_ast bound) xs st0
+  | <"e_record" | fs> -> scan_fields (scan_ast bound) fs st0
+  | <"e_field" | l, _> -> scan_ast bound l st0
+  | <"e_binop" | _, a, b> -> scan_ast bound b (scan_ast bound a st0)
+  | <"e_app" | f, a> -> scan_ast bound a (scan_ast bound f st0)
+  | <"e_prim" | pname, args> ->
+      let caps2 =
+        match prim_cap_group pname with
+        | <"some" | g> -> str_add_uniq g caps
+        | _ -> caps
+      in
+      scan_list (scan_ast bound) args (<refs, caps2, al2, lr>)
+  | <"e_fn" | ps, b> -> scan_ast (list_concat [ps; bound]) b st0
+  | <"e_let" | nm, ir, ps, v, b> ->
+      let vb = if ir then nm :: list_concat [ps; bound] else list_concat [ps; bound] in
+      let st1 = scan_ast vb v (<refs, caps, al2, lr || ir>) in
+      scan_ast (nm :: bound) b st1
+  | <"e_let_pat" | pat, v, b> ->
+      let st1 = scan_ast bound v st0 in
+      scan_ast (pat_vars pat bound) b st1
+  | <"e_let_try" | pat, v, b> ->
+      let st1 = scan_ast bound v st0 in
+      scan_ast (pat_vars pat bound) b st1
+  | <"e_match" | s, arms> ->
+      let st1 = scan_ast bound s st0 in
+      scan_arms scan_ast bound arms st1
+  | _ -> st0
+
+def collect_app expr =
+  let rec go e acc =
+    match e with
+    | <"e_app" | f, a> -> go f (a :: acc)
+    | <"e_var" | nm> -> <"call" | nm, acc>
+    | _ -> <"other" |>
+  in
+  go expr []
+
+def rec extract_record_meta fs acc =
+  match fs with
+  | [] -> list_rev acc
+  | <k, <"e_str" | s>> :: r -> extract_record_meta r (<k, s> :: acc)
+  | <k, <"e_list" | xs>> :: r ->
+      let rec strs ys a =
+        match ys with
+        | [] -> list_rev a
+        | <"e_str" | s> :: t -> strs t (s :: a)
+        | _ :: t -> strs t a
+      in
+      extract_record_meta r (<k, "[" ++ bytes_join ", " (strs xs []) ++ "]"> :: acc)
+  | <k, <"e_num" | n>> :: r -> extract_record_meta r (<k, int_to_bytes n> :: acc)
+  | _ :: r -> extract_record_meta r acc
+
+def extract_synth_hole expr =
+  match collect_app expr with
+  | <"call" | "synth_hole", [<"e_str" | hname>; <"e_record" | fs>]> ->
+      <"some" | hname, extract_record_meta fs []>
+  | <"call" | "synth_hole", [<"e_str" | hname>; _]> ->
+      <"some" | hname, []>
+  | _ -> <"none" |>
+
+-- ── 3. Per-Module Analysis Table ────────────────────────────────────────────
+-- Each def info: <"dinfo" | name, exported, is_rec, params, refs, direct_caps, direct_alloc, has_lrec, hole_opt>
+
+def rec build_dinfos items acc =
+  match items with
+  | [] -> list_rev acc
+  | <"def" | nm, ex, ir, ps, body> :: r ->
+      let <refs, caps, al, lr> = scan_ast ps body (<[], [], false, false>) in
+      let hole = extract_synth_hole body in
+      build_dinfos r (<"dinfo" | nm, ex, ir, ps, refs, caps, al, lr, hole> :: acc)
+  | _ :: r -> build_dinfos r acc
+
+def rec dinfo_map_of dinfos acc =
+  match dinfos with
+  | [] -> acc
+  | <"dinfo" | nm, ex, ir, ps, refs, caps, al, lr, hole> :: r ->
+      dinfo_map_of r (map_put nm (<"dinfo" | nm, ex, ir, ps, refs, caps, al, lr, hole>) acc)
+  | _ :: r -> dinfo_map_of r acc
+
+-- Transitive reachability BFS from start_list over local defs
+def rec filter_local_refs refs dmap acc =
+  match refs with
+  | [] -> list_rev acc
+  | nm :: r ->
+      match kv_get nm dmap with
+      | <"some" | _> -> filter_local_refs r dmap (nm :: acc)
+      | _ -> filter_local_refs r dmap acc
+
+def rec reach_local work dmap seen =
+  match work with
+  | [] -> list_rev seen
+  | nm :: rest ->
+      if str_mem nm seen then reach_local rest dmap seen
+      else
+        let seen2 = nm :: seen in
+        (match kv_get nm dmap with
+         | <"some" | <"dinfo" | _, _, _, _, refs, _, _, _, _>> ->
+             let lrefs = filter_local_refs refs dmap [] in
+             reach_local (list_concat [lrefs; rest]) dmap seen2
+         | _ -> reach_local rest dmap seen2)
+
+def rec closure_props names dmap caps al is_rec_any =
+  match names with
+  | [] -> <caps, al, is_rec_any>
+  | nm :: r ->
+      (match kv_get nm dmap with
+       | <"some" | <"dinfo" | _, _, ir, _, _, dc, da, lr, _>> ->
+           closure_props r dmap (str_union dc caps) (al || da) (is_rec_any || ir || lr)
+       | _ -> closure_props r dmap caps al is_rec_any)
+
+-- ── 4. Line-Based Source Block Extractor (for crisp `tuna slice` output) ────
+
+def is_top_decl line =
+  bytes_starts_with "export def " line
+  || bytes_starts_with "def " line
+  || bytes_starts_with "spec " line
+  || bytes_starts_with "import " line
+
+def extract_decl_target line =
+  let s1 =
+    cond
+    | bytes_starts_with "export def rec " line -> bytes_slice_from line 15
+    | bytes_starts_with "export def " line -> bytes_slice_from line 11
+    | bytes_starts_with "def rec " line -> bytes_slice_from line 8
+    | bytes_starts_with "def " line -> bytes_slice_from line 4
+    | bytes_starts_with "spec " line -> bytes_slice_from line 5
+    | _ -> ""
+  in
+  let sp = bytes_find s1 " " in
+  let eq = bytes_find s1 "=" in
+  let cut =
+    if sp >= 0 && (eq < 0 || sp < eq) then sp
+    else if eq >= 0 then eq
+    else bytes_len s1
+  in
+  if cut > 0 then bytes_slice s1 0 cut else ""
+
+def rec split_top_blocks lines cur_kind cur_name cur_lines acc =
+  let flush a =
+    if cur_kind == "" then a
+    else <cur_kind, cur_name, bytes_join "\n" (list_rev cur_lines)> :: a
+  in
+  match lines with
+  | [] -> list_rev (flush acc)
+  | line :: rest ->
+      if is_top_decl line then
+        let acc1 = flush acc in
+        let kind =
+          cond
+          | bytes_starts_with "import " line -> "import"
+          | bytes_starts_with "spec " line -> "spec"
+          | _ -> "def"
+        in
+        let nm = if kind == "import" then "" else extract_decl_target line in
+        split_top_blocks rest kind nm [line] acc1
+      else if cur_kind == "" then
+        split_top_blocks rest "" "" [] acc
+      else
+        split_top_blocks rest cur_kind cur_name (line :: cur_lines) acc
+
+def rec filter_slice_blocks blocks reach_names acc =
+  match blocks with
+  | [] -> list_rev acc
+  | <"import", _, txt> :: r -> filter_slice_blocks r reach_names (txt :: acc)
+  | <"def", nm, txt> :: r ->
+      if str_mem nm reach_names then filter_slice_blocks r reach_names (txt :: acc)
+      else filter_slice_blocks r reach_names acc
+  | <"spec", nm, txt> :: r ->
+      if str_mem nm reach_names then filter_slice_blocks r reach_names (txt :: acc)
+      else filter_slice_blocks r reach_names acc
+  | _ :: r -> filter_slice_blocks r reach_names acc
+
+-- ── 5. Commands: slice, caps, caps-diff, budget, holes ──────────────────────
+
+def cmd_slice sym src =
+  match parse_source_items src with
+  | <"err" | msg> -> <"err" | "parse error: " ++ msg>
+  | <"ok" | items> ->
+      let dinfos = build_dinfos items [] in
+      let dmap = dinfo_map_of dinfos [] in
+      (match kv_get sym dmap with
+       | <"none" |> -> <"err" | "symbol not found: " ++ sym>
+       | _ ->
+           let reach = reach_local [sym] dmap [] in
+           let <caps, al, has_rec> = closure_props reach dmap [] false false in
+           let lines = bytes_split "\n" src in
+           let blocks = split_top_blocks lines "" "" [] [] in
+           let kept = filter_slice_blocks blocks reach [] in
+           let caps_str = if list_len caps == 0 then "[] (PURE)" else "[" ++ bytes_join ", " caps ++ "]" in
+           let hdr =
+             "-- === Tuna Semantic Context Slice: " ++ sym ++ " ===\n"
+             ++ "-- Reachable defs: " ++ int_to_bytes (list_len reach) ++ " / " ++ int_to_bytes (list_len dinfos)
+             ++ " (" ++ bytes_join ", " reach ++ ")\n"
+             ++ "-- Capabilities:   " ++ caps_str ++ "\n"
+             ++ "-- Termination:    " ++ (if has_rec then "recursive (check fuel/bounds)" else "TOTAL (non-recursive)") ++ "\n"
+             ++ "-- Allocation:     " ++ (if al then "heap-allocating" else "ZERO-ALLOC") ++ "\n"
+             ++ "-- Mode B native:  " ++ (if str_mem "step" caps || str_mem "image" caps || str_mem "actor" caps then "NO (Mode A required)" else "ELIGIBLE") ++ "\n\n"
+           in
+           <"ok" | hdr ++ bytes_join "\n\n" kept ++ "\n">)
+  | _ -> <"err" | "parse failed">
+
+def rec format_caps_lines dinfos dmap acc =
+  match dinfos with
+  | [] -> bytes_join "\n" (list_rev acc) ++ "\n"
+  | <"dinfo" | nm, _, _, _, _, _, _, _, _> :: r ->
+      let reach = reach_local [nm] dmap [] in
+      let <caps, al, has_rec> = closure_props reach dmap [] false false in
+      let cap_s = if list_len caps == 0 then "pure" else "caps[" ++ bytes_join "," caps ++ "]" in
+      let tot_s = if has_rec then "rec" else "total" in
+      let al_s = if al then "alloc" else "zero_alloc" in
+      let line = nm ++ " : " ++ cap_s ++ " " ++ tot_s ++ " " ++ al_s in
+      format_caps_lines r dmap (line :: acc)
+  | _ :: r -> format_caps_lines r dmap acc
+
+def cmd_caps src =
+  match parse_source_items src with
+  | <"err" | msg> -> <"err" | "parse error: " ++ msg>
+  | <"ok" | items> ->
+      let dinfos = build_dinfos items [] in
+      let dmap = dinfo_map_of dinfos [] in
+      <"ok" | format_caps_lines dinfos dmap []>
+  | _ -> <"err" | "parse failed">
+
+def rec build_cap_summary dinfos dmap acc =
+  match dinfos with
+  | [] -> acc
+  | <"dinfo" | nm, _, _, _, _, _, _, _, _> :: r ->
+      let reach = reach_local [nm] dmap [] in
+      let <caps, _, _> = closure_props reach dmap [] false false in
+      build_cap_summary r dmap (map_put nm caps acc)
+  | _ :: r -> build_cap_summary r dmap acc
+
+def rec added_caps new_c old_c acc =
+  match new_c with
+  | [] -> list_rev acc
+  | c :: r ->
+      if str_mem c old_c then added_caps r old_c acc
+      else added_caps r old_c (c :: acc)
+
+def rec diff_cap_defs new_dinfos old_map new_map lines escalated =
+  match new_dinfos with
+  | [] -> <list_rev lines, escalated>
+  | <"dinfo" | nm, _, _, _, _, _, _, _, _> :: r ->
+      let nc = match kv_get nm new_map with | <"some" | cs> -> cs | _ -> [] in
+      let <lines2, esc2> =
+        match kv_get nm old_map with
+        | <"none" |> ->
+            if list_len nc > 0 then
+              <("NEW  " ++ nm ++ " : +[" ++ bytes_join "," nc ++ "]") :: lines, true>
+            else <lines, escalated>
+        | <"some" | oc> ->
+            let add = added_caps nc oc [] in
+            let rem = added_caps oc nc [] in
+            let l1 = if list_len add > 0 then ("ESCALATED " ++ nm ++ " : +[" ++ bytes_join "," add ++ "]") :: lines else lines in
+            let l2 = if list_len rem > 0 then ("REDUCED   " ++ nm ++ " : -[" ++ bytes_join "," rem ++ "]") :: l1 else l1 in
+            let esc_next = escalated || list_len add > 0 in
+            <l2, esc_next>
+      in
+      diff_cap_defs r old_map new_map lines2 esc2
+  | _ :: r -> diff_cap_defs r old_map new_map lines escalated
+
+def cmd_caps_diff payload =
+  let sep = "\n===TUNA_CAP_DIFF_SEP===\n" in
+  let pos = bytes_find payload sep in
+  if pos < 0 then <"err" | "caps-diff: missing separator">
+  else
+    let old_src = bytes_slice payload 0 pos in
+    let new_src = bytes_slice_from payload (pos + bytes_len sep) in
+    match <parse_source_items old_src, parse_source_items new_src> with
+    | << "ok" | oi>, <"ok" | ni>> ->
+        let od = build_dinfos oi [] in
+        let nd = build_dinfos ni [] in
+        let omap = build_cap_summary od (dinfo_map_of od []) [] in
+        let nmap = build_cap_summary nd (dinfo_map_of nd []) [] in
+        let <lines, esc> = diff_cap_defs nd omap nmap [] false in
+        if list_len lines == 0 then
+          <"ok" | "caps-diff: no capability changes\n">
+        else if esc then
+          <"escalated" | bytes_join "\n" lines ++ "\n">
+        else
+          <"ok" | bytes_join "\n" lines ++ "\n">
+    | _ -> <"err" | "caps-diff: parse error">
+
+-- Budget checking via `@total`, `@pure`, `@zero_alloc`, `@mode_b` tags in `spec` blocks
+def rec check_budget_blocks blocks dmap ok_acc fail_acc =
+  match blocks with
+  | [] -> <list_rev ok_acc, list_rev fail_acc>
+  | <"spec", target, txt> :: r ->
+      let want_tot = bytes_contains txt "@total" in
+      let want_pure = bytes_contains txt "@pure" in
+      let want_za = bytes_contains txt "@zero_alloc" in
+      let want_mb = bytes_contains txt "@mode_b" in
+      if not (want_tot || want_pure || want_za || want_mb) then
+        check_budget_blocks r dmap ok_acc fail_acc
+      else
+        let reach = reach_local [target] dmap [] in
+        let <caps, al, has_rec> = closure_props reach dmap [] false false in
+        let errs0 = [] in
+        let errs1 = if want_tot && has_rec then ("@total violated (recursive)") :: errs0 else errs0 in
+        let errs2 = if want_pure && list_len caps > 0 then ("@pure violated (caps=" ++ bytes_join "," caps ++ ")") :: errs1 else errs1 in
+        let errs3 = if want_za && al then ("@zero_alloc violated (heap allocation in closure)") :: errs2 else errs2 in
+        let mb_bad = str_mem "step" caps || str_mem "image" caps || str_mem "actor" caps in
+        let errs4 = if want_mb && mb_bad then ("@mode_b violated (requires Mode A runtime)") :: errs3 else errs3 in
+        if list_len errs4 == 0 then
+          check_budget_blocks r dmap (("PASS budget " ++ target) :: ok_acc) fail_acc
+        else
+          check_budget_blocks r dmap ok_acc (("FAIL budget " ++ target ++ ": " ++ bytes_join "; " errs4) :: fail_acc)
+  | _ :: r -> check_budget_blocks r dmap ok_acc fail_acc
+
+def cmd_budget src =
+  match parse_source_items src with
+  | <"err" | msg> -> <"err" | "parse error: " ++ msg>
+  | <"ok" | items> ->
+      let dinfos = build_dinfos items [] in
+      let dmap = dinfo_map_of dinfos [] in
+      let blocks = split_top_blocks (bytes_split "\n" src) "" "" [] [] in
+      let <oks, fails> = check_budget_blocks blocks dmap [] [] in
+      let body =
+        if list_len oks == 0 && list_len fails == 0 then
+          "no @total/@pure/@zero_alloc/@mode_b budgets declared\n"
+        else
+          bytes_join "\n" (list_concat [oks; fails]) ++ "\n"
+      in
+      if list_len fails > 0 then <"violated" | body> else <"ok" | body>
+  | _ -> <"err" | "parse failed">
+
+-- First-class `synth_hole` discovery & task extraction
+def rec find_callers target dinfos acc =
+  match dinfos with
+  | [] -> list_rev acc
+  | <"dinfo" | nm, _, _, _, refs, _, _, _, _> :: r ->
+      if nm != target && str_mem target refs then find_callers target r (nm :: acc)
+      else find_callers target r acc
+  | _ :: r -> find_callers target r acc
+
+def rec format_hole_meta meta acc =
+  match meta with
+  | [] -> bytes_join "\n" (list_rev acc)
+  | <k, v> :: r -> format_hole_meta r (("  " ++ k ++ ": " ++ v) :: acc)
+  | _ :: r -> format_hole_meta r acc
+
+def rec collect_holes dinfos all_dinfos acc =
+  match dinfos with
+  | [] -> list_rev acc
+  | <"dinfo" | nm, _, _, ps, _, _, _, _, <"some" | hname, meta>> :: r ->
+      let callers = find_callers nm all_dinfos [] in
+      let caller_s = if list_len callers == 0 then "(none)" else bytes_join ", " callers in
+      let entry =
+        "HOLE " ++ nm ++ " (" ++ bytes_join " " ps ++ ") [id=" ++ hname ++ "]\n"
+        ++ (if list_len meta > 0 then format_hole_meta meta [] ++ "\n" else "")
+        ++ "  callers: " ++ caller_s
+      in
+      collect_holes r all_dinfos (entry :: acc)
+  | _ :: r -> collect_holes r all_dinfos acc
+
+def cmd_holes src =
+  match parse_source_items src with
+  | <"err" | msg> -> <"err" | "parse error: " ++ msg>
+  | <"ok" | items> ->
+      let dinfos = build_dinfos items [] in
+      let hs = collect_holes dinfos dinfos [] in
+      if list_len hs == 0 then <"ok" | "no synth_hole definitions found\n">
+      else <"ok" | "=== Tuna Synthesis Holes (" ++ int_to_bytes (list_len hs) ++ ") ===\n" ++ bytes_join "\n\n" hs ++ "\n">
+  | _ -> <"err" | "parse failed">
+
+-- ── 6. Main CLI Dispatch ────────────────────────────────────────────────────
+
+export def main _ =
+  let args = cli_args <> in
+  match cli_stdin_read_all 16777216 with
+  | <"ok" | payload> ->
+      let res =
+        match args with
+        | ["slice"; sym] -> cmd_slice sym payload
+        | ["caps"] -> cmd_caps payload
+        | ["caps-diff"] -> cmd_caps_diff payload
+        | ["budget"] -> cmd_budget payload
+        | ["holes"] -> cmd_holes payload
+        | _ -> <"err" | "usage: tuna-agentic slice <sym> | caps | caps-diff | budget | holes">
+      in
+      (match res with
+       | <"ok" | out> -> let _ = cli_stdout_write out in cli_exit 0
+       | <"escalated" | out> -> let _ = cli_stdout_write out in cli_exit 3
+       | <"violated" | out> -> let _ = cli_stdout_write out in cli_exit 4
+       | <"err" | msg> -> let _ = cli_stderr_write (msg ++ "\n") in cli_exit 1
+       | _ -> cli_exit 1)
+  | <"err" | e> -> let _ = cli_stderr_write ("stdin error: " ++ e ++ "\n") in cli_exit 1
+  | _ -> cli_exit 1

@@ -747,11 +747,533 @@ pack_manifest_graph() {
   fi
 }
 
+strip_spec_blocks() {
+  awk '
+    BEGIN { in_spec = 0 }
+    in_spec {
+      if ($0 ~ /^[^ \t]/ && $0 !~ /^--/) in_spec = 0
+      else next
+    }
+    $0 ~ /^[ \t]*spec[ \t]+/ { in_spec = 1; next }
+    { print }
+  ' "$1"
+}
+
+ensure_agentic_tool() {
+  local cache_dir
+  local cli_src="$root/packages/core_agentic/tools_cli.tuna"
+  local parse_dep
+  parse_dep=$(ensure_cached_dep core/source_check_parse core_source_check_parse.tpack "$root/packages/core_source_check/parse.tuna")
+  if cache_dir=$(resolve_cache_dir); then
+    local cached="$cache_dir/tuna-agentic"
+    (
+      exec 9>"$cache_dir/.tuna-agentic.lock"
+      flock 9
+      local need_build=0
+      if [[ ! -x $cached || $cli_src -nt $cached || $parse_dep -nt $cached || $vm -nt $cached || $root/libraries/bundles.order -nt $cached ]]; then
+        need_build=1
+      elif bundle_deps_stale "$cached"; then
+        need_build=1
+      fi
+      if (( need_build )); then
+        local tmp_out
+        tmp_out=$(mktemp "$cache_dir/.tuna-agentic.XXXXXX")
+        trap 'rm -f "$tmp_out"' EXIT
+        TCVM_SELFHOST_FUEL=${TCVM_SELFHOST_FUEL:-100000000000} "$root/bin/tuna" build "$cli_src" "$tmp_out" "$parse_dep" >/dev/null
+        mv -f "$tmp_out" "$cached"
+      fi
+    )
+    printf '%s\n' "$cached"
+  else
+    local tmp_dir
+    tmp_dir=$(mktemp -d)
+    TCVM_SELFHOST_FUEL=${TCVM_SELFHOST_FUEL:-100000000000} "$root/bin/tuna" build "$cli_src" "$tmp_dir/tuna-agentic" "$parse_dep" >/dev/null
+    printf '%s\n' "$tmp_dir/tuna-agentic"
+  fi
+}
+
+tuna_escape_str() {
+  printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'
+}
+
+run_agentic_harness() {
+  local src_file=$1
+  shift
+  local htmp
+  htmp=$(mktemp -d)
+  if ! pack app/agentic_harness "$src_file" "$htmp/h.tpack" "$@" >/dev/null; then
+    rm -rf "$htmp"
+    return 2
+  fi
+  if ! env -i "$vm" build --self "$htmp/h.tpack" main "$htmp/h.bin" >/dev/null; then
+    rm -rf "$htmp"
+    return 2
+  fi
+  chmod 755 "$htmp/h.bin"
+  local out rc=0
+  out=$(env -i "$htmp/h.bin") || rc=$?
+  rm -rf "$htmp"
+  printf '%s' "$out"
+  return "$rc"
+}
+
+cmd_slice() {
+  if [[ $# -ne 2 || ! -f $1 ]]; then
+    echo 'Usage: tuna slice FILE.tuna SYMBOL' >&2
+    exit 2
+  fi
+  local src=$1 sym=$2
+  local tool
+  tool=$(ensure_agentic_tool)
+  env -i "$tool" --caps cli -- slice "$sym" < "$src"
+}
+
+cmd_caps() {
+  local diff_old="" strict=0 pos=()
+  while (( $# > 0 )); do
+    case $1 in
+      --diff)
+        [[ $# -ge 2 ]] || { echo 'tuna caps: --diff requires OLD.tuna' >&2; exit 2; }
+        diff_old=$2; shift 2 ;;
+      --strict) strict=1; shift ;;
+      -*) printf 'tuna caps: unknown flag: %s\n' "$1" >&2; exit 2 ;;
+      *) pos+=("$1"); shift ;;
+    esac
+  done
+  if (( ${#pos[@]} != 1 )) || [[ ! -f ${pos[0]} ]]; then
+    echo 'Usage: tuna caps FILE.tuna [--diff OLD.tuna] [--strict]' >&2
+    exit 2
+  fi
+  local src=${pos[0]}
+  local tool
+  tool=$(ensure_agentic_tool)
+  if [[ -n $diff_old ]]; then
+    [[ -f $diff_old ]] || { printf 'tuna caps: old file not found: %s\n' "$diff_old" >&2; exit 2; }
+    local rc=0
+    (cat "$diff_old"; printf '\n===TUNA_CAP_DIFF_SEP===\n'; cat "$src") | env -i "$tool" --caps cli -- caps-diff || rc=$?
+    if (( rc == 3 )); then
+      if (( strict )); then
+        return 1
+      fi
+      return 0
+    fi
+    return "$rc"
+  fi
+  env -i "$tool" --caps cli -- caps < "$src"
+}
+
+cmd_budget() {
+  local strict=0 pos=()
+  while (( $# > 0 )); do
+    case $1 in
+      --strict) strict=1; shift ;;
+      -*) printf 'tuna budget: unknown flag: %s\n' "$1" >&2; exit 2 ;;
+      *) pos+=("$1"); shift ;;
+    esac
+  done
+  if (( ${#pos[@]} != 1 )) || [[ ! -f ${pos[0]} ]]; then
+    echo 'Usage: tuna budget [--strict] FILE.tuna' >&2
+    exit 2
+  fi
+  local src=${pos[0]}
+  local tool rc=0
+  tool=$(ensure_agentic_tool)
+  env -i "$tool" --caps cli -- budget < "$src" || rc=$?
+  if (( rc == 4 )); then
+    return 1
+  fi
+  return "$rc"
+}
+
+cmd_holes() {
+  local target=${1:-.}
+  local tool
+  tool=$(ensure_agentic_tool)
+  if [[ -f $target && $target == *.tuna ]]; then
+    env -i "$tool" --caps cli -- holes < "$target"
+    return $?
+  fi
+  local files=() base_dir _name _ver src _deps full_src f
+  if [[ -f $target && $(basename "$target") == *manifest* ]]; then
+    base_dir=$(dirname "$target")
+    while read -r _name _ver src _deps || [[ -n ${_name:-} ]]; do
+      [[ -z ${_name:-} || $_name == \#* ]] && continue
+      [[ $src == /* ]] && full_src=$src || full_src=$base_dir/$src
+      [[ -f $full_src ]] && files+=("$full_src")
+    done < "$target"
+  elif [[ -d $target ]]; then
+    if [[ -f $target/tuna.manifest ]]; then
+      base_dir=$target
+      while read -r _name _ver src _deps || [[ -n ${_name:-} ]]; do
+        [[ -z ${_name:-} || $_name == \#* ]] && continue
+        [[ $src == /* ]] && full_src=$src || full_src=$base_dir/$src
+        [[ -f $full_src ]] && files+=("$full_src")
+      done < "$target/tuna.manifest"
+    else
+      while IFS= read -r f; do
+        [[ -n $f ]] && files+=("$f")
+      done < <(find "$target/packages" -maxdepth 2 -name '*.tuna' 2>/dev/null | sort)
+    fi
+  else
+    printf 'tuna holes: target not found: %s\n' "$target" >&2
+    exit 2
+  fi
+  local any=0 out
+  for f in "${files[@]}"; do
+    out=$(env -i "$tool" --caps cli -- holes < "$f") || return $?
+    if [[ $out != "no synth_hole definitions found"* ]]; then
+      printf '# %s\n%s\n' "$f" "$out"
+      any=1
+    fi
+  done
+  if (( ! any )); then
+    echo "no synth_hole definitions found"
+  fi
+}
+
+cmd_equiv() {
+  local is_str=0 pos=()
+  while (( $# > 0 )); do
+    case $1 in
+      --str) is_str=1; shift ;;
+      --int) is_str=0; shift ;;
+      -*) printf 'tuna equiv: unknown flag: %s\n' "$1" >&2; exit 2 ;;
+      *) pos+=("$1"); shift ;;
+    esac
+  done
+  if (( ${#pos[@]} != 3 )) || [[ ! -f ${pos[0]} || ! -f ${pos[1]} ]]; then
+    echo 'Usage: tuna equiv [--int|--str] OLD.tuna NEW.tuna FN_NAME' >&2
+    exit 2
+  fi
+  local old_src=${pos[0]} new_src=${pos[1]} fn_name=${pos[2]}
+  if [[ ! $fn_name =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]]; then
+    printf 'tuna equiv: invalid function name: %s\n' "$fn_name" >&2
+    exit 2
+  fi
+  local etmp
+  etmp=$(mktemp -d)
+  if ! pack equiv/old "$old_src" "$etmp/old.tpack" >/dev/null; then
+    rm -rf "$etmp"; return 2
+  fi
+  if ! pack equiv/new "$new_src" "$etmp/new.tpack" >/dev/null; then
+    rm -rf "$etmp"; return 2
+  fi
+  local checker="equiv_check_int"
+  if (( is_str )); then checker="equiv_check_str"; fi
+  cat > "$etmp/run.tuna" <<EOF
+import "core/agentic" [${checker}]
+import "equiv/old" [${fn_name} as f_old]
+import "equiv/new" [${fn_name} as f_new]
+export def main _ = ${checker} "${fn_name}" f_old f_new
+EOF
+  local res rc=0
+  res=$(run_agentic_harness "$etmp/run.tuna" "$etmp/old.tpack" "$etmp/new.tpack") || rc=$?
+  rm -rf "$etmp"
+  if (( rc != 0 )); then
+    printf 'tuna equiv: harness failed (rc=%d)\n' "$rc" >&2
+    return "$rc"
+  fi
+  case $res in
+    OK$'\n'*) printf '%s\n' "${res#*$'\n'}"; return 0 ;;
+    DIFF$'\n'*) printf '%s\n' "${res#*$'\n'}"; return 1 ;;
+    ERR$'\n'*) printf 'tuna equiv: %s\n' "${res#*$'\n'}" >&2; return 2 ;;
+    *) printf 'tuna equiv: unexpected output: %s\n' "$res" >&2; return 2 ;;
+  esac
+}
+
+cmd_capsule() {
+  local sub=${1:-}
+  if [[ -z $sub ]]; then
+    echo 'Usage: tuna capsule capture [--str] FILE.tuna FN ARG OUT.tcapsule
+       tuna capsule replay [--rewind N] FILE.tcapsule
+       tuna capsule patch [--distill] FILE.tcapsule FIXED.tuna' >&2
+    exit 2
+  fi
+  shift
+  case $sub in
+    capture)
+      local kind="int" pos=()
+      while (( $# > 0 )); do
+        case $1 in
+          --str) kind="str"; shift ;;
+          --int) kind="int"; shift ;;
+          -*) printf 'tuna capsule capture: unknown flag: %s\n' "$1" >&2; exit 2 ;;
+          *) pos+=("$1"); shift ;;
+        esac
+      done
+      if (( ${#pos[@]} != 4 )) || [[ ! -f ${pos[0]} ]]; then
+        echo 'Usage: tuna capsule capture [--str] FILE.tuna FN ARG OUT.tcapsule' >&2
+        exit 2
+      fi
+      local src=${pos[0]} fn_name=${pos[1]} arg_s=${pos[2]} out_file=${pos[3]}
+      if [[ ! $fn_name =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]]; then
+        printf 'tuna capsule capture: invalid function name: %s\n' "$fn_name" >&2; exit 2
+      fi
+      local arg_expr arg_esc
+      arg_esc=$(tuna_escape_str "$arg_s")
+      if [[ $kind == "int" ]]; then
+        [[ $arg_s =~ ^-?[0-9]+$ ]] || { printf 'tuna capsule capture: expected integer arg (or pass --str): %s\n' "$arg_s" >&2; exit 2; }
+        arg_expr="($arg_s)"
+      else
+        arg_expr="\"${arg_esc}\""
+      fi
+      local ctmp
+      ctmp=$(mktemp -d)
+      if ! pack cap/target "$src" "$ctmp/target.tpack" >/dev/null; then
+        rm -rf "$ctmp"; return 2
+      fi
+      cat > "$ctmp/run.tuna" <<EOF
+import "core/agentic" [capsule_report_capture]
+import "cap/target" [${fn_name}]
+export def main _ = capsule_report_capture "${fn_name}" "${kind}" "${arg_esc}" ${fn_name} ${arg_expr}
+EOF
+      local hdr rc=0
+      hdr=$(run_agentic_harness "$ctmp/run.tuna" "$ctmp/target.tpack") || rc=$?
+      if (( rc != 0 )); then
+        rm -rf "$ctmp"; return "$rc"
+      fi
+      local b64
+      b64=$(base64 -w0 "$ctmp/target.tpack")
+      printf '%s\ntpack_b64:%s\n' "$hdr" "$b64" > "$out_file"
+      rm -rf "$ctmp"
+      printf 'captured bug capsule -> %s\n%s\n' "$out_file" "$hdr"
+      ;;
+    replay)
+      local ridx=0 pos=()
+      while (( $# > 0 )); do
+        case $1 in
+          --rewind)
+            [[ $# -ge 2 ]] || { echo 'tuna capsule replay: --rewind requires N' >&2; exit 2; }
+            ridx=$2; shift 2 ;;
+          -*) printf 'tuna capsule replay: unknown flag: %s\n' "$1" >&2; exit 2 ;;
+          *) pos+=("$1"); shift ;;
+        esac
+      done
+      if (( ${#pos[@]} != 1 )) || [[ ! -f ${pos[0]} ]]; then
+        echo 'Usage: tuna capsule replay [--rewind N] FILE.tcapsule' >&2
+        exit 2
+      fi
+      local cap_file=${pos[0]}
+      local fn_name kind arg_s b64
+      fn_name=$(sed -n 's/^fn://p' "$cap_file" | head -n1)
+      kind=$(sed -n 's/^kind://p' "$cap_file" | head -n1)
+      arg_s=$(sed -n 's/^arg://p' "$cap_file" | head -n1)
+      b64=$(sed -n 's/^tpack_b64://p' "$cap_file" | head -n1)
+      [[ -n $fn_name && -n $b64 ]] || { echo 'tuna capsule replay: invalid .tcapsule file' >&2; exit 2; }
+      local arg_expr arg_esc
+      arg_esc=$(tuna_escape_str "$arg_s")
+      if [[ $kind == "int" ]]; then arg_expr="($arg_s)"; else arg_expr="\"${arg_esc}\""; fi
+      local ctmp
+      ctmp=$(mktemp -d)
+      printf '%s' "$b64" | base64 -d > "$ctmp/target.tpack"
+      cat > "$ctmp/run.tuna" <<EOF
+import "core/agentic" [capsule_report_replay]
+import "cap/target" [${fn_name}]
+export def main _ = capsule_report_replay "${fn_name}" "${kind}" "${arg_esc}" ${ridx} ${fn_name} ${arg_expr}
+EOF
+      local out rc=0
+      out=$(run_agentic_harness "$ctmp/run.tuna" "$ctmp/target.tpack") || rc=$?
+      rm -rf "$ctmp"
+      (( rc == 0 )) || return "$rc"
+      printf '%s\n' "$out"
+      ;;
+    patch)
+      local distill="false" pos=()
+      while (( $# > 0 )); do
+        case $1 in
+          --distill) distill="true"; shift ;;
+          -*) printf 'tuna capsule patch: unknown flag: %s\n' "$1" >&2; exit 2 ;;
+          *) pos+=("$1"); shift ;;
+        esac
+      done
+      if (( ${#pos[@]} != 2 )) || [[ ! -f ${pos[0]} || ! -f ${pos[1]} ]]; then
+        echo 'Usage: tuna capsule patch [--distill] FILE.tcapsule FIXED.tuna' >&2
+        exit 2
+      fi
+      local cap_file=${pos[0]} fixed_src=${pos[1]}
+      local fn_name kind arg_s b64
+      fn_name=$(sed -n 's/^fn://p' "$cap_file" | head -n1)
+      kind=$(sed -n 's/^kind://p' "$cap_file" | head -n1)
+      arg_s=$(sed -n 's/^arg://p' "$cap_file" | head -n1)
+      b64=$(sed -n 's/^tpack_b64://p' "$cap_file" | head -n1)
+      [[ -n $fn_name && -n $b64 ]] || { echo 'tuna capsule patch: invalid .tcapsule file' >&2; exit 2; }
+      local arg_expr arg_esc
+      arg_esc=$(tuna_escape_str "$arg_s")
+      if [[ $kind == "int" ]]; then arg_expr="($arg_s)"; else arg_expr="\"${arg_esc}\""; fi
+      local ctmp
+      ctmp=$(mktemp -d)
+      printf '%s' "$b64" | base64 -d > "$ctmp/target.tpack"
+      if ! pack cap/patched "$fixed_src" "$ctmp/patched.tpack" >/dev/null; then
+        rm -rf "$ctmp"; return 2
+      fi
+      cat > "$ctmp/run.tuna" <<EOF
+import "core/agentic" [capsule_report_patch]
+import "cap/target" [${fn_name} as f_old]
+import "cap/patched" [${fn_name} as f_new]
+export def main _ = capsule_report_patch "${fn_name}" "${kind}" "${arg_esc}" ${distill} f_old f_new ${arg_expr}
+EOF
+      local out rc=0
+      out=$(run_agentic_harness "$ctmp/run.tuna" "$ctmp/target.tpack" "$ctmp/patched.tpack") || rc=$?
+      rm -rf "$ctmp"
+      (( rc == 0 )) || return "$rc"
+      printf '%s\n' "$out"
+      ;;
+    *)
+      printf 'tuna capsule: unknown subcommand: %s\n' "$sub" >&2
+      exit 2 ;;
+  esac
+}
+
+ensure_mir_cc() {
+  local cache_dir
+  local cli_src="$root/packages/core_x64_backend/cli.tuna"
+  local deps=(
+    "$root/native/core_asm.tpack"
+    "$root/native/core_elf.tpack"
+    "$root/native/core_linux_sys.tpack"
+    "$root/native/core_source_check_parse.tpack"
+    "$root/native/core_mir.tpack"
+    "$root/native/core_mir_opt.tpack"
+    "$root/native/core_x64_backend.tpack"
+  )
+  if cache_dir=$(resolve_cache_dir); then
+    local cached="$cache_dir/tuna-mir-cc"
+    (
+      exec 9>"$cache_dir/.tuna-mir-cc.lock"
+      flock 9
+      local need_build=0 d
+      if [[ ! -x $cached || $cli_src -nt $cached || $vm -nt $cached ]]; then
+        need_build=1
+      else
+        for d in "${deps[@]}"; do
+          if [[ -f $d && $d -nt $cached ]]; then
+            need_build=1
+            break
+          fi
+        done
+      fi
+      if (( need_build )); then
+        local tmp_out
+        tmp_out=$(mktemp "$cache_dir/.tuna-mir-cc.XXXXXX")
+        trap 'rm -f "$tmp_out"' EXIT
+        TCVM_SELFHOST_FUEL=${TCVM_SELFHOST_FUEL:-100000000000} "$root/bin/tuna" build "$cli_src" "$tmp_out" "${deps[@]}" >/dev/null
+        mv -f "$tmp_out" "$cached"
+      fi
+    )
+    printf '%s\n' "$cached"
+  else
+    local tmp_dir
+    tmp_dir=$(mktemp -d)
+    TCVM_SELFHOST_FUEL=${TCVM_SELFHOST_FUEL:-100000000000} "$root/bin/tuna" build "$cli_src" "$tmp_dir/tuna-mir-cc" "${deps[@]}" >/dev/null
+    printf '%s\n' "$tmp_dir/tuna-mir-cc"
+  fi
+}
+
 emit_native_binary() {
-  local src=$1 entry=$2 out=$3
+  local entry_pkg=$1 src=$2 entry=$3 out=$4 explain_only=${5:-0}
+  shift 5
+  local extra_pkgs=() extra_srcs=()
+  while (( $# >= 2 )); do
+    extra_pkgs+=("$1")
+    extra_srcs+=("$2")
+    shift 2
+  done
+
   local btmp
   btmp=$(mktemp -d)
-  if ! env -i "$vm" build "$root/native/core_x64_backend.tpack" "$src" "$entry" "$btmp/program"; then
+  local input_file="$src"
+
+  # Collect transitively imported core/* sources from libraries.manifest & native.manifest
+  local -A lib_src=() lib_deps=() seen=()
+  local mfile lname _lver lpath ldeps
+  for mfile in "$root/libraries.manifest" "$root/native.manifest"; do
+    [[ -f $mfile ]] || continue
+    while read -r lname _lver lpath ldeps || [[ -n ${lname:-} ]]; do
+      [[ -z ${lname:-} || $lname == \#* ]] && continue
+      if [[ -z ${lib_src[$lname]:-} && -f $root/$lpath ]]; then
+        lib_src[$lname]="$root/$lpath"
+        lib_deps[$lname]="$ldeps"
+      fi
+    done < "$mfile"
+  done
+
+  local mod_names=("$entry_pkg")
+  local mod_files=("$src")
+  seen[$entry_pkg]=1
+  local i
+  for i in "${!extra_pkgs[@]}"; do
+    if [[ -z ${seen[${extra_pkgs[$i]}]:-} ]]; then
+      seen[${extra_pkgs[$i]}]=1
+      mod_names+=("${extra_pkgs[$i]}")
+      mod_files+=("${extra_srcs[$i]}")
+    fi
+  done
+
+  # Scan all starting sources for core/* imports and expand transitively
+  local queue=() sf pkg dep
+  for sf in "${mod_files[@]}"; do
+    [[ -f $sf ]] || continue
+    while IFS= read -r pkg; do
+      [[ -n $pkg ]] || continue
+      if [[ -z ${seen[$pkg]:-} && -n ${lib_src[$pkg]:-} && -f ${lib_src[$pkg]} ]]; then
+        seen[$pkg]=1
+        queue+=("$pkg")
+      fi
+    done < <(grep -oE 'import[[:space:]]+"core/[a-zA-Z0-9_]+"' "$sf" 2>/dev/null | sed -E 's/.*"([^"]+)".*/\1/' || true)
+  done
+
+  local qi=0
+  while (( qi < ${#queue[@]} )); do
+    pkg=${queue[$qi]}
+    qi=$((qi + 1))
+    mod_names+=("$pkg")
+    mod_files+=("${lib_src[$pkg]}")
+    if [[ -n ${lib_deps[$pkg]:-} && ${lib_deps[$pkg]} != "-" ]]; then
+      IFS=',' read -ra _dlist <<< "${lib_deps[$pkg]}"
+      for dep in "${_dlist[@]}"; do
+        [[ -n $dep && $dep != "-" ]] || continue
+        if [[ -z ${seen[$dep]:-} && -n ${lib_src[$dep]:-} && -f ${lib_src[$dep]} ]]; then
+          seen[$dep]=1
+          queue+=("$dep")
+        fi
+      done
+    fi
+  done
+
+  # If multi-module (any extra package or imported core/* module), emit MIR1 bundle
+  if (( ${#mod_names[@]} > 1 )); then
+    input_file="$btmp/app.mir1"
+    printf 'MIR1' > "$input_file"
+    write_u32_le "${#mod_names[@]}" >> "$input_file"
+    local mn mf msrc_file nlen slen
+    for i in "${!mod_names[@]}"; do
+      mn=${mod_names[$i]}
+      mf=${mod_files[$i]}
+      if (( i == 0 )); then
+        msrc_file=$mf
+      else
+        msrc_file="$btmp/mod_${i}.tuna"
+        strip_spec_blocks "$mf" > "$msrc_file"
+      fi
+      nlen=${#mn}
+      slen=$(wc -c < "$msrc_file")
+      write_u32_le "$nlen" >> "$input_file"
+      write_u32_le "$slen" >> "$input_file"
+      printf '%s' "$mn" >> "$input_file"
+      cat "$msrc_file" >> "$input_file"
+    done
+  fi
+
+  local mir_cc
+  mir_cc=$(ensure_mir_cc)
+  if (( explain_only )); then
+    local rc=0
+    env -i "$mir_cc" --caps cli -- --explain "$entry" < "$input_file" || rc=$?
+    rm -rf "$btmp"
+    return "$rc"
+  fi
+
+  if ! env -i "$mir_cc" --caps cli -- "$entry" < "$input_file" > "$btmp/program"; then
     rm -rf "$btmp"
     return 1
   fi
@@ -766,12 +1288,13 @@ emit_native_binary() {
 }
 
 cmd_build() {
-  local aot=0 native_mode=0 out="" entry="main" target_pkg="" has_modern_flag=0
+  local aot=0 native_mode=0 explain_mode=0 out="" entry="main" target_pkg="" has_modern_flag=0
   local extra_deps=() pos=()
   while (( $# > 0 )); do
     case $1 in
       --aot) aot=1; shift ;;
       --native|--release) native_mode=1; shift ;;
+      --explain-mode) explain_mode=1; shift ;;
       -o|--output)
         [[ $# -ge 2 ]] || { echo 'tuna build: -o requires a path' >&2; exit 2; }
         out=$2; has_modern_flag=1; shift 2 ;;
@@ -793,8 +1316,12 @@ cmd_build() {
   # Backwards-compatible form: tuna build [--aot|--native] FILE.tuna OUTPUT [DEP.tpack ...]
   if (( ! has_modern_flag && ${#pos[@]} >= 2 )) && [[ -f ${pos[0]} && ${pos[0]} == *.tuna ]]; then
     local src=${pos[0]} legacy_out=${pos[1]}
+    if (( explain_mode )); then
+      emit_native_binary "app/main" "$src" "$entry" "$legacy_out" 1
+      return $?
+    fi
     if (( native_mode )); then
-      emit_native_binary "$src" "$entry" "$legacy_out"
+      emit_native_binary "app/main" "$src" "$entry" "$legacy_out" 0
       return $?
     fi
     local legacy_deps=("${pos[@]:2}")
@@ -820,8 +1347,12 @@ cmd_build() {
     local base_name
     base_name=$(basename "$target" .tuna)
     [[ -n $out ]] || out="./$base_name"
+    if (( explain_mode )); then
+      emit_native_binary "app/$base_name" "$target" "$entry" "$out" 1
+      return $?
+    fi
     if (( native_mode )); then
-      emit_native_binary "$target" "$entry" "$out"
+      emit_native_binary "app/$base_name" "$target" "$entry" "$out" 0
       return $?
     fi
     local tmp rc=0
@@ -876,6 +1407,15 @@ cmd_build() {
     local sel_base=${sel_name##*/}
     [[ -n $out ]] || out="./$sel_base"
     local dep_pairs=()
+    if (( explain_mode || native_mode )); then
+      for i in "${!BUILT_SRCS[@]}"; do
+        if (( i != sel_idx )); then
+          dep_pairs+=("${BUILT_NAMES[$i]}" "${BUILT_SRCS[$i]}")
+        fi
+      done
+      emit_native_binary "$sel_name" "${BUILT_SRCS[$sel_idx]}" "$entry" "$out" "$explain_mode" "${dep_pairs[@]}"
+      return $?
+    fi
     for i in "${!BUILT_SRCS[@]}"; do
       if (( i != sel_idx )); then
         dep_pairs+=("${BUILT_MANIFESTS[$i]}" "${BUILT_SRCS[$i]}")
@@ -924,7 +1464,7 @@ cmd_run() {
     fi
     case $1 in
       --) seen_dd=1; shift ;;
-      --aot) build_args+=("$1"); shift ;;
+      --aot|--native|--release) build_args+=("$1"); shift ;;
       --entry|--target|--dep)
         [[ $# -ge 2 ]] || { printf 'tuna run: %s requires an argument\n' "$1" >&2; exit 2; }
         build_args+=("$1" "$2"); shift 2 ;;
@@ -949,8 +1489,41 @@ cmd_run() {
   exit "$rc"
 }
 
+verify_tpack_cached() {
+  local tp=$1 no_cache=${2:-0}
+  local cache_dir=""
+  if (( ! no_cache )) && cache_dir=$(resolve_cache_dir); then
+    local vdir="$cache_dir/test_v1"
+    mkdir -p "$vdir" 2>/dev/null || true
+    local key
+    key=$(sha256sum "$vm" "$tp" 2>/dev/null | awk '{print $1}' | sha256sum | awk '{print $1}')
+    local cfile="$vdir/${key}.ok"
+    if [[ -n $key && -f $cfile ]]; then
+      sed 's/$/ (cached)/' "$cfile"
+      return 0
+    fi
+    local out rc=0
+    out=$(env -i "$vm" verify "$tp" 2>&1) || rc=$?
+    printf '%s\n' "$out"
+    if (( rc == 0 )) && [[ -n $key ]]; then
+      printf '%s\n' "$out" > "$cfile.tmp.$$" && mv -f "$cfile.tmp.$$" "$cfile"
+    fi
+    return "$rc"
+  fi
+  env -i "$vm" verify "$tp"
+}
+
 cmd_test() {
-  local target=${1:-.}
+  local no_cache=0 changed_only=0 pos=()
+  while (( $# > 0 )); do
+    case $1 in
+      --no-cache) no_cache=1; shift ;;
+      --changed) changed_only=1; shift ;;
+      -*) printf 'tuna test: unknown flag: %s\n' "$1" >&2; exit 2 ;;
+      *) pos+=("$1"); shift ;;
+    esac
+  done
+  local target=${pos[0]:-.}
   if [[ -f $target && $target == *.tuna ]]; then
     local tmp rc=0
     tmp=$(mktemp -d)
@@ -958,7 +1531,7 @@ cmd_test() {
     slug=$(basename "$target" .tuna)
     pack "pkg/$slug" "$target" "$tmp/${slug}.tpack" >/dev/null || rc=$?
     if (( rc == 0 )); then
-      env -i "$vm" verify "$tmp/${slug}.tpack" || rc=$?
+      verify_tpack_cached "$tmp/${slug}.tpack" "$no_cache" || rc=$?
     fi
     rm -rf "$tmp"
     return "$rc"
@@ -978,12 +1551,32 @@ cmd_test() {
   fi
   if [[ -n $manifest ]]; then
     pack_manifest_graph "$manifest" "$proj_dir/.tuna-build"
-    local i failed=0
+    local -A changed_files=()
+    local use_changed=0
+    if (( changed_only )) && command -v git >/dev/null 2>&1 && git -C "$proj_dir" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+      use_changed=1
+      local git_root cf
+      git_root=$(git -C "$proj_dir" rev-parse --show-toplevel)
+      while IFS= read -r cf; do
+        [[ -n $cf ]] && changed_files["$(readlink -f "$git_root/$cf" 2>/dev/null || printf '%s' "$git_root/$cf")"]=1
+      done < <(git -C "$proj_dir" status --porcelain | awk '{print $NF}')
+    fi
+    local i failed=0 ran=0 src_real
     for i in "${!BUILT_NAMES[@]}"; do
-      if ! env -i "$vm" verify "${BUILT_TPACKS[$i]}"; then
+      if (( use_changed )); then
+        src_real=$(readlink -f "${BUILT_SRCS[$i]}" 2>/dev/null || printf '%s' "${BUILT_SRCS[$i]}")
+        if [[ -z ${changed_files[$src_real]:-} ]]; then
+          continue
+        fi
+      fi
+      ran=$((ran + 1))
+      if ! verify_tpack_cached "${BUILT_TPACKS[$i]}" "$no_cache"; then
         failed=1
       fi
     done
+    if (( use_changed && ran == 0 )); then
+      echo "tuna test --changed: 0 changed packages"
+    fi
     return "$failed"
   fi
   # Fallback: verify packages/*/*.tuna in directory
@@ -994,7 +1587,7 @@ cmd_test() {
     found=1
     slug=$(basename "$pf" .tuna)
     pack "pkg/$slug" "$pf" "$tmp/${slug}.tpack" >/dev/null
-    if ! env -i "$vm" verify "$tmp/${slug}.tpack"; then
+    if ! verify_tpack_cached "$tmp/${slug}.tpack" "$no_cache"; then
       failed=1
     fi
   done < <(find "$proj_dir/packages" -maxdepth 2 -name '*.tuna' 2>/dev/null | sort)
@@ -1125,10 +1718,23 @@ case ${1:-} in
         ;;
     esac
     ;;
+  slice) shift; cmd_slice "$@" ;;
+  caps) shift; cmd_caps "$@" ;;
+  budget) shift; cmd_budget "$@" ;;
+  holes) shift; cmd_holes "$@" ;;
+  equiv) shift; cmd_equiv "$@" ;;
+  capsule) shift; cmd_capsule "$@" ;;
   check)
     shift
+    no_cache=0
+    while [[ ${1:-} == --* ]]; do
+      case $1 in
+        --no-cache) no_cache=1; shift ;;
+        *) echo 'Usage: tuna check [--no-cache] FILE.tuna | tuna.manifest | DIR' >&2; exit 2 ;;
+      esac
+    done
     if [[ $# -ne 1 ]]; then
-      echo 'Usage: tuna check FILE.tuna | tuna.manifest | DIR' >&2
+      echo 'Usage: tuna check [--no-cache] FILE.tuna | tuna.manifest | DIR' >&2
       exit 2
     fi
     target=$1
@@ -1152,10 +1758,29 @@ case ${1:-} in
     parse_dep=$(ensure_cached_dep core/source_check_parse core_source_check_parse.tpack "$root/packages/core_source_check/parse.tuna")
     sigs_dep=$(ensure_cached_dep core/source_check_sigs core_source_check_sigs.tpack "$root/packages/core_source_check/sigs.tuna")
     tool=$(ensure_aot_check_tool "$parse_dep" "$sigs_dep")
-    set +e
-    result=$(run_tool_with_payload "$tool" "$payload_file")
-    rc=$?
-    set -e
+    check_cache_dir=""
+    check_cache_key=""
+    if (( ! no_cache )) && check_cache_dir=$(resolve_cache_dir); then
+      mkdir -p "$check_cache_dir/check_v1" 2>/dev/null || true
+      check_cache_key=$(sha256sum "$tool" "$payload_file" 2>/dev/null | awk '{print $1}' | sha256sum | awk '{print $1}')
+      if [[ -n $check_cache_key && -f "$check_cache_dir/check_v1/${check_cache_key}.res" ]]; then
+        result=$(< "$check_cache_dir/check_v1/${check_cache_key}.res")
+        rc=0
+      else
+        set +e
+        result=$(run_tool_with_payload "$tool" "$payload_file")
+        rc=$?
+        set -e
+        if (( rc == 0 )) && [[ -n $check_cache_key ]]; then
+          printf '%s' "$result" > "$check_cache_dir/check_v1/${check_cache_key}.res.tmp.$$" && mv -f "$check_cache_dir/check_v1/${check_cache_key}.res.tmp.$$" "$check_cache_dir/check_v1/${check_cache_key}.res"
+        fi
+      fi
+    else
+      set +e
+      result=$(run_tool_with_payload "$tool" "$payload_file")
+      rc=$?
+      set -e
+    fi
     if (( rc == 65 )); then
       printf '%s: source contains a NUL byte\n' "$target" >&2
       exit 2
@@ -1513,17 +2138,25 @@ case ${1:-} in
     fi
     ;;
   *) echo 'Usage: tuna new DIR
-       tuna build [--aot] [-o OUT] [--entry DEF] [--target PKG] [--dep FILE.tpack]... [DIR | tuna.manifest | FILE.tuna]
-       tuna run [--aot] [--entry DEF] [--target PKG] [DIR | tuna.manifest | FILE.tuna] [-- ARGS...]
-       tuna test [DIR | tuna.manifest | FILE.tuna]
+       tuna build [--aot|--native|--release|--explain-mode] [-o OUT] [--entry DEF] [--target PKG] [--dep FILE.tpack]... [DIR | tuna.manifest | FILE.tuna]
+       tuna run [--aot|--native|--release] [--entry DEF] [--target PKG] [DIR | tuna.manifest | FILE.tuna] [-- ARGS...]
+       tuna test [--changed] [--no-cache] [DIR | tuna.manifest | FILE.tuna]
        tuna pack NAME SOURCE OUTPUT [DEP.tpack ...]
        tuna repack-core
        tuna verify FILE.tpack
        tuna prove FILE.tpf
-       tuna check FILE.tuna | tuna.manifest | DIR
+       tuna check [--no-cache] FILE.tuna | tuna.manifest | DIR
        tuna lint [--strict] FILE.tuna | tuna.manifest | DIR
        tuna inspect FILE.tpack
        tuna audit [--pure] FILE.tpack
        tuna opt [--evolve] FILE.tpack [OUT.tpack]
-       tuna perf [--strict] [--big-o] [--memory] [--tpack] FILE.tuna | FILE.tpack | tuna.manifest | DIR' >&2; exit 2 ;;
+       tuna perf [--strict] [--big-o] [--memory] [--tpack] FILE.tuna | FILE.tpack | tuna.manifest | DIR
+       tuna slice FILE.tuna SYMBOL
+       tuna caps FILE.tuna [--diff OLD.tuna] [--strict]
+       tuna budget [--strict] FILE.tuna
+       tuna holes [FILE.tuna | tuna.manifest | DIR]
+       tuna equiv [--int|--str] OLD.tuna NEW.tuna FN_NAME
+       tuna capsule capture [--str] FILE.tuna FN ARG OUT.tcapsule
+       tuna capsule replay [--rewind N] FILE.tcapsule
+       tuna capsule patch [--distill] FILE.tcapsule FIXED.tuna' >&2; exit 2 ;;
 esac

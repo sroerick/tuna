@@ -33,8 +33,8 @@ flowchart LR
   SRC[".tuna source<br/>(ML or Lisp syntax)"] --> COMP["Self-hosted Compiler<br/>(core/compiler)"]
   COMP --> TPACK[".tpack bundle<br/>(content-addressed Tree Calculus DAG)"]
   TPACK --> VM["tcvm (293 KB static ELF)<br/>BEAM actors · tree.step · CAS store"]
-  TPACK --> AOT["tuna build [--aot]<br/>Standalone static x86-64 binary"]
-  TPACK --> TOOLS["Intensional Tools<br/>tuna prove · tuna check · tuna perf · tuna audit · tuna opt"]
+  TPACK --> AOT["tuna build [--native | --aot]<br/>Mode A (inspectable) · Mode B (--native x86-64)"]
+  TPACK --> TOOLS["Intensional & Agentic Tools<br/>prove · check · perf · audit · opt · slice · caps · budget · holes · equiv · capsule"]
 ```
 
 ## Tree Calculus
@@ -55,12 +55,35 @@ styles can be mixed across a package graph:
 ```
 
 
-## Compiler
+## Compiler & Execution Modes
 
 The compiler is self-hosted. Currently, it is only available for Linux. Its
 runtime uses a BEAM-style architecture for concurrency. Programs are first
 compiled to Trees, and secondarily compiled to x86-64 Assembly code. x86-64 is
 currently the only compilation target.
+
+Tuna provides two explicit compilation modes so you never have to trade away
+debuggability silently:
+
+- **Mode A (default — `tuna build`):** Full intensionality. Compiled binaries
+  retain live Tree Calculus inspectability (`tree.step`, `core/step`
+  continuations, `core/audit`, and replayable `.tcapsule` bug capsules).
+- **Mode B (opt-in — `tuna build --native` or `--release`):** Pure-Tuna SSA MIR
+  register-allocating x86-64 compiler (`core/mir`, `core/mir_opt`,
+  `core/x64_backend`) emitting stripped static `W^X` ELF binaries with zero VM
+  jets. Includes Loop-Carried Tuple Scalar Replacement (Loop SROA), IV bounds
+  check elimination, static single-block FBIP reuse, demand-paged O(N)
+  persistent monotonic byte buffers, and direct Linux syscalls (`cli.*`,
+  `host.env_get`). Use `tuna build --explain-mode` to inspect static Mode B
+  eligibility before building. See [`COMPILER_ARCHITECTURE.md`](COMPILER_ARCHITECTURE.md)
+  for full compiler internals.
+
+```sh
+./bin/tuna build examples/hello.tuna ./hello             # Mode A: inspectable default
+./bin/tuna build --native examples/hello.tuna ./hello    # Mode B: opt-in native x86-64
+./bin/tuna build --explain-mode examples/hello.tuna      # static Mode B eligibility report
+./bin/tuna run --native examples/hello.tuna -- world     # build & run directly in Mode B
+```
 
 **Implementation note:** The BEAM-style actor scheduler is part of the runtime.
 The SDK’s bootstrap starts from pinned seed artifacts and checks successive
@@ -229,15 +252,24 @@ invoke the bundled launcher, which requires Bash and GNU coreutils.
 
 ```sh
 ./bin/tuna build examples/hello.tuna ./hello
+./bin/tuna build --native examples/hello.tuna ./hello-fast
 ./hello world
 ./bin/tuna pack app/hello examples/hello.tuna hello.tpack
 ./bin/tuna verify hello.tpack
+./bin/tuna test [--changed] examples/hello.tuna
 ./bin/tuna prove examples/core_laws.tpf
 ./bin/tuna check examples/hello.tuna
 ./bin/tuna inspect hello.tpack
 ./bin/tuna audit --pure hello.tpack
 ./bin/tuna opt hello.tpack hello.opt.tpack
 ./bin/tuna perf examples/hello.tuna
+./bin/tuna slice packages/core_crypto/crypto.tuna x25519_base
+./bin/tuna caps packages/core_cli/cli.tuna
+./bin/tuna budget --strict path/to/file.tuna
+./bin/tuna holes path/to/project
+./bin/tuna equiv old.tuna new.tuna my_fn
+./bin/tuna capsule capture buggy.tuna my_fn 42 bug.tcapsule
+./bin/tuna capsule patch --distill bug.tcapsule fixed.tuna
 ./test
 ```
 
@@ -308,11 +340,13 @@ When changing the proof stack (`core/proof_kernel`, `core/prover`, or `core/tpf`
 
 ```bash
 ./bin/tuna check examples/hello.tuna
+./bin/tuna check --no-cache examples/hello.tuna
 ./bin/tuna check path/to/tuna.manifest
 ./bin/tuna check path/to/repo_dir
+./bin/tuna test [--changed] [--no-cache] [DIR | tuna.manifest | FILE.tuna]
 ```
 
-The native Hindley-Milner checker prints inferred types by definition and reports type errors with file/package and definition context. It supports single `.tuna` files, `tuna.manifest` package graphs, and package directories, including lists, `::`, records and `.field` access, binary/rose trees, general `match` with `when` guards and §3.9 arm columns, `let` destructuring, `let?`, forward `spec` references, `core/*` stdlib imports, common primitives, and large files (> 128 KB). Built helper binaries are cached under `bin/.cache/`.
+The native Hindley-Milner checker prints inferred types by definition and reports type errors with file/package and definition context. It supports single `.tuna` files, `tuna.manifest` package graphs, and package directories, including lists, `::`, records and `.field` access, binary/rose trees, general `match` with `when` guards and §3.9 arm columns, `let` destructuring, `let?`, forward `spec` references, `core/*` stdlib imports, common primitives, and large files (> 128 KB). Built helper binaries and content-addressed check/test results are cached under `bin/.cache/` (`check_v1/` and `test_v1/`) for instant incremental feedback; pass `--no-cache` to force re-execution, or `--changed` to `tuna test` to verify only git-modified packages.
 
 ## Static intensional performance analysis (`tuna perf`)
 
@@ -398,6 +432,67 @@ both programmatically and via `bin/tuna`:
   `tuna opt --evolve`): pure-Tuna equality saturation (with B-associativity)
   and closed-loop `evolve_tree` combining `core/superopt`, `core/egraph_opt`,
   and `core/audit` purity/totality preservation.
+
+## Agent-First Verification, Contracts, & Bug Capsules
+
+Tuna ships a pure-Tuna (`caps []`) **`core/agentic`** standard library package
+(`packages/core_agentic/agentic.tuna`) and matching CLI tools built for
+high-trust human + AI-agent development workflows:
+
+### `core/agentic` Standard Library (`caps []`)
+
+- **Property-based testing with automatic shrinking:** `forall_int`,
+  `forall_nat`, `forall_pair`, `forall_bytes`, `forall_list_int`, and
+  `forall_ok` run boundary corpora plus deterministic PRNG trials and shrink
+  any failing input to a minimal counterexample (preventing weak unit-test
+  gaming inside `spec ... accept` blocks).
+- **Inline checked contracts & first-class synthesis holes:** `require`,
+  `ensure`, and `contract` enforce runtime preconditions/postconditions with
+  structured `<"contract_err" | "requires"|"ensures", msg>` values;
+  `synth_hole name { sig = ...; requires = ...; ensures = ... }` declares
+  checked specification holes for targeted synthesis.
+- **Zero-container proof-carrying sandboxing:** `run_sandboxed require_total max_size allowed_caps fuel fn_tree arg`
+  statically gates untrusted functions via `core/audit.admit_tree` before
+  running them with a strict fuel bound via `core/step`.
+- **Speculative multiverse best-world search:** `fork_best fuel paused_state candidates score_fn`
+  branches a paused `core/step` continuation across candidate values via
+  `multiverse_fork` and selects the highest-scoring completed world.
+- **Replayable bug capsules & equivalence:** `capsule_capture`,
+  `capsule_rewind`, `capsule_test_patch`, `capsule_distill_int_spec`,
+  `capsule_distill_str_spec`, `equiv_check_int`, and `equiv_check_str`.
+
+### Agentic CLI Workflows
+
+```bash
+# 1. Semantic Context Slicing: extract only the minimal reachable defs, imports,
+#    specs, capabilities, totality, allocation, and Mode B status for a symbol
+./bin/tuna slice packages/core_crypto/crypto.tuna x25519_base
+
+# 2. Transitive Capability Auditing & PR Capability Diffs (CI gate with --strict)
+./bin/tuna caps path/to/file.tuna
+./bin/tuna caps new.tuna --diff old.tuna --strict   # exits 1 on capability escalation
+
+# 3. Compile-Time Resource & Termination Budgets
+#    Declare @total, @pure, @zero_alloc, and/or @mode_b in a `spec` docstring:
+./bin/tuna budget --strict path/to/file.tuna
+
+# 4. Synthesis Hole Discovery (extracts `synth_hole` contracts + callers)
+./bin/tuna holes path/to/file.tuna
+./bin/tuna holes path/to/tuna.manifest
+
+# 5. Semantic Equivalence Verification (Merkle hash -> differential shrinking -> superopt/e-graph proof)
+./bin/tuna equiv old.tuna new.tuna my_fn
+./bin/tuna equiv --str old.tuna new.tuna parse_tag
+
+# 6. Replayable Bug Capsules (.tcapsule): capture, time-travel rewind, hot-patch & distill regression
+./bin/tuna capsule capture buggy.tuna inc 42 bug.tcapsule
+./bin/tuna capsule replay --rewind 0 bug.tcapsule
+./bin/tuna capsule patch --distill bug.tcapsule fixed.tuna
+# -> prints old vs patched outcome + auto-shrunk `accept "regression: ..." = ...` line
+```
+
+Run `./test-agentic` to verify `core/agentic` and all agentic CLI workflows,
+and `./test-mir` to verify Mode B (`--native` / `--explain-mode`) compilation.
 
 ## Rebuild
 

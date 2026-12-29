@@ -29,7 +29,13 @@ Read `$sdk/TUNA_STYLE.md` before editing Tuna. Use it for language syntax and st
 
 ## Package and build
 
-The launcher supports `pack`, `verify`, `prove`, `check`, `inspect`, `audit`, `opt`, `perf`, and `build`. Run this smoke test in a subshell to keep outputs temporary.
+The launcher supports `pack`, `verify`, `test`, `prove`, `check`, `lint`, `inspect`, `audit`, `opt`, `perf`, `slice`, `caps`, `budget`, `holes`, `equiv`, `capsule`, `run`, and `build`. Run this smoke test in a subshell to keep outputs temporary.
+
+### Execution modes (`Mode A` default vs `Mode B --native`)
+
+- **`tuna build`** (default, **Mode A**): keeps full Tree Calculus intensionality (`tree.step`, `core/step`, `core/audit`, `.tcapsule` replay).
+- **`tuna build --native`** (alias `--release`, **Mode B**): opt-in pure-Tuna SSA MIR register-allocating x86-64 compiler (`core/mir`, `core/mir_opt`, `core/x64_backend`) producing stripped static `W^X` ELF binaries with Loop SROA, IV-BCE, static FBIP reuse, and O(N) persistent monotonic byte buffers.
+- **`tuna build --explain-mode`**: prints static Mode B eligibility and diagnostics without writing an executable.
 
 ```bash
 (
@@ -54,7 +60,7 @@ env -i "$sdk/bin/tcvm" pack --no-stdlib --toolchain "$sdk/seed" \
 
 ## Check typing and formal proofs
 
-Run `"$sdk/bin/tuna" check FILE.tuna`, `"$sdk/bin/tuna" check path/to/tuna.manifest`, or `"$sdk/bin/tuna" check DIR` for the native Hindley-Milner source checker. It supports single files and multi-package manifests, full core stdlib signatures, common primitives, lists/records/trees/general `match`, `let?`, forward `spec` references, and large files (> 128 KB).
+Run `"$sdk/bin/tuna" check [--no-cache] FILE.tuna`, `"$sdk/bin/tuna" check path/to/tuna.manifest`, or `"$sdk/bin/tuna" check DIR` for the native Hindley-Milner source checker (results are hash-cached under `bin/.cache/check_v1/`). Run `"$sdk/bin/tuna" test [--changed] [--no-cache] [TARGET]` for hash-cached incremental package verification.
 
 Run `"$sdk/bin/tuna" prove FILE.tpf` to verify Tree Calculus `.tpf` proof scripts natively via `core/tpf` and `core/proof_kernel` (printing `QED <name>` per theorem and exiting non-zero on failure).
 
@@ -101,7 +107,26 @@ Use `core/typing` for programmatic inference and checking, and `core/tpf.verify_
 - **`core/egraph_opt`** — pure-Tuna equality saturation (with B-associativity) + closed-loop self-improvement:
   - `egraph_optimize tree` / `egraph_optimize_with_stats max_iters assoc tree`
   - `evolve_tree max_rounds tree` (alternates `core/superopt` + `core/egraph_opt` while enforcing `core/audit` purity and totality preservation)
+- **`core/agentic`** — agent-first verification, contracts, sandboxing, multiverse search, equivalence checking, and replayable bug capsules (`caps []`):
+  - `forall_int`, `forall_nat`, `forall_pair`, `forall_bytes`, `forall_list_int`, `forall_ok` (property-based testing with automatic counterexample shrinking)
+  - `require`, `ensure`, `contract` (inline checked contracts), `synth_hole name { ... }` (checked synthesis holes)
+  - `run_sandboxed require_total max_size allowed_caps fuel fn_tree arg` (static `core/audit` admission -> bounded `core/step` run)
+  - `fork_best fuel paused_state candidates score_fn` (speculative multiverse search picking highest-scoring world)
+  - `capsule_capture`, `capsule_rewind`, `capsule_test_patch`, `capsule_distill_int_spec`, `capsule_distill_str_spec`, `equiv_check_int`, `equiv_check_str`
+
+## Agentic CLI tools
+
+```bash
+"$sdk/bin/tuna" slice FILE.tuna SYMBOL                       # minimal reachable context slice + caps/totality/Mode B summary
+"$sdk/bin/tuna" caps FILE.tuna [--diff OLD.tuna] [--strict]  # transitive capability audit & PR escalation gate
+"$sdk/bin/tuna" budget --strict FILE.tuna                    # enforce @total/@pure/@zero_alloc/@mode_b in spec docstrings
+"$sdk/bin/tuna" holes [FILE.tuna | tuna.manifest | DIR]      # discover synth_hole specs + callers
+"$sdk/bin/tuna" equiv [--int|--str] OLD.tuna NEW.tuna FN     # Merkle hash / differential shrinking / superopt-egraph equivalence
+"$sdk/bin/tuna" capsule capture [--str] FILE.tuna FN ARG OUT.tcapsule
+"$sdk/bin/tuna" capsule replay [--rewind N] OUT.tcapsule
+"$sdk/bin/tuna" capsule patch [--distill] OUT.tcapsule FIXED.tuna
+```
 
 ## SDK maintenance
 
-Run `"$sdk/test"` for the native build, typing, and proof smoke tests, and `"$sdk/test-intensional-port"` for the `core/step`, `core/audit`, `core/superopt`, `core/egraph_opt`, `tuna audit`, and `tuna opt` suite. For a requested full rebuild, run `"$sdk/bootstrap"`. It uses a pinned native VM and two compiled Tuna packages as the seed, checks byte equality across stages, rebuilds the libraries, and runs the tests. Report any fixed-point mismatch.
+Run `"$sdk/test"` for the full native regression suite, `"$sdk/test-mir"` for the Mode B (`--native` / `--explain-mode`) compiler suite, `"$sdk/test-agentic"` for `core/agentic` and all agentic CLI workflows, and `"$sdk/test-intensional-port"` for `core/step`, `core/audit`, `core/superopt`, `core/egraph_opt`, `tuna audit`, and `tuna opt`. For a requested full rebuild, run `"$sdk/bootstrap"`. It uses a pinned native VM and two compiled Tuna packages as the seed, checks byte equality across stages, rebuilds the libraries, and runs the tests. Report any fixed-point mismatch.

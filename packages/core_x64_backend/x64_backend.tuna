@@ -1,15 +1,14 @@
 -- core/x64_backend: Register-Allocating x86-64 MIR Backend & Mode B Static ELF Emitter (caps [])
 --
--- Implements Phase 1 of COMPILER_ARCHITECTURE.md §5-6:
+-- Implements COMPILER_ARCHITECTURE.md §5-6 for full pure Tuna & multi-module builds:
 --   * Live-interval analysis with loop-backedge extension & call-crossing detection
 --   * Linear-scan register allocator over 11 x86-64 GPRs (4 callee-saved + 7 caller-saved)
---     with automatic spill slots only when live pressure exceeds registers
---   * Parallel-move cycle resolver for SSA block-parameter jumps & SysV call setup
---   * Branch/flag fusion (i_cmp/i_is_leaf/i_is_fork + t_br -> cmp/test + jcc)
---   * 3-address LEA/IMUL/immediate ALU & constant-shift instruction selection
---   * Direct 1-insn i_load_u8, 4-insn inline bump i_alloc_fork, 1-insn region_enter/exit
---   * True sibling/mutual tail-call optimization (jmp)
---   * Minimal Mode B standalone W^X split-segment ELF64 output (~1.5-4 KiB, zero VM/TPK3!)
+--   * Parallel-move cycle resolver for SSA block-parameter jumps, SysV calls & closure calls
+--   * Branch/flag fusion (i_cmp / i_is_leaf / i_is_fork + t_br -> cmp/test + jcc)
+--   * 3-address LEA/IMUL/immediate ALU, safe shifts, inline bounds-checked i_buf_at & 1-insn i_load_u8
+--   * Tagged 64-bit Mode B values: 0=Leaf/false/[], 2=true, (n<<1)|1=i63, ptr=Fork, ptr|2=#slice, ptr|4=Stem, ptr|6=Closure
+--   * Minimal Mode B standalone W^X split-segment ELF64 output (zero VM/TPK3!)
+--   * Supports both single-module source and multi-module "MIR1" bundles
 
 import "core/std" [
   list_len, list_rev, list_concat, bytes_len, int_to_bytes
@@ -17,7 +16,7 @@ import "core/std" [
 import "core/asm" [
   u64_le, asm_pack_items,
   rax, rbx, rcx, rdx, rsi, rdi, rbp, rsp, r8, r9, r10, r11, r12, r13, r14, r15,
-  x_bytes, x_label, x_align,
+  x_bytes, x_label, x_align, x_space,
   x_mov_imm, x_mov_imm64, x_mov_abs64, x_mov_rr,
   x_add_rr, x_sub_rr, x_imul_rr, x_imul_ri, x_cqo, x_idiv_r,
   x_cmp_rr, x_cmp_ri_c, x_test_rr, x_test_ri,
@@ -28,27 +27,59 @@ import "core/asm" [
   x_push, x_pop, x_load_disp_c, x_store_disp_c,
   x_load_u8_sib1, x_store_u8_sib1,
   x_jmp, x_jz, x_jnz, x_jl, x_jge, x_jg, x_jle, x_jb, x_jae,
-  x_call, x_ret, x_syscall
+  x_call, x_call_r, x_ret, x_syscall
 ]
 import "core/elf" [elf_build_split]
-import "core/linux_sys" [nr_write, nr_mmap, nr_exit]
-import "core/mir" [lower_source_to_mir, mir_check_mode_b, mir_verify]
+import "core/linux_sys" [nr_read, nr_write, nr_mmap, nr_exit]
+import "core/mir" [lower_source_to_mir, lower_modules_to_mir, mir_check_mode_b, mir_verify]
 import "core/mir_opt" [mir_optimize]
 
--- ── 1. Small Utilities & Maps ───────────────────────────────────────────────
+-- ── 1. Small Utilities & O(log V) Binary Bit-Trie Int Maps ──────────────────
 
-def rec imap_get k m =
-  match m with
-  | [] -> <"none" |>
-  | <k0, v> :: t -> if k0 == k then <"some" | v> else imap_get k t
-  | _ :: t -> imap_get k t
+def rec imap_get k t =
+  if k < 0 then <"none" |>
+  else
+    match t with
+    | <> -> <"none" |>
+    | <vo, l, r> ->
+        if k == 0 then vo
+        else if prim("int.band", k, 1) == 0 then imap_get (prim("int.shr", k, 1)) l
+        else imap_get (prim("int.shr", k, 1)) r
+    | _ -> <"none" |>
 
-def imap_put k v m = <k, v> :: m
+def rec imap_put k v t =
+  if k < 0 then t
+  else
+    match t with
+    | <> ->
+        if k == 0 then << "some" | v>, <>, <>>
+        else if prim("int.band", k, 1) == 0 then << "none" |>, imap_put (prim("int.shr", k, 1)) v (<>), <>>
+        else << "none" |>, <>, imap_put (prim("int.shr", k, 1)) v (<>)>
+    | <vo, l, r> ->
+        if k == 0 then << "some" | v>, l, r>
+        else if prim("int.band", k, 1) == 0 then <vo, imap_put (prim("int.shr", k, 1)) v l, r>
+        else <vo, l, imap_put (prim("int.shr", k, 1)) v r>
+    | _ -> t
+
+def rec itrie_to_list t bit key acc =
+  match t with
+  | <> -> acc
+  | <vo, l, r> ->
+      let a1 = match vo with | <"some" | v> -> <key, v> :: acc | _ -> acc in
+      let next_bit = prim("int.shl", bit, 1) in
+      let a2 = itrie_to_list l next_bit key a1 in
+      itrie_to_list r next_bit (key + bit) a2
+  | _ -> acc
 
 def rec int_mem k xs =
   match xs with
   | [] -> false
   | h :: t -> if h == k then true else int_mem k t
+
+def iset_has k s =
+  match imap_get k s with | <"some" | _> -> true | _ -> false
+
+def iset_add k s = imap_put k 1 s
 
 def rec rev_prepend xs acc =
   match xs with
@@ -66,6 +97,12 @@ def sysv_arg_reg i =
   | i == 4 -> r8
   | _      -> r9
 
+def read_u32_le_raw bs off =
+  prim("bytes.at", bs, off)
+  + prim("bytes.at", bs, off + 1) * 256
+  + prim("bytes.at", bs, off + 2) * 65536
+  + prim("bytes.at", bs, off + 3) * 16777216
+
 -- ── 2. MIR Instruction Introspection ────────────────────────────────────────
 
 def ins_dst ins =
@@ -77,22 +114,42 @@ def ins_dst ins =
   | <"i_cmp" | d, _, _, _> -> d
   | <"i_select" | d, _, _, _, _> -> d
   | <"i_alloc_fork" | d, _, _, _> -> d
+  | <"i_reuse_fork" | d, _, _, _> -> d
   | <"i_alloc_stem" | d, _, _> -> d
   | <"i_fork_fst" | d, _, _> -> d
   | <"i_fork_snd" | d, _, _> -> d
+  | <"i_stem_val" | d, _, _> -> d
   | <"i_is_leaf" | d, _> -> d
   | <"i_is_fork" | d, _> -> d
+  | <"i_is_stem" | d, _> -> d
   | <"i_box_int" | d, _> -> d
   | <"i_unbox_int" | d, _> -> d
+  | <"i_box_slice" | d, _> -> d
+  | <"i_unbox_slice" | d, _> -> d
+  | <"i_unbox_bool" | d, _> -> d
   | <"i_buf_ptr" | d, _> -> d
   | <"i_buf_len" | d, _> -> d
   | <"i_buf_at" | d, _, _, _> -> d
   | <"i_load_u8" | d, _, _> -> d
+  | <"i_buf_slice" | d, _, _, _, _> -> d
   | <"i_buf_concat" | d, _, _, _> -> d
   | <"i_buf_repeat" | d, _, _, _> -> d
+  | <"i_buf_eq" | d, _, _> -> d
+  | <"i_buf_find" | d, _, _> -> d
+  | <"i_buf_to_int" | d, _> -> d
+  | <"i_tree_eq" | d, _, _> -> d
+  | <"i_tree_size" | d, _> -> d
+  | <"i_field_get" | d, _, _> -> d
+  | <"i_make_clo" | d, _, _> -> d
+  | <"i_host_cli_args" | d> -> d
+  | <"i_host_stdin_read" | d, _> -> d
+  | <"i_host_write_fd" | d, _, _> -> d
+  | <"i_host_exit" | d, _> -> d
+  | <"i_host_env_get" | d, _> -> d
   | <"i_int_to_bytes" | d, _> -> d
   | <"i_region_enter" | d> -> d
   | <"i_call" | d, _, _, _> -> d
+  | <"i_call_indirect" | d, _, _, _> -> d
   | _ -> (-1)
 
 def ins_uses ins =
@@ -103,22 +160,41 @@ def ins_uses ins =
   | <"i_cmp" | _, _, a, b> -> [a; b]
   | <"i_select" | _, _, c, t, f> -> [c; t; f]
   | <"i_alloc_fork" | _, _, a, b> -> [a; b]
+  | <"i_reuse_fork" | _, old, a, b> -> [old; a; b]
   | <"i_alloc_stem" | _, _, a> -> [a]
   | <"i_fork_fst" | _, _, s> -> [s]
   | <"i_fork_snd" | _, _, s> -> [s]
+  | <"i_stem_val" | _, _, s> -> [s]
   | <"i_is_leaf" | _, s> -> [s]
   | <"i_is_fork" | _, s> -> [s]
+  | <"i_is_stem" | _, s> -> [s]
   | <"i_box_int" | _, s> -> [s]
   | <"i_unbox_int" | _, s> -> [s]
+  | <"i_box_slice" | _, s> -> [s]
+  | <"i_unbox_slice" | _, s> -> [s]
+  | <"i_unbox_bool" | _, s> -> [s]
   | <"i_buf_ptr" | _, s> -> [s]
   | <"i_buf_len" | _, s> -> [s]
   | <"i_buf_at" | _, s, i, _> -> [s; i]
   | <"i_load_u8" | _, p, i> -> [p; i]
+  | <"i_buf_slice" | _, _, s, o, l> -> [s; o; l]
   | <"i_buf_concat" | _, _, a, b> -> [a; b]
   | <"i_buf_repeat" | _, _, n, s> -> [n; s]
+  | <"i_buf_eq" | _, a, b> -> [a; b]
+  | <"i_buf_find" | _, a, b> -> [a; b]
+  | <"i_buf_to_int" | _, s> -> [s]
+  | <"i_tree_eq" | _, a, b> -> [a; b]
+  | <"i_tree_size" | _, a> -> [a]
+  | <"i_field_get" | _, r, k> -> [r; k]
+  | <"i_make_clo" | _, _, e> -> [e]
+  | <"i_host_stdin_read" | _, m> -> [m]
+  | <"i_host_write_fd" | _, _, s> -> [s]
+  | <"i_host_exit" | _, c> -> [c]
+  | <"i_host_env_get" | _, k> -> [k]
   | <"i_int_to_bytes" | _, a> -> [a]
   | <"i_region_exit" | m> -> [m]
   | <"i_call" | _, _, _, args> -> args
+  | <"i_call_indirect" | _, _, clo, args> -> clo :: args
   | _ -> []
 
 def term_uses term =
@@ -132,37 +208,41 @@ def term_uses term =
 def ins_is_call ins =
   match ins with
   | <"i_call" | _, _, _, _> -> true
+  | <"i_call_indirect" | _, _, _, _> -> true
+  | <"i_host_cli_args" | _> -> true
+  | <"i_host_stdin_read" | _, _> -> true
+  | <"i_host_write_fd" | _, _, _> -> true
+  | <"i_host_exit" | _, _> -> true
+  | <"i_host_env_get" | _, _> -> true
   | <"i_int_to_bytes" | _, _> -> true
+  | <"i_buf_slice" | _, _, _, _, _> -> true
   | <"i_buf_concat" | _, _, _, _> -> true
   | <"i_buf_repeat" | _, _, _, _> -> true
+  | <"i_buf_eq" | _, _, _> -> true
+  | <"i_buf_find" | _, _, _> -> true
+  | <"i_buf_to_int" | _, _> -> true
+  | <"i_tree_eq" | _, _, _> -> true
+  | <"i_tree_size" | _, _> -> true
+  | <"i_field_get" | _, _, _> -> true
   | _ -> false
 
 -- ── 3. Live-Interval Analysis & Linear-Scan Register Allocation ─────────────
--- Allocates across:
---   Callee-saved (live across calls): [rbx, r12, r13, r14]
---   Caller-saved (leaf/short-lived):  [rdi, rsi, rdx, rcx, r8, r9, rax]
---   Scratch reserved: r10, r11; Arena ptr: r15; Stack/Frame: rsp, rbp
 
-def rec iv_set_def v pos ivs =
-  match ivs with
-  | [] -> [<v, <pos, pos>>]
-  | <v0, <s, e>> :: r ->
-      if v0 == v then
-        let ns = if pos < s then pos else s in
-        let ne = if pos > e then pos else e in
-        <v0, <ns, ne>> :: r
-      else <v0, <s, e>> :: iv_set_def v pos r
-  | x :: r -> x :: iv_set_def v pos r
+def iv_set_def v pos ivs =
+  match imap_get v ivs with
+  | <"none" |> -> imap_put v (<pos, pos>) ivs
+  | <"some" | <s, e>> ->
+      let ns = if pos < s then pos else s in
+      let ne = if pos > e then pos else e in
+      if ns == s && ne == e then ivs else imap_put v (<ns, ne>) ivs
+  | _ -> ivs
 
-def rec iv_set_use v pos ivs =
-  match ivs with
-  | [] -> [<v, <0, pos>>]
-  | <v0, <s, e>> :: r ->
-      if v0 == v then
-        let ne = if pos > e then pos else e in
-        <v0, <s, ne>> :: r
-      else <v0, <s, e>> :: iv_set_use v pos r
-  | x :: r -> x :: iv_set_use v pos r
+def iv_set_use v pos ivs =
+  match imap_get v ivs with
+  | <"none" |> -> imap_put v (<0, pos>) ivs
+  | <"some" | <s, e>> ->
+      if pos > e then imap_put v (<s, pos>) ivs else ivs
+  | _ -> ivs
 
 def rec iv_add_uses vs pos ivs =
   match vs with
@@ -245,18 +325,28 @@ def rec interval_crosses_call s e calls =
   | [] -> false
   | cp :: r -> (s < cp && cp < e) || interval_crosses_call s e r
 
--- Sort intervals by ascending start position (insertion sort)
-def rec insert_iv item sorted =
-  let <_, <s1, _>> = item in
-  match sorted with
-  | [] -> [item]
-  | <v2, <s2, e2>> :: t ->
-      if s1 <= s2 then item :: <v2, <s2, e2>> :: t
-      else <v2, <s2, e2>> :: insert_iv item t
-  | h :: t -> h :: insert_iv item t
+def rec split_ivs xs a b =
+  match xs with
+  | [] -> <a, b>
+  | [x] -> <x :: a, b>
+  | x :: y :: r -> split_ivs r (x :: a) (y :: b)
 
-def rec sort_ivs xs acc =
-  match xs with | [] -> acc | h :: t -> sort_ivs t (insert_iv h acc)
+def rec merge_ivs a b acc =
+  match <a, b> with
+  | <[], _> -> list_concat [list_rev acc; b]
+  | <_, []> -> list_concat [list_rev acc; a]
+  | <<v1, <s1, e1>> :: ar, <v2, <s2, e2>> :: br> ->
+      if s1 <= s2 then merge_ivs ar b (<v1, <s1, e1>> :: acc)
+      else merge_ivs a br (<v2, <s2, e2>> :: acc)
+  | _ -> list_rev acc
+
+def rec sort_ivs xs =
+  match xs with
+  | [] -> []
+  | [_] -> xs
+  | _ ->
+      let <a, b> = split_ivs xs [] [] in
+      merge_ivs (sort_ivs a) (sort_ivs b) []
 
 def rec expire_active cur_s active acc =
   match active with
@@ -290,7 +380,6 @@ def rec linear_scan ivs calls cs_pool cl_pool param_pref active locs used_cs nex
   | <v, <s, e>> :: rest ->
       let act1 = expire_active s active [] in
       let xcall = interval_crosses_call s e calls in
-      -- Try preferred SysV arg reg first for non-call-crossing params!
       let pref_opt =
         if xcall then <"none" |>
         else
@@ -328,21 +417,21 @@ def rec build_param_pref ps idx acc =
       else acc
   | _ :: r -> build_param_pref r (idx + 1) acc
 
--- Check if a const vreg can be folded purely as immediate operand (still gets reg if needed)
 def regalloc_fn params blocks =
-  let iv0 = iv_add_params params 0 [] in
-  let <iv1, bb_starts, backedges, calls, has_div, has_vsh, consts> =
-    scan_bbs_ivs blocks 1 iv0 [] [] [] false false []
+  let iv0 = iv_add_params params 0 (<>) in
+  let <iv1_trie, bb_starts, backedges, calls, has_div, has_vsh, consts> =
+    scan_bbs_ivs blocks 1 iv0 (<>) [] [] false false (<>)
   in
+  let iv1 = itrie_to_list iv1_trie 1 0 [] in
   let iv2 = extend_all_backedges backedges bb_starts iv1 in
   let iv3 = extend_all_backedges backedges bb_starts iv2 in
-  let sorted = sort_ivs iv3 [] in
+  let sorted = sort_ivs iv3 in
   let cs_pool = [rbx; r12; r13; r14] in
   let cl0 = [rdi; rsi; rdx; rcx; r8; r9; rax] in
   let cl1 = if has_div then filter_out_reg rax (filter_out_reg rdx cl0 []) [] else cl0 in
   let cl2 = if has_vsh then filter_out_reg rcx cl1 [] else cl1 in
-  let ppref = build_param_pref params 0 [] in
-  let <locs, used_cs, num_spills> = linear_scan sorted calls cs_pool cl2 ppref [] [] [] 0 in
+  let ppref = build_param_pref params 0 (<>) in
+  let <locs, used_cs, num_spills> = linear_scan sorted calls cs_pool cl2 ppref [] (<>) [] 0 in
   let has_c = list_len calls > 0 in
   <locs, used_cs, num_spills, consts, has_c>
 
@@ -417,7 +506,6 @@ def rec emit_pmoves_loop moves acc =
        | <"some" | <d, s>, rem> ->
            emit_pmoves_loop rem (emit_move_loc d s acc)
        | _ ->
-           -- Break cycle via scratch r11
            (match moves with
             | <d0, _> :: _ ->
                 let tmp = <"reg" | r11> in
@@ -458,6 +546,28 @@ def cmp_cc_setcc cc =
   | cc == "gt" -> 159
   | _          -> 157
 
+def rec emit_store_stk_args args idx start_idx stk_off locs acc =
+  match args with
+  | [] -> acc
+  | v :: r ->
+      if idx < start_idx then emit_store_stk_args r (idx + 1) start_idx stk_off locs acc
+      else
+        let a1 = emit_load_loc r10 (loc_of locs v) acc in
+        let a2 = x_store_disp_c rsp stk_off r10 :: a1 in
+        emit_store_stk_args r (idx + 1) start_idx (stk_off + 8) locs a2
+
+def rec emit_load_stk_params ps idx n_cs locs acc =
+  match ps with
+  | [] -> acc
+  | <v, _> :: r ->
+      if idx < 6 then emit_load_stk_params r (idx + 1) n_cs locs acc
+      else
+        let disp = 16 + n_cs * 8 + (idx - 6) * 8 in
+        let a1 = x_load_disp_c r10 rbp disp :: acc in
+        let a2 = emit_store_loc (loc_of locs v) r10 a1 in
+        emit_load_stk_params r (idx + 1) n_cs locs a2
+  | _ :: r -> emit_load_stk_params r (idx + 1) n_cs locs acc
+
 def rec build_call_moves args idx locs acc =
   match args with
   | [] -> list_rev acc
@@ -472,7 +582,6 @@ def rec build_jump_moves bps args locs acc =
       build_jump_moves pr ar locs (<loc_of locs vp, loc_of locs va> :: acc)
   | _ -> list_rev acc
 
--- Emit operand load into a physical register (returns <reg, acc2>)
 def ensure_reg loc scratch acc =
   match loc with
   | <"reg" | r> -> <r, acc>
@@ -488,7 +597,7 @@ def emit_cmp_pair locs consts a b acc =
       let <rb, a2> = ensure_reg (loc_of locs b) r11 a1 in
       x_cmp_rr ra rb :: a2
 
-def emit_mir_binop locs consts d op a b acc =
+def emit_mir_binop uniq locs consts d op a b acc =
   let dloc = loc_of locs d in
   let dr = match dloc with | <"reg" | r> -> r | _ -> r10 in
   let <ra, a1> = ensure_reg (loc_of locs a) r10 acc in
@@ -516,14 +625,21 @@ def emit_mir_binop locs consts d op a b acc =
             let a_m = if dr == ra then a1 else x_mov_rr dr ra :: a1 in
             x_xor_ri_c dr n :: a_m
         | op == "shl" ->
-            let a_m = if dr == ra then a1 else x_mov_rr dr ra :: a1 in
-            if n > 0 && n < 64 then x_shl_ri dr n :: a_m else a_m
+            if n < 0 || n >= 64 then x_mov_imm dr 0 :: a1
+            else
+              let a_m = if dr == ra then a1 else x_mov_rr dr ra :: a1 in
+              if n > 0 then x_shl_ri dr n :: a_m else a_m
         | op == "shr" ->
-            let a_m = if dr == ra then a1 else x_mov_rr dr ra :: a1 in
-            if n > 0 && n < 64 then x_shr_ri dr n :: a_m else a_m
+            if n < 0 || n >= 64 then x_mov_imm dr 0 :: a1
+            else
+              let a_m = if dr == ra then a1 else x_mov_rr dr ra :: a1 in
+              if n > 0 then x_shr_ri dr n :: a_m else a_m
         | _ ->
-            let a_m = if dr == ra then a1 else x_mov_rr dr ra :: a1 in
-            if n > 0 && n < 64 then x_sar_ri dr n :: a_m else a_m
+            if n < 0 then x_mov_imm dr 0 :: a1
+            else
+              let a_m = if dr == ra then a1 else x_mov_rr dr ra :: a1 in
+              if n >= 64 then x_sar_ri dr 63 :: a_m
+              else if n > 0 then x_sar_ri dr n :: a_m else a_m
       in
       emit_store_loc dloc dr a2
   | _ ->
@@ -533,15 +649,26 @@ def emit_mir_binop locs consts d op a b acc =
         let res_r = if op == "/" then rax else rdx in
         emit_store_loc dloc res_r a3
       else if op == "shl" || op == "shr" || op == "ashr" then
-        let a_m = if dr == ra then a2 else x_mov_rr dr ra :: a2 in
-        let a3 = x_mov_rr rcx rb :: a_m in
+        -- Copy rb -> rcx first so dr == rb never clobbers shift amount!
+        let a_c = if rb == rcx then a2 else x_mov_rr rcx rb :: a2 in
+        let a_m = if dr == ra then a_c else x_mov_rr dr ra :: a_c in
+        let ovf_lbl = "_sho_" ++ uniq in
+        let done_lbl = "_shd_" ++ uniq in
         let sh = cond | op == "shl" -> x_shl_cl dr | op == "shr" -> x_shr_cl dr | _ -> x_sar_cl dr in
-        emit_store_loc dloc dr (sh :: a3)
+        let ovf_ins = if op == "ashr" then x_sar_ri dr 63 else x_mov_imm dr 0 in
+        let a3 = rev_prepend [
+          x_cmp_ri_c rcx 64;
+          x_jae ovf_lbl;
+          sh;
+          x_jmp done_lbl;
+          x_label ovf_lbl;
+          ovf_ins;
+          x_label done_lbl
+        ] a_m in
+        emit_store_loc dloc dr a3
       else if op == "+" && dr != ra && dr != rb && rb != rsp then
-        -- 3-address lea dr, [ra + rb]
         emit_store_loc dloc dr (x_lea_sib dr ra rb 0 :: a2)
       else
-        -- Handle dr == rb safely by copying rb to r11 first
         let <rb2, a2b> =
           if dr == rb && dr != ra then <r11, x_mov_rr r11 rb :: a2>
           else <rb, a2>
@@ -558,12 +685,10 @@ def emit_mir_binop locs consts d op a b acc =
         in
         emit_store_loc dloc dr (op_ins :: a3)
 
--- Collect vregs that are actually read as register/value operands (excluding i32 immediates
--- folded directly into i_binop / i_cmp RHS) so dead `mov reg, imm` instructions are elided!
 def rec add_int_list xs set =
   match xs with
   | [] -> set
-  | h :: t -> add_int_list t (if int_mem h set then set else h :: set)
+  | h :: t -> add_int_list t (iset_add h set)
 
 def rec collect_reg_uses_ins xs consts set =
   match xs with
@@ -574,8 +699,8 @@ def rec collect_reg_uses_ins xs consts set =
         | <"some" | n> when fits_i32 n && op != "/" && op != "%" -> true
         | _ -> false
       in
-      let s1 = if int_mem a set then set else a :: set in
-      let s2 = if b_folded || int_mem b s1 then s1 else b :: s1 in
+      let s1 = iset_add a set in
+      let s2 = if b_folded then s1 else iset_add b s1 in
       collect_reg_uses_ins r consts s2
   | <"i_cmp" | _, _, a, b> :: r ->
       let b_folded =
@@ -583,8 +708,8 @@ def rec collect_reg_uses_ins xs consts set =
         | <"some" | n> when fits_i32 n -> true
         | _ -> false
       in
-      let s1 = if int_mem a set then set else a :: set in
-      let s2 = if b_folded || int_mem b s1 then s1 else b :: s1 in
+      let s1 = iset_add a set in
+      let s2 = if b_folded then s1 else iset_add b s1 in
       collect_reg_uses_ins r consts s2
   | ins :: r ->
       collect_reg_uses_ins r consts (add_int_list (ins_uses ins) set)
@@ -597,7 +722,7 @@ def rec collect_reg_uses_bbs bbs consts set =
       collect_reg_uses_bbs r consts (add_int_list (term_uses term) s1)
   | _ :: r -> collect_reg_uses_bbs r consts set
 
-def emit_mir_instr fid locs consts reg_uses ins acc =
+def emit_mir_instr uniq locs consts reg_uses ins acc =
   match ins with
   | <"i_const" | d, #slice, ro_id> ->
       let dloc = loc_of locs d in
@@ -605,7 +730,7 @@ def emit_mir_instr fid locs consts reg_uses ins acc =
       let lbl = "_mir_ro_hdr_" ++ int_to_bytes ro_id in
       emit_store_loc dloc dr (x_mov_abs64 dr lbl :: acc)
   | <"i_const" | d, _, val> ->
-      if not (int_mem d reg_uses) then acc
+      if not (iset_has d reg_uses) then acc
       else
         let dloc = loc_of locs d in
         let dr = match dloc with | <"reg" | r> -> r | _ -> r10 in
@@ -613,7 +738,7 @@ def emit_mir_instr fid locs consts reg_uses ins acc =
   | <"i_copy" | d, _, s> ->
       emit_move_loc (loc_of locs d) (loc_of locs s) acc
   | <"i_binop" | d, _, op, a, b> ->
-      emit_mir_binop locs consts d op a b acc
+      emit_mir_binop uniq locs consts d op a b acc
   | <"i_unop" | d, _, op, s> ->
       let dloc = loc_of locs d in
       let dr = match dloc with | <"reg" | r> -> r | _ -> r10 in
@@ -638,7 +763,6 @@ def emit_mir_instr fid locs consts reg_uses ins acc =
       let <rf, a3> = ensure_reg (loc_of locs fv) r11 a2 in
       emit_store_loc dloc dr (rev_prepend [x_test_rr rc rc; x_cmovcc 68 dr rf] a3)
   | <"i_box_int" | d, s> ->
-      -- Mode B tagged i63: (s << 1) | 1  (0 heap bytes!)
       let dloc = loc_of locs d in
       let dr = match dloc with | <"reg" | r> -> r | _ -> r10 in
       let <rs, a1> = ensure_reg (loc_of locs s) r10 acc in
@@ -648,13 +772,27 @@ def emit_mir_instr fid locs consts reg_uses ins acc =
       in
       emit_store_loc dloc dr a2
   | <"i_unbox_int" | d, s> ->
-      -- Mode B tagged i63 unbox: sar 1  (1 cycle, 0 memory loads!)
       let dloc = loc_of locs d in
       let dr = match dloc with | <"reg" | r> -> r | _ -> r10 in
       let a1 = emit_load_loc dr (loc_of locs s) acc in
       emit_store_loc dloc dr (x_sar_ri dr 1 :: a1)
+  | <"i_box_slice" | d, s> ->
+      -- Mode B tagged #slice inside #tree: ptr | 2 (0 heap bytes!)
+      let dloc = loc_of locs d in
+      let dr = match dloc with | <"reg" | r> -> r | _ -> r10 in
+      let a1 = emit_load_loc dr (loc_of locs s) acc in
+      emit_store_loc dloc dr (x_or_ri_c dr 2 :: a1)
+  | <"i_unbox_slice" | d, s> ->
+      let dloc = loc_of locs d in
+      let dr = match dloc with | <"reg" | r> -> r | _ -> r10 in
+      let a1 = emit_load_loc dr (loc_of locs s) acc in
+      emit_store_loc dloc dr (x_and_ri_c dr (-8) :: a1)
+  | <"i_unbox_bool" | d, s> ->
+      let dloc = loc_of locs d in
+      let dr = match dloc with | <"reg" | r> -> r | _ -> r10 in
+      let <rs, a1> = ensure_reg (loc_of locs s) r11 acc in
+      emit_store_loc dloc dr (rev_prepend [x_test_rr rs rs; x_setcc_r 149 dr] a1)
   | <"i_alloc_fork" | d, _, a, b> ->
-      -- Inline 4-instruction bump allocation in r15 (16-byte aligned Fork node!)
       let dloc = loc_of locs d in
       let <ra, a1> = ensure_reg (loc_of locs a) r10 acc in
       let <rb, a2> = ensure_reg (loc_of locs b) r11 a1 in
@@ -665,6 +803,15 @@ def emit_mir_instr fid locs consts reg_uses ins acc =
         x_add_ri_c r15 16
       ] a2 in
       emit_store_loc dloc r10 a3
+  | <"i_reuse_fork" | d, old, a, b> ->
+      -- Tier 4 FBIP in-place Fork reuse: zero heap bump!
+      let dloc = loc_of locs d in
+      let <ro, a0> = ensure_reg (loc_of locs old) r10 acc in
+      let <ra, a1> = ensure_reg (loc_of locs a) r11 a0 in
+      let a2 = x_store_disp_c ro 0 ra :: a1 in
+      let <rb, a3> = ensure_reg (loc_of locs b) r11 a2 in
+      let a4 = x_store_disp_c ro 8 rb :: a3 in
+      emit_store_loc dloc ro a4
   | <"i_alloc_stem" | d, _, a> ->
       let dloc = loc_of locs d in
       let <ra, a1> = ensure_reg (loc_of locs a) r10 acc in
@@ -685,13 +832,28 @@ def emit_mir_instr fid locs consts reg_uses ins acc =
       let dr = match dloc with | <"reg" | r> -> r | _ -> r10 in
       let <rs, a1> = ensure_reg (loc_of locs s) r11 acc in
       emit_store_loc dloc dr (x_load_disp_c dr rs 8 :: a1)
+  | <"i_stem_val" | d, _, s> ->
+      let dloc = loc_of locs d in
+      let dr = match dloc with | <"reg" | r> -> r | _ -> r10 in
+      let <rs, a1> = ensure_reg (loc_of locs s) r11 acc in
+      let two_lbl = "_sv2_" ++ uniq in
+      let done_lbl = "_svd_" ++ uniq in
+      let a2 = rev_prepend [
+        x_cmp_ri_c rs 2;
+        x_jz two_lbl;
+        x_load_disp_c dr rs (-4);
+        x_jmp done_lbl;
+        x_label two_lbl;
+        x_mov_imm dr 0;
+        x_label done_lbl
+      ] a1 in
+      emit_store_loc dloc dr a2
   | <"i_is_leaf" | d, s> ->
       let dloc = loc_of locs d in
       let dr = match dloc with | <"reg" | r> -> r | _ -> r10 in
       let <rs, a1> = ensure_reg (loc_of locs s) r11 acc in
       emit_store_loc dloc dr (rev_prepend [x_test_rr rs rs; x_setcc_r 148 dr] a1)
   | <"i_is_fork" | d, s> ->
-      -- Fork iff s != 0 && (s & 7) == 0
       let dloc = loc_of locs d in
       let dr = match dloc with | <"reg" | r> -> r | _ -> r10 in
       let <rs, a1> = ensure_reg (loc_of locs s) r11 acc in
@@ -705,6 +867,21 @@ def emit_mir_instr fid locs consts reg_uses ins acc =
         x_cmovcc 68 dr r10
       ] a1 in
       emit_store_loc dloc dr a2
+  | <"i_is_stem" | d, s> ->
+      -- Stem iff s == 2 || (s & 7) == 4
+      let dloc = loc_of locs d in
+      let dr = match dloc with | <"reg" | r> -> r | _ -> r10 in
+      let <rs, a1> = ensure_reg (loc_of locs s) r11 acc in
+      let a2 = rev_prepend [
+        x_mov_rr r10 rs;
+        x_and_ri_c r10 7;
+        x_cmp_ri_c r10 4;
+        x_setcc_r 148 dr;
+        x_cmp_ri_c rs 2;
+        x_setcc_r 148 r10;
+        x_or_rr dr r10
+      ] a1 in
+      emit_store_loc dloc dr a2
   | <"i_buf_ptr" | d, s> ->
       let dloc = loc_of locs d in
       let dr = match dloc with | <"reg" | r> -> r | _ -> r10 in
@@ -716,48 +893,150 @@ def emit_mir_instr fid locs consts reg_uses ins acc =
       let <rs, a1> = ensure_reg (loc_of locs s) r11 acc in
       emit_store_loc dloc dr (x_load_disp_c dr rs 8 :: a1)
   | <"i_load_u8" | d, p, i> ->
-      -- 1-instruction unchecked byte load (proven safe by IV-BCE!)
       let dloc = loc_of locs d in
       let dr = match dloc with | <"reg" | r> -> r | _ -> r10 in
       let <rp, a1> = ensure_reg (loc_of locs p) r10 acc in
       let <ri, a2> = ensure_reg (loc_of locs i) r11 a1 in
       emit_store_loc dloc dr (x_load_u8_sib1 dr rp ri :: a2)
   | <"i_buf_at" | d, s, i, _> ->
-      -- Checked byte load from {ptr, len} slice header
+      -- Inline bounds-checked byte load (unsigned cmp catches i < 0 and i >= len!)
       let dloc = loc_of locs d in
       let dr = match dloc with | <"reg" | r> -> r | _ -> r10 in
       let <rs, a1> = ensure_reg (loc_of locs s) r10 acc in
       let <ri, a2> = ensure_reg (loc_of locs i) r11 a1 in
-      let a3 = rev_prepend [
-        x_load_disp_c r10 rs 0;
-        x_load_u8_sib1 dr r10 ri
-      ] a2 in
+      let oob_lbl = "_bao_" ++ uniq in
+      let done_lbl = "_bad_" ++ uniq in
+      let a3 =
+        if rs == r10 then
+          rev_prepend [
+            x_push r10;
+            x_load_disp_c r10 r10 8;
+            x_cmp_rr ri r10;
+            x_pop r10;
+            x_jae oob_lbl;
+            x_load_disp_c r10 r10 0;
+            x_load_u8_sib1 dr r10 ri;
+            x_jmp done_lbl;
+            x_label oob_lbl;
+            x_mov_imm dr (-1);
+            x_label done_lbl
+          ] a2
+        else
+          rev_prepend [
+            x_load_disp_c r10 rs 8;
+            x_cmp_rr ri r10;
+            x_jae oob_lbl;
+            x_load_disp_c r10 rs 0;
+            x_load_u8_sib1 dr r10 ri;
+            x_jmp done_lbl;
+            x_label oob_lbl;
+            x_mov_imm dr (-1);
+            x_label done_lbl
+          ] a2
+      in
       emit_store_loc dloc dr a3
   | <"i_region_enter" | d> ->
-      -- Tier 3 O(1) bump-arena mark save: 1 instruction!
       emit_store_loc (loc_of locs d) r15 acc
   | <"i_region_exit" | m> ->
-      -- Tier 3 O(1) bump-arena reset: 1 instruction!
       emit_load_loc r15 (loc_of locs m) acc
+  | <"i_make_clo" | d, target_fid, env_v> ->
+      let dloc = loc_of locs d in
+      let <re, a1> = ensure_reg (loc_of locs env_v) r11 acc in
+      let a2 = rev_prepend [
+        x_mov_abs64 r10 ("_mir_fn_" ++ int_to_bytes target_fid);
+        x_store_disp_c r15 0 r10;
+        x_store_disp_c r15 8 re;
+        x_mov_rr r10 r15;
+        x_or_ri_c r10 6;
+        x_add_ri_c r15 16
+      ] a1 in
+      emit_store_loc dloc r10 a2
+  | <"i_host_cli_args" | d> ->
+      emit_store_loc (loc_of locs d) rax (x_call "_rt_cli_args" :: acc)
+  | <"i_host_stdin_read" | d, m> ->
+      let a1 = emit_load_loc rdi (loc_of locs m) acc in
+      emit_store_loc (loc_of locs d) rax (x_call "_rt_cli_stdin_read" :: a1)
+  | <"i_host_write_fd" | d, fd, s> ->
+      let a1 = emit_load_loc rsi (loc_of locs s) acc in
+      let a2 = x_mov_imm rdi fd :: a1 in
+      emit_store_loc (loc_of locs d) rax (x_call "_rt_cli_write_fd" :: a2)
+  | <"i_host_exit" | d, c> ->
+      let a1 = emit_load_loc rdi (loc_of locs c) acc in
+      emit_store_loc (loc_of locs d) rax (x_call "_rt_cli_exit" :: a1)
+  | <"i_host_env_get" | d, k> ->
+      let a1 = emit_load_loc rdi (loc_of locs k) acc in
+      emit_store_loc (loc_of locs d) rax (x_call "_rt_host_env_get" :: a1)
   | <"i_int_to_bytes" | d, a> ->
       let a1 = emit_load_loc rdi (loc_of locs a) acc in
       let a2 = x_call "_rt_int_to_bytes" :: a1 in
       emit_store_loc (loc_of locs d) rax a2
+  | <"i_buf_slice" | d, _, s, o, l> ->
+      let moves = [
+        << "reg" | rdi>, loc_of locs s>;
+        << "reg" | rsi>, loc_of locs o>;
+        << "reg" | rdx>, loc_of locs l>
+      ] in
+      let a1 = emit_parallel_moves moves acc in
+      emit_store_loc (loc_of locs d) rax (x_call "_rt_bytes_slice" :: a1)
   | <"i_buf_concat" | d, _, a, b> ->
       let moves = [<< "reg" | rdi>, loc_of locs a>; << "reg" | rsi>, loc_of locs b>] in
       let a1 = emit_parallel_moves moves acc in
-      let a2 = x_call "_rt_bytes_concat" :: a1 in
-      emit_store_loc (loc_of locs d) rax a2
+      emit_store_loc (loc_of locs d) rax (x_call "_rt_bytes_concat" :: a1)
   | <"i_buf_repeat" | d, _, n, s> ->
       let moves = [<< "reg" | rdi>, loc_of locs n>; << "reg" | rsi>, loc_of locs s>] in
       let a1 = emit_parallel_moves moves acc in
-      let a2 = x_call "_rt_bytes_repeat" :: a1 in
-      emit_store_loc (loc_of locs d) rax a2
-  | <"i_call" | d, _, target_fid, args> ->
-      let moves = build_call_moves args 0 locs [] in
+      emit_store_loc (loc_of locs d) rax (x_call "_rt_bytes_repeat" :: a1)
+  | <"i_buf_eq" | d, a, b> ->
+      let moves = [<< "reg" | rdi>, loc_of locs a>; << "reg" | rsi>, loc_of locs b>] in
       let a1 = emit_parallel_moves moves acc in
+      emit_store_loc (loc_of locs d) rax (x_call "_rt_bytes_eq" :: a1)
+  | <"i_buf_find" | d, a, b> ->
+      let moves = [<< "reg" | rdi>, loc_of locs a>; << "reg" | rsi>, loc_of locs b>] in
+      let a1 = emit_parallel_moves moves acc in
+      emit_store_loc (loc_of locs d) rax (x_call "_rt_bytes_find" :: a1)
+  | <"i_buf_to_int" | d, s> ->
+      let a1 = emit_load_loc rdi (loc_of locs s) acc in
+      emit_store_loc (loc_of locs d) rax (x_call "_rt_bytes_to_int" :: a1)
+  | <"i_tree_eq" | d, a, b> ->
+      let moves = [<< "reg" | rdi>, loc_of locs a>; << "reg" | rsi>, loc_of locs b>] in
+      let a1 = emit_parallel_moves moves acc in
+      emit_store_loc (loc_of locs d) rax (x_call "_rt_tree_eq" :: a1)
+  | <"i_tree_size" | d, a> ->
+      let a1 = emit_load_loc rdi (loc_of locs a) acc in
+      emit_store_loc (loc_of locs d) rax (x_call "_rt_tree_size" :: a1)
+  | <"i_field_get" | d, r, k> ->
+      let moves = [<< "reg" | rdi>, loc_of locs r>; << "reg" | rsi>, loc_of locs k>] in
+      let a1 = emit_parallel_moves moves acc in
+      emit_store_loc (loc_of locs d) rax (x_call "_rt_field_get" :: a1)
+  | <"i_call" | d, _, target_fid, args> ->
+      let n_args = list_len args in
+      let n_stk = if n_args > 6 then n_args - 6 else 0 in
+      let stk_bytes = if n_stk == 0 then 0 else n_stk * 8 + (if n_stk % 2 == 1 then 8 else 0) in
+      let a0 = if stk_bytes > 0 then x_sub_ri_c rsp stk_bytes :: acc else acc in
+      let a0b = if n_stk > 0 then emit_store_stk_args args 0 6 0 locs a0 else a0 in
+      let moves = build_call_moves args 0 locs [] in
+      let a1 = emit_parallel_moves moves a0b in
       let a2 = x_call ("_mir_fn_" ++ int_to_bytes target_fid) :: a1 in
-      emit_store_loc (loc_of locs d) rax a2
+      let a3 = if stk_bytes > 0 then x_add_ri_c rsp stk_bytes :: a2 else a2 in
+      emit_store_loc (loc_of locs d) rax a3
+  | <"i_call_indirect" | d, _, clo, args> ->
+      -- Place clo in r10, args[0..4] in rsi..r9, args[5..] on stack; untag r10 -> rdi=env, call [r10]
+      let n_args = list_len args in
+      let n_stk = if n_args > 5 then n_args - 5 else 0 in
+      let stk_bytes = if n_stk == 0 then 0 else n_stk * 8 + (if n_stk % 2 == 1 then 8 else 0) in
+      let a0 = if stk_bytes > 0 then x_sub_ri_c rsp stk_bytes :: acc else acc in
+      let a0b = if n_stk > 0 then emit_store_stk_args args 0 5 0 locs a0 else a0 in
+      let arg_moves = build_call_moves args 1 locs [] in
+      let moves = << "reg" | r10>, loc_of locs clo> :: arg_moves in
+      let a1 = emit_parallel_moves moves a0b in
+      let a2 = rev_prepend [
+        x_and_ri_c r10 (-8);
+        x_load_disp_c rdi r10 8;
+        x_load_disp_c r10 r10 0;
+        x_call_r r10
+      ] a1 in
+      let a3 = if stk_bytes > 0 then x_add_ri_c rsp stk_bytes :: a2 else a2 in
+      emit_store_loc (loc_of locs d) rax a3
   | _ -> acc
 
 -- ── 6. Block Emission with Branch/Flag Fusion ───────────────────────────────
@@ -777,10 +1056,12 @@ def rec split_last xs acc =
   | [last] -> <list_rev acc, <"some" | last>>
   | h :: t -> split_last t (h :: acc)
 
-def rec emit_ins_seq fid locs consts reg_uses xs acc =
+def rec emit_ins_seq pfx idx locs consts reg_uses xs acc =
   match xs with
   | [] -> acc
-  | ins :: r -> emit_ins_seq fid locs consts reg_uses r (emit_mir_instr fid locs consts reg_uses ins acc)
+  | ins :: r ->
+      let uniq = pfx ++ "_" ++ int_to_bytes idx in
+      emit_ins_seq pfx (idx + 1) locs consts reg_uses r (emit_mir_instr uniq locs consts reg_uses ins acc)
 
 def rec push_cs_regs xs a =
   match xs with | [] -> a | r :: t -> push_cs_regs t (x_push r :: a)
@@ -821,7 +1102,6 @@ def emit_term fid locs consts bp_map used_cs_rev frame_bytes has_frame next_bid 
       if tgt == next_bid then a1
       else x_jmp (bb_lbl fid tgt) :: a1
   | <"t_br" | c, tb, ta, fb, fa> ->
-      -- Emit fused compare/test directly when last instruction produced `c`!
       let t_lbl = bb_lbl fid tb in
       let f_lbl = bb_lbl fid fb in
       let <a_cmp, j_true, j_false> =
@@ -832,7 +1112,6 @@ def emit_term fid locs consts bp_map used_cs_rev frame_bytes has_frame next_bid 
             let <rs, a1> = ensure_reg (loc_of locs s) r11 acc in
             <x_test_rr rs rs :: a1, x_jz, x_jnz>
         | <"some" | <"i_is_fork" | cd, s>> when cd == c ->
-            -- Fork iff s != 0 && (s & 7) == 0 -> branch to f_lbl on non-fork!
             let <rs, a1> = ensure_reg (loc_of locs s) r11 acc in
             <rev_prepend [x_test_rr rs rs; x_jz f_lbl; x_test_ri rs 7] a1, x_jz, x_jnz>
         | _ ->
@@ -860,6 +1139,7 @@ def rec emit_fn_bbs fid locs consts reg_uses bp_map used_cs frame_bytes has_fram
   | <"bb" | bid, _, instrs, term> :: rest ->
       let next_bid = match rest with | <"bb" | nb, _, _, _> :: _ -> nb | _ -> (-1) in
       let a0 = x_label (bb_lbl fid bid) :: acc in
+      let pfx = int_to_bytes fid ++ "_" ++ int_to_bytes bid in
       let <prefix_ins, last_opt> = split_last instrs [] in
       let can_fuse =
         match <last_opt, term> with
@@ -869,8 +1149,8 @@ def rec emit_fn_bbs fid locs consts reg_uses bp_map used_cs frame_bytes has_fram
         | _ -> false
       in
       let <a1, fused> =
-        if can_fuse then <emit_ins_seq fid locs consts reg_uses prefix_ins a0, last_opt>
-        else <emit_ins_seq fid locs consts reg_uses instrs a0, <"none" |>>
+        if can_fuse then <emit_ins_seq pfx 0 locs consts reg_uses prefix_ins a0, last_opt>
+        else <emit_ins_seq pfx 0 locs consts reg_uses instrs a0, <"none" |>>
       in
       let a2 = emit_term fid locs consts bp_map used_cs frame_bytes has_frame next_bid fused term a1 in
       emit_fn_bbs fid locs consts reg_uses bp_map used_cs frame_bytes has_frame rest a2
@@ -879,11 +1159,11 @@ def rec emit_fn_bbs fid locs consts reg_uses bp_map used_cs frame_bytes has_fram
 def emit_mir_fn mf =
   let <"mir_fn" | fid, _, params, _, _, blocks> = mf in
   let <locs, used_cs_rev, num_spills, consts, has_calls> = regalloc_fn params blocks in
-  let reg_uses = collect_reg_uses_bbs blocks consts [] in
+  let reg_uses = collect_reg_uses_bbs blocks consts (<>) in
   let used_cs = list_rev used_cs_rev in
   let n_cs = list_len used_cs in
-  -- Use rbp frame whenever spilling OR when call alignment needs an extra push/sub
-  let has_frame = num_spills > 0 || (has_calls && (n_cs % 2 == 0)) in
+  let n_params = list_len params in
+  let has_frame = num_spills > 0 || n_params > 6 || (has_calls && (n_cs % 2 == 0)) in
   let pushes = n_cs + (if has_frame then 1 else 0) in
   let raw_spill = num_spills * 8 in
   let frame_bytes =
@@ -892,43 +1172,667 @@ def emit_mir_fn mf =
     else raw_spill + 8
   in
   let a0 = [x_label ("_mir_fn_" ++ int_to_bytes fid)] in
-  -- Push callee-saved regs BEFORE setting rbp so [rbp - 8*k] is cleanly spill slots!
   let a1 = push_cs_regs used_cs a0 in
   let a2 = if has_frame then rev_prepend [x_push rbp; x_mov_rr rbp rsp] a1 else a1 in
   let a3 = if frame_bytes > 0 then x_sub_ri_c rsp frame_bytes :: a2 else a2 in
   let a4 = emit_parallel_moves (build_param_moves params 0 locs []) a3 in
-  let bp_map = bb_params_map blocks [] in
-  let a5 = emit_fn_bbs fid locs consts reg_uses bp_map used_cs_rev frame_bytes has_frame blocks a4 in
+  let a4b = if n_params > 6 then emit_load_stk_params params 0 n_cs locs a4 else a4 in
+  let bp_map = bb_params_map blocks (<>) in
+  let a5 = emit_fn_bbs fid locs consts reg_uses bp_map used_cs_rev frame_bytes has_frame blocks a4b in
   asm_pack_items (list_rev a5)
 
--- ── 7. Minimal Mode B Standalone Runtime (~500 bytes, Zero VM/TPK3!) ────────
+-- ── 7. Minimal Mode B Standalone Runtime (Zero VM/TPK3!) ────────────────────
+
+def emit_rt_core = [
+  -- _rt_int_to_bytes(rdi = i64) -> rax = &{ptr, len}
+  x_label "_rt_int_to_bytes";
+  x_push rbx;
+  x_mov_rr r8 r15;
+  x_lea_disp r10 r15 48;
+  x_add_ri_c r15 64;
+  x_mov_imm rcx 0;
+  x_mov_rr rax rdi;
+  x_test_rr rax rax;
+  x_jge "_ritb_pos";
+  x_mov_imm rcx 1;
+  x_neg_r rax;
+  x_label "_ritb_pos";
+  x_mov_imm r11 0;
+  x_mov_imm rbx 10;
+  x_test_rr rax rax;
+  x_jnz "_ritb_loop";
+  x_sub_ri_c r10 1;
+  x_mov_imm rdx 48;
+  x_store_u8_sib1 r10 r11 rdx;
+  x_mov_imm r11 1;
+  x_jmp "_ritb_done";
+  x_label "_ritb_loop";
+  x_test_rr rax rax;
+  x_jz "_ritb_sign";
+  x_cqo;
+  x_idiv_r rbx;
+  x_add_ri_c rdx 48;
+  x_sub_ri_c r10 1;
+  x_mov_imm rsi 0;
+  x_store_u8_sib1 r10 rsi rdx;
+  x_add_ri_c r11 1;
+  x_jmp "_ritb_loop";
+  x_label "_ritb_sign";
+  x_test_rr rcx rcx;
+  x_jz "_ritb_done";
+  x_sub_ri_c r10 1;
+  x_mov_imm rsi 0;
+  x_mov_imm rdx 45;
+  x_store_u8_sib1 r10 rsi rdx;
+  x_add_ri_c r11 1;
+  x_label "_ritb_done";
+  x_store_disp_c r8 0 r10;
+  x_store_disp_c r8 8 r11;
+  x_mov_rr rax r8;
+  x_pop rbx;
+  x_ret;
+
+  -- _rt_bytes_slice(rdi = s, rsi = off, rdx = len) -> rax = new_slice (O(1) zero-copy!)
+  x_label "_rt_bytes_slice";
+  x_load_disp_c r8 rdi 0;
+  x_load_disp_c r9 rdi 8;
+  x_test_rr rsi rsi; x_jge "_rbs_off_ok";
+  x_mov_imm rsi 0;
+  x_label "_rbs_off_ok";
+  x_cmp_rr rsi r9; x_jle "_rbs_off_cl";
+  x_mov_rr rsi r9;
+  x_label "_rbs_off_cl";
+  x_test_rr rdx rdx; x_jge "_rbs_len_ok";
+  x_mov_imm rdx 0;
+  x_label "_rbs_len_ok";
+  x_mov_rr r10 r9; x_sub_rr r10 rsi;
+  x_cmp_rr rdx r10; x_jle "_rbs_len_cl";
+  x_mov_rr rdx r10;
+  x_label "_rbs_len_cl";
+  x_add_rr r8 rsi;
+  x_mov_rr rax r15;
+  x_store_disp_c rax 0 r8;
+  x_store_disp_c rax 8 rdx;
+  x_add_ri_c r15 16;
+  x_ret;
+
+  -- _rt_bytes_concat(rdi = a, rsi = b) -> rax = new_slice
+  -- Persistent O(N) monotonic tail-extension: if a ends right at _rt_byte_tail,
+  -- append ONLY b after a (a's old {ptr, len} remains 100% immutable!).
+  x_label "_rt_bytes_concat";
+  x_load_disp_c r8 rdi 0;
+  x_load_disp_c r9 rdi 8;
+  x_load_disp_c r10 rsi 0;
+  x_load_disp_c r11 rsi 8;
+  x_test_rr r9 r9; x_jnz "_rbc_na";
+  x_mov_rr rax rsi; x_ret;
+  x_label "_rbc_na";
+  x_test_rr r11 r11; x_jnz "_rbc_nb";
+  x_mov_rr rax rdi; x_ret;
+  x_label "_rbc_nb";
+  x_mov_abs64 rdx "_rt_byte_tail";
+  x_load_disp_c rcx rdx 0;             -- tail ptr
+  x_mov_rr rax r8; x_add_rr rax r9;    -- a.ptr + a.len
+  x_cmp_rr rax rcx; x_jz "_rbc_ext";
+  -- Fallback: copy a then b at tail
+  x_mov_rr rax r15;
+  x_store_disp_c rax 0 rcx;
+  x_mov_rr rdi r9; x_add_rr rdi r11;
+  x_store_disp_c rax 8 rdi;
+  x_add_ri_c r15 16;
+  x_mov_imm rsi 0;
+  x_label "_rbc_a";
+  x_cmp_rr rsi r9; x_jge "_rbc_b0";
+  x_load_u8_sib1 rdi r8 rsi;
+  x_store_u8_sib1 rcx rsi rdi;
+  x_add_ri_c rsi 1;
+  x_jmp "_rbc_a";
+  x_label "_rbc_b0";
+  x_add_rr rcx r9;
+  x_jmp "_rbc_copy_b";
+  -- Fast path: extend in-place at tail (zero copy of a!)
+  x_label "_rbc_ext";
+  x_mov_rr rax r15;
+  x_store_disp_c rax 0 r8;
+  x_mov_rr rdi r9; x_add_rr rdi r11;
+  x_store_disp_c rax 8 rdi;
+  x_add_ri_c r15 16;
+  x_label "_rbc_copy_b";
+  x_mov_imm rsi 0;
+  x_label "_rbc_b";
+  x_cmp_rr rsi r11; x_jge "_rbc_done";
+  x_load_u8_sib1 rdi r10 rsi;
+  x_store_u8_sib1 rcx rsi rdi;
+  x_add_ri_c rsi 1;
+  x_jmp "_rbc_b";
+  x_label "_rbc_done";
+  x_add_rr rcx r11;
+  x_store_disp_c rdx 0 rcx;
+  x_ret;
+
+  -- _rt_bytes_repeat(rdi = count, rsi = pat) -> rax = new_slice
+  x_label "_rt_bytes_repeat";
+  x_push rbx;
+  x_load_disp_c r8 rsi 0;
+  x_load_disp_c r9 rsi 8;
+  x_cmp_ri_c rdi 0; x_jg "_rbr_pos";
+  x_mov_imm rdi 0;
+  x_label "_rbr_pos";
+  x_mov_rr rcx rdi; x_imul_rr rcx r9;
+  x_mov_abs64 rsi "_rt_byte_tail";
+  x_load_disp_c rdx rsi 0;
+  x_mov_rr rax r15;
+  x_store_disp_c rax 0 rdx;
+  x_store_disp_c rax 8 rcx;
+  x_add_ri_c r15 16;
+  x_mov_rr r10 rdx; x_add_rr r10 rcx;
+  x_store_disp_c rsi 0 r10;
+  x_mov_imm r10 0;
+  x_label "_rbr_outer";
+  x_cmp_rr r10 rdi; x_jge "_rbr_done";
+  x_mov_imm r11 0;
+  x_label "_rbr_inner";
+  x_cmp_rr r11 r9; x_jge "_rbr_next";
+  x_load_u8_sib1 rbx r8 r11;
+  x_store_u8_sib1 rdx r11 rbx;
+  x_add_ri_c r11 1;
+  x_jmp "_rbr_inner";
+  x_label "_rbr_next";
+  x_add_rr rdx r9;
+  x_add_ri_c r10 1;
+  x_jmp "_rbr_outer";
+  x_label "_rbr_done";
+  x_pop rbx;
+  x_ret;
+
+  -- _rt_bytes_eq(rdi = a, rsi = b) -> rax = 0 | 1
+  x_label "_rt_bytes_eq";
+  x_cmp_rr rdi rsi; x_jz "_rbeq_yes";
+  x_load_disp_c r8 rdi 8;
+  x_load_disp_c r9 rsi 8;
+  x_cmp_rr r8 r9; x_jnz "_rbeq_no";
+  x_load_disp_c r10 rdi 0;
+  x_load_disp_c r11 rsi 0;
+  x_mov_imm rcx 0;
+  x_label "_rbeq_loop";
+  x_cmp_rr rcx r8; x_jge "_rbeq_yes";
+  x_load_u8_sib1 rax r10 rcx;
+  x_load_u8_sib1 rdx r11 rcx;
+  x_cmp_rr rax rdx; x_jnz "_rbeq_no";
+  x_add_ri_c rcx 1;
+  x_jmp "_rbeq_loop";
+  x_label "_rbeq_yes";
+  x_mov_imm rax 1; x_ret;
+  x_label "_rbeq_no";
+  x_mov_imm rax 0; x_ret;
+
+  -- _rt_bytes_find(rdi = hay, rsi = needle) -> rax = idx | -1
+  x_label "_rt_bytes_find";
+  x_push rbx;
+  x_load_disp_c r8 rdi 0;
+  x_load_disp_c r9 rdi 8;
+  x_load_disp_c r10 rsi 0;
+  x_load_disp_c r11 rsi 8;
+  x_test_rr r11 r11; x_jz "_rbf_zero";
+  x_cmp_rr r11 r9; x_jg "_rbf_miss";
+  x_mov_rr rdx r9; x_sub_rr rdx r11;
+  x_mov_imm rcx 0;
+  x_label "_rbf_outer";
+  x_cmp_rr rcx rdx; x_jg "_rbf_miss";
+  x_mov_imm rdi 0;
+  x_label "_rbf_inner";
+  x_cmp_rr rdi r11; x_jge "_rbf_hit";
+  x_lea_sib rsi rcx rdi 0;
+  x_load_u8_sib1 rax r8 rsi;
+  x_load_u8_sib1 rbx r10 rdi;
+  x_cmp_rr rax rbx; x_jnz "_rbf_next";
+  x_add_ri_c rdi 1;
+  x_jmp "_rbf_inner";
+  x_label "_rbf_next";
+  x_add_ri_c rcx 1;
+  x_jmp "_rbf_outer";
+  x_label "_rbf_zero";
+  x_mov_imm rax 0; x_pop rbx; x_ret;
+  x_label "_rbf_hit";
+  x_mov_rr rax rcx; x_pop rbx; x_ret;
+  x_label "_rbf_miss";
+  x_mov_imm rax (-1); x_pop rbx; x_ret
+]
+
+def emit_rt_tree = [
+  -- _rt_bytes_to_int(rdi = s) -> rax = #tree (<true, n> or <false, 0>)
+  x_label "_rt_bytes_to_int";
+  x_push rbx;
+  x_load_disp_c r8 rdi 0;
+  x_load_disp_c r9 rdi 8;
+  x_mov_imm rcx 0;
+  -- Trim leading whitespace
+  x_label "_rbti_tl";
+  x_cmp_rr rcx r9; x_jge "_rbti_fail";
+  x_load_u8_sib1 rax r8 rcx;
+  x_cmp_ri_c rax 32; x_jz "_rbti_tln";
+  x_cmp_ri_c rax 9; x_jz "_rbti_tln";
+  x_cmp_ri_c rax 10; x_jz "_rbti_tln";
+  x_cmp_ri_c rax 13; x_jz "_rbti_tln";
+  x_cmp_ri_c rax 12; x_jz "_rbti_tln";
+  x_jmp "_rbti_tr";
+  x_label "_rbti_tln";
+  x_add_ri_c rcx 1;
+  x_jmp "_rbti_tl";
+  -- Trim trailing whitespace
+  x_label "_rbti_tr";
+  x_cmp_rr r9 rcx; x_jle "_rbti_fail";
+  x_lea_disp rdx r9 (-1);
+  x_load_u8_sib1 rax r8 rdx;
+  x_cmp_ri_c rax 32; x_jz "_rbti_trn";
+  x_cmp_ri_c rax 9; x_jz "_rbti_trn";
+  x_cmp_ri_c rax 10; x_jz "_rbti_trn";
+  x_cmp_ri_c rax 13; x_jz "_rbti_trn";
+  x_cmp_ri_c rax 12; x_jz "_rbti_trn";
+  x_jmp "_rbti_sign";
+  x_label "_rbti_trn";
+  x_sub_ri_c r9 1;
+  x_jmp "_rbti_tr";
+  -- Optional sign
+  x_label "_rbti_sign";
+  x_mov_imm r10 0;                      -- neg flag
+  x_load_u8_sib1 rax r8 rcx;
+  x_cmp_ri_c rax 45; x_jnz "_rbti_plus";
+  x_mov_imm r10 1; x_add_ri_c rcx 1;
+  x_jmp "_rbti_dig0";
+  x_label "_rbti_plus";
+  x_cmp_ri_c rax 43; x_jnz "_rbti_dig0";
+  x_add_ri_c rcx 1;
+  x_label "_rbti_dig0";
+  x_cmp_rr rcx r9; x_jge "_rbti_fail";
+  x_mov_imm r11 0;                      -- accumulator
+  x_label "_rbti_loop";
+  x_cmp_rr rcx r9; x_jge "_rbti_ok";
+  x_load_u8_sib1 rax r8 rcx;
+  x_sub_ri_c rax 48;
+  x_cmp_ri_c rax 9; x_jae "_rbti_chk9";
+  x_jmp "_rbti_acc";
+  x_label "_rbti_chk9";
+  x_cmp_ri_c rax 9; x_jnz "_rbti_fail";
+  x_label "_rbti_acc";
+  x_imul_ri r11 r11 10;
+  x_add_rr r11 rax;
+  x_add_ri_c rcx 1;
+  x_jmp "_rbti_loop";
+  x_label "_rbti_ok";
+  x_test_rr r10 r10; x_jz "_rbti_box";
+  x_neg_r r11;
+  x_label "_rbti_box";
+  x_shl_ri r11 1; x_or_ri_c r11 1;
+  x_mov_imm rdx 2;                      -- true
+  x_store_disp_c r15 0 rdx;
+  x_store_disp_c r15 8 r11;
+  x_mov_rr rax r15;
+  x_add_ri_c r15 16;
+  x_pop rbx; x_ret;
+  x_label "_rbti_fail";
+  x_mov_imm rdx 0;                      -- false
+  x_mov_imm r11 1;                      -- boxed 0
+  x_store_disp_c r15 0 rdx;
+  x_store_disp_c r15 8 r11;
+  x_mov_rr rax r15;
+  x_add_ri_c r15 16;
+  x_pop rbx; x_ret;
+
+  -- _rt_tree_eq(rdi = a, rsi = b) -> rax = 0 | 1
+  x_label "_rt_tree_eq";
+  x_cmp_rr rdi rsi; x_jz "_rteq_yes";
+  x_test_rr rdi rdi; x_jz "_rteq_no";
+  x_test_rr rsi rsi; x_jz "_rteq_no";
+  x_mov_rr r8 rdi; x_and_ri_c r8 7;
+  x_mov_rr r9 rsi; x_and_ri_c r9 7;
+  x_cmp_rr r8 r9; x_jnz "_rteq_no";
+  x_test_rr r8 r8; x_jz "_rteq_fork";
+  x_cmp_ri_c r8 2; x_jz "_rteq_slice";
+  x_cmp_ri_c r8 4; x_jz "_rteq_stem";
+  x_jmp "_rteq_no";
+  x_label "_rteq_slice";
+  x_cmp_ri_c rdi 2; x_jz "_rteq_no";
+  x_cmp_ri_c rsi 2; x_jz "_rteq_no";
+  x_and_ri_c rdi (-8);
+  x_and_ri_c rsi (-8);
+  x_jmp "_rt_bytes_eq";
+  x_label "_rteq_stem";
+  x_load_disp_c rdi rdi (-4);
+  x_load_disp_c rsi rsi (-4);
+  x_jmp "_rt_tree_eq";
+  x_label "_rteq_fork";
+  x_push rbx; x_push r12;
+  x_sub_ri_c rsp 8;
+  x_mov_rr rbx rdi; x_mov_rr r12 rsi;
+  x_load_disp_c rdi rbx 0;
+  x_load_disp_c rsi r12 0;
+  x_call "_rt_tree_eq";
+  x_test_rr rax rax; x_jz "_rteq_fork_no";
+  x_load_disp_c rdi rbx 8;
+  x_load_disp_c rsi r12 8;
+  x_add_ri_c rsp 8;
+  x_pop r12; x_pop rbx;
+  x_jmp "_rt_tree_eq";
+  x_label "_rteq_fork_no";
+  x_add_ri_c rsp 8;
+  x_pop r12; x_pop rbx;
+  x_label "_rteq_no";
+  x_mov_imm rax 0; x_ret;
+  x_label "_rteq_yes";
+  x_mov_imm rax 1; x_ret;
+
+  -- _rt_tree_size(rdi = t) -> rax = i64
+  x_label "_rt_tree_size";
+  x_test_rr rdi rdi; x_jz "_rts_one";
+  x_mov_rr r8 rdi; x_and_ri_c r8 7;
+  x_test_rr r8 r8; x_jz "_rts_fork";
+  x_cmp_ri_c r8 4; x_jz "_rts_stem";
+  x_label "_rts_one";
+  x_mov_imm rax 1; x_ret;
+  x_label "_rts_stem";
+  x_sub_ri_c rsp 8;
+  x_load_disp_c rdi rdi (-4);
+  x_call "_rt_tree_size";
+  x_add_ri_c rax 1;
+  x_add_ri_c rsp 8;
+  x_ret;
+  x_label "_rts_fork";
+  x_push rbx; x_push r12;
+  x_sub_ri_c rsp 8;
+  x_mov_rr rbx rdi;
+  x_load_disp_c rdi rbx 0;
+  x_call "_rt_tree_size";
+  x_mov_rr r12 rax;
+  x_load_disp_c rdi rbx 8;
+  x_call "_rt_tree_size";
+  x_add_rr rax r12;
+  x_add_ri_c rax 1;
+  x_add_ri_c rsp 8;
+  x_pop r12; x_pop rbx;
+  x_ret;
+
+  -- _rt_field_get(rdi = rec_tree, rsi = key_slice) -> rax = val_tree (0 if missing)
+  x_label "_rt_field_get";
+  x_push rbx; x_push r12; x_push r13;
+  x_mov_rr rbx rdi;                     -- cur list
+  x_mov_rr r12 rsi;                     -- key_slice
+  x_label "_rfg_loop";
+  x_test_rr rbx rbx; x_jz "_rfg_miss";
+  x_mov_rr rax rbx; x_and_ri_c rax 7;
+  x_test_rr rax rax; x_jnz "_rfg_miss";
+  x_load_disp_c rdi rbx 0;              -- entry = <k, v>
+  x_load_disp_c rbx rbx 8;              -- tail
+  x_test_rr rdi rdi; x_jz "_rfg_loop";
+  x_mov_rr rax rdi; x_and_ri_c rax 7;
+  x_test_rr rax rax; x_jnz "_rfg_loop";
+  x_load_disp_c r13 rdi 8;              -- val
+  x_load_disp_c rdi rdi 0;              -- key_tree
+  x_cmp_ri_c rdi 4096; x_jl "_rfg_loop";
+  x_mov_rr rax rdi; x_and_ri_c rax 7;
+  x_cmp_ri_c rax 2; x_jnz "_rfg_loop";
+  x_and_ri_c rdi (-8);
+  x_mov_rr rsi r12;
+  x_call "_rt_bytes_eq";
+  x_test_rr rax rax; x_jz "_rfg_loop";
+  x_mov_rr rax r13;
+  x_pop r13; x_pop r12; x_pop rbx; x_ret;
+  x_label "_rfg_miss";
+  x_mov_imm rax 0;
+  x_pop r13; x_pop r12; x_pop rbx; x_ret
+]
+
+def emit_rt_host = [
+  -- _rt_cli_args() -> rax = List(#slice) of argv[1..argc-1]
+  x_label "_rt_cli_args";
+  x_push rbx; x_push r12; x_push r13;
+  x_mov_abs64 r8 "_rt_argc";
+  x_load_disp_c r12 r8 0;               -- argc
+  x_mov_abs64 r8 "_rt_argv";
+  x_load_disp_c r13 r8 0;               -- argv
+  x_mov_imm rbx 0;                      -- acc list = []
+  x_sub_ri_c r12 1;                     -- i = argc - 1
+  x_label "_rca_loop";
+  x_cmp_ri_c r12 1; x_jl "_rca_done";
+  x_mov_rr r8 r12; x_shl_ri r8 3;
+  x_add_rr r8 r13;
+  x_load_disp_c rdi r8 0;               -- argv[i]
+  x_mov_imm rcx 0;
+  x_label "_rca_sl";
+  x_load_u8_sib1 rax rdi rcx;
+  x_test_rr rax rax; x_jz "_rca_sl_done";
+  x_add_ri_c rcx 1;
+  x_jmp "_rca_sl";
+  x_label "_rca_sl_done";
+  x_store_disp_c r15 0 rdi;
+  x_store_disp_c r15 8 rcx;
+  x_mov_rr r9 r15; x_or_ri_c r9 2;      -- boxed #slice
+  x_add_ri_c r15 16;
+  x_store_disp_c r15 0 r9;
+  x_store_disp_c r15 8 rbx;
+  x_mov_rr rbx r15;
+  x_add_ri_c r15 16;
+  x_sub_ri_c r12 1;
+  x_jmp "_rca_loop";
+  x_label "_rca_done";
+  x_mov_rr rax rbx;
+  x_pop r13; x_pop r12; x_pop rbx; x_ret;
+
+  -- _rt_cli_write_fd(rdi = fd, rsi = data_slice) -> rax = <"ok"|n> | <"err"|"eio">
+  -- Loops on partial writes so piping large ELF binaries works cleanly!
+  x_label "_rt_cli_write_fd";
+  x_push rbx; x_push r12; x_push r13; x_push r14;
+  x_mov_abs64 r8 "_rt_cli_io_used";
+  x_mov_imm r9 1;
+  x_store_disp_c r8 0 r9;
+  x_mov_rr rbx rdi;                     -- fd
+  x_load_disp_c r12 rsi 0;              -- ptr
+  x_load_disp_c r13 rsi 8;              -- rem
+  x_mov_rr r14 r13;                     -- total
+  x_label "_rcw_loop";
+  x_test_rr r13 r13; x_jle "_rcw_ok";
+  x_mov_imm rax nr_write;
+  x_mov_rr rdi rbx;
+  x_mov_rr rsi r12;
+  x_mov_rr rdx r13;
+  x_syscall;
+  x_test_rr rax rax; x_jl "_rcw_err";
+  x_add_rr r12 rax;
+  x_sub_rr r13 rax;
+  x_jmp "_rcw_loop";
+  x_label "_rcw_ok";
+  x_mov_rr rax r14;
+  x_shl_ri rax 1; x_or_ri_c rax 1;      -- box i63
+  x_store_disp_c r15 0 rax;
+  x_mov_imm r8 0;
+  x_store_disp_c r15 8 r8;
+  x_mov_rr r9 r15;
+  x_add_ri_c r15 16;
+  x_mov_abs64 r8 "_rt_ok_hdr";
+  x_or_ri_c r8 2;
+  x_store_disp_c r15 0 r8;
+  x_store_disp_c r15 8 r9;
+  x_mov_rr rax r15;
+  x_add_ri_c r15 16;
+  x_pop r14; x_pop r13; x_pop r12; x_pop rbx; x_ret;
+  x_label "_rcw_err";
+  x_mov_abs64 r8 "_rt_eio_hdr";
+  x_or_ri_c r8 2;
+  x_store_disp_c r15 0 r8;
+  x_mov_imm r9 0;
+  x_store_disp_c r15 8 r9;
+  x_mov_rr r9 r15;
+  x_add_ri_c r15 16;
+  x_mov_abs64 r8 "_rt_err_hdr";
+  x_or_ri_c r8 2;
+  x_store_disp_c r15 0 r8;
+  x_store_disp_c r15 8 r9;
+  x_mov_rr rax r15;
+  x_add_ri_c r15 16;
+  x_pop r14; x_pop r13; x_pop r12; x_pop rbx; x_ret;
+
+  -- _rt_cli_stdin_read(rdi = max_bytes) -> rax = <"ok"|slice> | <"err"|"einval"|"eio">
+  x_label "_rt_cli_stdin_read";
+  x_test_rr rdi rdi; x_jl "_rcr_einval";
+  x_test_rr rdi rdi; x_jz "_rcr_empty";
+  x_mov_abs64 r8 "_rt_byte_tail";
+  x_load_disp_c rsi r8 0;               -- buf dst
+  x_mov_rr rdx rdi;                     -- count
+  x_mov_imm rax nr_read;
+  x_mov_imm rdi 0;
+  x_syscall;
+  x_test_rr rax rax; x_jl "_rcr_eio";
+  x_mov_abs64 r8 "_rt_byte_tail";
+  x_load_disp_c r9 r8 0;                -- ptr
+  x_mov_rr r10 r9; x_add_rr r10 rax;
+  x_store_disp_c r8 0 r10;
+  x_store_disp_c r15 0 r9;
+  x_store_disp_c r15 8 rax;
+  x_mov_rr r10 r15; x_or_ri_c r10 2;    -- boxed slice
+  x_add_ri_c r15 16;
+  x_jmp "_rcr_ok_wrap";
+  x_label "_rcr_empty";
+  x_mov_abs64 r10 "_rt_empty_hdr";
+  x_or_ri_c r10 2;
+  x_label "_rcr_ok_wrap";
+  x_store_disp_c r15 0 r10;
+  x_mov_imm r8 0;
+  x_store_disp_c r15 8 r8;
+  x_mov_rr r9 r15;
+  x_add_ri_c r15 16;
+  x_mov_abs64 r8 "_rt_ok_hdr";
+  x_or_ri_c r8 2;
+  x_store_disp_c r15 0 r8;
+  x_store_disp_c r15 8 r9;
+  x_mov_rr rax r15;
+  x_add_ri_c r15 16;
+  x_ret;
+  x_label "_rcr_eio";
+  x_mov_abs64 r8 "_rt_eio_hdr";
+  x_or_ri_c r8 2;
+  x_store_disp_c r15 0 r8;
+  x_mov_imm r9 0;
+  x_store_disp_c r15 8 r9;
+  x_mov_rr r9 r15;
+  x_add_ri_c r15 16;
+  x_mov_abs64 r8 "_rt_err_hdr";
+  x_or_ri_c r8 2;
+  x_store_disp_c r15 0 r8;
+  x_store_disp_c r15 8 r9;
+  x_mov_rr rax r15;
+  x_add_ri_c r15 16;
+  x_ret;
+  x_label "_rcr_einval";
+  x_mov_abs64 r8 "_rt_einval_hdr";
+  x_or_ri_c r8 2;
+  x_store_disp_c r15 0 r8;
+  x_mov_imm r9 0;
+  x_store_disp_c r15 8 r9;
+  x_mov_rr r9 r15;
+  x_add_ri_c r15 16;
+  x_mov_abs64 r8 "_rt_err_hdr";
+  x_or_ri_c r8 2;
+  x_store_disp_c r15 0 r8;
+  x_store_disp_c r15 8 r9;
+  x_mov_rr rax r15;
+  x_add_ri_c r15 16;
+  x_ret;
+
+  -- _rt_cli_exit(rdi = code)
+  x_label "_rt_cli_exit";
+  x_and_ri_c rdi 255;
+  x_mov_imm rax nr_exit;
+  x_syscall;
+
+  -- _rt_host_env_get(rdi = key_slice) -> rax = <true, val_slice> | <false, "">
+  x_label "_rt_host_env_get";
+  x_push rbx;
+  x_load_disp_c r8 rdi 0;               -- key.ptr
+  x_load_disp_c r9 rdi 8;               -- key.len
+  x_mov_abs64 rax "_rt_envp";
+  x_load_disp_c r10 rax 0;              -- envp
+  x_label "_rhe_loop";
+  x_load_disp_c r11 r10 0;              -- entry ptr
+  x_test_rr r11 r11; x_jz "_rhe_miss";
+  x_mov_imm rcx 0;
+  x_label "_rhe_cmp";
+  x_cmp_rr rcx r9; x_jge "_rhe_eq";
+  x_load_u8_sib1 rax r11 rcx;
+  x_test_rr rax rax; x_jz "_rhe_next";
+  x_load_u8_sib1 rdx r8 rcx;
+  x_cmp_rr rax rdx; x_jnz "_rhe_next";
+  x_add_ri_c rcx 1;
+  x_jmp "_rhe_cmp";
+  x_label "_rhe_eq";
+  x_load_u8_sib1 rax r11 r9;
+  x_cmp_ri_c rax 61; x_jnz "_rhe_next"; -- '='
+  x_lea_sib rbx r11 r9 0;
+  x_add_ri_c rbx 1;                     -- val ptr
+  x_mov_imm rcx 0;
+  x_label "_rhe_vlen";
+  x_load_u8_sib1 rax rbx rcx;
+  x_test_rr rax rax; x_jz "_rhe_hit";
+  x_add_ri_c rcx 1;
+  x_jmp "_rhe_vlen";
+  x_label "_rhe_hit";
+  x_store_disp_c r15 0 rbx;
+  x_store_disp_c r15 8 rcx;
+  x_mov_rr rdx r15; x_or_ri_c rdx 2;    -- boxed val slice
+  x_add_ri_c r15 16;
+  x_mov_imm rax 2;                      -- true
+  x_store_disp_c r15 0 rax;
+  x_store_disp_c r15 8 rdx;
+  x_mov_rr rax r15;
+  x_add_ri_c r15 16;
+  x_pop rbx; x_ret;
+  x_label "_rhe_next";
+  x_add_ri_c r10 8;
+  x_jmp "_rhe_loop";
+  x_label "_rhe_miss";
+  x_mov_imm rax 0;                      -- false
+  x_mov_abs64 rdx "_rt_empty_hdr";
+  x_or_ri_c rdx 2;
+  x_store_disp_c r15 0 rax;
+  x_store_disp_c r15 8 rdx;
+  x_mov_rr rax r15;
+  x_add_ri_c r15 16;
+  x_pop rbx; x_ret
+]
 
 def emit_mode_b_runtime entry_id entry_rty needs_arena = asm_pack_items (list_concat [
   [
     x_label "_start";
-    -- Save argc/argv from initial Linux stack: [rsp] = argc, [rsp+16] = argv[1]
-    x_load_disp_c r12 rsp 0;            -- argc
-    x_mov_rr r13 rsp;                   -- save initial rsp
-    x_sub_ri_c rsp 32                   -- 16B arg slice header at [rsp], 16B aligned
+    x_load_disp_c r12 rsp 0;
+    x_mov_rr r13 rsp;
+    x_sub_ri_c rsp 32
   ];
   (if needs_arena then [
-    -- Anonymous mmap(0, 128 MiB, PROT_READ|PROT_WRITE=3, MAP_PRIVATE|MAP_ANON=34, -1, 0)
-    -- Demand-paged by Linux: zero physical RAM for untouched pages!
+    -- Save argc, argv, envp in RW BSS for cli.args / host.env_get
+    x_mov_abs64 rdx "_rt_argc";
+    x_store_disp_c rdx 0 r12;
+    x_lea_disp rax r13 8;
+    x_store_disp_c rdx 8 rax;           -- _rt_argv
+    x_mov_rr rcx r12; x_add_ri_c rcx 1; x_shl_ri rcx 3;
+    x_add_rr rax rcx;
+    x_store_disp_c rdx 16 rax;          -- _rt_envp
+    -- 256 MiB demand-paged virtual arena: [0..128M)=nodes/headers (r15), [128M..256M)=monotonic bytes
     x_mov_imm rax nr_mmap;
     x_mov_imm rdi 0;
-    x_mov_imm rsi 134217728;            -- 128 MiB virtual arena
-    x_mov_imm rdx 3;                    -- PROT_READ | PROT_WRITE
-    x_mov_imm r10 34;                   -- MAP_PRIVATE | MAP_ANONYMOUS
+    x_mov_imm rsi 268435456;
+    x_mov_imm rdx 3;
+    x_mov_imm r10 34;
     x_mov_imm r8 (-1);
     x_mov_imm r9 0;
     x_syscall;
-    x_mov_rr r15 rax
+    x_mov_rr r15 rax;
+    x_add_ri_c rax 134217728;
+    x_mov_abs64 rdx "_rt_byte_tail";
+    x_store_disp_c rdx 0 rax
   ] else []);
   [
-    -- Build #slice header for argv[1] (or "" if argc < 2) at [rsp]
     x_cmp_ri_c r12 2;
     x_jl "_start_no_arg";
-    x_load_disp_c rdi r13 16;           -- argv[1] C-string ptr
+    x_load_disp_c rdi r13 16;
     x_mov_imm rcx 0;
     x_label "_start_strlen";
     x_load_u8_sib1 rax rdi rcx;
@@ -949,12 +1853,52 @@ def emit_mode_b_runtime entry_id entry_rty needs_arena = asm_pack_items (list_co
     x_mov_rr rdi rsp;
     x_call ("_mir_fn_" ++ int_to_bytes entry_id)
   ];
-  (if entry_rty == #i64 then [
-    x_mov_rr rdi rax;
-    x_call "_rt_int_to_bytes"
+  (if needs_arena then [
+    -- If program wrote via cli.stdout_write / cli.stderr_write, exit cleanly without double-printing return value
+    x_mov_abs64 rdx "_rt_cli_io_used";
+    x_load_disp_c rcx rdx 0;
+    x_test_rr rcx rcx;
+    x_jnz "_start_exit_only"
   ] else []);
+  (cond
+   | entry_rty == #i64 -> [
+       x_mov_rr rdi rax;
+       x_call "_rt_int_to_bytes"
+     ]
+   | entry_rty == #bool -> [
+       x_test_rr rax rax;
+       x_jz "_start_bool_f";
+       x_mov_abs64 rax "_rt_true_hdr";
+       x_jmp "_start_print_slice";
+       x_label "_start_bool_f";
+       x_mov_abs64 rax "_rt_false_hdr"
+     ]
+   | entry_rty == #tree -> [
+       -- Print boxed #slice, boxed i63, or bool cleanly
+       x_test_rr rax rax; x_jz "_start_tree_false";
+       x_cmp_ri_c rax 2; x_jz "_start_tree_true";
+       x_mov_rr rcx rax; x_and_ri_c rcx 1;
+       x_test_rr rcx rcx; x_jnz "_start_tree_int";
+       x_mov_rr rcx rax; x_and_ri_c rcx 7;
+       x_cmp_ri_c rcx 2; x_jnz "_start_tree_empty";
+       x_and_ri_c rax (-8);
+       x_jmp "_start_print_slice";
+       x_label "_start_tree_int";
+       x_sar_ri rax 1; x_mov_rr rdi rax;
+       x_call "_rt_int_to_bytes";
+       x_jmp "_start_print_slice";
+       x_label "_start_tree_true";
+       x_mov_abs64 rax "_rt_true_hdr";
+       x_jmp "_start_print_slice";
+       x_label "_start_tree_false";
+       x_mov_abs64 rax "_rt_false_hdr";
+       x_jmp "_start_print_slice";
+       x_label "_start_tree_empty";
+       x_mov_abs64 rax "_rt_empty_hdr"
+     ]
+   | _ -> []);
   [
-    -- Write returned #slice {ptr, len} + "\n" to stdout (fd 1)
+    x_label "_start_print_slice";
     x_mov_rr r12 rax;
     x_load_disp_c rsi r12 0;
     x_load_disp_c rdx r12 8;
@@ -969,134 +1913,71 @@ def emit_mode_b_runtime entry_id entry_rty needs_arena = asm_pack_items (list_co
     x_mov_abs64 rsi "_rt_nl_str";
     x_mov_imm rdx 1;
     x_syscall;
+    x_label "_start_exit_only";
     x_mov_imm rax nr_exit;
     x_mov_imm rdi 0;
-    x_syscall;
-
-    -- _rt_int_to_bytes(rdi = i64) -> rax = &{ptr, len} allocated from r15 arena
-    x_label "_rt_int_to_bytes";
-    x_push rbx;
-    x_mov_rr r8 r15;                    -- slice header at r8 (16B)
-    x_lea_disp r9 r15 16;               -- digit scratch end at r15 + 48
-    x_lea_disp r10 r15 48;
-    x_add_ri_c r15 64;                  -- bump 64B (16B aligned)
-    x_mov_imm rcx 0;                    -- neg flag
-    x_mov_rr rax rdi;
-    x_test_rr rax rax;
-    x_jge "_ritb_pos";
-    x_mov_imm rcx 1;
-    x_neg_r rax;
-    x_label "_ritb_pos";
-    x_mov_imm r11 0;                    -- len = 0
-    x_mov_imm rbx 10;
-    x_test_rr rax rax;
-    x_jnz "_ritb_loop";
-    x_sub_ri_c r10 1;
-    x_mov_imm rdx 48;
-    x_store_u8_sib1 r10 r11 rdx;        -- [r10 + 0] = '0'
-    x_mov_imm r11 1;
-    x_jmp "_ritb_done";
-    x_label "_ritb_loop";
-    x_test_rr rax rax;
-    x_jz "_ritb_sign";
-    x_cqo;
-    x_idiv_r rbx;                       -- rax = q, rdx = rem
-    x_add_ri_c rdx 48;
-    x_sub_ri_c r10 1;
-    x_mov_imm rsi 0;
-    x_store_u8_sib1 r10 rsi rdx;
-    x_add_ri_c r11 1;
-    x_jmp "_ritb_loop";
-    x_label "_ritb_sign";
-    x_test_rr rcx rcx;
-    x_jz "_ritb_done";
-    x_sub_ri_c r10 1;
-    x_mov_imm rsi 0;
-    x_mov_imm rdx 45;                   -- '-'
-    x_store_u8_sib1 r10 rsi rdx;
-    x_add_ri_c r11 1;
-    x_label "_ritb_done";
-    x_store_disp_c r8 0 r10;
-    x_store_disp_c r8 8 r11;
-    x_mov_rr rax r8;
-    x_pop rbx;
-    x_ret;
-
-    -- _rt_bytes_concat(rdi = a_slice, rsi = b_slice) -> rax = new_slice
-    x_label "_rt_bytes_concat";
-    x_load_disp_c r8 rdi 0;             -- a.ptr
-    x_load_disp_c r9 rdi 8;             -- a.len
-    x_load_disp_c r10 rsi 0;            -- b.ptr
-    x_load_disp_c r11 rsi 8;            -- b.len
-    x_mov_rr rcx r9; x_add_rr rcx r11;  -- total len
-    x_mov_rr rax r15;                   -- header at r15
-    x_lea_disp rdx r15 16;              -- payload dst
-    x_store_disp_c rax 0 rdx;
-    x_store_disp_c rax 8 rcx;
-    -- Align bump size to 16B: (16 + total + 15) & -16
-    x_lea_disp rdi rcx 31;
-    x_and_ri_c rdi (-16);
-    x_add_rr r15 rdi;
-    -- Copy a bytes
-    x_mov_imm rsi 0;
-    x_label "_rbc_a";
-    x_cmp_rr rsi r9; x_jge "_rbc_b0";
-    x_load_u8_sib1 rdi r8 rsi;
-    x_store_u8_sib1 rdx rsi rdi;
-    x_add_ri_c rsi 1;
-    x_jmp "_rbc_a";
-    x_label "_rbc_b0";
-    x_add_rr rdx r9;
-    x_mov_imm rsi 0;
-    x_label "_rbc_b";
-    x_cmp_rr rsi r11; x_jge "_rbc_done";
-    x_load_u8_sib1 rdi r10 rsi;
-    x_store_u8_sib1 rdx rsi rdi;
-    x_add_ri_c rsi 1;
-    x_jmp "_rbc_b";
-    x_label "_rbc_done";
-    x_ret;
-
-    -- _rt_bytes_repeat(rdi = count, rsi = pat_slice) -> rax = new_slice
-    x_label "_rt_bytes_repeat";
-    x_push rbx;
-    x_load_disp_c r8 rsi 0;             -- pat.ptr
-    x_load_disp_c r9 rsi 8;             -- pat.len
-    x_cmp_ri_c rdi 0; x_jg "_rbr_pos";
-    x_mov_imm rdi 0;
-    x_label "_rbr_pos";
-    x_mov_rr rcx rdi; x_imul_rr rcx r9; -- total = count * pat.len
-    x_mov_rr rax r15;                   -- header at r15
-    x_lea_disp rdx r15 16;              -- dst ptr
-    x_store_disp_c rax 0 rdx;
-    x_store_disp_c rax 8 rcx;
-    x_lea_disp r10 rcx 31;
-    x_and_ri_c r10 (-16);
-    x_add_rr r15 r10;
-    x_mov_imm r10 0;                    -- rep i = 0
-    x_label "_rbr_outer";
-    x_cmp_rr r10 rdi; x_jge "_rbr_done";
-    x_mov_imm r11 0;                    -- byte j = 0
-    x_label "_rbr_inner";
-    x_cmp_rr r11 r9; x_jge "_rbr_next";
-    x_load_u8_sib1 rbx r8 r11;
-    x_store_u8_sib1 rdx r11 rbx;
-    x_add_ri_c r11 1;
-    x_jmp "_rbr_inner";
-    x_label "_rbr_next";
-    x_add_rr rdx r9;
-    x_add_ri_c r10 1;
-    x_jmp "_rbr_outer";
-    x_label "_rbr_done";
-    x_pop rbx;
-    x_ret;
-
+    x_syscall
+  ];
+  (if needs_arena then emit_rt_core else []);
+  (if needs_arena then emit_rt_tree else []);
+  (if needs_arena then emit_rt_host else []);
+  [
+    x_align 16;
+    x_label "_rt_empty_hdr";
+    <"abs64" | "", "_rt_empty_str">;
+    x_bytes (u64_le 0);
+    x_align 16;
+    x_label "_rt_true_hdr";
+    <"abs64" | "", "_rt_true_str">;
+    x_bytes (u64_le 4);
+    x_align 16;
+    x_label "_rt_false_hdr";
+    <"abs64" | "", "_rt_false_str">;
+    x_bytes (u64_le 5);
+    x_align 16;
+    x_label "_rt_ok_hdr";
+    <"abs64" | "", "_rt_ok_str">;
+    x_bytes (u64_le 2);
+    x_align 16;
+    x_label "_rt_err_hdr";
+    <"abs64" | "", "_rt_err_str">;
+    x_bytes (u64_le 3);
+    x_align 16;
+    x_label "_rt_eio_hdr";
+    <"abs64" | "", "_rt_eio_str">;
+    x_bytes (u64_le 3);
+    x_align 16;
+    x_label "_rt_einval_hdr";
+    <"abs64" | "", "_rt_einval_str">;
+    x_bytes (u64_le 6);
     x_label "_rt_empty_str";
     x_bytes "";
+    x_label "_rt_true_str";
+    x_bytes "true";
+    x_label "_rt_false_str";
+    x_bytes "false";
+    x_label "_rt_ok_str";
+    x_bytes "ok";
+    x_label "_rt_err_str";
+    x_bytes "err";
+    x_label "_rt_eio_str";
+    x_bytes "eio";
+    x_label "_rt_einval_str";
+    x_bytes "einval";
     x_label "_rt_nl_str";
     x_bytes "\n"
   ]
 ])
+
+def emit_rw_bss_items = [
+  x_align 4096;
+  x_label "__rw_start";
+  x_label "_rt_argc";        x_space 8;
+  x_label "_rt_argv";        x_space 8;
+  x_label "_rt_envp";        x_space 8;
+  x_label "_rt_byte_tail";   x_space 8;
+  x_label "_rt_cli_io_used"; x_space 8
+]
 
 def rec emit_rodata_items rodata acc =
   match rodata with
@@ -1105,7 +1986,8 @@ def rec emit_rodata_items rodata acc =
       let dlbl = "_mir_ro_dat_" ++ int_to_bytes id in
       let hlbl = "_mir_ro_hdr_" ++ int_to_bytes id in
       let chunk = [
-        x_align 8;
+        -- 16-byte aligned slice header so (hdr_ptr | 2) is reversible via (v & -8)!
+        x_align 16;
         x_label hlbl;
         <"abs64" | "", dlbl>;
         x_bytes (u64_le (bytes_len bs));
@@ -1127,7 +2009,22 @@ def rec emit_all_mir_fns funcs acc =
   | [] -> list_concat (list_rev acc)
   | mf :: r -> emit_all_mir_fns r (emit_mir_fn mf :: acc)
 
--- ── 8. Top-Level Compilation Entrypoints ────────────────────────────────────
+-- ── 8. Multi-Module "MIR1" Decoder & Top-Level Compilation Entrypoints ──────
+
+def rec parse_mir1_mods payload off rem acc =
+  if rem <= 0 then <"ok" | list_rev acc>
+  else if off + 8 > bytes_len payload then <"err" | "MIR1 truncated header">
+  else
+    let nlen = read_u32_le_raw payload off in
+    let slen = read_u32_le_raw payload (off + 4) in
+    let p_n = off + 8 in
+    let p_s = p_n + nlen in
+    let next_off = p_s + slen in
+    if next_off > bytes_len payload then <"err" | "MIR1 truncated body">
+    else
+      let mname = prim("bytes.slice", payload, p_n, nlen) in
+      let msrc = prim("bytes.slice", payload, p_s, slen) in
+      parse_mir1_mods payload next_off (rem - 1) (<mname, msrc> :: acc)
 
 export def compile_mir_to_elf mod =
   let <"mir_mod" | _, profile, mode, rodata, funcs, entry_id> = mod in
@@ -1138,32 +2035,131 @@ export def compile_mir_to_elf mod =
       match profile with | <"profile" | _, _, _, al> -> al | _ -> true
     in
     let entry_rty = find_entry_rty entry_id funcs in
-    let rt_asm = emit_mode_b_runtime entry_id entry_rty (needs_arena || entry_rty == #i64) in
+    let need_ar = needs_arena || entry_rty == #i64 || entry_rty == #tree in
+    let rt_asm = emit_mode_b_runtime entry_id entry_rty need_ar in
     let fns_asm = emit_all_mir_fns funcs [] in
     let ro_asm = emit_rodata_items rodata [] in
-    let all_items = list_concat [rt_asm; fns_asm; ro_asm] in
+    let rw_asm = if need_ar then emit_rw_bss_items else [] in
+    let all_items = list_concat [rt_asm; fns_asm; ro_asm; rw_asm] in
     elf_build_split all_items
+
+def compile_mir_mod m0 =
+  if not (mir_verify m0) then <"err" | "MIR verification failed after lowering">
+  else
+    let m1 = mir_optimize m0 in
+    if not (mir_verify m1) then <"err" | "MIR verification failed after optimization">
+    else compile_mir_to_elf m1
 
 export def compile_source_mode_b mod_name source =
   match lower_source_to_mir mod_name source with
-  | <"ok" | m0> ->
-      if not (mir_verify m0) then <"err" | "MIR verification failed after lowering">
-      else
-        let m1 = mir_optimize m0 in
-        if not (mir_verify m1) then <"err" | "MIR verification failed after optimization">
-        else compile_mir_to_elf m1
+  | <"ok" | m0> -> compile_mir_mod m0
   | err -> err
 
--- Drop-in `tcvm build native/core_x64_backend.tpack <src.tuna> <entry> <out>` entrypoint!
+export def compile_modules_mode_b entry_mod entry_fn mods =
+  match lower_modules_to_mir entry_mod entry_fn mods with
+  | <"ok" | m0> -> compile_mir_mod m0
+  | err -> err
+
+-- ── 8b. Plain-English Mode & Optimization Report (`explain_mode_b`) ─────────
+
+def rec count_ins_stats xs st =
+  let <af, u8, reg, fb, cl> = st in
+  match xs with
+  | [] -> st
+  | <"i_alloc_fork" | _, _, _, _> :: r -> count_ins_stats r (<af + 1, u8, reg, fb, cl>)
+  | <"i_load_u8" | _, _, _> :: r -> count_ins_stats r (<af, u8 + 1, reg, fb, cl>)
+  | <"i_region_enter" | _> :: r -> count_ins_stats r (<af, u8, reg + 1, fb, cl>)
+  | <"i_reuse_fork" | _, _, _, _> :: r -> count_ins_stats r (<af, u8, reg, fb + 1, cl>)
+  | <"i_make_clo" | _, _, _> :: r -> count_ins_stats r (<af, u8, reg, fb, cl + 1>)
+  | _ :: r -> count_ins_stats r st
+
+def rec count_bbs_stats bbs st =
+  match bbs with
+  | [] -> st
+  | <"bb" | _, _, instrs, _> :: r -> count_bbs_stats r (count_ins_stats instrs st)
+  | _ :: r -> count_bbs_stats r st
+
+def rec count_fns_stats fs st =
+  match fs with
+  | [] -> st
+  | <"mir_fn" | _, _, _, _, _, bbs> :: r -> count_fns_stats r (count_bbs_stats bbs st)
+  | _ :: r -> count_fns_stats r st
+
+def format_explain_report m0 m1 =
+  let <"mir_mod" | mod_name, profile, mode, _, fns0, _> = m0 in
+  let <"mir_mod" | _, _, _, _, fns1, _> = m1 in
+  let <ic, dw, cc, al> =
+    match profile with | <"profile" | a, b, c, d> -> <a, b, c, d> | _ -> <#none, #closed, #single, true>
+  in
+  let <af0, _, _, _, _> = count_fns_stats fns0 (<0, 0, 0, 0, 0>) in
+  let <af1, u8, reg, fb, cl> = count_fns_stats fns1 (<0, 0, 0, 0, 0>) in
+  let elim_forks = if af0 > af1 then af0 - af1 else 0 in
+  let mode_line =
+    if mode == #mode_b then
+      "Execution Mode:  Mode B (--native) ELIGIBLE (default `tuna build` stays inspectable Mode A)"
+    else
+      "Execution Mode:  Mode A (inspectable) REQUIRED — --native blocked because:"
+      ++ (if ic != #none then " uses runtime tree.step;" else "")
+      ++ (if dw != #closed then " uses dynamic image/compiler inspection;" else "")
+      ++ (if cc != #single then " uses actor runtime;" else "")
+  in
+  "=== Tuna Mode & Optimization Report (" ++ mod_name ++ ") ===\n"
+  ++ mode_line ++ "\n"
+  ++ "Reachable fns:   " ++ int_to_bytes (list_len fns1) ++ " (unused library functions tree-shaken)\n"
+  ++ "Heap arena:      " ++ (if al then "required (O(N) monotonic byte buffer + 16B node arena)" else "NOT needed (zero-allocation pure binary)") ++ "\n"
+  ++ "Optimizations applied:\n"
+  ++ "  - Tuple allocations eliminated by Loop SROA / DCE: " ++ int_to_bytes elim_forks ++ "\n"
+  ++ "  - Bounds checks eliminated (1-insn byte loads):    " ++ int_to_bytes u8 ++ "\n"
+  ++ "  - O(1) loop arena bulk resets (Tier-3 regions):    " ++ int_to_bytes reg ++ "\n"
+  ++ "  - In-place node reuses (Tier-4 FBIP):              " ++ int_to_bytes fb ++ "\n"
+  ++ "  - Closures compiled directly (zero VM fallback):   " ++ int_to_bytes cl ++ "\n"
+
+export def explain_mode_b bundle_def =
+  match bundle_def with
+  | <payload, entry_fn> ->
+      let ef = if bytes_len entry_fn == 0 then "main" else entry_fn in
+      let lowered =
+        if bytes_len payload >= 8 && prim("bytes.slice", payload, 0, 4) == "MIR1" then
+          let n_mods = read_u32_le_raw payload 4 in
+          (match parse_mir1_mods payload 8 n_mods [] with
+           | <"ok" | mods> ->
+               (match mods with
+                | <entry_mod, _> :: _ -> lower_modules_to_mir entry_mod ef mods
+                | _ -> <"err" | "MIR1 bundle has no modules">)
+           | err -> err)
+        else if ef == "main" then
+          lower_source_to_mir "app/main" payload
+        else
+          lower_modules_to_mir "app/main" ef [<"app/main", payload>]
+      in
+      (match lowered with
+       | <"ok" | m0> -> <"ok" | format_explain_report m0 (mir_optimize m0)>
+       | err -> err)
+  | _ -> <"err" | "explain_mode_b: expected <payload, entry_fn>">
+
+-- Drop-in `tcvm build native/core_x64_backend.tpack <src_or_MIR1> <entry> <out>` entrypoint!
 export def compile_tuna_exe bundle_def =
   match bundle_def with
-  | <source, _> -> compile_source_mode_b "app/main" source
-  | _ -> <"err" | "core/x64_backend: expected <source_bytes, entry_name>">
+  | <payload, entry_fn> ->
+      let ef = if bytes_len entry_fn == 0 then "main" else entry_fn in
+      if bytes_len payload >= 8 && prim("bytes.slice", payload, 0, 4) == "MIR1" then
+        let n_mods = read_u32_le_raw payload 4 in
+        (match parse_mir1_mods payload 8 n_mods [] with
+         | <"ok" | mods> ->
+             (match mods with
+              | <entry_mod, _> :: _ -> compile_modules_mode_b entry_mod ef mods
+              | _ -> <"err" | "MIR1 bundle has no modules">)
+         | err -> err)
+      else if ef == "main" then
+        compile_source_mode_b "app/main" payload
+      else
+        compile_modules_mode_b "app/main" ef [<"app/main", payload>]
+  | _ -> <"err" | "core/x64_backend: expected <source_or_MIR1_bytes, entry_name>">
 
 -- ── 9. Specs ────────────────────────────────────────────────────────────────
 
 spec compile_source_mode_b
-  "Compiles pure Tuna through core/mir -> core/mir_opt -> linear-scan regalloc -> W^X split ELF64."
+  "Compiles pure Tuna (single or multi-module) through core/mir -> core/mir_opt -> linear-scan regalloc -> W^X split ELF64."
   status implemented
   caps []
   accept "Emits valid W^X standalone Mode B ELF64 (< 4 KiB) for a pure Tuna program" =
