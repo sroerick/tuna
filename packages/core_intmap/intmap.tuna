@@ -323,13 +323,14 @@ export def imap_keys m =
   list_map (fn kv -> match kv with | <k, _> -> k | _ -> 0) m
 
 export def imap_vals m =
-  let rec go l =
-    match l with
-    | []          -> []
-    | <_, v> :: t -> v :: go t
-    | _ :: t      -> go t
+  let rec go st =
+    match st with
+    | <[], acc>          -> list_rev acc
+    | <<_, v> :: t, acc> -> go (<t, v :: acc>)
+    | <_ :: t, acc>      -> go (<t, acc>)
+    | _                  -> []
   in
-  go m
+  go (<m, []>)
 
 export def imap_size m = list_len m
 

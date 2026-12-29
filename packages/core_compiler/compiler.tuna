@@ -886,16 +886,16 @@ def rec sexp_ml_expr sx =
         in
         (match sexp_ml_expr body_sx with
          | <"ok" | bs> ->
-             let arm =
-               match is_else with
-               | true -> "| _ -> (" ++ bs ++ ")"
-               | false ->
-                   (match sexp_ml_expr guard_sx with
-                    | <"ok" | gs> -> "| (" ++ gs ++ ") -> (" ++ bs ++ ")"
-                    | _ -> "| _ -> (" ++ bs ++ ")")
+             let add_arm arm =
+               let next = match acc with | "" -> arm | _ -> acc ++ " " ++ arm in
+               cond_arms rest next
              in
-             let next = match acc with | "" -> arm | _ -> acc ++ " " ++ arm in
-             cond_arms rest next
+             (match is_else with
+              | true -> add_arm ("| _ -> (" ++ bs ++ ")")
+              | false ->
+                  (match sexp_ml_expr guard_sx with
+                   | <"ok" | gs> -> add_arm ("| (" ++ gs ++ ") -> (" ++ bs ++ ")")
+                   | err -> err))
          | err -> err)
     | _ -> sexp_err "cond expects (cond (guard body) ... (else body))"
   in
@@ -956,7 +956,10 @@ def rec sexp_ml_expr sx =
     | _ -> sexp_err "expected (name value) binding"
   in
   match sx with
-  | <"s_int" | n> -> sexp_ok (prim("int.to_bytes", n))
+  | <"s_int" | n> ->
+      (match n == (-9223372036854775807 - 1) with
+       | true -> sexp_ok "(-9223372036854775807 - 1)"
+       | false -> sexp_ok (prim("int.to_bytes", n)))
   | <"s_str" | raw> -> sexp_ok ("\"" ++ raw ++ "\"")
   | <"s_sym" | name> -> sexp_ok name
   | <"s_list" | <>> -> sexp_ok "<>"
@@ -1103,7 +1106,7 @@ def rec sexp_ml_expr sx =
             | <name_sx, args> ->
                 (match sexp_ml_prim_name name_sx with
                  | <"ok" | name> ->
-                     (match app_args args "" with
+                     (match tree_args args "" with
                       | <"ok" | "" > -> sexp_ok ("prim(" ++ name ++ ")")
                       | <"ok" | as_> -> sexp_ok ("prim(" ++ name ++ ", " ++ as_ ++ ")")
                       | err -> err)
@@ -1436,9 +1439,13 @@ def word_token source index =
 
 def number_token source index =
   let next = scan_bytes source digit index in
-  match prim("bytes.to_int", slice source index (next - index)) with
+  let raw = slice source index (next - index) in
+  match prim("bytes.to_int", raw) with
   | <true, value> -> token <"number" | value> next
-  | _ -> <false, <"integer_out_of_range" | index>>
+  | _ ->
+      (match prim("bytes.to_int", "-" ++ raw) with
+       | <true, value> -> token <"neg_only_number" | value> next
+       | _ -> <false, <"integer_out_of_range" | index>>)
 
 def keyword_token source index =
   match lower_letter (byte source index) with
@@ -1550,6 +1557,7 @@ export def tok_desc t =
   match t with
   | <"tok" | <"id" | name>, _, _, _> -> name
   | <"tok" | <"number" | n>, _, _, _> -> int_text n
+  | <"tok" | <"neg_only_number" | _>, _, _, _> -> "integer"
   | <"tok" | <"bytes" | b>, _, _, _> -> "\"" ++ b ++ "\""
   | <"tok" | <"keyword" | k>, _, _, _> -> "#" ++ k
   | <"tok" | value, _, _, _> -> value
@@ -1992,6 +2000,7 @@ def parse_match_source parse mode tokens =
 def parse_negative parse mode tokens =
   match tokens with
   | << "tok" | <"number" | n>, _, _, _ >, rest> -> parsed <"int_lit" | 0 - n> rest
+  | << "tok" | <"neg_only_number" | n>, _, _, _ >, rest> -> parsed <"int_lit" | n> rest
   | <t, _> when mode == #pattern -> tok_error t "expected integer after '-'"
   | _ ->
       (match parse mode 9 tokens with
@@ -2107,6 +2116,8 @@ def parse_prefix parse mode tokens =
        | _ -> parsed (ast_ident "cond") rest)
   | << "tok" | <"id" | name>, _, _, _ >, rest> -> parsed (ast_ident name) rest
   | << "tok" | <"number" | n>, _, _, _ >, rest> -> parsed <"int_lit" | n> rest
+  | << "tok" | <"neg_only_number" | _>, line, col, _ >, _> ->
+      err_at line col "integer literal out of range"
   | << "tok" | <"bytes" | s>, _, _, _ >, rest> -> parsed (ast_literal s) rest
   | << "tok" | <"keyword" | s>, _, _, _ >, rest> -> parsed (ast_literal s) rest
   | << "tok" | "true", _, _, _ >, rest> when mode == #pattern ->

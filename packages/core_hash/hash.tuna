@@ -88,6 +88,11 @@ spec core_hash
                | _ -> false)
           | _ -> false)
      | _ -> false)
+    && (match sha3_init 200 6 with | <"err" | _> -> true | _ -> false)
+    && (match sha3_init 135 6 with | <"err" | _> -> true | _ -> false)
+    && (match sha3_init 136 0 with | <"err" | _> -> true | _ -> false)
+    && (match sha3_init 136 128 with | <"err" | _> -> true | _ -> false)
+    && keccak_permute_bytes "short" == ""
 
 -- --- 1. Shared Byte & Bitwise Helpers ---
 
@@ -847,7 +852,8 @@ def keccak_state_to_bytes st =
   go (<st, []>)
 
 export def keccak_permute_bytes block200 =
-  keccak_state_to_bytes (keccak_f1600 (keccak_bytes_to_state block200))
+  if bytes_len block200 != 200 then ""
+  else keccak_state_to_bytes (keccak_f1600 (keccak_bytes_to_state block200))
 
 def keccak_xor_prefix st blk n =
   let slen = bytes_len st in
@@ -933,10 +939,13 @@ def keccak_zeros_200 =
 def keccak_err reason detail =
   <"err" | <reason, detail>>
 
+def keccak_params_ok rate suffix =
+  rate >= 8 && rate < 200 && rate % 8 == 0 && suffix > 0 && suffix < 128
+
 def keccak_sponge msg rate suffix out_len =
   cond
   | out_len < 0 -> keccak_err "negative_output_len" out_len
-  | rate < 8 || rate > 200 -> keccak_err "invalid_state" rate
+  | not (keccak_params_ok rate suffix) -> keccak_err "invalid_state" rate
   | _ ->
       let <st1, pos1> = keccak_absorb_full keccak_zeros_200 msg rate in
       let rem = bytes_slice msg pos1 (bytes_len msg - pos1) in
@@ -967,7 +976,7 @@ export def shake128 bs out_len = keccak_sponge bs 168 31 out_len
 export def shake256 bs out_len = keccak_sponge bs 136 31 out_len
 
 export def sha3_init rate suffix =
-  if rate < 8 || rate > 200 then keccak_err "invalid_state" rate
+  if not (keccak_params_ok rate suffix) then keccak_err "invalid_state" rate
   else <"ok" | <"sha3_ctx" | keccak_zeros_200, rate, "", suffix, false>>
 
 def sha3_update_drain st rate buf =

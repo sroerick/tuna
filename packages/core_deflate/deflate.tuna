@@ -813,22 +813,35 @@ def read_dynamic st =
     let hclen = 4 + hclen_v in
     let? cl_pair = read_clcl st3 hclen in
     let <cl_lens, st4> = cl_pair in
-    let? cl_table = build_decode cl_lens 1 (bitr_pos st) in
+    let? cl_table = build_decode cl_lens 0 (bitr_pos st) in
     let? lens_pair = read_dyn_go st4 cl_table (hlit + hdist) in
     let <all_lens, st5> = lens_pair in
     let lit_lens = list_take hlit all_lens in
     let dist_lens = list_drop hlit all_lens in
-    let? lit_table = build_decode lit_lens 0 (bitr_pos st) in
-    let? dist_table = build_decode dist_lens 1 (bitr_pos st) in
-    <"ok" | <lit_table, dist_table, st5>>
+    if nth_or lit_lens 256 0 == 0 then mkerr "invalid_huffman" (bitr_pos st)
+    else
+      let? lit_table = build_decode lit_lens 0 (bitr_pos st) in
+      let? dist_table = build_decode dist_lens 1 (bitr_pos st) in
+      <"ok" | <lit_table, dist_table, st5>>
 
 -- --- 6. Inflater (Stored, Fixed, Dynamic, Back-Reference & Output Guards) ---
 
 def out_new _ = <[], "", 0>
 
+def win_append win seg =
+  let slen = bytes_len seg in
+  if slen >= 32768 then bytes_slice seg (slen - 32768) 32768
+  else
+    let w2 = win ++ seg in
+    let wlen = bytes_len w2 in
+    if wlen > 65536 then bytes_slice w2 (wlen - 32768) 32768
+    else w2
+
 def out_push_lit state b =
   match state with
-  | <chunks, out, produced> -> <byte_of b :: chunks, out ++ byte_of b, produced + 1>
+  | <chunks, win, produced> ->
+      let seg = byte_of b in
+      <seg :: chunks, win_append win seg, produced + 1>
   | _ -> state
 
 def repeat_pat pat mlen =
@@ -840,15 +853,18 @@ def repeat_pat pat mlen =
 
 def out_push_match state dist mlen =
   match state with
-  | <chunks, out, produced> ->
-      let pat = bytes_slice out (produced - dist) dist in
-      let chunk = repeat_pat pat mlen in
-      <chunk :: chunks, out ++ chunk, produced + mlen>
+  | <chunks, win, produced> ->
+      let wlen = bytes_len win in
+      let take = min_int dist mlen in
+      let pat = bytes_slice win (wlen - dist) take in
+      let chunk = if dist >= mlen then pat else repeat_pat pat mlen in
+      <chunk :: chunks, win_append win chunk, produced + mlen>
   | _ -> state
 
 def out_push_bytes state seg =
   match state with
-  | <chunks, out, produced> -> <seg :: chunks, out ++ seg, produced + bytes_len seg>
+  | <chunks, win, produced> ->
+      <seg :: chunks, win_append win seg, produced + bytes_len seg>
   | _ -> state
 
 def out_bytes state =
@@ -873,15 +889,16 @@ def inflate_match_sym s st2 out lit_t_dist max_out sym =
   let mlen = len_base lidx + lextra in
   let? dp = decode_symbol st3 dist_table in
   let <dsym, st4> = dp in
-  let? ep2 = read_extra st4 (dist_extra (min_int dsym 29)) in
-  let <dextra, st5> = ep2 in
-  let dist = dist_base dsym + dextra in
-  let produced = out_len out in
-  cond
-  | dsym > 29 -> mkerr "invalid_symbol" (bitr_pos s)
-  | dist > produced || dist > 32768 || dist <= 0 -> mkerr "invalid_distance" (bitr_pos s)
-  | produced + mlen > max_out -> mkerr "output_limit_exceeded" (bitr_pos s)
-  | _ -> <"ok" | <out_push_match out dist mlen, st5>>
+  if dsym > 29 then mkerr "invalid_symbol" (bitr_pos s)
+  else
+    let? ep2 = read_extra st4 (dist_extra dsym) in
+    let <dextra, st5> = ep2 in
+    let dist = dist_base dsym + dextra in
+    let produced = out_len out in
+    cond
+    | dist > produced || dist > 32768 || dist <= 0 -> mkerr "invalid_distance" (bitr_pos s)
+    | produced + mlen > max_out -> mkerr "output_limit_exceeded" (bitr_pos s)
+    | _ -> <"ok" | <out_push_match out dist mlen, st5>>
 
 def inflate_syms_go st state lit_table dist_table max_out =
   let tables = <lit_table, dist_table> in

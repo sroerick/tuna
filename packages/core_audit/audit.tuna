@@ -20,14 +20,22 @@ import "core/std" [
 
 def cprim_gate = <<<<<>>>>>
 
+def pure_prim_names = [
+  "tree.eq"; "tree.hash"; "tree.size"; "tree.step";
+  "bytes.len"; "bytes.slice"; "bytes.at"; "bytes.find"; "bytes.concat";
+  "bytes.eq"; "bytes.sha256"; "bytes.sha1"; "bytes.to_int";
+  "int.add"; "int.sub"; "int.mul"; "int.div"; "int.mod"; "int.cmp";
+  "int.to_bytes"; "int.band"; "int.bor"; "int.bxor"; "int.bnot";
+  "int.shl"; "int.shr"; "int.ashr"
+]
+
+def is_bytes_val x =
+  match prim("tree.step", 10000, fn v -> prim("bytes.len", v), x) with
+  | <true, _> -> true
+  | _ -> false
+
 def is_pure_prim name =
-  let tbl =
-    " tree.eq tree.hash tree.size tree.step"
-    ++ " bytes.len bytes.slice bytes.at bytes.find bytes.concat bytes.eq bytes.sha256 bytes.sha1 bytes.to_int"
-    ++ " int.add int.sub int.mul int.div int.mod int.cmp int.to_bytes"
-    ++ " int.band int.bor int.bxor int.bnot int.shl int.shr int.ashr "
-  in
-  prim("bytes.find", tbl, " " ++ name ++ " ") >= 0
+  is_bytes_val name && list_mem name pure_prim_names
 
 -- Compiler `fixpoint` combinator uniquely matches Fork(Stem(sz=45), Fork(sz=7)) (sz=53).
 def is_fixpoint_tree t =
@@ -87,9 +95,12 @@ def add_uniq name xs =
 
 def record_prim nm st =
   let <uniq, <maxd, <has_fix, <pprims, hcaps>>>> = st in
-  match is_pure_prim nm with
-  | true -> <uniq, <maxd, <has_fix, <add_uniq nm pprims, hcaps>>>>
-  | false -> <uniq, <maxd, <has_fix, <pprims, add_uniq nm hcaps>>>>
+  match is_bytes_val nm with
+  | false -> <uniq, <maxd, <has_fix, <pprims, add_uniq "<invalid_prim>" hcaps>>>>
+  | true ->
+      (match list_mem nm pure_prim_names with
+       | true -> <uniq, <maxd, <has_fix, <add_uniq nm pprims, hcaps>>>>
+       | false -> <uniq, <maxd, <has_fix, <pprims, add_uniq nm hcaps>>>>)
 
 def rec walk_stack stk seen st =
   let <uniq, <maxd, <has_fix, <pprims, hcaps>>>> = st in
@@ -105,8 +116,13 @@ def rec walk_stack stk seen st =
           let st1 = <uniq + 1, <maxd1, <has_fix, <pprims, hcaps>>>> in
           match node with
           | <> -> walk_stack rest seen1 st1
-          | <g, <nm, _>> when g == cprim_gate ->
-              walk_stack rest seen1 (record_prim nm st1)
+          | <g, <nm, site>> when g == cprim_gate ->
+              let next_stk =
+                match is_bytes_val nm with
+                | true -> <d + 1, site> :: rest
+                | false -> <d + 1, nm> :: <d + 1, site> :: rest
+              in
+              walk_stack next_stk seen1 (record_prim nm st1)
           | <a> ->
               walk_stack (<d + 1, a> :: rest) seen1 st1
           | <a, b> ->
@@ -192,40 +208,113 @@ def rec push_if cond items acc =
        | [] -> acc
        | h :: t -> push_if true t (h :: acc))
 
+def is_known_sandbox_cap c =
+  is_bytes_val c && (
+    bytes_starts_with "tcp." c
+    || bytes_starts_with "http." c
+    || bytes_starts_with "fs.open" c
+    || bytes_starts_with "fs.close" c
+    || bytes_starts_with "fs.read" c
+    || bytes_starts_with "fs.stat" c
+    || bytes_starts_with "fs.fstat" c
+    || bytes_starts_with "fs.list" c
+    || bytes_starts_with "fs.write" c
+    || bytes_starts_with "fs.mkdir" c
+    || bytes_starts_with "fs.rmdir" c
+    || bytes_starts_with "fs.unlink" c
+    || bytes_starts_with "fs.rename" c
+    || bytes_starts_with "fs.truncate" c
+    || bytes_starts_with "fs.sync" c
+    || bytes_starts_with "store." c
+    || c == "jit.exec"
+    || c == "tuna.compile"
+    || c == "compile"
+    || bytes_starts_with "host." c
+    || bytes_starts_with "gpu." c
+    || bytes_starts_with "cli." c
+    || bytes_starts_with "actor." c
+    || bytes_starts_with "image." c
+  )
+
+def rec has_unknown_cap caps =
+  match caps with
+  | [] -> false
+  | c :: t ->
+      match is_known_sandbox_cap c with
+      | true -> has_unknown_cap t
+      | false -> true
+
 export def derive_sandbox_manifest caps =
-  let needs_net = has_cap_prefix "tcp." caps || has_cap_prefix "http." caps in
-  let needs_fs_r =
-    has_cap_prefix "fs.open" caps
-    || has_cap_prefix "fs.read" caps
-    || has_cap_prefix "fs.stat" caps
-    || has_cap_prefix "fs.list" caps
-  in
-  let needs_fs_w =
-    has_cap_prefix "fs.write" caps
-    || has_cap_prefix "fs.mkdir" caps
-    || has_cap_prefix "fs.unlink" caps
-    || has_cap_prefix "fs.rename" caps
-  in
-  let p0 = ["stdio"] in
-  let p1 = push_if needs_net ["inet"; "dns"] p0 in
-  let p2 = push_if needs_fs_r ["rpath"] p1 in
-  let p3 = push_if needs_fs_w ["wpath"; "cpath"] p2 in
-  let pledge = list_rev p3 in
-  let unveil =
-    match needs_fs_r || needs_fs_w with
-    | true -> "scoped_grant_paths_only"
-    | false -> "LOCKED (unveil(NULL, NULL) - zero filesystem access)"
-  in
-  let s0 = ["exit_group"; "brk"; "mmap"; "write"; "read"] in
-  let s1 = push_if needs_net ["close"; "epoll_wait"; "accept4"; "listen"; "bind"; "connect"; "socket"] s0 in
-  let s2 = push_if (needs_fs_r || needs_fs_w) ["close"; "fstat"; "openat2"] s1 in
-  let seccomp = list_rev s2 in
-  let landlock =
-    match needs_fs_r || needs_fs_w with
-    | true -> "ALLOW_GRANTED_PATHS_ONLY"
-    | false -> "DENY_ALL_FS (execve + openat2 permanently blocked)"
-  in
-  <"manifest" | pledge, unveil, seccomp, landlock>
+  match has_unknown_cap caps with
+  | true ->
+      <"manifest" |
+        ["FAIL_CLOSED_UNKNOWN_CAP"],
+        "FAIL_CLOSED (unknown capabilities require manual review)",
+        ["FAIL_CLOSED_UNKNOWN_CAP"],
+        "FAIL_CLOSED (unknown capabilities - do not auto-sandbox)">
+  | false ->
+      let needs_net = has_cap_prefix "tcp." caps || has_cap_prefix "http." caps in
+      let needs_store = has_cap_prefix "store." caps in
+      let needs_fs_r =
+        needs_store
+        || has_cap_prefix "fs.open" caps
+        || has_cap_prefix "fs.close" caps
+        || has_cap_prefix "fs.read" caps
+        || has_cap_prefix "fs.stat" caps
+        || has_cap_prefix "fs.fstat" caps
+        || has_cap_prefix "fs.list" caps
+      in
+      let needs_fs_w =
+        needs_store
+        || has_cap_prefix "fs.write" caps
+        || has_cap_prefix "fs.mkdir" caps
+        || has_cap_prefix "fs.rmdir" caps
+        || has_cap_prefix "fs.unlink" caps
+        || has_cap_prefix "fs.rename" caps
+        || has_cap_prefix "fs.truncate" caps
+        || has_cap_prefix "fs.sync" caps
+      in
+      let needs_jit =
+        list_mem "jit.exec" caps
+        || list_mem "tuna.compile" caps
+        || list_mem "compile" caps
+      in
+      let needs_gpu = has_cap_prefix "gpu." caps in
+      let needs_host = has_cap_prefix "host." caps in
+      let needs_actor = has_cap_prefix "actor." caps in
+      let p0 = ["stdio"] in
+      let p1 = push_if needs_net ["inet"; "dns"] p0 in
+      let p2 = push_if needs_fs_r ["rpath"] p1 in
+      let p3 = push_if needs_fs_w ["wpath"; "cpath"] p2 in
+      let p4 = push_if needs_jit ["UNCONFINABLE_JIT_EXEC"] p3 in
+      let p5 = push_if needs_gpu ["UNCONFINABLE_GPU_DEVICE"] p4 in
+      let p6 = push_if needs_host ["host_meta"] p5 in
+      let p7 = push_if needs_actor ["actor_runtime"] p6 in
+      let pledge = list_rev p7 in
+      let unveil =
+        cond
+        | needs_gpu -> "UNCONFINED_DEVICE (gpu device nodes required)"
+        | needs_jit -> "RESTRICTED_EXEC (jit/compile requires W^X relaxation)"
+        | needs_fs_r || needs_fs_w -> "scoped_grant_paths_only"
+        | _ -> "LOCKED (unveil(NULL, NULL) - zero filesystem access)"
+      in
+      let s0 = ["exit_group"; "brk"; "mmap"; "write"; "read"] in
+      let s1 = push_if needs_net ["close"; "epoll_wait"; "accept4"; "listen"; "bind"; "connect"; "socket"] s0 in
+      let s2 = push_if (needs_fs_r || needs_fs_w) ["close"; "newfstatat"; "fstat"; "getdents64"; "openat2"] s1 in
+      let s3 = push_if needs_fs_w ["fsync"; "ftruncate"; "renameat2"; "unlinkat"; "mkdirat"] s2 in
+      let s4 = push_if needs_jit ["mprotect"] s3 in
+      let s5 = push_if needs_gpu ["ioctl"; "openat2"; "close"] s4 in
+      let s6 = push_if needs_host ["getrandom"; "clock_gettime"] s5 in
+      let s7 = push_if needs_actor ["futex"] s6 in
+      let seccomp = list_rev s7 in
+      let landlock =
+        cond
+        | needs_gpu -> "ALLOW_GPU_DEVICES"
+        | needs_jit -> "ALLOW_EXEC_MEM (jit/compile requires PROT_EXEC)"
+        | needs_fs_r || needs_fs_w -> "ALLOW_GRANTED_PATHS_ONLY"
+        | _ -> "DENY_ALL_FS (execve + openat2 permanently blocked)"
+      in
+      <"manifest" | pledge, unveil, seccomp, landlock>
 
 export def format_audit_report label rep =
   match rep with

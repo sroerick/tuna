@@ -18,3 +18,6 @@ core/tcvm_rim_x64   0.1.0 packages/core_tcvm_rim_x64/tcvm_rim_x64.tuna       cor
 core/source_check_parse 0.1.0 packages/core_source_check/parse.tuna          core/std
 core/memory_cert     0.1.0 packages/core_memory_cert/cert.tuna             core/std
 core/aot_x64        0.2.7 packages/core_aot_x64/aot_x64.tuna                 core/std,core/asm,core/tcvm_heap_x64,core/source_check_parse,core/tcvm_rim_x64,core/memory_cert
+core/mir            0.1.0 packages/core_mir/mir.tuna                         core/std,core/source_check_parse
+core/mir_opt        0.1.0 packages/core_mir_opt/mir_opt.tuna                 core/std,core/mir
+core/x64_backend    0.1.0 packages/core_x64_backend/x64_backend.tuna         core/std,core/asm,core/elf,core/linux_sys,core/mir,core/mir_opt

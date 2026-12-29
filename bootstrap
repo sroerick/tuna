@@ -14,9 +14,9 @@ bash compiler.sh seed/tcvm seed "$tmp/tools" &
 comp1_pid=$!
 
 awk '$1 == "core/std"' native.manifest > "$tmp/native_std.manifest"
-awk '$1 ~ /^core\// && $1 != "core/std" && $1 != "core/source_check_parse" && $1 != "core/memory_cert" && $1 != "core/aot_x64"' native.manifest > "$tmp/native_rim.manifest"
+awk '$1 ~ /^core\// && $1 != "core/std" && $1 != "core/source_check_parse" && $1 != "core/memory_cert" && $1 != "core/aot_x64" && $1 != "core/mir" && $1 != "core/mir_opt" && $1 != "core/x64_backend"' native.manifest > "$tmp/native_rim.manifest"
 awk '$1 == "core/source_check_parse" || $1 == "core/memory_cert"' native.manifest > "$tmp/native_aux.manifest"
-awk '$1 == "core/aot_x64"' native.manifest > "$tmp/native_post.manifest"
+awk '$1 == "core/aot_x64" || $1 == "core/mir" || $1 == "core/mir_opt" || $1 == "core/x64_backend"' native.manifest > "$tmp/native_post.manifest"
 
 bash graph.sh seed/tcvm seed "$tmp/native" "$tmp/native_std.manifest"
 bash graph.sh seed/tcvm seed "$tmp/native" "$tmp/native_aux.manifest" &

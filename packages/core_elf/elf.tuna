@@ -2,11 +2,13 @@
 -- Produces standalone single-PT_LOAD ET_EXEC x86-64 ELF binaries directly from
 -- core/asm item lists, with zero-cost BSS space for heaps and flat arrays.
 
-import "core/asm" [u16_le, u32_le, u64_le, zero_bytes, asm_assemble, asm_find, asm_assemble_fast, asm_find_fast, rax, rdi, x_label, x_mov_imm64, x_syscall]
+import "core/asm" [u16_le, u32_le, u64_le, zero_bytes, asm_assemble, asm_find, asm_assemble_fast, asm_find_fast, asm_assemble_checked, asm_lookup_fast, rax, rdi, x_label, x_mov_imm64, x_syscall, x_align]
 
 export def elf_base_addr = 4194304   -- 0x400000
 export def elf_hdr_size  = 120       -- 64-byte Ehdr + 56-byte Phdr
 export def elf_code_addr = 4194424   -- 0x400078
+export def elf_split_hdr_size = 176  -- 64-byte Ehdr + 2 * 56-byte Phdr (RX + RW)
+export def elf_split_code_addr = 4194480 -- 0x4000B0
 
 def elf64_ehdr entry =
   "\x7fELF\x02\x01\x01\x00" ++ zero_bytes 8
@@ -50,6 +52,63 @@ export def elf_build_fast items =
       let filesz = elf_hdr_size + prim("bytes.len", body) in
       let memsz = elf_hdr_size + body_memsz in
       <"ok" | elf64_ehdr entry ++ elf64_phdr filesz memsz ++ body>
+  | err -> err
+
+def elf64_ehdr_phnum entry phnum =
+  "\x7fELF\x02\x01\x01\x00" ++ zero_bytes 8
+  ++ u16_le 2          -- ET_EXEC
+  ++ u16_le 62         -- EM_X86_64
+  ++ u32_le 1          -- EV_CURRENT
+  ++ u64_le entry      -- e_entry
+  ++ u64_le 64         -- e_phoff
+  ++ u64_le 0          -- e_shoff
+  ++ u32_le 0          -- e_flags
+  ++ u16_le 64         -- e_ehsize
+  ++ u16_le 56         -- e_phentsize
+  ++ u16_le phnum      -- e_phnum
+  ++ u16_le 0          -- e_shentsize
+  ++ u16_le 0          -- e_shnum
+  ++ u16_le 0          -- e_shstrndx
+
+def elf64_phdr_seg flags off vaddr filesz memsz =
+  u32_le 1             -- PT_LOAD
+  ++ u32_le flags      -- PF_R|PF_X=5, PF_R|PF_W=6
+  ++ u64_le off        -- p_offset
+  ++ u64_le vaddr      -- p_vaddr
+  ++ u64_le vaddr      -- p_paddr
+  ++ u64_le filesz     -- p_filesz
+  ++ u64_le memsz      -- p_memsz
+  ++ u64_le 4096       -- p_align
+
+-- W^X split-segment ELF64 builder:
+--   Segment 0 (PF_R | PF_X): ELF header + code + rodata
+--   Segment 1 (PF_R | PF_W): page-aligned data + BSS (zero RWX pages!)
+-- Caller marks the start of RW data/BSS with `x_align 4096; x_label "__rw_start"`.
+export def elf_build_split items =
+  match asm_assemble_checked elf_split_code_addr items with
+  | <"ok" | body, body_memsz, tbl> ->
+      (match asm_lookup_fast tbl "_start" with
+       | <"some" | entry> ->
+           let file_total = elf_split_hdr_size + prim("bytes.len", body) in
+           let mem_total = elf_split_hdr_size + body_memsz in
+           (match asm_lookup_fast tbl "__rw_start" with
+            | <"some" | rw_vaddr> ->
+                let rx_sz = rw_vaddr - elf_base_addr in
+                let rw_filesz = if file_total > rx_sz then file_total - rx_sz else 0 in
+                let rw_memsz = if mem_total > rx_sz then mem_total - rx_sz else 0 in
+                <"ok" |
+                  elf64_ehdr_phnum entry 2
+                  ++ elf64_phdr_seg 5 0 elf_base_addr rx_sz rx_sz
+                  ++ elf64_phdr_seg 6 rx_sz rw_vaddr rw_filesz rw_memsz
+                  ++ body>
+            | _ ->
+                -- Pure RX ELF (zero writable static data; pad 56B to match elf_split_code_addr)
+                <"ok" |
+                  elf64_ehdr_phnum entry 1
+                  ++ elf64_phdr_seg 5 0 elf_base_addr file_total mem_total
+                  ++ zero_bytes 56
+                  ++ body>)
+       | _ -> <"err" | "missing _start label">)
   | err -> err
 
 export def elf_exit_code code =

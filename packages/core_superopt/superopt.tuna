@@ -185,15 +185,13 @@ def rec opt_safe t log =
            let <b1, l2> = opt_safe b l1 in
            finish_rebuilt (<<a1>, b1>) l2
        | <<a, <<u, v>>>, <<>, kbody>> ->
-           let <u1, l1> = opt_safe u log in
-           let <v1, l2> = opt_safe v l1 in
-           let <k1, l3> = opt_safe kbody l2 in
-           finish_rebuilt (<<a, <<u1, v1>>>, <<>, k1>>) l3
+           let <v1, l1> = opt_safe v log in
+           let <k1, l2> = opt_safe kbody l1 in
+           finish_rebuilt (<<a, <<u, v1>>>, <<>, k1>>) l2
        | <<a, <<u, v>>>, c> ->
-           let <u1, l1> = opt_safe u log in
-           let <v1, l2> = opt_safe v l1 in
-           let <c1, l3> = opt_safe c l2 in
-           finish_rebuilt (<<a, <<u1, v1>>>, c1>) l3
+           let <v1, l1> = opt_safe v log in
+           let <c1, l2> = opt_safe c l1 in
+           finish_rebuilt (<<a, <<u, v1>>>, c1>) l2
        | <<a, b>, <<>, kbody>> ->
            let <b1, l1> = opt_safe b log in
            let <k1, l2> = opt_safe kbody l1 in

@@ -440,7 +440,12 @@ def heap_alloc_code = asm_pack_items [
   x_call "_vm_detach_slab";
   x_push rbx; x_push r12; x_push r13;
   x_load_disp r12 r15 vm_off_cap;
+  x_mov_imm64 rcx 1073741824;
+  x_cmp_rr r12 rcx; x_jae "_mmap_oom";
   x_mov_rr r13 r12; x_shl_ri r13 1;       -- new_cap = cap * 2
+  x_cmp_rr r13 rcx; x_jbe "_vgn_cap_ok";
+  x_mov_rr r13 rcx;
+  x_label "_vgn_cap_ok";
   x_mov_rr rdi r13; x_shl_ri rdi 3;
   x_call "_mmap_anon";
   x_mov_rr rbx rax;                      -- new_nodes
@@ -510,24 +515,34 @@ def heap_alloc_code = asm_pack_items [
 
   -- _vm_ensure_b_buf(rdi = need_bytes)
   x_label "_vm_ensure_b_buf";
+  x_cmp_ri rdi 0; x_jl "_mmap_oom";
   x_load_disp rax r15 vm_off_b_buf_top;
-  x_add_rr rax rdi;
+  x_add_rr rax rdi; x_jb "_mmap_oom";
+  x_mov_imm64 rdx 17179869184;           -- 16 GiB ceiling
+  x_cmp_rr rax rdx; x_ja "_mmap_oom";
   x_load_disp rcx r15 vm_off_b_buf_cap;
   x_cmp_rr rax rcx;
-  x_jle "_ebb_ok";
+  x_jbe "_ebb_ok";
   x_push rdi; x_call "_vm_detach_slab"; x_pop rdi;
   x_load_disp rax r15 vm_off_b_buf_top;
-  x_add_rr rax rdi;
+  x_add_rr rax rdi; x_jb "_mmap_oom";
+  x_mov_imm64 rdx 17179869184;
+  x_cmp_rr rax rdx; x_ja "_mmap_oom";
   x_load_disp rcx r15 vm_off_b_buf_cap;
   x_cmp_rr rax rcx;
-  x_jle "_ebb_ok";
+  x_jbe "_ebb_ok";
   x_push rbx; x_push r12; x_push r13;
   x_mov_rr r12 rcx;                      -- old_cap
   x_mov_rr r13 rcx;
+  x_test_rr r13 r13; x_jnz "_ebb_grow_loop";
+  x_mov_imm64 r13 4096;
   x_label "_ebb_grow_loop";
-  x_shl_ri r13 1;
   x_cmp_rr r13 rax;
-  x_jl "_ebb_grow_loop";
+  x_jae "_ebb_grow_done";
+  x_shl_ri r13 1;
+  x_jz "_mmap_oom";
+  x_jmp "_ebb_grow_loop";
+  x_label "_ebb_grow_done";
   x_mov_rr rdi r13;
   x_call "_mmap_anon";
   x_mov_rr rbx rax;

@@ -938,6 +938,9 @@ def vm_tree_state_code = asm_pack_items [
   x_jmp "_voh_ok";
 
   x_label "_voh_m_ovf";
+  x_mov_rr rdi r12; x_mov_abs64 rsi "_str_overflow"; x_mov_imm64 rdx 8;
+  x_call "_str_eq_lit";
+  x_test_rr rax rax; x_jz "_voh_err_vm2";
   x_mov_rr rdi r15; x_mov_rr rsi rbx; x_load_disp rdx rsp 8; x_call "_vm_copy_tree";
   x_store_disp rbx vm_off_reg_f rax;
   x_mov_rr rdi r15; x_mov_rr rsi rbx; x_load_disp rdx rsp 16; x_call "_vm_copy_tree";

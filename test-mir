@@ -1,0 +1,97 @@
+#!/bin/bash
+set -euo pipefail
+cd "$(dirname "$0")"
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+
+# 1. Verify MIR packages
+bin/tcvm verify native/core_mir.tpack >/dev/null
+bin/tcvm verify native/core_mir_opt.tpack >/dev/null
+bin/tcvm verify native/core_x64_backend.tpack >/dev/null
+
+# 2. Pure string Mode B binary (< 2 KiB, W^X: zero RWE segments)
+cat > "$tmp/noop.tuna" <<'TUNA'
+export def main arg = "ok"
+TUNA
+bin/tuna build --native "$tmp/noop.tuna" "$tmp/noop" >/dev/null
+[[ $("$tmp/noop") == "ok" ]]
+[[ $(wc -c < "$tmp/noop") -lt 2048 ]]
+if readelf -l "$tmp/noop" | grep -q 'RWE'; then
+  echo "FAIL: Mode B binary has RWE segment" >&2
+  exit 1
+fi
+
+# 3. Differential parity: nested contified loops + recursion + Tier-3 regions + IV-BCE
+cat > "$tmp/parity.tuna" <<'TUNA'
+import "core/std" [int_to_bytes, bytes_repeat]
+
+def rec fib n =
+  if n <= 1 then n else fib (n - 1) + fib (n - 2)
+
+def collatz n =
+  let rec outer k tot =
+    if k > n then tot
+    else
+      let rec inner x s =
+        if x <= 1 then s
+        else if prim("int.band", x, 1) == 0 then inner (prim("int.shr", x, 1)) (s + 1)
+        else inner (x * 3 + 1) (s + 1)
+      in
+      outer (k + 1) (tot + inner k 0)
+  in
+  outer 1 0
+
+def rec mk_tree d v =
+  if d <= 0 then <>
+  else <v, <mk_tree (d - 1) (v * 2 - 1), mk_tree (d - 1) (v * 2)>>
+
+def rec chk_tree t =
+  match t with
+  | <> -> 0
+  | <v, <l, r>> -> v + chk_tree l - chk_tree r
+  | _ -> 0
+
+def run_trees d reps =
+  let rec go i acc =
+    if i > reps then acc
+    else let t = mk_tree d i in go (i + 1) (acc + chk_tree t)
+  in
+  go 1 0
+
+def fnv s =
+  let n = prim("bytes.len", s) in
+  let rec go i h =
+    if i >= n then h
+    else go (i + 1) (prim("int.bxor", h, prim("bytes.at", s, i)) * 16777619)
+  in
+  go 0 2166136261
+
+export def main arg =
+  let a = fib 16 in
+  let b = collatz 200 in
+  let c = run_trees 8 4 in
+  let d = fnv (bytes_repeat 16 "tuna-mir-mode-b!") in
+  int_to_bytes (a + b + c + (prim("int.band", d, 65535)))
+TUNA
+
+bin/tuna build --native "$tmp/parity.tuna" "$tmp/parity_native" >/dev/null
+bin/tuna build "$tmp/parity.tuna" "$tmp/parity_vm" >/dev/null
+out_native=$("$tmp/parity_native")
+out_vm=$("$tmp/parity_vm")
+if [[ "$out_native" != "$out_vm" ]]; then
+  echo "FAIL: Mode B parity mismatch: native=$out_native vm=$out_vm" >&2
+  exit 1
+fi
+
+# 4. Fail-closed Mode B rejection when tree.step is used
+cat > "$tmp/intensional.tuna" <<'TUNA'
+export def main arg =
+  let _ = prim("tree.step", 10, arg) in
+  "nope"
+TUNA
+if bin/tuna build --native "$tmp/intensional.tuna" "$tmp/intensional" >/dev/null 2>&1; then
+  echo "FAIL: --native should reject tree.step fail-closed" >&2
+  exit 1
+fi
+
+echo "Mode B MIR + linear-scan regalloc + W^X ELF parity tests passed (out=$out_native)"

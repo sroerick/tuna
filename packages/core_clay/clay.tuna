@@ -1,7 +1,7 @@
 -- core/clay: Pure Tuna HTML/HTMX UI Emitter & XSS-Safe Escaping over PackBytes.
 -- Ported from tc/tuna/clay_core.tuna and upgraded to native PackBytes + core/std.
 
-import "core/std" [list_map, list_filter, bytes_join, bytes_contains]
+import "core/std" [list_map, list_filter, list_rev, bytes_join, bytes_contains, bytes_trim, ascii_lower]
 
 spec to_htmx
   "Pure Tuna HTML escaping, Clay layout props styling, and HTMX UI emission over PackBytes (caps [])."
@@ -51,6 +51,36 @@ spec to_htmx
     && bytes_contains html "<input type=\"text\" value=\"x&quot;y\">"
     && bytes_contains html "data-lens=\"chart\""
     && bytes_contains html "is-active"
+  accept "blocks XSS in style props, DOM tag/attr names, unsafe URLs, and handles all HTML5 void tags" =
+    let bad_p = props_empty |> with_gap "8\" onclick=\"alert(1)" |> with_bg "red\";background:url(x)" in
+    let htmx_s = to_htmx (<"container" | "col", bad_p, []>) in
+    let bad_dom =
+      dom_el "div" [<"id", "ok">; <"x onclick=alert(1)", "1">; <"href", "javascript:alert(1)">] [
+        dom_el "img" [<"src", "data:text/html,<script>alert(1)</script>">] [];
+        dom_el "script bad" [] [dom_txt "nope"];
+        dom_el "wbr" [] []
+      ]
+    in
+    let dom_html = emit_dom bad_dom in
+    not (bytes_contains htmx_s "onclick=\"alert")
+    && not (bytes_contains dom_html "onclick=alert")
+    && not (bytes_contains dom_html "javascript:")
+    && not (bytes_contains dom_html "data:text/html")
+    && not (bytes_contains dom_html "<script")
+    && bytes_contains dom_html "<img src=\"#\">"
+    && bytes_contains dom_html "<wbr>"
+    && not (bytes_contains dom_html "</wbr>")
+    && safe_url "javascript:alert(1)" == "#"
+    && safe_url "  JaVaScRiPt:alert(1)" == "#"
+    && safe_url "java\tscript:alert(1)" == "#"
+    && safe_url "vbscript:msgbox(1)" == "#"
+    && safe_url "data:text/html,hi" == "#"
+    && safe_url "https://example.com/a" == "https://example.com/a"
+    && safe_url "/notes/a" == "/notes/a"
+    && safe_url "?q=1" == "?q=1"
+    && safe_url "#top" == "#top"
+    && safe_url "mailto:a@b.com" == "mailto:a@b.com"
+    && bytes_contains (link "javascript:alert(1)" "x") "href=\"#\""
 
 -- --- 1. Native PackBytes HTML Escaping ---
 
@@ -65,33 +95,157 @@ def html_esc_byte b =
 
 export def html_escape s =
   let n = prim("bytes.len", s) in
-  let rec go st =
-    match st with
-    | <"s" | start, i, acc> ->
-        (match i >= n with
-         | true -> acc ++ prim("bytes.slice", s, start, n - start)
-         | false ->
-             let b = prim("bytes.at", s, i) in
-             (match html_esc_byte b with
-              | <"some" | esc> ->
-                  let chunk = prim("bytes.slice", s, start, i - start) in
-                  go <"s" | i + 1, i + 1, acc ++ chunk ++ esc>
-              | _ -> go <"s" | start, i + 1, acc>))
-    | _ -> ""
+  let rec go start i acc =
+    match i >= n with
+    | true ->
+        let tail = prim("bytes.slice", s, start, n - start) in
+        (match acc with
+         | [] -> tail
+         | _  -> bytes_join "" (list_rev (tail :: acc)))
+    | false ->
+        let b = prim("bytes.at", s, i) in
+        (match html_esc_byte b with
+         | <"some" | esc> ->
+             let acc1 =
+               match i > start with
+               | true  -> prim("bytes.slice", s, start, i - start) :: acc
+               | false -> acc
+             in
+             go (i + 1) (i + 1) (esc :: acc1)
+         | _ -> go start (i + 1) acc)
   in
-  go <"s" | 0, 0, "">
+  go 0 0 []
+
+def is_ascii_alpha b = (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+def is_ascii_alnum b = is_ascii_alpha b || (b >= 48 && b <= 57)
+
+def is_bad_css_byte b =
+  b < 32 || b == 127 || b == 34 || b == 39 || b == 59
+  || b == 60 || b == 62 || b == 92 || b == 123 || b == 125
+
+def sanitize_css_val s =
+  let n = prim("bytes.len", s) in
+  let rec go start i acc =
+    match i >= n with
+    | true ->
+        let tail = prim("bytes.slice", s, start, n - start) in
+        (match acc with
+         | [] -> tail
+         | _  -> bytes_join "" (list_rev (tail :: acc)))
+    | false ->
+        let b = prim("bytes.at", s, i) in
+        (match is_bad_css_byte b with
+         | true ->
+             let acc1 =
+               match i > start with
+               | true  -> prim("bytes.slice", s, start, i - start) :: acc
+               | false -> acc
+             in
+             go (i + 1) (i + 1) acc1
+         | false -> go start (i + 1) acc)
+  in
+  go 0 0 []
+
+def has_ctrl_byte s =
+  let n = prim("bytes.len", s) in
+  let rec go i =
+    match i >= n with
+    | true -> false
+    | false ->
+        (match prim("bytes.at", s, i) < 32 with
+         | true  -> true
+         | false -> go (i + 1))
+  in
+  go 0
+
+def find_scheme_colon s =
+  let n = prim("bytes.len", s) in
+  let rec go i =
+    match i >= n with
+    | true -> -1
+    | false ->
+        let b = prim("bytes.at", s, i) in
+        (match b == 58 with
+         | true -> i
+         | false ->
+             (match b == 47 || b == 63 || b == 35 with
+              | true  -> -1
+              | false -> go (i + 1)))
+  in
+  go 0
+
+export def safe_url u =
+  let t = bytes_trim u in
+  let n = prim("bytes.len", t) in
+  match n == 0 || has_ctrl_byte t with
+  | true -> "#"
+  | false ->
+      let b0 = prim("bytes.at", t, 0) in
+      (match b0 == 47 || b0 == 63 || b0 == 35 with
+       | true -> t
+       | false ->
+           let colon = find_scheme_colon t in
+           (match colon < 0 with
+            | true -> t
+            | false ->
+                let scheme = ascii_lower (prim("bytes.slice", t, 0, colon)) in
+                (match scheme == "http" || scheme == "https" || scheme == "mailto" with
+                 | true  -> t
+                 | false -> "#")))
+
+def is_valid_tag tag =
+  let n = prim("bytes.len", tag) in
+  match n > 0 && is_ascii_alpha (prim("bytes.at", tag, 0)) with
+  | false -> false
+  | true ->
+      let rec go i =
+        match i >= n with
+        | true -> true
+        | false ->
+            let b = prim("bytes.at", tag, i) in
+            (match is_ascii_alnum b || b == 45 with
+             | true  -> go (i + 1)
+             | false -> false)
+      in
+      go 1
+
+def is_valid_attr_name k =
+  let n = prim("bytes.len", k) in
+  match n > 0 with
+  | false -> false
+  | true ->
+      let b0 = prim("bytes.at", k, 0) in
+      (match is_ascii_alpha b0 || b0 == 95 || b0 == 58 with
+       | false -> false
+       | true ->
+           let rec go i =
+             match i >= n with
+             | true -> true
+             | false ->
+                 let b = prim("bytes.at", k, i) in
+                 (match is_ascii_alnum b || b == 95 || b == 46 || b == 58 || b == 45 with
+                  | true  -> go (i + 1)
+                  | false -> false)
+           in
+           go 1)
 
 -- --- 2. Generic HTML Element Helpers ---
 
 export def el tag attrs body =
-  match attrs with
-  | "" -> "<" ++ tag ++ ">" ++ body ++ "</" ++ tag ++ ">"
-  | _  -> "<" ++ tag ++ " " ++ attrs ++ ">" ++ body ++ "</" ++ tag ++ ">"
+  match is_valid_tag tag with
+  | false -> ""
+  | true ->
+      (match attrs with
+       | "" -> "<" ++ tag ++ ">" ++ body ++ "</" ++ tag ++ ">"
+       | _  -> "<" ++ tag ++ " " ++ attrs ++ ">" ++ body ++ "</" ++ tag ++ ">")
 
 export def void_el tag attrs =
-  match attrs with
-  | "" -> "<" ++ tag ++ ">"
-  | _  -> "<" ++ tag ++ " " ++ attrs ++ ">"
+  match is_valid_tag tag with
+  | false -> ""
+  | true ->
+      (match attrs with
+       | "" -> "<" ++ tag ++ ">"
+       | _  -> "<" ++ tag ++ " " ++ attrs ++ ">")
 
 -- --- 3. Clay Props Styling & HTMX Attributes ---
 -- props = <"props" | gap_s, pad_s, w_s, h_s, bg, fg, border, on_click, target>
@@ -99,12 +253,18 @@ export def void_el tag attrs =
 export def style_of_props extra p =
   match p with
   | <"props" | _, pad_s, w_s, h_s, bg, fg, border, _, _> ->
-      let p_pad = match pad_s with | "" -> "" | "0" -> "" | v -> "padding:" ++ v ++ "px" in
-      let p_bg  = match bg with | "" -> "" | v -> "background:" ++ v in
-      let p_fg  = match fg with | "" -> "" | v -> "color:" ++ v in
-      let p_bd  = match border with | "" -> "" | v -> "border:1px solid " ++ v in
-      let p_w   = match w_s with | "grow" -> "flex:1" | "fit" -> "" | "" -> "" | v -> "width:" ++ v ++ "px" in
-      let p_h   = match h_s with | "grow" -> "" | "fit" -> "" | "" -> "" | v -> "height:" ++ v ++ "px" in
+      let cp = sanitize_css_val pad_s in
+      let cw = sanitize_css_val w_s in
+      let ch = sanitize_css_val h_s in
+      let cbg = sanitize_css_val bg in
+      let cfg = sanitize_css_val fg in
+      let cbd = sanitize_css_val border in
+      let p_pad = match cp with | "" -> "" | "0" -> "" | v -> "padding:" ++ v ++ "px" in
+      let p_bg  = match cbg with | "" -> "" | v -> "background:" ++ v in
+      let p_fg  = match cfg with | "" -> "" | v -> "color:" ++ v in
+      let p_bd  = match cbd with | "" -> "" | v -> "border:1px solid " ++ v in
+      let p_w   = match cw with | "grow" -> "flex:1" | "fit" -> "" | "" -> "" | v -> "width:" ++ v ++ "px" in
+      let p_h   = match ch with | "grow" -> "" | "fit" -> "" | "" -> "" | v -> "height:" ++ v ++ "px" in
       [ extra; p_pad; p_bg; p_fg; p_bd; p_w; p_h ]
       |> list_filter (fn s -> s != "")
       |> bytes_join ";"
@@ -127,18 +287,18 @@ export def hx_attrs p =
 export def rec to_htmx node =
   match node with
   | <"container" | dir, p, kids> ->
-      let gap_s = match p with | <"props" | g, _, _, _, _, _, _, _, _> -> g | _ -> "8" in
+      let gap_s = match p with | <"props" | g, _, _, _, _, _, _, _, _> -> sanitize_css_val g | _ -> "8" in
       let flex_dir = match dir with | "row" -> "row" | _ -> "column" in
-      let extra = "display:flex;flex-direction:" ++ flex_dir ++ ";gap:" ++ gap_s ++ "px" in
+      let extra = "display:flex;flex-direction:" ++ flex_dir ++ ";gap:" ++ html_escape gap_s ++ "px" in
       let inner = bytes_join "" (list_map to_htmx kids) in
-      "<div style=\"" ++ style_of_props extra p ++ "\"" ++ hx_attrs p ++ ">" ++ inner ++ "</div>"
+      "<div style=\"" ++ html_escape (style_of_props extra p) ++ "\"" ++ hx_attrs p ++ ">" ++ inner ++ "</div>"
   | <"heading" | s, p> ->
-      "<h2 style=\"margin:0;" ++ style_of_props "" p ++ "\">" ++ html_escape s ++ "</h2>"
+      "<h2 style=\"margin:0;" ++ html_escape (style_of_props "" p) ++ "\">" ++ html_escape s ++ "</h2>"
   | <"text" | s, p> ->
-      "<span style=\"" ++ style_of_props "" p ++ "\">" ++ html_escape s ++ "</span>"
+      "<span style=\"" ++ html_escape (style_of_props "" p) ++ "\">" ++ html_escape s ++ "</span>"
   | <"badge" | s, p> ->
       let extra = "display:inline-block;padding:2px 8px;border-radius:4px;font-weight:bold" in
-      "<span style=\"" ++ style_of_props extra p ++ "\">" ++ html_escape s ++ "</span>"
+      "<span style=\"" ++ html_escape (style_of_props extra p) ++ "\">" ++ html_escape s ++ "</span>"
   | <"button" | lbl, act, p> ->
       let p' =
         match p with
@@ -146,7 +306,7 @@ export def rec to_htmx node =
             <"props" | g, pd, w, h, bg, fg, bd, act, tgt>
         | _ -> p
       in
-      "<button style=\"cursor:pointer;" ++ style_of_props "" p' ++ "\"" ++ hx_attrs p' ++ ">" ++ html_escape lbl ++ "</button>"
+      "<button style=\"cursor:pointer;" ++ html_escape (style_of_props "" p') ++ "\"" ++ hx_attrs p' ++ ">" ++ html_escape lbl ++ "</button>"
   | _ -> ""
 
 -- --- 5. Ergonomic Props Builders (zero 9-slot positional boilerplate) ---
@@ -177,7 +337,7 @@ export def with_hx act tgt p =
 -- --- 6. XSS-Safe Page, Navigation & Form Helpers ---
 
 export def link href label =
-  "<a href=\"" ++ html_escape href ++ "\" style=\"color:#93c5fd;text-decoration:none\">"
+  "<a href=\"" ++ html_escape (safe_url href) ++ "\" style=\"color:#93c5fd;text-decoration:none\">"
   ++ html_escape label ++ "</a>"
 
 export def input_text name value placeholder =
@@ -201,16 +361,16 @@ export def textarea name value =
   ++ html_escape value ++ "</textarea>"
 
 export def form_post action fields_html submit_label =
-  "<form method=\"POST\" action=\"" ++ html_escape action
+  "<form method=\"POST\" action=\"" ++ html_escape (safe_url action)
   ++ "\" style=\"display:flex;flex-direction:column;gap:8px\">"
   ++ fields_html
   ++ "<div><button type=\"submit\" style=\"padding:6px 14px;background:#2563eb;color:#fff;border:0;border-radius:4px;cursor:pointer\">"
   ++ html_escape submit_label ++ "</button></div></form>"
 
 export def inline_action_form action fields_html label bg =
-  "<form method=\"POST\" action=\"" ++ html_escape action ++ "\" style=\"display:inline;margin-right:6px\">"
+  "<form method=\"POST\" action=\"" ++ html_escape (safe_url action) ++ "\" style=\"display:inline;margin-right:6px\">"
   ++ fields_html
-  ++ "<button type=\"submit\" style=\"padding:3px 9px;background:" ++ html_escape bg
+  ++ "<button type=\"submit\" style=\"padding:3px 9px;background:" ++ html_escape (sanitize_css_val bg)
   ++ ";color:#fff;border:0;border-radius:4px;cursor:pointer;font-size:12px\">"
   ++ html_escape label ++ "</button></form>"
 
@@ -247,11 +407,23 @@ export def dom_raw s = <"raw" | s>
 export def dom_frag kids = <"frag" | kids>
 
 def is_void_tag tag =
-  tag == "input" || tag == "br" || tag == "hr" || tag == "meta" || tag == "link"
+  let t = ascii_lower tag in
+  t == "area" || t == "base" || t == "br" || t == "col" || t == "embed"
+  || t == "hr" || t == "img" || t == "input" || t == "link" || t == "meta"
+  || t == "param" || t == "source" || t == "track" || t == "wbr"
+
+def is_url_attr k =
+  let kl = ascii_lower k in
+  kl == "href" || kl == "src" || kl == "action" || kl == "formaction"
 
 def emit_attr pair =
   match pair with
-  | <k, v> -> " " ++ html_escape k ++ "=\"" ++ html_escape v ++ "\""
+  | <k, v> ->
+      (match is_valid_attr_name k with
+       | false -> ""
+       | true ->
+           let safe_v = if is_url_attr k then safe_url v else v in
+           " " ++ k ++ "=\"" ++ html_escape safe_v ++ "\"")
   | _ -> ""
 
 export def rec emit_dom node =
@@ -260,13 +432,16 @@ export def rec emit_dom node =
   | <"raw" | s> -> s
   | <"frag" | kids> -> bytes_join "" (list_map emit_dom kids)
   | <"el" | tag, attrs, kids> ->
-      let attr_str = bytes_join "" (list_map emit_attr attrs) in
-      match is_void_tag tag with
-      | true -> "<" ++ html_escape tag ++ attr_str ++ ">"
-      | false ->
-          "<" ++ html_escape tag ++ attr_str ++ ">"
-          ++ bytes_join "" (list_map emit_dom kids)
-          ++ "</" ++ html_escape tag ++ ">"
+      (match is_valid_tag tag with
+       | false -> ""
+       | true ->
+           let attr_str = bytes_join "" (list_map emit_attr attrs) in
+           match is_void_tag tag with
+           | true -> "<" ++ tag ++ attr_str ++ ">"
+           | false ->
+               "<" ++ tag ++ attr_str ++ ">"
+               ++ bytes_join "" (list_map emit_dom kids)
+               ++ "</" ++ tag ++ ">")
   | _ -> ""
 
 export def widget_tabs active_id items =
@@ -274,7 +449,8 @@ export def widget_tabs active_id items =
     match item with
     | <id, <label, href>> ->
         let cls = match id == active_id with | true -> "fs-tab is-active" | false -> "fs-tab" in
-        dom_el "a" [<"class", cls>; <"href", href>; <"data-lens", id>; <"hx-get", href>; <"hx-target", "#fs-strip">; <"hx-swap", "outerHTML">] [dom_txt label]
+        let shref = safe_url href in
+        dom_el "a" [<"class", cls>; <"href", shref>; <"data-lens", id>; <"hx-get", shref>; <"hx-target", "#fs-strip">; <"hx-swap", "outerHTML">] [dom_txt label]
     | _ -> dom_frag []
   in
   dom_el "nav" [<"class", "fs-tabs">; <"role", "tablist">] (list_map tab_el items)
@@ -292,11 +468,11 @@ export def widget_swipe active_name pages =
 export def widget_midi_score bpm parts_attr midi_href =
   dom_el "div" [<"class", "fs-midi-score">; <"data-bpm", bpm>; <"data-parts", parts_attr>] [
     dom_el "button" [<"type", "button">; <"class", "fs-btn fs-midi-play">] [dom_txt "Play score"];
-    dom_el "a" [<"class", "fs-btn">; <"download", "score.mid">; <"href", midi_href>] [dom_txt "MIDI ↓"]
+    dom_el "a" [<"class", "fs-btn">; <"download", "score.mid">; <"href", safe_url midi_href>] [dom_txt "MIDI ↓"]
   ]
 
 export def widget_code_editor name action_url source =
-  dom_el "form" [<"class", "fs-editor">; <"method", "POST">; <"action", action_url>] [
+  dom_el "form" [<"class", "fs-editor">; <"method", "POST">; <"action", safe_url action_url>] [
     dom_el "textarea" [<"name", name>; <"class", "fs-code">; <"rows", "14">] [dom_txt source];
     dom_el "div" [<"class", "fs-editor-bar">] [
       dom_el "button" [<"type", "submit">; <"class", "fs-btn is-primary">] [dom_txt "Commit revision"]

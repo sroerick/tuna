@@ -50,7 +50,7 @@ pack() {
   if [[ -f $src ]]; then
     while IFS= read -r imp; do
       [[ -n $imp ]] && direct_core+=("${imp//\//_}.tpack")
-    done < <(grep -oE '"core/[A-Za-z0-9_]+"' "$src" 2>/dev/null | tr -d '"' | sort -u || true)
+    done < <(grep -E '^[[:space:]]*\(?[[:space:]]*import[[:space:]]+"core/[A-Za-z0-9_]+"' "$src" 2>/dev/null | grep -oE '"core/[A-Za-z0-9_]+"' | tr -d '"' | sort -u || true)
   fi
   local -A needed=()
   if (( ${#direct_core[@]} > 0 )); then
@@ -82,14 +82,29 @@ pack() {
   env -i "TCVM_SELFHOST_FUEL=$fuel_val" "$vm" pack --no-stdlib --toolchain "$root/seed" "${args[@]}" "$name" 0.1.0 "$src" "$dst"
 }
 
+resolve_cache_dir() {
+  local primary=$root/bin/.cache
+  if mkdir -p "$primary" 2>/dev/null && [[ -w $primary ]]; then
+    printf '%s\n' "$primary"
+    return 0
+  fi
+  local fallback="${XDG_CACHE_HOME:-$HOME/.cache}/tuna"
+  if mkdir -p "$fallback" 2>/dev/null && [[ -w $fallback ]]; then
+    printf '%s\n' "$fallback"
+    return 0
+  fi
+  return 1
+}
+
 ensure_aot_proofs() {
-  local cache_dir=$root/bin/.cache
-  local stamp_file=$cache_dir/.aot-proofs.sha256
+  local cache_dir=""
+  cache_dir=$(resolve_cache_dir) || cache_dir=""
+  local stamp_file="${cache_dir:+$cache_dir/.aot-proofs.sha256}"
   local p1="$root/examples/aot_laws.tpf"
   local p2="$root/examples/aot_obligations.tpf"
   local cur_key
   cur_key=$(sha256sum "$p1" "$p2" "$vm" "$root/libraries/core_tpf.tpack" 2>/dev/null || true)
-  if [[ -n $cur_key && -f $stamp_file ]] && [[ $(< "$stamp_file") == "$cur_key" ]]; then
+  if [[ -n $cur_key && -n $stamp_file && -f $stamp_file ]] && [[ $(< "$stamp_file") == "$cur_key" ]]; then
     return 0
   fi
   local proof
@@ -99,8 +114,13 @@ ensure_aot_proofs() {
       return 1
     fi
   done
-  if [[ -n $cur_key ]] && mkdir -p "$cache_dir" 2>/dev/null && [[ -w $cache_dir ]]; then
-    printf '%s\n' "$cur_key" > "$stamp_file.$$" && mv -f "$stamp_file.$$" "$stamp_file"
+  if [[ -n $cur_key && -n $cache_dir ]]; then
+    (
+      local tmp_stamp
+      tmp_stamp=$(mktemp "$cache_dir/.aot-proofs.sha256.XXXXXX")
+      trap 'rm -f "$tmp_stamp"' EXIT
+      printf '%s\n' "$cur_key" > "$tmp_stamp" && mv -f "$tmp_stamp" "$stamp_file"
+    )
   fi
 }
 
@@ -128,9 +148,9 @@ repack_core() {
 ensure_cached_dep() {
   local pkg_name=$1 tpack_name=$2 src=$3
   shift 3
-  local cache_dir=$root/bin/.cache
-  local cached=$cache_dir/$tpack_name
-  if mkdir -p "$cache_dir" 2>/dev/null && [[ -w $cache_dir ]]; then
+  local cache_dir
+  if cache_dir=$(resolve_cache_dir); then
+    local cached=$cache_dir/$tpack_name
     (
       exec 9>"$cache_dir/.${tpack_name}.lock"
       flock 9
@@ -149,7 +169,9 @@ ensure_cached_dep() {
         done
       fi
       if (( need_build )); then
-        local tmp_out="$cache_dir/.${tpack_name}.$$"
+        local tmp_out
+        tmp_out=$(mktemp "$cache_dir/.${tpack_name}.XXXXXX")
+        trap 'rm -f "$tmp_out"' EXIT
         TCVM_SELFHOST_FUEL=${TCVM_SELFHOST_FUEL:-100000000000} pack "$pkg_name" "$src" "$tmp_out" "$@" >/dev/null
         mv -f "$tmp_out" "$cached"
       fi
@@ -166,9 +188,9 @@ ensure_cached_dep() {
 ensure_tool() {
   local tool_name=$1 src=$2
   shift 2
-  local cache_dir=$root/bin/.cache
-  local cached=$cache_dir/$tool_name
-  if mkdir -p "$cache_dir" 2>/dev/null && [[ -w $cache_dir ]]; then
+  local cache_dir
+  if cache_dir=$(resolve_cache_dir); then
+    local cached=$cache_dir/$tool_name
     (
       exec 9>"$cache_dir/.${tool_name}.lock"
       flock 9
@@ -187,7 +209,9 @@ ensure_tool() {
         done
       fi
       if (( need_build )); then
-        local tmp_out="$cache_dir/.${tool_name}.$$"
+        local tmp_out
+        tmp_out=$(mktemp "$cache_dir/.${tool_name}.XXXXXX")
+        trap 'rm -f "$tmp_out"' EXIT
         TCVM_SELFHOST_FUEL=${TCVM_SELFHOST_FUEL:-100000000000} "$root/bin/tuna" build "$src" "$tmp_out" "$@" >/dev/null
         mv -f "$tmp_out" "$cached"
       fi
@@ -201,6 +225,172 @@ ensure_tool() {
   fi
 }
 
+ensure_aot_tool() {
+  local tool_name=$1 src=$2
+  shift 2
+  local cache_dir
+  local aot_tpack=$root/native/core_aot_x64.tpack
+  if cache_dir=$(resolve_cache_dir); then
+    local cached=$cache_dir/$tool_name
+    (
+      exec 9>"$cache_dir/.${tool_name}.lock"
+      flock 9
+      local need_build=0
+      if [[ ! -x $cached || $src -nt $cached || $vm -nt $cached || $aot_tpack -nt $cached || $root/libraries/bundles.order -nt $cached ]]; then
+        need_build=1
+      elif bundle_deps_stale "$cached"; then
+        need_build=1
+      else
+        local dep
+        for dep in "$@"; do
+          if [[ $dep -nt $cached ]]; then
+            need_build=1
+            break
+          fi
+        done
+      fi
+      if (( need_build )); then
+        local tmp_out
+        tmp_out=$(mktemp "$cache_dir/.${tool_name}.XXXXXX")
+        trap 'rm -f "$tmp_out"' EXIT
+        TCVM_SELFHOST_FUEL=${TCVM_SELFHOST_FUEL:-100000000000} "$root/bin/tuna" build --aot "$src" "$tmp_out" "$@" >/dev/null
+        mv -f "$tmp_out" "$cached"
+      fi
+    )
+    printf '%s\n' "$cached"
+  else
+    local tmp_dir
+    tmp_dir=$(mktemp -d)
+    TCVM_SELFHOST_FUEL=${TCVM_SELFHOST_FUEL:-100000000000} "$root/bin/tuna" build --aot "$src" "$tmp_dir/$tool_name" "$@" >/dev/null
+    printf '%s\n' "$tmp_dir/$tool_name"
+  fi
+}
+
+generate_merged_check_source() {
+  local out_file=$1
+  local tk=$root/packages/core_typing_kernel/typing.tuna
+  local te=$root/packages/core_typing_infer_eval/typing.tuna
+  local tr=$root/packages/core_typing_infer_return/typing.tuna
+  local ti=$root/packages/core_typing_infer/typing.tuna
+  local sg=$root/packages/core_source_check/sigs.tuna
+  local ck=$root/packages/core_source_check/check.tuna
+  cat > "$out_file" <<'EOF'
+import "core/std" [
+  list_len, list_rev, list_mem, list_append, kv_get, kv_set,
+  int_to_bytes, bytes_starts_with, bytes_slice_from, bytes_to_int, bytes_find
+]
+import "core/source_check_parse" [parse_source_items]
+import "core/source_check_sigs" [core_pkg_sigs, checker_internal_env]
+
+EOF
+  strip_mod_src() {
+    local file=$1 start_pat=$2 drop_exp=$3 skip_hof=$4
+    awk -v sp="$start_pat" -v de="$drop_exp" -v sh="$skip_hof" '
+      BEGIN { started = (sp == ""); in_imp = 0; in_spec = 0; in_hof = 0 }
+      !started {
+        if (index($0, sp) > 0) started = 1
+        else next
+      }
+      {
+        if (in_spec) {
+          if ($0 ~ /^[^ \t]/ && $0 !~ /^--/) in_spec = 0
+          else next
+        }
+        if (in_imp) {
+          if (index($0, "]") > 0) in_imp = 0
+          next
+        }
+        if (in_hof) {
+          if ($0 ~ /^(export )?def typing_return_step/) in_hof = 0
+          else next
+        }
+        if ($0 ~ /^[ \t]*import /) {
+          if (index($0, "[") > 0 && index($0, "]") == 0) in_imp = 1
+          next
+        }
+        if ($0 ~ /^[ \t]*spec /) {
+          in_spec = 1
+          next
+        }
+        if (sh == 1 && $0 ~ /^def rec typing_infer_list /) {
+          in_hof = 1
+          next
+        }
+        if (de == 1 && $0 ~ /^export def /) {
+          sub(/^export /, "")
+        }
+        print
+      }
+    ' "$file"
+  }
+  strip_mod_src "$tk" "" 1 0 >> "$out_file"
+  printf '\n' >> "$out_file"
+  strip_mod_src "$te" "export def te_bool" 1 0 >> "$out_file"
+  printf '\n' >> "$out_file"
+  strip_mod_src "$tr" "def typing_iok" 1 1 >> "$out_file"
+  printf '\n' >> "$out_file"
+  strip_mod_src "$ti" "def typing_step" 1 0 >> "$out_file"
+  printf '\n' >> "$out_file"
+  awk '
+    /^export def prim_sig / { on = 1; sub(/^export /, ""); print; next }
+    on && (/^-- Internal polymorphic/ || /^export def checker_internal_env/) { exit }
+    on { print }
+  ' "$sg" >> "$out_file"
+  printf '\n' >> "$out_file"
+  strip_mod_src "$ck" "" 0 0 >> "$out_file"
+}
+
+ensure_aot_check_tool() {
+  local parse_dep=$1 sigs_dep=$2
+  local cache_dir
+  local aot_tpack=$root/native/core_aot_x64.tpack
+  local srcs=(
+    "$root/packages/core_typing_kernel/typing.tuna"
+    "$root/packages/core_typing_infer_eval/typing.tuna"
+    "$root/packages/core_typing_infer_return/typing.tuna"
+    "$root/packages/core_typing_infer/typing.tuna"
+    "$root/packages/core_source_check/sigs.tuna"
+    "$root/packages/core_source_check/check.tuna"
+  )
+  if cache_dir=$(resolve_cache_dir); then
+    local cached=$cache_dir/tuna-check
+    (
+      exec 9>"$cache_dir/.tuna-check.lock"
+      flock 9
+      local need_build=0 s
+      if [[ ! -x $cached || $vm -nt $cached || $root/bin/tuna -nt $cached || $aot_tpack -nt $cached || $parse_dep -nt $cached || $sigs_dep -nt $cached || $root/libraries/bundles.order -nt $cached ]]; then
+        need_build=1
+      elif bundle_deps_stale "$cached"; then
+        need_build=1
+      else
+        for s in "${srcs[@]}"; do
+          if [[ $s -nt $cached ]]; then
+            need_build=1
+            break
+          fi
+        done
+      fi
+      if (( need_build )); then
+        local merged_src tmp_out
+        merged_src=$(mktemp "$cache_dir/.tuna-check-merged.XXXXXX.tuna")
+        tmp_out=$(mktemp "$cache_dir/.tuna-check.XXXXXX")
+        trap 'rm -f "$merged_src" "$tmp_out"' EXIT
+        generate_merged_check_source "$merged_src"
+        TCVM_SELFHOST_FUEL=${TCVM_SELFHOST_FUEL:-100000000000} "$root/bin/tuna" build --aot "$merged_src" "$tmp_out" "$parse_dep" "$sigs_dep" >/dev/null
+        rm -f "$merged_src"
+        mv -f "$tmp_out" "$cached"
+      fi
+    )
+    printf '%s\n' "$cached"
+  else
+    local tmp_dir
+    tmp_dir=$(mktemp -d)
+    generate_merged_check_source "$tmp_dir/check_merged.tuna"
+    TCVM_SELFHOST_FUEL=${TCVM_SELFHOST_FUEL:-100000000000} "$root/bin/tuna" build --aot "$tmp_dir/check_merged.tuna" "$tmp_dir/tuna-check" "$parse_dep" "$sigs_dep" >/dev/null
+    printf '%s\n' "$tmp_dir/tuna-check"
+  fi
+}
+
 run_tool_with_payload() {
   local tool=$1 payload_file=$2
   local size
@@ -211,7 +401,7 @@ run_tool_with_payload() {
   if (( size < 98304 )); then
     local content
     IFS= read -r -d '' content < "$payload_file" || true
-    env -i "$tool" "$content"
+    env -i "$tool" -- "$content"
   else
     local ctmp
     ctmp=$(mktemp -d)
@@ -277,20 +467,136 @@ build_dir_bundle() {
   fi
 }
 
+write_u32_le() {
+  local v=$1
+  printf "$(printf '\\%03o\\%03o\\%03o\\%03o' $((v & 255)) $(((v >> 8) & 255)) $(((v >> 16) & 255)) $(((v >> 24) & 255)))"
+}
+
+# Collect transitively imported core/* stdlib (manifest, source) pairs for AOT3
+# multi-module compilation when sources are available alongside libraries/.
+collect_aot_stdlib_mods() {
+  local -n _out_metas=$1
+  local -n _out_srcs=$2
+  shift 2
+  [[ -f $root/libraries.manifest ]] || return 0
+  local -A lib_src=() lib_ver=() lib_deps=() seen=()
+  local lname lver lpath ldeps
+  while read -r lname lver lpath ldeps || [[ -n ${lname:-} ]]; do
+    [[ -z ${lname:-} || $lname == \#* ]] && continue
+    lib_src[$lname]="$root/$lpath"
+    lib_ver[$lname]="$lver"
+    lib_deps[$lname]="$ldeps"
+  done < "$root/libraries.manifest"
+
+  local queue=() sf pkg dep
+  for sf in "$@"; do
+    [[ -f $sf ]] || continue
+    while IFS= read -r pkg; do
+      [[ -n $pkg && $pkg != "core/std" ]] || continue
+      if [[ -z ${seen[$pkg]:-} && -n ${lib_src[$pkg]:-} && -f ${lib_src[$pkg]} ]]; then
+        seen[$pkg]=1
+        queue+=("$pkg")
+      fi
+    done < <(grep -oE 'import[[:space:]]+"core/[a-zA-Z0-9_]+"' "$sf" 2>/dev/null | sed -E 's/.*"([^"]+)".*/\1/' || true)
+  done
+
+  mkdir -p "$root/bin/.cache"
+  local idx=0 slug tp man_cache tmp_tp tmp_mn dep_args total_aux=0 src_sz
+  while (( idx < ${#queue[@]} )); do
+    pkg=${queue[$idx]}
+    idx=$((idx + 1))
+    slug=${pkg//\//_}
+    tp="$root/libraries/${slug}.tpack"
+    if [[ -f $tp && -f ${lib_src[$pkg]} ]]; then
+      src_sz=$(wc -c < "${lib_src[$pkg]}")
+      # Stay comfortably within _cbld_tpack's 5B VM step budget for AOT3
+      if (( total_aux + src_sz > 49152 )); then
+        continue
+      fi
+      man_cache="$root/bin/.cache/lib_${slug}.manifest"
+      if [[ ! -f $man_cache || $tp -nt $man_cache || ${lib_src[$pkg]} -nt $man_cache ]]; then
+        dep_args=()
+        if [[ ${lib_deps[$pkg]:-} != "-" && -n ${lib_deps[$pkg]:-} ]]; then
+          IFS=',' read -ra _dlist <<< "${lib_deps[$pkg]}"
+          for dep in "${_dlist[@]}"; do
+            [[ -n $dep ]] || continue
+            dep_args+=(--dep "$root/libraries/${dep//\//_}.tpack")
+          done
+        fi
+        tmp_tp=$(mktemp "$root/bin/.cache/.${slug}.tp.XXXXXX")
+        tmp_mn=$(mktemp "$root/bin/.cache/.${slug}.mn.XXXXXX")
+        if env -i "$vm" pack --no-stdlib --toolchain "$root/seed" "${dep_args[@]}" \
+             "$pkg" "${lib_ver[$pkg]}" "${lib_src[$pkg]}" "$tmp_tp" > "$tmp_mn" 2>/dev/null; then
+          mv -f "$tmp_mn" "$man_cache"
+        else
+          rm -f "$tmp_mn"
+        fi
+        rm -f "$tmp_tp"
+      fi
+      if [[ -f $man_cache ]]; then
+        _out_metas+=("$man_cache")
+        _out_srcs+=("${lib_src[$pkg]}")
+        total_aux=$((total_aux + src_sz))
+      fi
+    fi
+  done
+}
+
 emit_binary() {
   local tpack=$1 man_out=$2 src=$3 entry=$4 out=$5 aot=$6
+  shift 6
+  local extra_metas=() extra_srcs=()
+  while (( $# >= 2 )); do
+    extra_metas+=("$1")
+    extra_srcs+=("$2")
+    shift 2
+  done
   local btmp
   btmp=$(mktemp -d)
   if (( aot )); then
     ensure_aot_proofs || { rm -rf "$btmp"; return 1; }
-    local blen mlen
+    local mod_metas=("$man_out") mod_srcs=("$src") i
+    for i in "${!extra_srcs[@]}"; do
+      if [[ ${extra_srcs[$i]} != "$src" ]]; then
+        mod_metas+=("${extra_metas[$i]}")
+        mod_srcs+=("${extra_srcs[$i]}")
+      fi
+    done
+    collect_aot_stdlib_mods mod_metas mod_srcs "${mod_srcs[@]}"
+    local blen
     blen=$(wc -c < "$tpack")
-    mlen=$(wc -c < "$man_out")
-    printf 'AOT2' > "$btmp/app.aot2"
-    printf "$(printf '\\%03o\\%03o\\%03o\\%03o' $((blen & 255)) $(((blen >> 8) & 255)) $(((blen >> 16) & 255)) $(((blen >> 24) & 255)))" >> "$btmp/app.aot2"
-    printf "$(printf '\\%03o\\%03o\\%03o\\%03o' $((mlen & 255)) $(((mlen >> 8) & 255)) $(((mlen >> 16) & 255)) $(((mlen >> 24) & 255)))" >> "$btmp/app.aot2"
-    cat "$tpack" "$man_out" "$src" >> "$btmp/app.aot2"
-    env -i "$vm" build "$root/native/core_aot_x64.tpack" "$btmp/app.aot2" "$entry" "$btmp/program"
+    if (( ${#mod_srcs[@]} > 1 )); then
+      printf 'AOT3' > "$btmp/app.aot2"
+      write_u32_le "$blen" >> "$btmp/app.aot2"
+      cat "$tpack" >> "$btmp/app.aot2"
+      write_u32_le "${#mod_srcs[@]}" >> "$btmp/app.aot2"
+      local mlen slen
+      for i in "${!mod_srcs[@]}"; do
+        mlen=$(wc -c < "${mod_metas[$i]}")
+        slen=$(wc -c < "${mod_srcs[$i]}")
+        write_u32_le "$mlen" >> "$btmp/app.aot2"
+        write_u32_le "$slen" >> "$btmp/app.aot2"
+        cat "${mod_metas[$i]}" "${mod_srcs[$i]}" >> "$btmp/app.aot2"
+      done
+      if ! env -i "$vm" build "$root/native/core_aot_x64.tpack" "$btmp/app.aot2" "$entry" "$btmp/program"; then
+        # Graceful fallback to single-module AOT2 if multi-module exceeds build budget
+        local mlen0
+        mlen0=$(wc -c < "$man_out")
+        printf 'AOT2' > "$btmp/app.aot2"
+        write_u32_le "$blen" >> "$btmp/app.aot2"
+        write_u32_le "$mlen0" >> "$btmp/app.aot2"
+        cat "$tpack" "$man_out" "$src" >> "$btmp/app.aot2"
+        env -i "$vm" build "$root/native/core_aot_x64.tpack" "$btmp/app.aot2" "$entry" "$btmp/program"
+      fi
+    else
+      local mlen
+      mlen=$(wc -c < "$man_out")
+      printf 'AOT2' > "$btmp/app.aot2"
+      write_u32_le "$blen" >> "$btmp/app.aot2"
+      write_u32_le "$mlen" >> "$btmp/app.aot2"
+      cat "$tpack" "$man_out" "$src" >> "$btmp/app.aot2"
+      env -i "$vm" build "$root/native/core_aot_x64.tpack" "$btmp/app.aot2" "$entry" "$btmp/program"
+    fi
   else
     env -i "$vm" build --self "$tpack" "$entry" "$btmp/program"
   fi
@@ -346,7 +652,12 @@ pack_manifest_graph() {
         [[ -z $d || $d == "-" ]] && continue
         if [[ -n ${pkg_tpack[$d]:-} ]]; then
           local td
-          for td in ${pkg_local_deps[$d]:-}; do
+          local -a td_arr=()
+          if [[ -n ${pkg_local_deps[$d]:-} ]]; then
+            IFS=$'\n' read -r -d '' -a td_arr <<< "${pkg_local_deps[$d]}" || true
+          fi
+          for td in "${td_arr[@]}"; do
+            [[ -n $td ]] || continue
             if [[ -z ${seen_dep[$td]:-} ]]; then
               seen_dep[$td]=1
               local_closure+=("$td")
@@ -405,15 +716,25 @@ pack_manifest_graph() {
     fi
 
     if (( need_pack )); then
-      local tmp_tp="$cache_dir/.${slug}.tpack.$$"
-      local tmp_mn="$cache_dir/.${slug}.manifest.$$"
-      pack "$name" "$full_src" "$tmp_tp" "${all_deps[@]}" > "$tmp_mn"
-      mv -f "$tmp_tp" "$dst"
-      mv -f "$tmp_mn" "$dst_man"
+      local tmp_tp tmp_mn
+      tmp_tp=$(mktemp "$cache_dir/.${slug}.tpack.XXXXXX")
+      tmp_mn=$(mktemp "$cache_dir/.${slug}.manifest.XXXXXX")
+      if pack "$name" "$full_src" "$tmp_tp" "${all_deps[@]}" > "$tmp_mn"; then
+        mv -f "$tmp_tp" "$dst"
+        mv -f "$tmp_mn" "$dst_man"
+      else
+        local rc=$?
+        rm -f "$tmp_tp" "$tmp_mn"
+        return "$rc"
+      fi
     fi
 
     pkg_tpack[$name]="$dst"
-    pkg_local_deps[$name]="${local_closure[*]}"
+    if (( ${#local_closure[@]} > 0 )); then
+      pkg_local_deps[$name]=$(printf '%s\n' "${local_closure[@]}")
+    else
+      pkg_local_deps[$name]=""
+    fi
     BUILT_NAMES+=("$name")
     BUILT_TPACKS+=("$dst")
     BUILT_MANIFESTS+=("$dst_man")
@@ -426,12 +747,31 @@ pack_manifest_graph() {
   fi
 }
 
+emit_native_binary() {
+  local src=$1 entry=$2 out=$3
+  local btmp
+  btmp=$(mktemp -d)
+  if ! env -i "$vm" build "$root/native/core_x64_backend.tpack" "$src" "$entry" "$btmp/program"; then
+    rm -rf "$btmp"
+    return 1
+  fi
+  chmod 755 "$btmp/program"
+  local out_dir
+  out_dir=$(dirname "$out")
+  if [[ -n $out_dir && $out_dir != "." ]]; then
+    mkdir -p "$out_dir"
+  fi
+  mv -T "$btmp/program" "$out"
+  rm -rf "$btmp"
+}
+
 cmd_build() {
-  local aot=0 out="" entry="main" target_pkg="" has_modern_flag=0
+  local aot=0 native_mode=0 out="" entry="main" target_pkg="" has_modern_flag=0
   local extra_deps=() pos=()
   while (( $# > 0 )); do
     case $1 in
       --aot) aot=1; shift ;;
+      --native|--release) native_mode=1; shift ;;
       -o|--output)
         [[ $# -ge 2 ]] || { echo 'tuna build: -o requires a path' >&2; exit 2; }
         out=$2; has_modern_flag=1; shift 2 ;;
@@ -450,9 +790,13 @@ cmd_build() {
     esac
   done
 
-  # Backwards-compatible form: tuna build [--aot] FILE.tuna OUTPUT [DEP.tpack ...]
+  # Backwards-compatible form: tuna build [--aot|--native] FILE.tuna OUTPUT [DEP.tpack ...]
   if (( ! has_modern_flag && ${#pos[@]} >= 2 )) && [[ -f ${pos[0]} && ${pos[0]} == *.tuna ]]; then
     local src=${pos[0]} legacy_out=${pos[1]}
+    if (( native_mode )); then
+      emit_native_binary "$src" "$entry" "$legacy_out"
+      return $?
+    fi
     local legacy_deps=("${pos[@]:2}")
     local tmp rc=0
     tmp=$(mktemp -d)
@@ -468,7 +812,7 @@ cmd_build() {
   if (( ${#pos[@]} == 1 )); then
     target=${pos[0]}
   elif (( ${#pos[@]} > 1 )); then
-    echo 'Usage: tuna build [--aot] [-o OUT] [--entry DEF] [--target PKG] [--dep FILE.tpack]... [DIR | tuna.manifest | FILE.tuna]' >&2
+    echo 'Usage: tuna build [--aot|--native] [-o OUT] [--entry DEF] [--target PKG] [--dep FILE.tpack]... [DIR | tuna.manifest | FILE.tuna]' >&2
     exit 2
   fi
 
@@ -476,6 +820,10 @@ cmd_build() {
     local base_name
     base_name=$(basename "$target" .tuna)
     [[ -n $out ]] || out="./$base_name"
+    if (( native_mode )); then
+      emit_native_binary "$target" "$entry" "$out"
+      return $?
+    fi
     local tmp rc=0
     tmp=$(mktemp -d)
     pack "app/$base_name" "$target" "$tmp/app.tpack" "${extra_deps[@]}" > "$tmp/app.manifest" || rc=$?
@@ -527,7 +875,13 @@ cmd_build() {
     local sel_name=${BUILT_NAMES[$sel_idx]}
     local sel_base=${sel_name##*/}
     [[ -n $out ]] || out="./$sel_base"
-    emit_binary "${BUILT_TPACKS[$sel_idx]}" "${BUILT_MANIFESTS[$sel_idx]}" "${BUILT_SRCS[$sel_idx]}" "$entry" "$out" "$aot"
+    local dep_pairs=()
+    for i in "${!BUILT_SRCS[@]}"; do
+      if (( i != sel_idx )); then
+        dep_pairs+=("${BUILT_MANIFESTS[$i]}" "${BUILT_SRCS[$i]}")
+      fi
+    done
+    emit_binary "${BUILT_TPACKS[$sel_idx]}" "${BUILT_MANIFESTS[$sel_idx]}" "${BUILT_SRCS[$sel_idx]}" "$entry" "$out" "$aot" "${dep_pairs[@]}"
     return $?
   fi
 
@@ -797,7 +1151,7 @@ case ${1:-} in
     fi
     parse_dep=$(ensure_cached_dep core/source_check_parse core_source_check_parse.tpack "$root/packages/core_source_check/parse.tuna")
     sigs_dep=$(ensure_cached_dep core/source_check_sigs core_source_check_sigs.tpack "$root/packages/core_source_check/sigs.tuna")
-    tool=$(ensure_tool tuna-check "$root/packages/core_source_check/check.tuna" "$parse_dep" "$sigs_dep")
+    tool=$(ensure_aot_check_tool "$parse_dep" "$sigs_dep")
     set +e
     result=$(run_tool_with_payload "$tool" "$payload_file")
     rc=$?
@@ -833,7 +1187,7 @@ case ${1:-} in
     fi
     target=$1
     parse_dep=$(ensure_cached_dep core/source_check_parse core_source_check_parse.tpack "$root/packages/core_source_check/parse.tuna")
-    tool=$(ensure_tool tuna-lint "$root/packages/core_lint/lint.tuna" "$parse_dep")
+    tool=$(ensure_aot_tool tuna-lint "$root/packages/core_lint/lint.tuna" "$parse_dep")
     lint_tmp=$(mktemp -d)
     cleanup_lint() { rm -rf "$lint_tmp"; }
     trap cleanup_lint EXIT
@@ -1054,7 +1408,7 @@ case ${1:-} in
       memory_tool=$(ensure_tool tuna-memory "$root/packages/core_perf/memory.tuna" "$parse_dep")
     fi
     if (( !memory || show_bigo )); then
-      tool=$(ensure_tool tuna-perf "$root/packages/core_perf/perf.tuna")
+      tool=$(ensure_aot_tool tuna-perf "$root/packages/core_perf/perf.tuna")
     fi
     perf_tmp=$(mktemp -d)
     cleanup_perf() { rm -rf "$perf_tmp"; }

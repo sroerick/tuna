@@ -328,16 +328,18 @@ def rec sexp_ml_expr sx =
         in
         (match sexp_ml_expr body_sx with
          | <"ok" | bs> ->
-             let arm =
-               match is_else with
-               | true -> "| _ -> (" ++ bs ++ ")"
-               | false ->
-                   (match sexp_ml_expr guard_sx with
-                    | <"ok" | gs> -> "| (" ++ gs ++ ") -> (" ++ bs ++ ")"
-                    | _ -> "| _ -> (" ++ bs ++ ")")
-             in
-             let next = match acc with | "" -> arm | _ -> acc ++ " " ++ arm in
-             cond_arms rest next
+             (match is_else with
+              | true ->
+                  let arm = "| _ -> (" ++ bs ++ ")" in
+                  let next = match acc with | "" -> arm | _ -> acc ++ " " ++ arm in
+                  cond_arms rest next
+              | false ->
+                  (match sexp_ml_expr guard_sx with
+                   | <"ok" | gs> ->
+                       let arm = "| (" ++ gs ++ ") -> (" ++ bs ++ ")" in
+                       let next = match acc with | "" -> arm | _ -> acc ++ " " ++ arm in
+                       cond_arms rest next
+                   | err -> err))
          | err -> err)
     | _ -> sexp_err "cond expects (cond (guard body) ... (else body))"
   in
@@ -545,7 +547,7 @@ def rec sexp_ml_expr sx =
             | <name_sx, args> ->
                 (match sexp_ml_prim_name name_sx with
                  | <"ok" | name> ->
-                     (match app_args args "" with
+                     (match tree_args args "" with
                       | <"ok" | "" > -> sexp_ok ("prim(" ++ name ++ ")")
                       | <"ok" | as_> -> sexp_ok ("prim(" ++ name ++ ", " ++ as_ ++ ")")
                       | err -> err)
@@ -1206,11 +1208,11 @@ def parse_match_arms parse mode ocol tokens =
 def parse_cond parse mode ocol tokens =
   let rec go arm_ocol input acc =
     match input with
-    | <<"bar" | col>, <<"id" | "_">, <"->", rest>>> when ocol < 0 || col > ocol ->
+    | <<"bar" | col>, <<"id" | "_">, <"->", rest>>> when acc == [] || ocol < 0 || col > ocol ->
         (match parse mode arm_ocol 0 rest with
          | <"parsed" | body, next> -> go arm_ocol next (<"arm" | <"p_wild" |>, <>, body> :: acc)
          | err -> err)
-    | <<"bar" | col>, rest> when ocol < 0 || col > ocol ->
+    | <<"bar" | col>, rest> when acc == [] || ocol < 0 || col > ocol ->
         (match parse mode (-1) 0 rest with
          | <"parsed" | guard, <"->", after_arrow>> ->
              (match parse mode arm_ocol 0 after_arrow with

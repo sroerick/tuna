@@ -645,12 +645,9 @@ def caps_scan_node tree state =
             | <name_value, site> ->
                 (match decode_string_tree name_value with
                  | <name> ->
-                     (match is_int_tree (<"int" | site, 0>) with
-                      | true ->
-                          (match cap_of_prim name with
-                           | <cap> -> <stack, <seen, cap :: caps>>
-                           | _ -> <stack, <seen, caps>>)
-                      | false -> <<a, <b, stack>>, <seen, caps>>)
+                     (match cap_of_prim name with
+                      | <cap> -> <<site, stack>, <seen, cap :: caps>>
+                      | _ -> <<site, stack>, <seen, caps>>)
                  | _ -> <<a, <b, stack>>, <seen, caps>>)
             | _ -> <<a, <b, stack>>, <seen, caps>>)
        | false -> <<a, <b, stack>>, <seen, caps>>)
@@ -690,14 +687,26 @@ spec collect_tree_caps
     collect_tree_caps scan_probe_store == ["store.get"]
   accept "pure code uses no capabilities" =
     collect_tree_caps scan_probe_pure == []
+  accept "catches non-int site and nested cprim_gate inside site" =
+    let mk_gate nm site = <cprim_gate, <nm, site>> in
+    let p1 = mk_gate "fs.unlink" (<"not_an_int">) in
+    let p2 = mk_gate "int.add" (mk_gate "fs.unlink" 0) in
+    collect_tree_caps p1 == ["fs.unlink"]
+    && collect_tree_caps p2 == ["fs.unlink"]
+
+def diagnose_pure_accept_failure thunk =
+  match prim("tree.step", 25000000, <"vm" | "run", thunk, <>, <>, <>>) with
+  | <"vm" | "trapped", msg, _, _, _> -> <"trapped" | as_bytes msg>
+  | <"vm" | "overflow", _, _, _, _> -> <"trapped" | "stack overflow">
+  | <"vm" | "pending", op, _, _, _> -> <"pending" | as_bytes op>
+  | _ -> <"timeout" |>
 
 def run_pure_accept thunk =
   match prim("tree.step", 25000000, thunk, <>) with
-  | <true, result> ->
-      (match result with
-       | <<>> -> "ok"
-       | _ -> "false")
-  | _ -> "timeout"
+  | <true, <<>>> -> <"ok" |>
+  | <true, <>> -> <"false" |>
+  | <true, _> -> <"nonbool" |>
+  | _ -> diagnose_pure_accept_failure thunk
 
 def rec verify_accepts target accepts =
   match accepts with
@@ -706,9 +715,15 @@ def rec verify_accepts target accepts =
       (match caps with
        | <> ->
            (match run_pure_accept thunk with
-            | "ok" -> verify_accepts target rest
-            | "false" ->
+            | <"ok" |> -> verify_accepts target rest
+            | <"false" |> ->
                 <"spec " ++ target ++ ": pure accept \"" ++ label ++ "\" FAILED (returned false)">
+            | <"nonbool" |> ->
+                <"spec " ++ target ++ ": pure accept \"" ++ label ++ "\" FAILED (returned non-boolean value)">
+            | <"trapped" | msg> ->
+                <"spec " ++ target ++ ": pure accept \"" ++ label ++ "\" TRAPPED (" ++ msg ++ ")">
+            | <"pending" | op> ->
+                <"spec " ++ target ++ ": pure accept \"" ++ label ++ "\" BLOCKED ON HOST PRIM (" ++ op ++ ")">
             | _ ->
                 <"spec " ++ target ++ ": pure accept \"" ++ label ++ "\" TIMED OUT (exceeded 25000000 steps)">)
        | _ -> verify_accepts target rest)
@@ -734,15 +749,17 @@ def rec cap_violations used allowed =
 def audit_spec defs item =
   match item with
   | <"spec" | target, _doc, _status, <allowed>, _accepts> ->
-      (match find target defs with
-       | <true, tree> ->
-           (match cap_violations (collect_tree_caps tree) allowed with
-            | <> -> <>
-            | violations ->
-                <"spec " ++ target ++ ": capability audit FAILED: uses ["
-                 ++ join_bytes ", " violations ++ "] not in declared caps "
-                 ++ "[" ++ join_bytes ", " allowed ++ "]">)
-       | _ -> <>)
+      let tree =
+        match find target defs with
+        | <true, t> -> t
+        | _ -> defs
+      in
+      (match cap_violations (collect_tree_caps tree) allowed with
+       | <> -> <>
+       | violations ->
+           <"spec " ++ target ++ ": capability audit FAILED: uses ["
+            ++ join_bytes ", " violations ++ "] not in declared caps "
+            ++ "[" ++ join_bytes ", " allowed ++ "]">)
   | _ -> <>
 
 def rec audit_specs defs specs =
@@ -1081,9 +1098,12 @@ def rec audit_targets defs specs =
   match specs with
   | <> -> <>
   | <<"spec" | target, _doc, _status, <_allowed>, _accepts>, rest> ->
-      (match find target defs with
-       | <true, tree> -> tree :: audit_targets defs rest
-       | _ -> audit_targets defs rest)
+      let tree =
+        match find target defs with
+        | <true, t> -> t
+        | _ -> defs
+      in
+      tree :: audit_targets defs rest
   | <_, rest> -> audit_targets defs rest
 
 def prim_names_to_caps names =
@@ -1102,13 +1122,10 @@ def audit_result_one item names =
 
 def audit_spec_result defs item results =
   match item with
-  | <"spec" | target, _doc, _status, <_allowed>, _accepts> ->
-      (match find target defs with
-       | <true, _tree> ->
-           (match results with
-            | <names, rest> -> <audit_result_one item names, rest>
-            | _ -> <<"capability scan results missing">, results>)
-       | _ -> <<>, results>)
+  | <"spec" | _target, _doc, _status, <_allowed>, _accepts> ->
+      (match results with
+       | <names, rest> -> <audit_result_one item names, rest>
+       | _ -> <<"capability scan results missing">, results>)
   | _ -> <<>, results>
 
 def rec audit_specs_with_results defs specs results =

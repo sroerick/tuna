@@ -5,10 +5,10 @@
 import "core/std" [
   list_len, list_rev, list_drop,
   bytes_len, bytes_slice, bytes_at, bytes_join, bytes_repeat,
-  min_int, int_band, int_bor, int_bxor, int_shl, int_shr
+  min_int, int_band, int_bor, int_bxor, int_bnot, int_shl, int_shr, int_ashr
 ]
 import "core/bytes" [
-  byte_of, u32_be, u32_le, read_u32_le, hex_encode, hex_nibble
+  byte_of, u32_be, u32_le, read_u32_le, hex_encode
 ]
 import "core/hash" [
   sha256_bytes, sha512
@@ -124,11 +124,25 @@ export def ct_eq a b =
     in
     go (<0, 0>)
 
+def ct_in_range c lo hi =
+  int_bnot (int_ashr (int_bor (c - lo) (hi - c)) 63)
+
+def ct_hex_nibble c =
+  let is_dig = ct_in_range c 48 57 in
+  let is_low = ct_in_range c 97 102 in
+  let is_upp = ct_in_range c 65 70 in
+  let valid = int_bor is_dig (int_bor is_low is_upp) in
+  let val =
+    int_bor
+      (int_band is_dig (c - 48))
+      (int_bor (int_band is_low (c - 87)) (int_band is_upp (c - 55)))
+  in
+  int_bor val (int_band (int_bnot valid) 256)
+
 def hex_char_diff ca cb =
-  let na = hex_nibble ca in
-  let nb = hex_nibble cb in
-  if na < 0 || nb < 0 then 256
-  else int_bxor na nb
+  let na = ct_hex_nibble ca in
+  let nb = ct_hex_nibble cb in
+  int_bor (int_bxor na nb) (int_bor (int_band na 256) (int_band nb 256))
 
 export def ct_hex_eq a b =
   let la = bytes_len a in
@@ -701,6 +715,9 @@ export def fe_invert z =
   let z2_250 = fe_mul (fe_sq_n z2_200 50) z2_50 in
   fe_mul (fe_sq_n z2_250 5) z11
 
+def fe_sel mask a g =
+  int_bxor g (int_band mask (int_bxor a g))
+
 export def fe_canon fe =
   let fe1 = fe_carry (fe_carry fe) in
   let <<a0, a1, a2, a3, a4>, <a5, a6, a7, a8, a9>> = fe1 in
@@ -714,14 +731,36 @@ export def fe_canon fe =
   let g7 = a7 + int_shr g6 26 in
   let g8 = a8 + int_shr g7 25 in
   let g9 = a9 + int_shr g8 26 - 33554432 in
-  if g9 >= 0 then
-    <<int_band g0 67108863, int_band g1 33554431, int_band g2 67108863, int_band g3 33554431, int_band g4 67108863>,
-     <int_band g5 33554431, int_band g6 67108863, int_band g7 33554431, int_band g8 67108863, g9>>
-  else fe1
+  let mask = int_ashr g9 63 in
+  <<fe_sel mask a0 (int_band g0 67108863),
+    fe_sel mask a1 (int_band g1 33554431),
+    fe_sel mask a2 (int_band g2 67108863),
+    fe_sel mask a3 (int_band g3 33554431),
+    fe_sel mask a4 (int_band g4 67108863)>,
+   <fe_sel mask a5 (int_band g5 33554431),
+    fe_sel mask a6 (int_band g6 67108863),
+    fe_sel mask a7 (int_band g7 33554431),
+    fe_sel mask a8 (int_band g8 67108863),
+    fe_sel mask a9 g9>>
+
+def fe_cswap5 mask ha hb =
+  let <a0, a1, a2, a3, a4> = ha in
+  let <b0, b1, b2, b3, b4> = hb in
+  let d0 = int_band mask (int_bxor a0 b0) in
+  let d1 = int_band mask (int_bxor a1 b1) in
+  let d2 = int_band mask (int_bxor a2 b2) in
+  let d3 = int_band mask (int_bxor a3 b3) in
+  let d4 = int_band mask (int_bxor a4 b4) in
+  <<int_bxor a0 d0, int_bxor a1 d1, int_bxor a2 d2, int_bxor a3 d3, int_bxor a4 d4>,
+   <int_bxor b0 d0, int_bxor b1 d1, int_bxor b2 d2, int_bxor b3 d3, int_bxor b4 d4>>
 
 export def fe_cswap swap pair =
   match pair with
-  | <a, b> -> if swap == 0 then <a, b> else <b, a>
+  | <<alo, ahi>, <blo, bhi>> ->
+      let mask = 0 - int_band swap 1 in
+      let <lo_a, lo_b> = fe_cswap5 mask alo blo in
+      let <hi_a, hi_b> = fe_cswap5 mask ahi bhi in
+      <<lo_a, hi_a>, <lo_b, hi_b>>
   | _ -> pair
 
 def ld32_le_raw bs off =

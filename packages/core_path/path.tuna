@@ -244,26 +244,29 @@ export def path_stem p =
            | false -> dir ++ "/" ++ stem)
 
 export def path_under_root root p =
-  let r = path_normalize root in
-  let q = path_normalize p in
-  match r == "" with
-  | true -> false
-  | false ->
-      (match r == q with
-       | true -> true
-       | false ->
-           (match r == "/" with
-            | true -> path_is_absolute q
-            | false ->
-                (match r == "." with
-                 | true ->
-                     not (path_is_absolute q)
-                     && q != ".."
-                     && not (bytes_len q >= 3 && bytes_slice q 0 3 == "../")
-                 | false ->
-                     let prefix = r ++ "/" in
-                     bytes_len q > bytes_len prefix
-                     && bytes_slice q 0 (bytes_len prefix) == prefix)))
+  match path_is_valid root && path_is_valid p with
+  | false -> false
+  | true ->
+      let r = path_normalize root in
+      let q = path_normalize p in
+      match r == "" with
+      | true -> false
+      | false ->
+          (match r == q with
+           | true -> true
+           | false ->
+               (match r == "/" with
+                | true -> path_is_absolute q
+                | false ->
+                    (match r == "." with
+                     | true ->
+                         not (path_is_absolute q)
+                         && q != ".."
+                         && not (bytes_len q >= 3 && bytes_slice q 0 3 == "../")
+                     | false ->
+                         let prefix = r ++ "/" in
+                         bytes_len q > bytes_len prefix
+                         && bytes_slice q 0 (bytes_len prefix) == prefix)))
 
 export def path_is_clean p =
   match path_validate p with
@@ -333,6 +336,10 @@ spec path_normalize
     && path_under_root "/srv/root" "/srv/root"
     && not (path_under_root "/srv/root" "/srv/root2/a")
     && not (path_under_root "/srv/root" "/srv/root/../etc")
+    && not (path_under_root "" ".")
+    && not (path_under_root "" "/a")
+    && not (path_under_root "/srv/root" "/srv/root/a\x00b")
+    && not (path_under_root "/srv/root\x00" "/srv/root/a")
     && path_under_root "/" "/anything"
     && not (path_under_root "/" "relative")
     && path_is_clean "/a/b"

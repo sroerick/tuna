@@ -90,6 +90,7 @@ def aot_jets_rodata = asm_pack_items [
   x_label "_aj_s_c_int";     x_bytes "c_int";
   x_label "_aj_s_c_bool";    x_bytes "c_bool";
   x_label "_aj_s_c_str";     x_bytes "c_str";
+  x_label "_aj_s_c_rose0";   x_bytes "c_rose0";
   x_label "_aj_s_c_leaf";    x_bytes "c_leaf";
   x_label "_aj_s_list_map";  x_bytes "list_map";
   -- std_fn_sig names
@@ -103,9 +104,16 @@ def aot_jets_rodata = asm_pack_items [
   x_label "_aj_sf_bytes_cmp";   x_bytes "bytes_cmp";
   x_label "_aj_sf_bytes_join";  x_bytes "bytes_join";
   x_label "_aj_sf_list_append"; x_bytes "list_append";
+  x_label "_aj_sf_list_concat"; x_bytes "list_concat";
   x_label "_aj_sf_bytes_len";   x_bytes "bytes_len";
   x_label "_aj_sf_bytes_at";    x_bytes "bytes_at";
   x_label "_aj_sf_bytes_slice"; x_bytes "bytes_slice";
+  x_label "_aj_sf_bytes_slice_from"; x_bytes "bytes_slice_from";
+  x_label "_aj_sf_bytes_find";  x_bytes "bytes_find";
+  x_label "_aj_sf_bytes_contains"; x_bytes "bytes_contains";
+  x_label "_aj_sf_bytes_starts_with"; x_bytes "bytes_starts_with";
+  x_label "_aj_sf_bytes_to_int"; x_bytes "bytes_to_int";
+  x_label "_aj_sf_parse_source_items"; x_bytes "$parse_source_items";
   x_label "_aj_sf_int_to_bytes"; x_bytes "int_to_bytes";
   x_label "_aj_sf_int_band";    x_bytes "int_band";
   x_label "_aj_sf_int_bor";     x_bytes "int_bor";
@@ -136,6 +144,7 @@ def aot_jets_rodata = asm_pack_items [
   x_label "_aj_pr_bytes_len";    x_bytes "bytes.len";
   x_label "_aj_pr_bytes_at";     x_bytes "bytes.at";
   x_label "_aj_pr_bytes_slice";  x_bytes "bytes.slice";
+  x_label "_aj_pr_bytes_find";   x_bytes "bytes.find";
   x_label "_aj_pr_bytes_concat"; x_bytes "bytes.concat";
   x_label "_aj_pr_bytes_eq";     x_bytes "bytes.eq";
   x_label "_aj_pr_tree_eq";      x_bytes "tree.eq";
@@ -2643,7 +2652,7 @@ def aot_type_helpers_code = asm_pack_items [
   x_label "_aoc_4"; x_mov_imm64 rax 4; x_ret;
   x_label "_aoc_5"; x_mov_imm64 rax 5; x_ret;
 
-  -- _aot_prim_class(rdi = pname_h) -> rax = 1..10 | 0
+  -- _aot_prim_class(rdi = pname_h) -> rax = 1..11 | 0
   x_label "_aot_prim_class";
   x_push r12; x_push r13;
   x_call "_vm_coerce_bytes"; x_test_rr rdx rdx; x_jz "_apc_0";
@@ -2652,6 +2661,7 @@ def aot_type_helpers_code = asm_pack_items [
   x_cmp_ri r13 7;  x_jz "_apc_l7";
   x_cmp_ri r13 8;  x_jz "_apc_l8";
   x_cmp_ri r13 9;  x_jz "_apc_l9";
+  x_cmp_ri r13 10; x_jz "_apc_l10";
   x_cmp_ri r13 11; x_jz "_apc_l11";
   x_cmp_ri r13 12; x_jz "_apc_l12";
   x_label "_apc_0"; x_mov_imm64 rax 0; x_pop r13; x_pop r12; x_ret;
@@ -2679,6 +2689,9 @@ def aot_type_helpers_code = asm_pack_items [
   x_mov_rr rdi r12; x_mov_abs64 rsi "_aj_pr_bytes_len"; x_mov_imm64 rdx 9; x_call "_str_eq_lit"; x_test_rr rax rax; x_jnz "_apc_5";
   x_mov_rr rdi r12; x_mov_abs64 rsi "_aj_pr_tree_size"; x_mov_imm64 rdx 9; x_call "_str_eq_lit"; x_test_rr rax rax; x_jnz "_apc_10";
   x_jmp "_apc_0";
+  x_label "_apc_l10";
+  x_mov_rr rdi r12; x_mov_abs64 rsi "_aj_pr_bytes_find"; x_mov_imm64 rdx 10; x_call "_str_eq_lit"; x_test_rr rax rax; x_jnz "_apc_11";
+  x_jmp "_apc_0";
   x_label "_apc_l11";
   x_mov_rr rdi r12; x_mov_abs64 rsi "_aj_pr_bytes_slice"; x_mov_imm64 rdx 11; x_call "_str_eq_lit"; x_test_rr rax rax; x_jnz "_apc_7";
   x_jmp "_apc_0";
@@ -2697,6 +2710,7 @@ def aot_type_helpers_code = asm_pack_items [
   x_label "_apc_8";  x_mov_imm64 rax 8;  x_pop r13; x_pop r12; x_ret;
   x_label "_apc_9";  x_mov_imm64 rax 9;  x_pop r13; x_pop r12; x_ret;
   x_label "_apc_10"; x_mov_imm64 rax 10; x_pop r13; x_pop r12; x_ret;
+  x_label "_apc_11"; x_mov_imm64 rax 11; x_pop r13; x_pop r12; x_ret;
 
   -- _aot_std_sig(rdi = cname_h) -> rax = arity(1..3|0), rdx = packed_ptys (3b/arg), rcx = rty
   x_label "_aot_std_sig";
@@ -2711,6 +2725,10 @@ def aot_type_helpers_code = asm_pack_items [
   x_cmp_ri r13 10; x_jz "_ass_l10";
   x_cmp_ri r13 11; x_jz "_ass_l11";
   x_cmp_ri r13 12; x_jz "_ass_l12";
+  x_cmp_ri r13 14; x_jz "_ass_l14";
+  x_cmp_ri r13 16; x_jz "_ass_l16";
+  x_cmp_ri r13 17; x_jz "_ass_l17";
+  x_cmp_ri r13 19; x_jz "_ass_l19";
   x_label "_ass_0"; x_mov_imm64 rax 0; x_pop r13; x_pop r12; x_ret;
   x_label "_ass_l6";
   x_mov_rr rdi r12; x_mov_abs64 rsi "_aj_sf_kv_get"; x_mov_imm64 rdx 6; x_call "_str_eq_lit"; x_test_rr rax rax; x_jnz "_ass_tt_t";
@@ -2742,13 +2760,28 @@ def aot_type_helpers_code = asm_pack_items [
   x_jmp "_ass_0";
   x_label "_ass_l10";
   x_mov_rr rdi r12; x_mov_abs64 rsi "_aj_sf_bytes_join"; x_mov_imm64 rdx 10; x_call "_str_eq_lit"; x_test_rr rax rax; x_jnz "_ass_tt_t";
+  x_mov_rr rdi r12; x_mov_abs64 rsi "_aj_sf_bytes_find"; x_mov_imm64 rdx 10; x_call "_str_eq_lit"; x_test_rr rax rax; x_jnz "_ass_ss_i";
   x_jmp "_ass_0";
   x_label "_ass_l11";
   x_mov_rr rdi r12; x_mov_abs64 rsi "_aj_sf_list_append"; x_mov_imm64 rdx 11; x_call "_str_eq_lit"; x_test_rr rax rax; x_jnz "_ass_tt_t";
+  x_mov_rr rdi r12; x_mov_abs64 rsi "_aj_sf_list_concat"; x_mov_imm64 rdx 11; x_call "_str_eq_lit"; x_test_rr rax rax; x_jnz "_ass_t_t";
   x_mov_rr rdi r12; x_mov_abs64 rsi "_aj_sf_bytes_slice"; x_mov_imm64 rdx 11; x_call "_str_eq_lit"; x_test_rr rax rax; x_jnz "_ass_sii_t";
   x_jmp "_ass_0";
   x_label "_ass_l12";
   x_mov_rr rdi r12; x_mov_abs64 rsi "_aj_sf_int_to_bytes"; x_mov_imm64 rdx 12; x_call "_str_eq_lit"; x_test_rr rax rax; x_jnz "_ass_i_t";
+  x_mov_rr rdi r12; x_mov_abs64 rsi "_aj_sf_bytes_to_int"; x_mov_imm64 rdx 12; x_call "_str_eq_lit"; x_test_rr rax rax; x_jnz "_ass_t_t";
+  x_jmp "_ass_0";
+  x_label "_ass_l14";
+  x_mov_rr rdi r12; x_mov_abs64 rsi "_aj_sf_bytes_contains"; x_mov_imm64 rdx 14; x_call "_str_eq_lit"; x_test_rr rax rax; x_jnz "_ass_ss_b";
+  x_jmp "_ass_0";
+  x_label "_ass_l16";
+  x_mov_rr rdi r12; x_mov_abs64 rsi "_aj_sf_bytes_slice_from"; x_mov_imm64 rdx 16; x_call "_str_eq_lit"; x_test_rr rax rax; x_jnz "_ass_si_t";
+  x_jmp "_ass_0";
+  x_label "_ass_l17";
+  x_mov_rr rdi r12; x_mov_abs64 rsi "_aj_sf_bytes_starts_with"; x_mov_imm64 rdx 17; x_call "_str_eq_lit"; x_test_rr rax rax; x_jnz "_ass_ss_b";
+  x_jmp "_ass_0";
+  x_label "_ass_l19";
+  x_mov_rr rdi r12; x_mov_abs64 rsi "_aj_sf_parse_source_items"; x_mov_imm64 rdx 19; x_call "_str_eq_lit"; x_test_rr rax rax; x_jnz "_ass_t_t";
   x_jmp "_ass_0";
   -- Signatures: packed_ptys = p0 | (p1<<3) | (p2<<6); 0=#tree, 1=#int, 2=#bool, 3=#bytes
   x_label "_ass_t_i";   x_mov_imm64 rax 1; x_mov_imm64 rdx 0;  x_mov_imm64 rcx 1; x_pop r13; x_pop r12; x_ret;
@@ -2762,6 +2795,9 @@ def aot_type_helpers_code = asm_pack_items [
   x_label "_ass_it_t";  x_mov_imm64 rax 2; x_mov_imm64 rdx 1;  x_mov_imm64 rcx 0; x_pop r13; x_pop r12; x_ret;
   x_label "_ass_ii_i";  x_mov_imm64 rax 2; x_mov_imm64 rdx 9;  x_mov_imm64 rcx 1; x_pop r13; x_pop r12; x_ret;
   x_label "_ass_si_i";  x_mov_imm64 rax 2; x_mov_imm64 rdx 11; x_mov_imm64 rcx 1; x_pop r13; x_pop r12; x_ret;
+  x_label "_ass_si_t";  x_mov_imm64 rax 2; x_mov_imm64 rdx 11; x_mov_imm64 rcx 0; x_pop r13; x_pop r12; x_ret;
+  x_label "_ass_ss_i";  x_mov_imm64 rax 2; x_mov_imm64 rdx 27; x_mov_imm64 rcx 1; x_pop r13; x_pop r12; x_ret;
+  x_label "_ass_ss_b";  x_mov_imm64 rax 2; x_mov_imm64 rdx 27; x_mov_imm64 rcx 2; x_pop r13; x_pop r12; x_ret;
   x_label "_ass_ttt_t"; x_mov_imm64 rax 3; x_mov_imm64 rdx 0;  x_mov_imm64 rcx 0; x_pop r13; x_pop r12; x_ret;
   x_label "_ass_sii_t"; x_mov_imm64 rax 3; x_mov_imm64 rdx 75; x_mov_imm64 rcx 0; x_pop r13; x_pop r12; x_ret;
 
@@ -3085,6 +3121,7 @@ def jet_aot_collect_hints_code = asm_pack_items [
   x_cmp_ri rax 9;  x_jz "_ache_pr_tt";
   x_cmp_ri rax 4;  x_jz "_ache_pr_t";
   x_cmp_ri rax 10; x_jz "_ache_pr_t";
+  x_cmp_ri rax 11; x_jz "_ache_pr_ss";
   x_jmp "_ache_pr_args";
   x_label "_ache_pr_i";
   x_load_disp rdi rsp 0; x_call "_pk_unpack1"; x_test_rr rcx rcx; x_jz "_ache_pr_args";
@@ -3105,6 +3142,11 @@ def jet_aot_collect_hints_code = asm_pack_items [
   x_store_disp rsp 8 rdx;
   x_mov_rr rdi rax; x_mov_imm64 rsi 3; x_mov_rr rdx rbx; x_call "_aot_hint_var";
   x_load_disp rdi rsp 8; x_mov_imm64 rsi 1; x_mov_rr rdx rax; x_call "_aot_hint_var"; x_mov_rr rbx rax; x_jmp "_ache_pr_args";
+  x_label "_ache_pr_ss";
+  x_load_disp rdi rsp 0; x_call "_pk_unpack2"; x_test_rr rcx rcx; x_jz "_ache_pr_args";
+  x_store_disp rsp 8 rdx;
+  x_mov_rr rdi rax; x_mov_imm64 rsi 3; x_mov_rr rdx rbx; x_call "_aot_hint_var";
+  x_load_disp rdi rsp 8; x_mov_imm64 rsi 3; x_mov_rr rdx rax; x_call "_aot_hint_var"; x_mov_rr rbx rax; x_jmp "_ache_pr_args";
   x_label "_ache_pr_tt";
   x_load_disp rdi rsp 0; x_call "_pk_unpack2"; x_test_rr rcx rcx; x_jz "_ache_pr_args";
   x_store_disp rsp 8 rdx;
@@ -8050,8 +8092,12 @@ def jet_mc_plan_aot_slots_code = asm_pack_items [
   x_mov_rr rdi rax; x_call "_vm_unpack_pair"; x_test_rr rcx rcx; x_jz "_ajce_fb";
   x_test_rr rdx rdx; x_jz "_ajce_ok";
   x_mov_rr rdi rdx; x_call "_pk_unpack1"; x_test_rr rcx rcx; x_jz "_ajce_ok";
-  x_mov_rr rdi rax; x_mov_abs64 rsi "_aj_s_c_str"; x_mov_imm64 rdx 5;
+  x_mov_rr rbx rax;
+  x_mov_rr rdi rbx; x_mov_abs64 rsi "_aj_s_c_str"; x_mov_imm64 rdx 5;
+  x_call "_pk_tag_eq"; x_test_rr rax rax; x_jnz "_ajce_var_lit";
+  x_mov_rr rdi rbx; x_mov_abs64 rsi "_aj_s_c_rose0"; x_mov_imm64 rdx 7;
   x_call "_pk_tag_eq"; x_test_rr rax rax; x_jz "_ajce_ok";
+  x_label "_ajce_var_lit";
   x_mov_rr rdi rdx; x_call "_pk_unpack1"; x_test_rr rcx rcx; x_jz "_ajce_ok";
   x_mov_rr rdi rax; x_mov_rr rsi r12; x_call "_aj_intern_lit"; x_jmp "_ajce_ret";
 

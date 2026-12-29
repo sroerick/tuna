@@ -20,6 +20,10 @@ def dec_scale15 = 1000000000000000
 
 def dec_max_int = 9223372036854775807
 
+def dec_min_int = -9223372036854775807 - 1
+
+def dec_half_max_u = 4611686018427387904
+
 def all_digits s =
   let n = bytes_len s in
   let rec go i =
@@ -105,7 +109,7 @@ def mul_div_slow_ordered a b d =
   go <"ms" | 0, 0, 0, rb, a>
 
 export def mul_div_slow a b d =
-  if a == 0 || b == 0 then <0, 0>
+  if d <= 0 || a == 0 || b == 0 then <0, 0>
   else if a <= b then mul_div_slow_ordered a b d
   else mul_div_slow_ordered b a d
 
@@ -214,16 +218,36 @@ def round_half_up_qr qr d =
   | _ -> 0
 
 export def mul_div_u a b d =
-  if a == 0 || b == 0 then 0
+  if d <= 0 || a == 0 || b == 0 then 0
   else round_half_up_qr (mul_div_rem_u a b d) d
+
+def mul_div_min_one other d neg =
+  if other == 0 then <"ok" | 0>
+  else if other == dec_min_int then <"err" | "overflow">
+  else
+    let ub = abs_int other in
+    let <q1, r1> = mul_div_rem_u dec_half_max_u ub d in
+    if q1 >= dec_half_max_u then
+      if q1 == dec_half_max_u && r1 == 0 && neg then <"ok" | dec_min_int>
+      else <"err" | "overflow">
+    else
+      let <q, r> = md_dub q1 r1 d in
+      let mag = round_half_up_qr (<q, r>) d in
+      if neg then <"ok" | 0 - mag>
+      else <"ok" | mag>
 
 export def mul_div a b d =
   if d <= 0 then <"err" | "non_positive_denominator">
+  else if a == 0 || b == 0 then <"ok" | 0>
   else
     let neg = (a < 0 && b > 0) || (a > 0 && b < 0) in
-    let mag = mul_div_u (abs_int a) (abs_int b) d in
-    if neg then <"ok" | 0 - mag>
-    else <"ok" | mag>
+    cond
+    | a == dec_min_int -> mul_div_min_one b d neg
+    | b == dec_min_int -> mul_div_min_one a d neg
+    | _ ->
+        let mag = mul_div_u (abs_int a) (abs_int b) d in
+        if neg then <"ok" | 0 - mag>
+        else <"ok" | mag>
 
 def apply_round_mag q r d neg mode =
   if r == 0 then <"ok" | (if neg then 0 - q else q)>
@@ -384,7 +408,10 @@ export def dec_to_string d =
   let c = dec_coeff d in
   let s = max_int 0 (dec_scale d) in
   let prefix = if c < 0 then "-" else "" in
-  let dg = int_to_bytes (abs_int c) in
+  let dg =
+    if c == dec_min_int then "9223372036854775808"
+    else int_to_bytes (abs_int c)
+  in
   let n = bytes_len dg in
   cond
   | s == 0 -> prefix ++ dg
@@ -393,6 +420,28 @@ export def dec_to_string d =
       let split = n - s in
       prefix ++ bytes_slice dg 0 split ++ "." ++ bytes_slice dg split s
 
+def dec_rescale_down c diff s =
+  cond
+  | diff > 19 -> <"dec" | 0, s>
+  | diff == 19 ->
+      let rc =
+        cond
+        | c >= 5000000000000000000 -> 1
+        | c <= -5000000000000000000 -> -1
+        | _ -> 0
+      in
+      <"dec" | rc, s>
+  | _ ->
+      let factor = pow10_int diff in
+      let neg = c < 0 in
+      let mag =
+        if c == dec_min_int then
+          round_half_up_qr (<0 - (c / factor), 0 - (c % factor)>) factor
+        else mul_div_u (abs_int c) 1 factor
+      in
+      let rc = if neg then 0 - mag else mag in
+      <"dec" | rc, s>
+
 export def dec_rescale d new_scale =
   let s = max_int 0 new_scale in
   let c = dec_coeff d in
@@ -400,12 +449,7 @@ export def dec_rescale d new_scale =
   cond
   | s == cur_s -> <"dec" | c, s>
   | s > cur_s -> <"dec" | c * pow10_int (s - cur_s), s>
-  | _ ->
-      let factor = pow10_int (cur_s - s) in
-      let neg = c < 0 in
-      let mag = mul_div_u (abs_int c) 1 factor in
-      let rc = if neg then 0 - mag else mag in
-      <"dec" | rc, s>
+  | _ -> dec_rescale_down c (cur_s - s) s
 
 export def dec_neg d = <"dec" | 0 - dec_coeff d, dec_scale d>
 
@@ -543,4 +587,10 @@ spec core_decimal
          && dec_div (dec_from_int 1) (dec_from_int 0) 4 == <"err" | "div_by_zero">
          && dec_coeff (dec_abs b) == 40
          && dec_coeff (dec_neg a) == (-1234)
+         && dec_rescale (dec_make 12345 64) 0 == <"dec" | 0, 0>
+         && dec_rescale (dec_make 5000000000000000000 19) 0 == <"dec" | 1, 0>
+         && dec_to_string (dec_make dec_min_int 2) == "-92233720368547758.08"
+         && mul_div dec_min_int 1 2 == <"ok" | (-4611686018427387904)>
+         && mul_div dec_min_int 1 1 == <"ok" | dec_min_int>
+         && mul_div_u 10 20 0 == 0
      | _ -> false)

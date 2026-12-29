@@ -184,30 +184,59 @@ def eg_union eg a b =
       let nt1 = trie_set nt keep (merge_enode_lists ns_drop ns_keep) in
       <true, <"eg" | pt1, nt1, hc, nid, dt, dm, nd, rts>>
 
-def rec canon_list pt cid xs acc hc =
+def rec canon_list pt cid xs acc hc merges =
   match xs with
-  | [] -> <list_rev acc, hc>
+  | [] -> <list_rev acc, <hc, merges>>
   | h :: t ->
       let nc = canon_enode pt h in
       let kh = prim("tree.hash", nc) in
-      let hc1 = hmap_set kh (h_pfx kh) cid hc in
-      canon_list pt cid t (enode_list_add nc acc) hc1
+      let ki = h_pfx kh in
+      match hmap_get kh ki hc with
+      | <"some" | prev_cid> ->
+          let merges1 =
+            match uf_find pt prev_cid == cid with
+            | true -> merges
+            | false -> <prev_cid, cid> :: merges
+          in
+          canon_list pt cid t (enode_list_add nc acc) hc merges1
+      | _ ->
+          let hc1 = hmap_set kh ki cid hc in
+          canon_list pt cid t (enode_list_add nc acc) hc1 merges
 
-def rec rebuild_classes pt nt cid n_cls acc_nt hc =
+def rec rebuild_classes pt nt cid n_cls acc_nt hc merges =
   match cid >= n_cls with
-  | true -> <acc_nt, hc>
+  | true -> <acc_nt, <hc, merges>>
   | false ->
       match uf_find pt cid == cid with
-      | false -> rebuild_classes pt nt (cid + 1) n_cls acc_nt hc
+      | false -> rebuild_classes pt nt (cid + 1) n_cls acc_nt hc merges
       | true ->
           let ns = match trie_get nt cid with | <"some" | xs> -> xs | _ -> [] in
-          let <ns1, hc1> = canon_list pt cid ns [] hc in
-          rebuild_classes pt nt (cid + 1) n_cls (trie_set acc_nt cid ns1) hc1
+          let <ns1, <hc1, merges1>> = canon_list pt cid ns [] hc merges in
+          rebuild_classes pt nt (cid + 1) n_cls (trie_set acc_nt cid ns1) hc1 merges1
 
-def eg_rebuild eg =
+def rec apply_congruence_merges eg merges any_merged =
+  match merges with
+  | [] -> <any_merged, eg>
+  | <a, b> :: rest ->
+      let <did, eg1> = eg_union eg a b in
+      apply_congruence_merges eg1 rest (any_merged || did)
+
+def rec eg_rebuild_loop eg rem =
   let <"eg" | pt, nt, _, nid, dt, dm, nd, rts> = eg in
-  let <nt1, hc1> = rebuild_classes pt nt 0 nid nt <> in
-  <"eg" | pt, nt1, hc1, nid, dt, dm, nd, rts>
+  let <nt1, <hc1, merges>> = rebuild_classes pt nt 0 nid nt <> [] in
+  let eg1 = <"eg" | pt, nt1, hc1, nid, dt, dm, nd, rts> in
+  match merges with
+  | [] -> eg1
+  | _ ->
+      (match rem <= 0 with
+       | true -> eg1
+       | false ->
+           let <did, eg2> = apply_congruence_merges eg1 merges false in
+           match did with
+           | true -> eg_rebuild_loop eg2 (rem - 1)
+           | false -> eg2)
+
+def eg_rebuild eg = eg_rebuild_loop eg 8
 
 def eg_new =
   let eg0 = <"eg" | trie_empty, trie_empty, <>, 0, trie_empty, <>, 0, <0, <0, 0>>> in
@@ -403,7 +432,7 @@ def collect_one_f ctx cid r f acc =
     | true -> push_k_acts cid (k_payloads nt f) a3
     | false -> a3
   in
-  match assoc with
+  match assoc && f != cid && r != cid with
   | true ->
       let ar = collect_b_assoc_r cid r (b_pairs nt f) a4 in
       collect_b_assoc_l cid f (b_pairs nt r) ar
@@ -595,21 +624,28 @@ def rec compute_costs eg rem cost_tbl =
 
 def rec extract_cid eg cost_tbl depth cid =
   match depth <= 0 with
-  | true -> <>
+  | true -> <"err" | "max_depth">
   | false ->
       let r = eg_find eg cid in
       let <"eg" | _, _, _, _, dt, _, _, _> = eg in
       match trie_get cost_tbl r with
-      | <"some" | <_, <"l" |>>> -> <>
+      | <"some" | <_, <"l" |>>> -> <"ok" | <>>
       | <"some" | <_, <"d" | did>>> ->
           (match trie_get dt did with
-           | <"some" | <t, _>> -> t
-           | _ -> <>)
+           | <"some" | <t, _>> -> <"ok" | t>
+           | _ -> <"err" | "missing_data">)
       | <"some" | <_, <"s" | a>>> ->
-          <extract_cid eg cost_tbl (depth - 1) a>
+          (match extract_cid eg cost_tbl (depth - 1) a with
+           | <"ok" | ta> -> <"ok" | <ta>>
+           | err -> err)
       | <"some" | <_, <"f" | a, b>>> ->
-          <extract_cid eg cost_tbl (depth - 1) a, extract_cid eg cost_tbl (depth - 1) b>
-      | _ -> <>
+          (match extract_cid eg cost_tbl (depth - 1) a with
+           | <"ok" | ta> ->
+               (match extract_cid eg cost_tbl (depth - 1) b with
+                | <"ok" | tb> -> <"ok" | <ta, tb>>
+                | err -> err)
+           | err -> err)
+      | _ -> <"err" | "unconverged_cost">
 
 -- --- 7. Public API: E-Graph Optimization & Closed-Loop `evolve_tree` ---
 
@@ -617,10 +653,14 @@ export def egraph_optimize_with_stats max_iters assoc tree =
   let sz_before = prim("tree.size", tree) in
   let <root_id, eg1> = eg_insert_safe eg_new tree in
   let <eg2, <iters, merges>> = saturate_loop eg1 max_iters 0 0 assoc 96 in
-  let ct = compute_costs eg2 12 trie_empty in
-  let out = extract_cid eg2 ct 128 root_id in
-  let sz_after = prim("tree.size", out) in
   let <"eg" | _, _, _, n_cls, _, _, _, _> = eg2 in
+  let ct = compute_costs eg2 (min_int 128 (n_cls + 1)) trie_empty in
+  let out =
+    match extract_cid eg2 ct 128 root_id with
+    | <"ok" | extracted> -> extracted
+    | _ -> tree
+  in
+  let sz_after = prim("tree.size", out) in
   <"eg_opt" | out, <"eg_stats" | sz_before, sz_after, sz_before - sz_after, n_cls, iters, merges>>
 
 export def egraph_optimize tree =

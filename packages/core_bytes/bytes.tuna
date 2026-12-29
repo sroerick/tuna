@@ -31,6 +31,7 @@ spec core_bytes
     && vlq_encode 128 == "\x81\x00"
     && vlq_encode 16384 == "\x81\x80\x00"
     && vlq_decode "\x81\x80\x00\x42" 0 == <"ok" | 16384, 3>
+    && (match vlq_decode "\x00" (-1) with | <"err" | _> -> true | _ -> false)
   accept "reader and writer cursors round-trip" =
     let w =
       writer_new
@@ -71,6 +72,10 @@ spec core_bytes
     && base64_decode "Zm9vYmFy" == <"ok" | "foobar">
     && base64_decode "Zg==" == <"ok" | "f">
     && base64_decode "Zm8=" == <"ok" | "fo">
+    && (match base64_decode "Zg==Zm9v" with | <"err" | _> -> true | _ -> false)
+    && (match base64_decode "Zm8=Zm9v" with | <"err" | _> -> true | _ -> false)
+    && (match base64_decode "Zh==" with | <"err" | _> -> true | _ -> false)
+    && (match base64_decode "Zm9=" with | <"err" | _> -> true | _ -> false)
   accept "u64_be, u64_le, read_u64_be, read_u64_le including 64-bit negative and EOF" =
     let neg_f64 = -4616189618054758400 in
     let min_i64 = -9223372036854775807 - 1 in
@@ -288,7 +293,7 @@ export def vlq_encode n =
 export def vlq_decode bs off =
   let len = bytes_len bs in
   let rec go i acc count =
-    match i >= len || count > 8 with
+    match i < 0 || i >= len || count > 8 with
     | true -> <"err" | "unterminated VLQ">
     | false ->
         let b = bytes_at bs i in
@@ -514,8 +519,14 @@ export def base64_decode s =
             | false ->
                 match c2 == 61 && c3 == 61 with
                 | true ->
-                    let n = v0 * 262144 + v1 * 4096 in
-                    go (i + 4) (byte_of (n / 65536) :: acc)
+                    (match i + 4 != len with
+                     | true -> <"err" | "mid-stream base64 padding">
+                     | false ->
+                         (match v1 % 16 != 0 with
+                          | true -> <"err" | "non-zero base64 pad bits">
+                          | false ->
+                              let n = v0 * 262144 + v1 * 4096 in
+                              go (i + 4) (byte_of (n / 65536) :: acc)))
                 | false ->
                     let v2 = b64_val c2 in
                     match v2 < 0 with
@@ -523,8 +534,14 @@ export def base64_decode s =
                     | false ->
                         match c3 == 61 with
                         | true ->
-                            let n = v0 * 262144 + v1 * 4096 + v2 * 64 in
-                            go (i + 4) ((byte_of (n / 65536) ++ byte_of ((n / 256) % 256)) :: acc)
+                            (match i + 4 != len with
+                             | true -> <"err" | "mid-stream base64 padding">
+                             | false ->
+                                 (match v2 % 4 != 0 with
+                                  | true -> <"err" | "non-zero base64 pad bits">
+                                  | false ->
+                                      let n = v0 * 262144 + v1 * 4096 + v2 * 64 in
+                                      go (i + 4) ((byte_of (n / 65536) ++ byte_of ((n / 256) % 256)) :: acc)))
                         | false ->
                             let v3 = b64_val c3 in
                             match v3 < 0 with

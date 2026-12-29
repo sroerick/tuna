@@ -1,6 +1,6 @@
 -- Native source frontend for the Tuna typing library (single-file & multi-package).
 import "core/std" [
-  list_len, list_rev, list_map, list_any, kv_get, kv_set,
+  list_len, list_rev, kv_get, kv_set,
   int_to_bytes, bytes_starts_with, bytes_slice_from, bytes_to_int, bytes_find
 ]
 import "core/typing" [
@@ -27,23 +27,6 @@ def rec apply_args fn_expr args =
   | [] -> fn_expr
   | a :: rest -> apply_args (te_app fn_expr a) rest
 
-def rec lower_expr_list lower items =
-  match items with
-  | [] -> ok_r []
-  | h :: t ->
-      let? lh = lower h in
-      let? lt = lower_expr_list lower t in
-      ok_r (lh :: lt)
-
-def rec lower_field_list lower fields =
-  match fields with
-  | [] -> ok_r []
-  | <k, v> :: rest ->
-      let? lv = lower v in
-      let? lr = lower_field_list lower rest in
-      ok_r (<k, lv> :: lr)
-  | _ -> err_r "invalid record field"
-
 def rec fold_rose_args args =
   match args with
   | [] -> te_leaf
@@ -62,39 +45,6 @@ def rec wrap_checked_args args body =
   match args with
   | [] -> body
   | a :: rest -> te_app (te_lam "$pa" (wrap_checked_args rest body)) a
-
-def lower_prim lower name args =
-  match name == "tree.step" with
-  | true ->
-      let? largs = lower_expr_list lower args in
-      let n = list_len largs in
-      (match n == 2 with
-       | true -> ok_r (apply_args (te_var "__prim_2_step") largs)
-       | false ->
-           (match n == 3 with
-            | true -> ok_r (apply_args (te_var "__prim_3_step") largs)
-            | false ->
-                (match n == 1 with
-                 | true -> ok_r (wrap_checked_args largs (prim_ret_expr ty_tree))
-                 | false -> err_r "wrong arity for primitive tree.step")))
-  | false ->
-      (match prim_sig name with
-       | <"some" | arity, helper, ret_ty> ->
-           let? largs = lower_expr_list lower args in
-           let n = list_len largs in
-           (match arity == 0 && n == 0 with
-            | true -> ok_r (te_app (te_var helper) te_leaf)
-            | false ->
-                (match arity == 0 && n == 1 with
-                 | true -> ok_r (apply_args (te_var helper) largs)
-                 | false ->
-                     (match n == arity with
-                      | true -> ok_r (apply_args (te_var helper) largs)
-                      | false ->
-                          (match n == 1 && arity > 1 with
-                           | true -> ok_r (wrap_checked_args largs (prim_ret_expr ret_ty))
-                           | false -> err_r ("wrong arity for primitive " ++ name)))))
-       | _ -> err_r ("unsupported primitive " ++ name))
 
 def seq_check check_expr cont = te_app (te_lam "$_" cont) check_expr
 
@@ -119,9 +69,9 @@ def rec lower_pat pat val_expr cont =
         match ps with
         | [] -> inner
         | p :: rest ->
-            lower_pat p (te_app (te_var "__tree_any") val_expr) (go rest inner)
+            go rest (lower_pat p (te_app (te_var "__tree_any") val_expr) inner)
       in
-      seq_check (te_ann val_expr ty_tree) (go pats cont)
+      seq_check (te_ann val_expr ty_tree) (go (list_rev pats) cont)
   | <"p_list" | []> -> seq_check (te_binop "==" val_expr (te_list [])) cont
   | <"p_list" | p :: rest> ->
       let h = te_app (te_var "__list_head") val_expr in
@@ -135,148 +85,177 @@ def rec lower_pat pat val_expr cont =
         (lower_pat ph (te_var "$lh") (lower_pat pt (te_var "$lt") cont))) t)) h
   | _ -> cont
 
-def lower_match_arms lower sc_var arms =
-  let lower_one arm =
-    match arm with
-    | <"arm" | pat, guard_opt, body> ->
-        let? lb = lower body in
-        let guarded =
+def rec lower_expr depth node =
+  let rec lower_list d items acc =
+    match items with
+    | [] -> ok_r (list_rev acc)
+    | h :: t ->
+        let? lh = lower_expr d h in
+        lower_list d t (lh :: acc)
+  in
+  let rec lower_fields d fields acc =
+    match fields with
+    | [] -> ok_r (list_rev acc)
+    | <k, v> :: rest ->
+        let? lv = lower_expr d v in
+        lower_fields d rest (<k, lv> :: acc)
+    | _ -> err_r "invalid record field"
+  in
+  let rec combine_rev xs cur =
+    match xs with
+    | [] -> ok_r cur
+    | prev :: rest -> combine_rev rest (te_if (te_bool true) prev cur)
+  in
+  let rec map_arms d sc_var xs acc =
+    match xs with
+    | [] ->
+        (match acc with
+         | [] -> err_r "empty match"
+         | last :: earlier -> combine_rev earlier last)
+    | <"arm" | pat, guard_opt, body> :: rest ->
+        let? lb = lower_expr d body in
+        let? gb =
           match guard_opt with
           | <> -> ok_r lb
           | <g> ->
-              let? lg = lower g in
+              let? lg = lower_expr d g in
               ok_r (seq_check (te_ann lg ty_bool) lb)
           | _ -> ok_r lb
         in
-        let? gb = guarded in
-        ok_r (lower_pat pat sc_var gb)
+        map_arms d sc_var rest (lower_pat pat sc_var gb :: acc)
     | _ -> err_r "invalid match arm"
   in
-  let rec combine xs =
-    match xs with
-    | [single] -> ok_r single
-    | first :: rest ->
-        let? tail = combine rest in
-        ok_r (te_if (te_bool true) first tail)
-    | [] -> err_r "empty match"
-  in
-  let rec map_arms xs acc =
-    match xs with
-    | [] -> combine (list_rev acc)
-    | a :: rest ->
-        let? la = lower_one a in
-        map_arms rest (la :: acc)
-  in
-  map_arms arms []
-
-def lower_rec_def lower name params val body =
-  match params with
-  | p :: more ->
-      let? lv = lower val in
-      let? lb = lower body in
-      ok_r (te_let_rec name p (lambda_params more lv) lb)
-  | [] ->
-      (match val with
-       | <"e_fn" | p :: more, fbody> ->
-           let? lf = lower fbody in
-           let? lb = lower body in
-           ok_r (te_let_rec name p (lambda_params more lf) lb)
-       | _ -> err_r "recursive definitions need a function parameter")
-
-def lower_expr depth node =
-  let rec go d e =
-    let sub x = go (d + 1) x in
-    match e with
-    | <"e_num" | n> -> ok_r (te_nat n)
-    | <"e_str" | s> -> ok_r (te_string s)
-    | <"e_kw" | s> -> ok_r (te_string s)
-    | <"e_bool" | b> -> ok_r (te_bool b)
-    | <"e_leaf" |> -> ok_r te_leaf
-    | <"e_var" | name> -> ok_r (te_var name)
-    | <"e_stem" | a> ->
-        let? la = sub a in
-        ok_r (te_stem la)
-    | <"e_fork" | a, b> ->
-        let? la = sub a in
-        let? lb = sub b in
-        ok_r (te_fork la lb)
-    | <"e_rose" | tag, args> ->
-        let? largs = lower_expr_list sub args in
-        ok_r (te_fork (te_string tag) (fold_rose_args largs))
-    | <"e_list" | items> ->
-        let? litems = lower_expr_list sub items in
-        ok_r (te_list litems)
-    | <"e_cons" | h, t> ->
-        let? lh = sub h in
-        let? lt = sub t in
-        ok_r (te_app (te_app (te_var "__list_cons") lh) lt)
-    | <"e_record" | fields> ->
-        let? lfields = lower_field_list sub fields in
-        ok_r (te_record lfields)
-    | <"e_field" | lhs, field> ->
-        let? ll = sub lhs in
-        ok_r (te_field ll field)
-    | <"e_fn" | params, body> ->
-        let? lb = sub body in
-        ok_r (lambda_params params lb)
-    | <"e_app" | f, x> ->
-        let? lf = sub f in
-        let? lx = sub x in
-        ok_r (te_app lf lx)
-    | <"e_binop" | op, a, b> ->
-        let? la = sub a in
-        let? lb = sub b in
-        ok_r (te_binop op la lb)
-    | <"e_not" | a> ->
-        let? la = sub a in
-        ok_r (te_if la (te_bool false) (te_bool true))
-    | <"e_neg" | a> ->
-        let? la = sub a in
-        ok_r (te_binop "-" (te_nat 0) la)
-    | <"e_prim" | name, args> -> lower_prim sub name args
-    | <"e_let" | name, true, params, val, body> ->
-        lower_rec_def sub name params val body
-    | <"e_let" | name, false, params, val, body> ->
-        let? lv = sub val in
-        let? lb = sub body in
-        ok_r (te_let name (lambda_params params lv) lb)
-    | <"e_let_pat" | pat, val, body> ->
-        let vn = "$lp" ++ int_to_bytes d in
-        let? lv = sub val in
-        let? lb = sub body in
-        ok_r (te_app (te_lam vn (lower_pat pat (te_var vn) lb)) lv)
-    | <"e_let_try" | pat, val, body> ->
-        let vn = "$lt" ++ int_to_bytes d in
-        let? lv = sub val in
-        let? lb = sub body in
-        ok_r (te_app (te_lam vn
-          (lower_pat pat (te_app (te_var "__tree_any") (te_var vn)) (te_ann lb ty_tree)))
-          (te_ann lv ty_tree))
-    | <"e_match" | scrut, arms> ->
-        let vn = "$sc" ++ int_to_bytes d in
-        let? ls = sub scrut in
-        let? body = lower_match_arms sub (te_var vn) arms in
-        ok_r (te_app (te_lam vn body) ls)
-    | _ -> err_r "unsupported expression in native checker"
-  in
-  go depth node
+  let d1 = depth + 1 in
+  match node with
+  | <"e_num" | n> -> ok_r (te_nat n)
+  | <"e_str" | s> -> ok_r (te_string s)
+  | <"e_kw" | s> -> ok_r (te_string s)
+  | <"e_bool" | b> -> ok_r (te_bool b)
+  | <"e_leaf" |> -> ok_r te_leaf
+  | <"e_var" | name> -> ok_r (te_var name)
+  | <"e_stem" | a> ->
+      let? la = lower_expr d1 a in
+      ok_r (te_stem la)
+  | <"e_fork" | a, b> ->
+      let? la = lower_expr d1 a in
+      let? lb = lower_expr d1 b in
+      ok_r (te_fork la lb)
+  | <"e_rose" | tag, args> ->
+      let? largs = lower_list d1 args [] in
+      ok_r (te_fork (te_string tag) (fold_rose_args largs))
+  | <"e_list" | items> ->
+      let? litems = lower_list d1 items [] in
+      ok_r (te_list litems)
+  | <"e_cons" | h, t> ->
+      let? lh = lower_expr d1 h in
+      let? lt = lower_expr d1 t in
+      ok_r (te_app (te_app (te_var "__list_cons") lh) lt)
+  | <"e_record" | fields> ->
+      let? lfields = lower_fields d1 fields [] in
+      ok_r (te_record lfields)
+  | <"e_field" | lhs, field> ->
+      let? ll = lower_expr d1 lhs in
+      ok_r (te_field ll field)
+  | <"e_fn" | params, body> ->
+      let? lb = lower_expr d1 body in
+      ok_r (lambda_params params lb)
+  | <"e_app" | f, x> ->
+      let? lf = lower_expr d1 f in
+      let? lx = lower_expr d1 x in
+      ok_r (te_app lf lx)
+  | <"e_binop" | op, a, b> ->
+      let? la = lower_expr d1 a in
+      let? lb = lower_expr d1 b in
+      ok_r (te_binop op la lb)
+  | <"e_not" | a> ->
+      let? la = lower_expr d1 a in
+      ok_r (te_if la (te_bool false) (te_bool true))
+  | <"e_neg" | a> ->
+      let? la = lower_expr d1 a in
+      ok_r (te_binop "-" (te_nat 0) la)
+  | <"e_prim" | name, args> ->
+      (match name == "tree.step" with
+       | true ->
+           let? largs = lower_list d1 args [] in
+           let n = list_len largs in
+           (match n == 2 with
+            | true -> ok_r (apply_args (te_var "__prim_2_step") largs)
+            | false ->
+                (match n == 3 with
+                 | true -> ok_r (apply_args (te_var "__prim_3_step") largs)
+                 | false ->
+                     (match n == 1 with
+                      | true -> ok_r (wrap_checked_args largs (prim_ret_expr ty_tree))
+                      | false -> err_r "wrong arity for primitive tree.step")))
+       | false ->
+           (match prim_sig name with
+            | <"some" | arity, helper, ret_ty> ->
+                let? largs = lower_list d1 args [] in
+                let n = list_len largs in
+                (match arity == 0 && n == 0 with
+                 | true -> ok_r (te_app (te_var helper) te_leaf)
+                 | false ->
+                     (match arity == 0 && n == 1 with
+                      | true -> ok_r (apply_args (te_var helper) largs)
+                      | false ->
+                          (match n == arity with
+                           | true -> ok_r (apply_args (te_var helper) largs)
+                           | false ->
+                               (match n == 1 && arity > 1 with
+                                | true -> ok_r (wrap_checked_args largs (prim_ret_expr ret_ty))
+                                | false -> err_r ("wrong arity for primitive " ++ name)))))
+            | _ -> err_r ("unsupported primitive " ++ name)))
+  | <"e_let" | name, true, params, val, body> ->
+      (match params with
+       | p :: more ->
+           let? lv = lower_expr d1 val in
+           let? lb = lower_expr d1 body in
+           ok_r (te_let_rec name p (lambda_params more lv) lb)
+       | [] ->
+           (match val with
+            | <"e_fn" | p :: more, fbody> ->
+                let? lf = lower_expr d1 fbody in
+                let? lb = lower_expr d1 body in
+                ok_r (te_let_rec name p (lambda_params more lf) lb)
+            | _ -> err_r "recursive definitions need a function parameter"))
+  | <"e_let" | name, false, params, val, body> ->
+      let? lv = lower_expr d1 val in
+      let? lb = lower_expr d1 body in
+      ok_r (te_let name (lambda_params params lv) lb)
+  | <"e_let_pat" | pat, val, body> ->
+      let vn = "$lp" ++ int_to_bytes depth in
+      let? lv = lower_expr d1 val in
+      let? lb = lower_expr d1 body in
+      ok_r (te_app (te_lam vn (lower_pat pat (te_var vn) lb)) lv)
+  | <"e_let_try" | pat, val, body> ->
+      let vn = "$lt" ++ int_to_bytes depth in
+      let? lv = lower_expr d1 val in
+      let? lb = lower_expr d1 body in
+      ok_r (te_app (te_lam vn
+        (lower_pat pat (te_app (te_var "__tree_any") (te_var vn)) (te_ann lb ty_tree)))
+        (te_ann lv ty_tree))
+  | <"e_match" | scrut, arms> ->
+      let vn = "$sc" ++ int_to_bytes depth in
+      let? ls = lower_expr d1 scrut in
+      let? body = map_arms d1 (te_var vn) arms [] in
+      ok_r (te_app (te_lam vn body) ls)
+  | _ -> err_r "unsupported expression in native checker"
 
 -- Keep quantified variables from earlier definitions in a disjoint negative namespace.
 def rec namespace_type ty =
+  let rec map_fs fs acc =
+    match fs with
+    | [] -> list_rev acc
+    | <k, v> :: rest -> map_fs rest (<k, namespace_type v> :: acc)
+    | f :: rest -> map_fs rest (f :: acc)
+  in
   match ty with
   | <"var" | id> when id >= 0 -> ty_var (0 - (id + 1))
   | <"fun" | a, b> -> ty_fun (namespace_type a) (namespace_type b)
   | <"list" | elem> -> ty_list (namespace_type elem)
-  | <"record" | fields> ->
-      ty_record (list_map
-        (fn f -> match f with | <k, v> -> <k, namespace_type v> | _ -> f)
-        fields)
+  | <"record" | fields> -> ty_record (map_fs fields [])
   | <"open_record" | fields, tail> ->
-      <"open_record" |
-        list_map
-          (fn f -> match f with | <k, v> -> <k, namespace_type v> | _ -> f)
-          fields,
-        namespace_type tail>
+      <"open_record" | map_fs fields [], namespace_type tail>
   | _ -> ty
 
 def generalize_top ty =
@@ -287,12 +266,17 @@ def contextual label res =
   | <"err" | msg> -> err_r (label ++ ": " ++ msg)
   | _ -> res
 
-def infer_ast env ast =
+export def infer_ast env ast =
   let? expr = lower_expr 0 ast in
   let top_env = typing_env_extend "__top_barrier__" <"scheme" | [], ty_bool> env in
   match typing_infer_with top_env expr with
   | <"ok" | ty> -> ok_r ty
   | <"err" | err> -> err_r (typing_pretty_error err)
+
+export def finalize_def_type name ty =
+  let scheme = generalize_top ty in
+  let line = name ++ " : " ++ typing_pretty_type ty ++ "\n" in
+  <scheme, line>
 
 def lookup_pkg pkg_env pkg =
   match kv_get pkg pkg_env with
@@ -355,7 +339,13 @@ def check_specs env specs =
   go specs
 
 def select_exports defs =
-  let has_export = list_any (fn d -> match d with | <_, exp, _> -> exp | _ -> false) defs in
+  let rec any_exp xs =
+    match xs with
+    | [] -> false
+    | <_, exp, _> :: rest -> if exp then true else any_exp rest
+    | _ :: rest -> any_exp rest
+  in
+  let has_export = any_exp defs in
   let rec collect xs acc =
     match xs with
     | [] -> list_rev acc
@@ -381,9 +371,8 @@ export def check_items pkg_env items =
     | <"def" | name, exported, is_rec, params, body> :: rest ->
         let expr = def_to_expr name is_rec params body in
         let? ty = contextual name (infer_ast env expr) in
-        let scheme = generalize_top ty in
+        let <scheme, line> = finalize_def_type name ty in
         let env2 = typing_env_extend name scheme env in
-        let line = name ++ " : " ++ typing_pretty_type ty ++ "\n" in
         pass rest env2 (<name, exported, scheme> :: defs) specs (report ++ line)
     | _ -> err_r "unexpected top-level item"
   in
@@ -428,11 +417,14 @@ def check_bundle payload =
                   (match bytes_to_int len_s with
                    | <"some" | slen> ->
                        let start = pos + nl + 1 in
-                       let src = prim("bytes.slice", payload, start, slen) in
-                       let? <rep, exports> = contextual pkg (check_module pkg_env src) in
-                       let pkg_env2 = kv_set pkg exports pkg_env in
-                       let next_pos = start + slen + 1 in
-                       go next_pos pkg_env2 (report ++ "# " ++ pkg ++ "\n" ++ rep)
+                       (match slen >= 0 && start + slen <= total with
+                        | false -> err_r ("invalid bundle length for " ++ pkg)
+                        | true ->
+                            let src = prim("bytes.slice", payload, start, slen) in
+                            let? <rep, exports> = contextual pkg (check_module pkg_env src) in
+                            let pkg_env2 = kv_set pkg exports pkg_env in
+                            let next_pos = start + slen + 1 in
+                            go next_pos pkg_env2 (report ++ "# " ++ pkg ++ "\n" ++ rep))
                    | _ -> err_r ("invalid bundle length for " ++ pkg))))
   in
   go 8 [] ""

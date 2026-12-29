@@ -83,6 +83,12 @@ spec core_float
     && f64_from_be_bytes be_neg1 0 == <"ok" | f64_neg_one>
     && f64_from_le_bytes (f64_to_le_bytes f64_pi) 0 == <"ok" | f64_pi>
     && f64_from_be_bytes (f64_to_be_bytes f64_pi) 0 == <"ok" | f64_pi>
+    && f64_sub f64_one (f64_ldexp f64_one (-53)) == 4607182418800017407
+    && f64_from_int 9007199254740993 == f64_from_int 9007199254740992
+    && f64_from_int 9007199254740995 == f64_from_int 9007199254740996
+    && f64_trunc_int (f64_ldexp f64_one 70) == f64_abs_mask
+    && f64_trunc_int (f64_neg (f64_ldexp f64_one 70)) == f64_min_int
+    && f64_is_finite (f64_exp (f64_from_rational 7095 10))
 
 -- --- 1. Internal Bit Constants & Small Helpers ---
 
@@ -90,9 +96,10 @@ def f64_m52 = 4503599627370496
 def f64_m53 = 9007199254740992
 def f64_sign_mask = int_shl 1 63
 def f64_abs_mask = 9223372036854775807
+def f64_min_int = -9223372036854775807 - 1
 def f64_mask_hi32 = -4294967296
 def f64_invln2 = 4609176140021203710
-def f64_exp_hi = 4649447645771726848
+def f64_exp_hi = 4649454530587146735
 def f64_exp_lo = -4573598935641227264
 
 def f64_exp_field bits = int_band (int_shr bits 52) 2047
@@ -172,24 +179,42 @@ export def f64_unpack bits =
       <s, e2, m2>
   | _ -> <s, ef - 1023, fr + f64_m52>
 
-def normalize_pack sign expo mant =
+def round_subnormal sign m sh rbit sticky =
+  if sh >= 54 then int_shl sign 63
+  else
+    let dropped = int_band m (int_shl 1 sh - 1) in
+    let half = int_shl 1 (sh - 1) in
+    let r_new = dropped >= half in
+    let s_new = dropped > half || rbit || sticky in
+    let m_fin = round_inc (int_shr m sh) r_new s_new in
+    if m_fin >= f64_m52 then f64_pack sign (-1022) m_fin
+    else int_bor (int_shl sign 63) m_fin
+
+def normalize_pack_rs sign expo mant rbit sticky =
   let rec go st =
     match st with
-    | <e, 0> -> int_shl sign 63
-    | <e, m> ->
+    | <e, 0, false, false> -> int_shl sign 63
+    | <e, m, r, s> ->
         cond
-        | m >= f64_m53 -> go (<e + 1, int_shr m 1>)
-        | e > 1023 -> f64_inf_signed sign
-        | m < f64_m52 && e > -1022 -> go (<e - 1, m * 2>)
-        | e < -1022 ->
-            let sh = -1022 - e in
-            if sh >= 53 then int_shl sign 63
-            else int_bor (int_shl sign 63) (int_shr m sh)
-        | m < f64_m52 -> int_bor (int_shl sign 63) m
-        | _ -> f64_pack sign e m
+        | m >= f64_m53 ->
+            go (<e + 1, int_shr m 1, int_band m 1 == 1, s || r>)
+        | m < f64_m52 && not r && not s && e > -1022 ->
+            go (<e - 1, m * 2, false, false>)
+        | e < -1022 -> round_subnormal sign m (-1022 - e) r s
+        | _ ->
+            let m1 = round_inc m r s in
+            let e2 = if m1 >= f64_m53 then e + 1 else e in
+            let m2 = if m1 >= f64_m53 then int_shr m1 1 else m1 in
+            cond
+            | e2 > 1023 -> f64_inf_signed sign
+            | m2 < f64_m52 -> int_bor (int_shl sign 63) m2
+            | _ -> f64_pack sign e2 m2
     | _ -> int_shl sign 63
   in
-  go (<expo, mant>)
+  go (<expo, mant, rbit, sticky>)
+
+def normalize_pack sign expo mant =
+  normalize_pack_rs sign expo mant false false
 
 export def align_shift mb d =
   cond
@@ -202,23 +227,46 @@ export def align_shift mb d =
       let sticky = dropped > half in
       <int_shr mb d, rbit, sticky>
 
-def add_same s e ma mb2 rbit sticky =
-  let m1 = round_inc (ma + mb2) rbit sticky in
-  normalize_pack s e m1
-
-def add_diff sa sb e ma mb2 =
+def align_grs mb d =
   cond
-  | ma == mb2 -> f64_zero
-  | ma > mb2 -> normalize_pack sa e (ma - mb2)
-  | _ -> normalize_pack sb e (mb2 - ma)
+  | d <= 0 -> mb * 8
+  | d <= 3 -> int_shl mb (3 - d)
+  | d >= 56 -> if mb != 0 then 1 else 0
+  | _ ->
+      let sh = d - 3 in
+      let q = int_shr mb sh in
+      let dropped = int_band mb (int_shl 1 sh - 1) in
+      if dropped != 0 then int_bor q 1 else q
+
+def add_same s e ma mb2 rbit sticky =
+  normalize_pack_rs s e (ma + mb2) rbit sticky
+
+def add_diff_grs sa sb e ma mb d =
+  let ma3 = ma * 8 in
+  let mb3 = align_grs mb d in
+  if ma3 == mb3 then f64_zero
+  else
+    let s = if ma3 > mb3 then sa else sb in
+    let diff0 = if ma3 > mb3 then ma3 - mb3 else mb3 - ma3 in
+    let rec norm st =
+      match st with
+      | <ex, v> ->
+          if v >= f64_m52 * 8 then <ex, v>
+          else norm (<ex - 1, v * 2>)
+      | _ -> <e, diff0>
+    in
+    let <e1, v1> = norm (<e, diff0>) in
+    let rem = int_band v1 7 in
+    normalize_pack_rs s e1 (int_shr v1 3) (rem >= 4) (rem > 4)
 
 export def add_core sa ea ma sb eb mb =
-  let <mb2, rbit, sticky> =
-    if ea == eb then <mb, false, false>
-    else align_shift mb (ea - eb)
-  in
-  if sa == sb then add_same sa ea ma mb2 rbit sticky
-  else add_diff sa sb ea ma mb2
+  if sa == sb then
+    let <mb2, rbit, sticky> =
+      if ea == eb then <mb, false, false>
+      else align_shift mb (ea - eb)
+    in
+    add_same sa ea ma mb2 rbit sticky
+  else add_diff_grs sa sb ea ma mb (ea - eb)
 
 -- --- 5. Sign & Basic Arithmetic ---
 
@@ -258,13 +306,12 @@ def mul_lowpart a1 a0 b1 b0 hi_lsb =
 
 def mul_finish s e q0 rem =
   if q0 >= f64_m52 then
-    let q1 = round_inc q0 (rem >= f64_m52) (rem > f64_m52) in
-    normalize_pack s (e + 1) q1
+    normalize_pack_rs s (e + 1) q0 (rem >= f64_m52) (rem > f64_m52)
   else
     let qn = q0 * 2 + int_shr rem 52 in
     let r2 = int_band rem (f64_m52 - 1) in
     let h51 = 2251799813685248 in
-    normalize_pack s e (round_inc qn (r2 >= h51) (r2 > h51))
+    normalize_pack_rs s e qn (r2 >= h51) (r2 > h51)
 
 def mul_finite s a b =
   let <_, ea, ma> = f64_unpack a in
@@ -312,7 +359,7 @@ def div_finite s a b =
   let r2 = rem * 2 in
   let rbit = r2 >= mb in
   let r3 = if rbit then r2 - mb else r2 in
-  normalize_pack s (ea2 - eb) (round_inc quot rbit (r3 != 0))
+  normalize_pack_rs s (ea2 - eb) quot rbit (r3 != 0)
 
 export def f64_div a b =
   if f64_is_nan a || f64_is_nan b then f64_nan
@@ -373,25 +420,33 @@ export def f64_poly coeffs_desc x =
 -- --- 7. Conversions & Scaling ---
 
 export def f64_from_int n =
-  if n == 0 then 0
-  else
-    let s = if n < 0 then 1 else 0 in
-    let a = if n < 0 then 0 - n else n in
-    let e = bitlen_i a - 1 in
-    let m = if e < 52 then int_shl a (52 - e) else int_shr a (e - 52) in
-    f64_pack s e m
+  cond
+  | n == 0 -> 0
+  | n == f64_min_int -> f64_pack 1 63 f64_m52
+  | _ ->
+      let s = if n < 0 then 1 else 0 in
+      let a = if n < 0 then 0 - n else n in
+      let e = bitlen_i a - 1 in
+      if e <= 52 then f64_pack s e (int_shl a (52 - e))
+      else
+        let sh = e - 52 in
+        let dropped = int_band a (int_shl 1 sh - 1) in
+        let half = int_shl 1 (sh - 1) in
+        normalize_pack_rs s e (int_shr a sh) (dropped >= half) (dropped > half)
 
 export def f64_trunc_int bits =
   if f64_is_zero bits || not (f64_is_finite bits) then 0
   else
     let <s, e, m> = f64_unpack bits in
-    let mag =
-      cond
-      | e < 0 -> 0
-      | e <= 52 -> int_shr m (52 - e)
-      | _ -> int_shl m (e - 52)
-    in
-    if s == 1 then 0 - mag else mag
+    cond
+    | e < 0 -> 0
+    | e >= 63 -> if s == 1 then f64_min_int else f64_abs_mask
+    | e <= 52 ->
+        let mag = int_shr m (52 - e) in
+        if s == 1 then 0 - mag else mag
+    | _ ->
+        let mag = int_shl m (e - 52) in
+        if s == 1 then 0 - mag else mag
 
 export def f64_round_int bits =
   let shifted = f64_add (f64_abs bits) f64_half in

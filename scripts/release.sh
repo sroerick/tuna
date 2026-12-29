@@ -50,12 +50,13 @@ else
   cp -a "$ROOT/packages/." "$PKG/packages/"
 fi
 
-# Strip any cache directories that may have been copied
+# Normalize permissions and strip any cache directories that may have been copied
 rm -rf "$PKG/bin/.cache" "$PKG/.tuna-build"
+chmod -R go-w "$STAGE"
 
 mkdir -p "$OUT_DIR"
 OUT_TAR="$OUT_DIR/$TAR_NAME"
-tar -C "$STAGE" -czf "$OUT_TAR" tuna
+tar --owner=0 --group=0 --numeric-owner -C "$STAGE" -czf "$OUT_TAR" tuna
 (cd "$OUT_DIR" && sha256sum "$TAR_NAME" > "${TAR_NAME}.sha256")
 
 echo "==> Built release artifact:"

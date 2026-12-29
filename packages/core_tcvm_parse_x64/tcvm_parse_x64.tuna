@@ -50,6 +50,12 @@ def parse_rodata = asm_pack_items [
   x_label "_pstr_int_mod";  x_bytes "int.mod";
   x_label "_pstr_int_cmp";  x_bytes "int.cmp";
   x_label "_pstr_b_concat"; x_bytes "bytes.concat";
+  x_label "_pstr_letq_err"; x_bytes "__letq_err";
+  x_label "_pstr_rv";       x_bytes "__rv";
+  x_label "_pstr_rt";       x_bytes "__rt";
+  x_label "_pstr_rh";       x_bytes "__rh";
+  x_label "_pstr_rk";       x_bytes "__rk";
+  x_label "_pstr_rec_get";  x_bytes "__rec_get";
   -- Strings for Jet 68 (core/source_check_parse.parse_source_items)
   x_label "_sc_s_ok";       x_bytes "ok";
   x_label "_sc_s_import";   x_bytes "import";
@@ -105,7 +111,7 @@ def parse_rodata = asm_pack_items [
   x_label "_sc_s_p_cons";   x_bytes "p_cons"
 ]
 
--- Shared parser context frame [rbp] (240 bytes):
+-- Shared parser context frame [rbp] (256 bytes):
 --   [0]  h_parsed       [8]  h_var          [16] h_literal     [24] h_int_lit
 --   [32] h_wild         [40] h_leaf         [48] h_stem        [56] h_fork
 --   [64] h_app          [72] h_prim         [80] h_fn          [88] h_let
@@ -114,6 +120,7 @@ def parse_rodata = asm_pack_items [
 --   [152] h_ast_wild    [160] h_ast_leaf    [168] h_ast_lit_leaf
 --   [176] h_ast_lit_t   [184] h_ast_pat_t   [192] h_int_cmp    [200] h_tree_eq
 --   [208] h_ast_lit_0   [216] h_ast_lit_1   [224] h_ast_lit_m1
+--   [232] h_ast_lit_ok  [240] h_ast_letq_err_arm
 
 def parse_init_helpers_code = asm_pack_items [
   -- _jp_init(rbp = frame_ptr): populate all shared AST tag handles
@@ -157,7 +164,96 @@ def parse_init_helpers_code = asm_pack_items [
   x_mov_imm64 rdi (-1); x_call "_vm_alloc_int";
   x_mov_rr rdi rax; x_mov_imm64 rsi 0; x_call "_vm_alloc_fork";
   x_load_disp rdi rbp 16; x_mov_rr rsi rax; x_call "_vm_alloc_fork"; x_store_disp rbp 224 rax; -- <"literal" | -1>
+  x_mov_abs64 rdi "_sc_s_ok"; x_mov_imm64 rsi 2; x_call "_vm_alloc_bytes_copy";
+  x_mov_rr rsi rax; x_load_disp rdi rbp 16; x_call "_jp_rose1"; x_store_disp rbp 232 rax; -- <"literal" | "ok">
+  x_mov_abs64 rdi "_pstr_letq_err"; x_mov_imm64 rsi 10; x_call "_vm_alloc_bytes_copy";
+  x_mov_rr rsi rax; x_load_disp rdi rbp 8; x_call "_jp_rose1";
+  x_mov_rr rsi rax; x_mov_rr rcx rax; x_mov_imm64 rdx 0;
+  x_load_disp rdi rbp 112; x_call "_jp_rose3"; x_store_disp rbp 240 rax; -- <"arm" | <"var"|"__letq_err">, <>, <"var"|"__letq_err">>
   x_ret;
+
+  -- _jp_field_get(rdi = lhs, rsi = field_h) -> rax = ast_field_get(lhs, field)
+  x_label "_jp_field_get";
+  x_push rbx; x_push r12; x_push r13; x_push r14;
+  x_mov_rr r12 rdi;                    -- lhs
+  x_mov_rr r13 rsi;                    -- field_h
+  -- v_rv = <"var" | "__rv">
+  x_mov_abs64 rdi "_pstr_rv"; x_mov_imm64 rsi 4; x_call "_vm_alloc_bytes_copy";
+  x_load_disp rdi rbp 8; x_mov_rr rsi rax; x_call "_jp_rose1"; x_push rax; -- [rsp+0]=v_rv
+  -- inner_arm1 = <"arm" | <"fork" | <"literal" | field>, v_rv>, <>, v_rv>
+  x_load_disp rdi rbp 16; x_mov_rr rsi r13; x_call "_jp_rose1";
+  x_load_disp rdi rbp 56; x_mov_rr rsi rax; x_load_disp rdx rsp 0; x_call "_jp_rose2";
+  x_load_disp rcx rsp 0; x_mov_rr rsi rax; x_mov_imm64 rdx 0;
+  x_load_disp rdi rbp 112; x_call "_jp_rose3"; x_store_disp rsp 0 rax; -- [rsp+0]=inner_arm1
+  -- v_rt = <"var" | "__rt">
+  x_mov_abs64 rdi "_pstr_rt"; x_mov_imm64 rsi 4; x_call "_vm_alloc_bytes_copy";
+  x_load_disp rdi rbp 8; x_mov_rr rsi rax; x_call "_jp_rose1"; x_mov_rr r13 rax; -- r13=v_rt
+  -- h_rec_get = "__rec_get", v_rec_get = <"var" | "__rec_get">
+  x_mov_abs64 rdi "_pstr_rec_get"; x_mov_imm64 rsi 9; x_call "_vm_alloc_bytes_copy"; x_mov_rr r14 rax;
+  x_load_disp rdi rbp 8; x_mov_rr rsi r14; x_call "_jp_rose1";
+  -- inner_arm2 = <"arm" | <"wild" |>, <>, <"app" | v_rec_get, v_rt>>
+  x_load_disp rdi rbp 64; x_mov_rr rsi rax; x_mov_rr rdx r13; x_call "_jp_rose2";
+  x_load_disp rdi rbp 112; x_load_disp rsi rbp 152; x_mov_imm64 rdx 0; x_mov_rr rcx rax;
+  x_call "_jp_rose3";
+  -- inner_arms = <inner_arm1, <inner_arm2, <>>>
+  x_mov_rr rdi rax; x_mov_imm64 rsi 0; x_call "_vm_alloc_fork";
+  x_pop rdi; x_mov_rr rsi rax; x_call "_vm_alloc_fork"; x_mov_rr rbx rax; -- rbx=inner_arms
+  -- v_rh = <"var" | "__rh">
+  x_mov_abs64 rdi "_pstr_rh"; x_mov_imm64 rsi 4; x_call "_vm_alloc_bytes_copy";
+  x_load_disp rdi rbp 8; x_mov_rr rsi rax; x_call "_jp_rose1"; x_push rax; -- [rsp+0]=v_rh
+  -- inner_match = <"match" | v_rh, inner_arms>
+  x_load_disp rdi rbp 104; x_mov_rr rsi rax; x_mov_rr rdx rbx; x_call "_jp_rose2"; x_mov_rr rbx rax;
+  -- outer_arm1 = <"arm" | <"fork" | v_rh, v_rt>, <>, inner_match>
+  x_pop rsi; x_load_disp rdi rbp 56; x_mov_rr rdx r13; x_call "_jp_rose2";
+  x_load_disp rdi rbp 112; x_mov_rr rsi rax; x_mov_imm64 rdx 0; x_mov_rr rcx rbx;
+  x_call "_jp_rose3"; x_mov_rr r13 rax; -- r13=outer_arm1
+  -- outer_arm2 = <"arm" | <"wild" |>, <>, <"literal" | <>>>
+  x_load_disp rdi rbp 112; x_load_disp rsi rbp 152; x_mov_imm64 rdx 0; x_load_disp rcx rbp 168;
+  x_call "_jp_rose3";
+  x_mov_rr rdi rax; x_mov_imm64 rsi 0; x_call "_vm_alloc_fork";
+  x_mov_rr rdi r13; x_mov_rr rsi rax; x_call "_vm_alloc_fork"; x_mov_rr rbx rax; -- rbx=outer_arms
+  -- h_rk = "__rk", body = <"match" | <"var"|"__rk">, outer_arms>
+  x_mov_abs64 rdi "_pstr_rk"; x_mov_imm64 rsi 4; x_call "_vm_alloc_bytes_copy"; x_mov_rr r13 rax;
+  x_load_disp rdi rbp 8; x_mov_rr rsi r13; x_call "_jp_rose1";
+  x_load_disp rdi rbp 104; x_mov_rr rsi rax; x_mov_rr rdx rbx; x_call "_jp_rose2"; x_mov_rr rbx rax;
+  -- rec_fn = <"rec" | "__rec_get", <"fn" | <"__rk", <>>, body>>
+  x_mov_rr rdi r13; x_mov_imm64 rsi 0; x_call "_vm_alloc_fork";
+  x_load_disp rdi rbp 80; x_mov_rr rsi rax; x_mov_rr rdx rbx; x_call "_jp_rose2";
+  x_load_disp rdi rbp 96; x_mov_rr rsi r14; x_mov_rr rdx rax; x_call "_jp_rose2";
+  -- <"app" | rec_fn, lhs>
+  x_load_disp rdi rbp 64; x_mov_rr rsi rax; x_mov_rr rdx r12; x_call "_jp_rose2";
+  x_pop r14; x_pop r13; x_pop r12; x_pop rbx; x_ret;
+
+  -- _jp_dotted_fields(rdi = lhs, rsi = b_idx, rdx = start_off) -> rax = expr_h
+  x_label "_jp_dotted_fields";
+  x_push rbx; x_push r12; x_push r13; x_push r14;
+  x_mov_rr rbx rdi;                    -- lhs
+  x_mov_rr r12 rsi;                    -- b_idx
+  x_mov_rr r13 rdx;                    -- start_off
+  x_load_disp r8 r15 vm_off_b_len; x_load_sib8 r14 r8 r12; -- total_len
+  x_label "_jpdf_lp";
+  x_load_disp r8 r15 vm_off_b_off; x_load_sib8 r10 r8 r12;
+  x_load_disp r8 r15 vm_off_b_buf; x_add_rr r10 r8;
+  x_mov_rr rcx r13;                    -- p = start_off
+  x_label "_jpdf_scan";
+  x_cmp_rr rcx r14; x_jge "_jpdf_last";
+  x_load_u8_sib1 rax r10 rcx;
+  x_cmp_ri rax 46; x_jz "_jpdf_hit";
+  x_add_ri rcx 1;
+  x_jmp "_jpdf_scan";
+  x_label "_jpdf_hit";
+  x_mov_rr rdx rcx; x_sub_rr rdx r13;  -- seg_len = p - start_off
+  x_push rcx;                          -- save p
+  x_mov_rr rdi r12; x_mov_rr rsi r13; x_call "_vm_alloc_bytes_subslice";
+  x_mov_rr rdi rbx; x_mov_rr rsi rax; x_call "_jp_field_get";
+  x_mov_rr rbx rax;
+  x_pop r13; x_add_ri r13 1;           -- start_off = p + 1
+  x_jmp "_jpdf_lp";
+  x_label "_jpdf_last";
+  x_mov_rr rdx r14; x_sub_rr rdx r13;  -- total_len - start_off
+  x_mov_rr rdi r12; x_mov_rr rsi r13; x_call "_vm_alloc_bytes_subslice";
+  x_mov_rr rdi rbx; x_mov_rr rsi rax; x_call "_jp_field_get";
+  x_pop r14; x_pop r13; x_pop r12; x_pop rbx; x_ret;
 
   -- AST rose constructors:
   -- _jp_rose1(rdi = tag_h, rsi = a) -> Fork(tag, Fork(a, 0))
@@ -452,7 +548,7 @@ def parse_expr_code = asm_pack_items [
   x_pop r10;                           -- tokens
   x_cmp_ri rax 0; x_jz "_jpe_ok";
   x_cmp_ri rax 0; x_jl "_jpe_bad";
-  -- Check '.' in non-pattern mode -> fallback!
+  -- Check '.' in non-pattern mode -> dotted field access
   x_cmp_ri r12 2; x_jz "_jpe_t_pat";
   x_cmp_ri rax 5; x_jnz "_jpe_t_chk_app";
   x_load_disp r11 r15 vm_off_b_len; x_load_sib8 r11 r11 rdx;
@@ -460,7 +556,20 @@ def parse_expr_code = asm_pack_items [
   x_load_disp r11 r15 vm_off_b_off; x_load_sib8 r11 r11 rdx;
   x_load_disp rsi r15 vm_off_b_buf; x_add_rr r11 rsi;
   x_load_u8_disp r11 r11 0;
-  x_cmp_ri r11 46; x_jz "_jpe_bad";    -- '.' field access -> fallback
+  x_cmp_ri r11 46; x_jnz "_jpe_t_chk_app";
+  -- '.' followed by id
+  x_mov_rr rdi rcx; x_call "_jp_peek";
+  x_cmp_ri rax 1; x_jnz "_jpe_bad";
+  x_push rcx;                          -- save rest after field id
+  x_mov_rr rdi rdx; x_call "_vm_coerce_bytes";
+  x_test_rr rdx rdx; x_jz "_jpe_dot_bad";
+  x_mov_rr rdi rbx; x_mov_rr rsi rax; x_mov_imm64 rdx 0;
+  x_call "_jp_dotted_fields";
+  x_mov_rr rbx rax;
+  x_pop rdi;
+  x_jmp "_jpe_tail";
+  x_label "_jpe_dot_bad";
+  x_pop rdi; x_jmp "_jpe_bad";
   x_label "_jpe_t_chk_app";
   -- Check application: mode!=2 && min<=9 && application_start && !(mode==1 && nl==1 && col<=start_col)
   x_cmp_ri r13 9; x_jg "_jpe_t_infix";
@@ -728,6 +837,7 @@ def parse_prefix_code = asm_pack_items [
   x_mov_rr r14 rcx;                    -- rest
   x_mov_rr rdi r13; x_call "_vm_coerce_bytes";
   x_test_rr rdx rdx; x_jz "_jpx_bad";
+  x_mov_rr rbx rax;                    -- save b_idx for _jpx_id_dot
   x_load_disp r8 r15 vm_off_b_len; x_load_sib8 r9 r8 rax;
   x_load_disp r8 r15 vm_off_b_off; x_load_sib8 r10 r8 rax;
   x_load_disp r8 r15 vm_off_b_buf; x_add_rr r10 r8;
@@ -740,10 +850,8 @@ def parse_prefix_code = asm_pack_items [
   -- Check "cond" followed by "|" -> parse_cond_arms!
   x_cmp_ri r9 4; x_jnz "_jpx_id_dot";
   x_load32_disp rax r10 0; x_cmp_ri rax 1684959075; x_jnz "_jpx_id_dot";
-  x_push r9; x_push r10;
   x_mov_rr rdi r14; x_mov_imm64 rsi 124; x_call "_jp_expect_c1";
-  x_pop r10; x_pop r9;
-  x_cmp_ri rax 0; x_jl "_jpx_id_dot";
+  x_cmp_ri rax 0; x_jl "_jpx_id_var";
   -- parse_cond_arms(mode=r12, tokens=r14): loop while "|"
   x_mov_imm64 rbx 0;                   -- rev arms acc
   x_label "_jpx_cd_lp";
@@ -795,14 +903,23 @@ def parse_prefix_code = asm_pack_items [
   x_call "_jp_rose2";                  -- <"match" | <"literal"|<> >, arms>
   x_mov_rr rdx r14; x_jmp "_jpx_ret";
   x_label "_jpx_id_dot";
-  -- Check for '.' (46) in name -> fallback
+  -- Check for '.' (46) in name -> ast_dotted_fields(<"var"|base>, rest)
   x_mov_imm64 rcx 0;
   x_label "_jpx_dot_lp";
   x_cmp_rr rcx r9; x_jge "_jpx_id_var";
   x_load_u8_sib1 rax r10 rcx;
-  x_cmp_ri rax 46; x_jz "_jpx_bad";
+  x_cmp_ri rax 46; x_jz "_jpx_dot_hit";
   x_add_ri rcx 1;
   x_jmp "_jpx_dot_lp";
+  x_label "_jpx_dot_hit";
+  x_push rcx;                          -- save dot index
+  x_mov_rr rdi rbx; x_mov_imm64 rsi 0; x_mov_rr rdx rcx;
+  x_call "_vm_alloc_bytes_subslice";   -- base_h
+  x_load_disp rdi rbp 8; x_mov_rr rsi rax; x_call "_jp_rose1"; -- <"var" | base>
+  x_pop rdx; x_add_ri rdx 1;           -- dot + 1
+  x_mov_rr rdi rax; x_mov_rr rsi rbx;
+  x_call "_jp_dotted_fields";
+  x_mov_rr rdx r14; x_jmp "_jpx_ret";
   x_label "_jpx_id_var";
   x_load_disp rdi rbp 8; x_mov_rr rsi r13; x_call "_jp_rose1";
   x_mov_rr rdx r14; x_jmp "_jpx_ret";
@@ -830,14 +947,47 @@ def parse_prefix_code = asm_pack_items [
   x_cmp_ri r9 5; x_jz "_jpx_w5";
   x_jmp "_jpx_bad";
 
-  -- 1-byte punctuation: '(', '<', '[', '-'
+  -- 1-byte punctuation: '(', '<', '[', '{', '-'
   x_label "_jpx_p1";
   x_load_u8_disp rax r10 0;
   x_cmp_ri rax 40; x_jz "_jpx_lparen";
   x_cmp_ri rax 60; x_jz "_jpx_langle";
   x_cmp_ri rax 91; x_jz "_jpx_lbrack";
+  x_cmp_ri rax 123; x_jz "_jpx_lbrace";
   x_cmp_ri rax 45; x_jz "_jpx_minus";
   x_jmp "_jpx_bad";
+
+  x_label "_jpx_lbrace";
+  x_cmp_ri r12 2; x_jz "_jpx_bad";
+  x_mov_imm64 rbx 0;                   -- rev fields acc
+  x_label "_jpx_rec_lp";
+  x_mov_rr rdi r14; x_mov_imm64 rsi 125; x_call "_jp_expect_c1"; -- '}'
+  x_cmp_ri rax 0; x_jge "_jpx_rec_end";
+  x_mov_rr rdi r14; x_call "_jp_peek";
+  x_cmp_ri rax 1; x_jnz "_jpx_bad";    -- key id
+  x_mov_rr r13 rdx;                    -- key_h
+  x_mov_rr rdi rcx; x_mov_imm64 rsi 61; x_call "_jp_expect_c1"; -- '='
+  x_cmp_ri rax 0; x_jl "_jpx_bad";
+  x_mov_rr rdi r12; x_mov_imm64 rsi 0; x_mov_rr rdx rax; x_call "_jp_expr";
+  x_cmp_ri rax 0; x_jl "_jpx_bad";
+  x_mov_rr r14 rdx;                    -- after value
+  x_push rax;                          -- save val_h
+  x_load_disp rdi rbp 16; x_mov_rr rsi r13; x_call "_jp_rose1"; -- <"literal" | key>
+  x_pop rdx;                           -- val_h
+  x_load_disp rdi rbp 56; x_mov_rr rsi rax; x_call "_jp_rose2"; -- <"fork" | lit_key, val>
+  x_mov_rr rdi rax; x_mov_rr rsi rbx; x_call "_vm_alloc_fork"; x_mov_rr rbx rax;
+  x_mov_rr rdi r14; x_mov_imm64 rsi 59; x_call "_jp_expect_c1"; -- ';'
+  x_cmp_ri rax 0; x_jl "_jpx_rec_rbr";
+  x_mov_rr r14 rax;
+  x_jmp "_jpx_rec_lp";
+  x_label "_jpx_rec_rbr";
+  x_mov_rr rdi r14; x_mov_imm64 rsi 125; x_call "_jp_expect_c1"; -- '}'
+  x_cmp_ri rax 0; x_jl "_jpx_bad";
+  x_label "_jpx_rec_end";
+  x_mov_rr r14 rax;                    -- rest after '}'
+  x_mov_rr rdi r12; x_call "_jp_tree_leaf";
+  x_mov_rr rdi rbx; x_mov_rr rsi rax; x_call "_jp_ast_list_rev";
+  x_mov_rr rdx r14; x_jmp "_jpx_ret";
 
   x_label "_jpx_lparen";
   x_mov_rr rdi r12; x_mov_imm64 rsi 0; x_mov_rr rdx r14;
@@ -1029,15 +1179,42 @@ def parse_prefix_code = asm_pack_items [
   x_mov_rr rdx r14; x_jmp "_jpx_ret";
 
   x_label "_jpx_let";
-  -- Check 'let?' -> fallback; 'let rec'; 'let id ... ='; else let_pat
+  -- Check 'let?'; 'let rec'; 'let id ... ='; else let_pat
   x_mov_rr rdi r14; x_call "_jp_peek";
   x_cmp_ri rax 5; x_jnz "_jpx_let_nr";
   x_load_disp r8 r15 vm_off_b_len; x_load_sib8 r9 r8 rdx;
   x_load_disp r8 r15 vm_off_b_off; x_load_sib8 r10 r8 rdx;
   x_load_disp r8 r15 vm_off_b_buf; x_add_rr r10 r8;
   x_cmp_ri r9 1; x_jnz "_jpx_let_c3";
-  x_load_u8_disp rax r10 0; x_cmp_ri rax 63; x_jz "_jpx_bad"; -- 'let?' -> fallback
-  x_jmp "_jpx_let_pat";
+  x_load_u8_disp rax r10 0; x_cmp_ri rax 63; x_jnz "_jpx_let_pat"; -- 'let?'
+  -- let? pat = val in body
+  x_mov_imm64 rdi 2; x_mov_imm64 rsi 0; x_mov_rr rdx rcx; x_call "_jp_expr";
+  x_cmp_ri rax 0; x_jl "_jpx_bad";
+  x_mov_rr rbx rax;                    -- pat
+  x_mov_rr rdi rdx; x_mov_imm64 rsi 61; x_call "_jp_expect_c1"; -- '='
+  x_cmp_ri rax 0; x_jl "_jpx_bad";
+  x_mov_rr rdi r12; x_mov_imm64 rsi 0; x_mov_rr rdx rax; x_call "_jp_expr";
+  x_cmp_ri rax 0; x_jl "_jpx_bad";
+  x_mov_rr r13 rax;                    -- val
+  x_mov_rr rdi rdx; x_mov_imm64 rsi 28265; x_call "_jp_expect_c2"; -- "in"
+  x_cmp_ri rax 0; x_jl "_jpx_bad";
+  x_mov_rr rdi r12; x_mov_imm64 rsi 0; x_mov_rr rdx rax; x_call "_jp_expr";
+  x_cmp_ri rax 0; x_jl "_jpx_bad";
+  x_mov_rr r14 rdx;                    -- tail
+  x_push rax;                          -- [rsp+0] = body
+  -- ok_pat = <"fork" | <"literal"|"ok">, <"fork" | pat, <"leaf"|>>>
+  x_load_disp rdi rbp 56; x_mov_rr rsi rbx; x_load_disp rdx rbp 160; x_call "_jp_rose2";
+  x_load_disp rdi rbp 56; x_load_disp rsi rbp 232; x_mov_rr rdx rax; x_call "_jp_rose2";
+  -- ok_arm = <"arm" | ok_pat, <>, body>
+  x_pop rcx;                           -- body
+  x_load_disp rdi rbp 112; x_mov_rr rsi rax; x_mov_imm64 rdx 0; x_call "_jp_rose3";
+  x_mov_rr rbx rax;                    -- ok_arm
+  -- arms = <ok_arm, <err_arm, <>>>
+  x_load_disp rdi rbp 240; x_mov_imm64 rsi 0; x_call "_vm_alloc_fork";
+  x_mov_rr rdi rbx; x_mov_rr rsi rax; x_call "_vm_alloc_fork";
+  -- <"match" | val, arms>
+  x_load_disp rdi rbp 104; x_mov_rr rsi r13; x_mov_rr rdx rax; x_call "_jp_rose2";
+  x_mov_rr rdx r14; x_jmp "_jpx_ret";
   x_label "_jpx_let_c3";
   x_cmp_ri r9 3; x_jnz "_jpx_let_pat";
   x_load_u8_disp rax r10 0; x_load_u8_disp rdx r10 1; x_shl_ri rdx 8; x_or_rr rax rdx;
@@ -1260,7 +1437,7 @@ def parse_entry_code = asm_pack_items [
   -- Jet 15: _jet_parse_expression(rsi = mode_h, rdx = min_h, rcx = tokens_h) -> rax = <"parsed"|e,rest> | -2
   x_label "_jet_parse_expression";
   x_push rbx; x_push rbp; x_push r12; x_push r13; x_push r14;
-  x_sub_ri rsp 240;
+  x_sub_ri rsp 256;
   x_mov_rr rbp rsp;
   x_mov_rr r13 rdx;                    -- min_h
   x_mov_rr r14 rcx;                    -- tokens_h
@@ -1296,17 +1473,17 @@ def parse_entry_code = asm_pack_items [
   x_mov_rr rsi rax;                    -- expr
   x_load_disp rdi rbp 0;               -- "parsed"
   x_call "_jp_rose2";
-  x_add_ri rsp 240;
+  x_add_ri rsp 256;
   x_pop r14; x_pop r13; x_pop r12; x_pop rbp; x_pop rbx; x_ret;
   x_label "_jpe_ent_fb";
   x_mov_imm64 rax (-2);
-  x_add_ri rsp 240;
+  x_add_ri rsp 256;
   x_pop r14; x_pop r13; x_pop r12; x_pop rbp; x_pop rbx; x_ret;
 
   -- Jet 16: _jet_definition_tokens(rsi = tokens_h) -> rax = <"parsed" | <name, rhs>, rest> | -2
   x_label "_jet_definition_tokens";
   x_push rbx; x_push rbp; x_push r12; x_push r13; x_push r14;
-  x_sub_ri rsp 240;
+  x_sub_ri rsp 256;
   x_mov_rr rbp rsp;
   x_mov_rr r14 rsi;                    -- tokens
   x_mov_rr rdi r14; x_call "_jp_peek";
@@ -1364,11 +1541,11 @@ def parse_entry_code = asm_pack_items [
   x_label "_jdt_nr";
   x_mov_rr rdi rbx; x_mov_rr rsi rax; x_call "_vm_alloc_fork"; -- <name, rhs>
   x_load_disp rdi rbp 0; x_mov_rr rsi rax; x_mov_rr rdx r14; x_call "_jp_rose2";
-  x_add_ri rsp 240;
+  x_add_ri rsp 256;
   x_pop r14; x_pop r13; x_pop r12; x_pop rbp; x_pop rbx; x_ret;
   x_label "_jdt_fb";
   x_mov_imm64 rax (-2);
-  x_add_ri rsp 240;
+  x_add_ri rsp 256;
   x_pop r14; x_pop r13; x_pop r12; x_pop rbp; x_pop rbx; x_ret
 ]
 

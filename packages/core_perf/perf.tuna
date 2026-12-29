@@ -138,12 +138,34 @@ def scan_string s i0 line0 n =
   in
   go i0 line0 0
 
-def scan_word s i0 n pred =
+def scan_word_b s i0 n =
   let rec go i =
     match i >= n with
     | true -> i
     | false ->
-        match pred (prim("bytes.at", s, i)) with
+        match is_word_b (prim("bytes.at", s, i)) with
+        | true -> go (i + 1)
+        | false -> i
+  in
+  go i0
+
+def scan_digits s i0 n =
+  let rec go i =
+    match i >= n with
+    | true -> i
+    | false ->
+        match is_digit (prim("bytes.at", s, i)) with
+        | true -> go (i + 1)
+        | false -> i
+  in
+  go i0
+
+def scan_kw_b s i0 n =
+  let rec go i =
+    match i >= n with
+    | true -> i
+    | false ->
+        match is_kw_b (prim("bytes.at", s, i)) with
         | true -> go (i + 1)
         | false -> i
   in
@@ -174,16 +196,16 @@ def lex_source s =
             let <ni, <nln, dlen>> = scan_string s (i + 1) ln n in
             go ni nln (<ln, <"str", dlen>> :: acc)
         | _ when is_letter c ->
-            let ni = scan_word s i n is_word_b in
+            let ni = scan_word_b s i n in
             let w = prim("bytes.slice", s, i, ni - i) in
             let k = match is_reserved w with | true -> "kw" | false -> "id" in
             go ni ln (<ln, <k, w>> :: acc)
         | _ when is_digit c ->
-            let ni = scan_word s i n is_digit in
+            let ni = scan_digits s i n in
             let w = prim("bytes.slice", s, i, ni - i) in
             go ni ln (<ln, <"num", w>> :: acc)
         | 35 ->
-            let ni = scan_word s (i + 1) n is_kw_b in
+            let ni = scan_kw_b s (i + 1) n in
             go ni ln (<ln, <"kwlit", "">> :: acc)
         | _ ->
             let pair = prim("bytes.slice", s, i, 2) in
@@ -821,7 +843,7 @@ def count_tok_metrics toks =
   in
   go toks 0 0 0
 
-def analyze_defs_unit fname defs loc_tot loc_code ast_n exp_n acc_n show_bigo =
+def analyze_defs_unit fname defs metrics show_bigo =
   let small_file = list_len defs <= 40 in
   let hist0 = <0, <0, <0, <0, <0, <0, <0, 0>>>>>>> in
   let rec go ds acc cenv hist blines =
@@ -843,7 +865,6 @@ def analyze_defs_unit fname defs loc_tot loc_code ast_n exp_n acc_n show_bigo =
   let rec count_sev fs hi wn lines =
     match fs with
     | [] ->
-        let metrics = <loc_tot, <loc_code, <ast_n, <exp_n, acc_n>>>> in
         <list_len defs, <hi, <wn, <concat_chunks (list_rev lines), <hist, <bigo_txt, metrics>>>>>>
     | f :: rest ->
         let <sev, _> = f in
@@ -858,7 +879,8 @@ def analyze_source_unit fname src show_bigo =
   let toks = lex_source src in
   let <ast_n, <exp_n, acc_n>> = count_tok_metrics toks in
   let defs = split_defs toks in
-  analyze_defs_unit fname defs loc_tot loc_code ast_n exp_n acc_n show_bigo
+  let metrics = <loc_tot, <loc_code, <ast_n, <exp_n, acc_n>>>> in
+  analyze_defs_unit fname defs metrics show_bigo
 
 def rec push_sep_toks emit sep xs acc =
   match xs with
@@ -1006,7 +1028,8 @@ def format_perf_report unit_res =
 
 export def perf_ast fname items show_bigo =
   let <defs, <ast_n, <exp_n, acc_n>>> = ast_items_to_defs items in
-  format_perf_report (analyze_defs_unit fname defs 0 0 ast_n exp_n acc_n show_bigo)
+  let metrics = <0, <0, <ast_n, <exp_n, acc_n>>>> in
+  format_perf_report (analyze_defs_unit fname defs metrics show_bigo)
 
 -- Parse @bundle format (same framing as `tuna check`: header "@bundle\n", then "label\tsize\n<bytes>\n"...)
 def find_nl s i n =
@@ -1161,7 +1184,9 @@ def count_bundle_combs tbl ncount =
 
 -- Iterative post-order tree_size, depth, and fixpoint-free totality check sharing one `memo`!
 -- Compiler `fixpoint` combinator uniquely matches Fork(Stem(sz=45,dp=11), Fork(sz=7,dp=3)) (sz=53,dp=12).
-def is_fixpoint_fork tbl a b ta da tb db =
+def is_fixpoint_fork tbl left_info right_info =
+  let <a, <ta, da>> = left_info in
+  let <b, <tb, db>> = right_info in
   match ta == 45 && da == 11 && tb == 7 && db == 3 with
   | false -> false
   | true ->
@@ -1196,7 +1221,7 @@ def compute_tree_depth tbl memo0 root_id =
          | _ ->
              let <ta, <da, fa>> = match trie_get memo a with | <"some" | p> -> p | _ -> <1, <0, false>> in
              let <tb, <db, fb>> = match trie_get memo b with | <"some" | p> -> p | _ -> <1, <0, false>> in
-             let fp_here = fa || fb || is_fixpoint_fork tbl a b ta da tb db in
+             let fp_here = fa || fb || is_fixpoint_fork tbl (<a, <ta, da>>) (<b, <tb, db>>) in
              loop rest (trie_set memo id (<cap_sum 1 (cap_sum ta tb), <max_int da db + 1, fp_here>>)))
     | _ :: rest -> loop rest memo
   in

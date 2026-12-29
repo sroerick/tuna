@@ -100,6 +100,7 @@ def std_bytes_int_sigs = [
   <"bytes_trim_text", mono (fn1 ty_string ty_string)>;
   <"bytes_split_once", mono (fn2 ty_string ty_string ty_tree)>;
   <"bytes_repeat", mono (fn2 ty_nat ty_string ty_string)>;
+  <"percent_decode_chunk", mono (fn3 ty_string ty_nat ty_nat ty_tree)>;
   <"percent_decode", mono (fn1 ty_string ty_string)>;
   <"bytes_replace", mono (fn3 ty_string ty_string ty_string ty_string)>;
   <"int_band", mono (fn2 ty_nat ty_nat ty_nat)>;
@@ -315,6 +316,7 @@ def typing_pkg_sigs = [
 
 def http_sigs = [
   <"url_decode", mono (fn1 ty_string ty_string)>;
+  <"url_decode_path", mono (fn1 ty_string ty_string)>;
   <"parse_query", mono (fn1 ty_string (ty_list ty_tree))>;
   <"parse_form", mono (fn1 ty_string (ty_list ty_tree))>;
   <"parse_request", mono (fn1 ty_string ty_tree)>;
@@ -330,10 +332,10 @@ def http_sigs = [
   <"cookie_get", mono (fn2 ty_string ty_tree ty_tree)>;
   <"bearer_token", mono (fn1 ty_tree ty_tree)>;
   <"frame_request", mono (fn1 ty_string ty_tree)>;
-  <"normalize_path", mono (fn1 ty_string ty_tree)>;
+  <"normalize_path", mono (fn1 ty_string ty_string)>;
   <"framing_ok", mono (fn2 (ty_list ty_tree) ty_string ty_tree)>;
   <"parse_header_lines_max", mono (fn2 ty_nat (ty_list ty_string) ty_tree)>;
-  <"format_response_headers", poly1 (fn4 ty_string ty_string ty_string (fn2 ta ty_string ty_string))>;
+  <"format_response_headers", poly1 (fn5 ty_string ty_string ty_string ta ty_string ty_string)>;
   <"format_response", mono (fn4 ty_string ty_string ty_string ty_string ty_string)>;
   <"json_response_headers", mono (fn4 ty_string ty_string (ty_list ty_tree) ty_tree ty_string)>;
   <"json_response", mono (fn3 ty_string ty_string ty_tree ty_string)>;
@@ -435,7 +437,7 @@ def rec append_all xs ys =
   | h :: t -> h :: append_all t ys
 
 def auth_sigs = [
-  <"load_identities", mono (fn1 ta (ty_list ty_tree))>;
+  <"load_identities", poly1 (fn1 ta (ty_list ty_tree))>;
   <"find_identity_by_name", mono (fn2 ty_string (ty_list ty_tree) ty_tree)>;
   <"find_identity_by_token", mono (fn2 ty_string (ty_list ty_tree) ty_tree)>;
   <"mint_identity_with_token", mono (fn3 ty_string ty_bool ty_string ty_tree)>;
@@ -446,7 +448,7 @@ def auth_sigs = [
   <"ident_is_admin", mono (fn1 ty_tree ty_bool)>;
   <"ident_name", mono (fn1 ty_tree ty_string)>;
   <"ident_id", mono (fn1 ty_tree ty_string)>;
-  <"list_identities_ordered", mono (fn1 ta (ty_list ty_tree))>
+  <"list_identities_ordered", poly1 (fn1 ta (ty_list ty_tree))>
 ]
 
 def onetree_sigs = [
@@ -1273,12 +1275,88 @@ def deflate_sigs = [
   <"gzip_decompress", mono (fn2 ty_string ty_nat ty_tree)>
 ]
 
+def clay_sigs = [
+  <"html_escape", mono (fn1 ty_string ty_string)>;
+  <"safe_url", mono (fn1 ty_string ty_string)>;
+  <"el", mono (fn3 ty_string ty_string ty_string ty_string)>;
+  <"void_el", mono (fn2 ty_string ty_string ty_string)>;
+  <"style_of_props", mono (fn2 ty_string ty_tree ty_string)>;
+  <"hx_attrs", mono (fn1 ty_tree ty_string)>;
+  <"to_htmx", mono (fn1 ty_tree ty_string)>;
+  <"props_empty", mono ty_tree>;
+  <"with_gap", mono (fn2 ty_string ty_tree ty_tree)>;
+  <"with_pad", mono (fn2 ty_string ty_tree ty_tree)>;
+  <"with_width", mono (fn2 ty_string ty_tree ty_tree)>;
+  <"with_bg", mono (fn2 ty_string ty_tree ty_tree)>;
+  <"with_fg", mono (fn2 ty_string ty_tree ty_tree)>;
+  <"with_border", mono (fn2 ty_string ty_tree ty_tree)>;
+  <"with_hx", mono (fn3 ty_string ty_string ty_tree ty_tree)>;
+  <"link", mono (fn2 ty_string ty_string ty_string)>;
+  <"input_text", mono (fn3 ty_string ty_string ty_string ty_string)>;
+  <"input_password", mono (fn2 ty_string ty_string ty_string)>;
+  <"input_hidden", mono (fn2 ty_string ty_string ty_string)>;
+  <"textarea", mono (fn2 ty_string ty_string ty_string)>;
+  <"form_post", mono (fn3 ty_string ty_string ty_string ty_string)>;
+  <"inline_action_form", mono (fn4 ty_string ty_string ty_string ty_string ty_string)>;
+  <"page_shell", mono (fn3 ty_string ty_string ty_string ty_string)>;
+  <"dom_el", poly2 (fn3 ty_string ta tb ty_tree)>;
+  <"dom_txt", mono (fn1 ty_string ty_tree)>;
+  <"dom_raw", mono (fn1 ty_string ty_tree)>;
+  <"dom_frag", poly1 (fn1 ta ty_tree)>;
+  <"emit_dom", mono (fn1 ty_tree ty_string)>;
+  <"widget_tabs", poly1 (fn2 ty_string ta ty_tree)>;
+  <"widget_swipe", poly1 (fn2 ty_string ta ty_tree)>;
+  <"widget_midi_score", mono (fn3 ty_string ty_string ty_string ty_tree)>;
+  <"widget_code_editor", mono (fn3 ty_string ty_string ty_string ty_tree)>
+]
+
+def tui_sigs = [
+  <"tui_sanitize", mono (fn1 ty_string ty_string)>;
+  <"tui_char_width", mono (fn1 ty_nat ty_nat)>;
+  <"tui_visible_width", mono (fn1 ty_string ty_nat)>;
+  <"tui_truncate", mono (fn3 ty_string ty_nat ty_bool ty_string)>;
+  <"tui_wrap", mono (fn3 ty_string ty_nat ty_bool (ty_list ty_string))>;
+  <"tui_color_degrade", poly1 (fn2 ta ty_string ty_tree)>;
+  <"tui_emit_sgr", mono (fn2 ty_tree ty_string ty_string)>;
+  <"tui_resolve_tone", poly1 (fn3 ty_string ta ty_string ty_tree)>;
+  <"tui_render_table", poly1 (fn4 ty_tree ty_nat ty_nat ta (ty_list ty_tree))>;
+  <"tui_serialize", poly1 (fn2 (ty_list ta) ty_string ty_tree)>;
+  <"tui_lines", mono (fn1 ty_tree (ty_list ty_string))>;
+  <"tui_pad_lines", mono (fn1 ty_tree ty_tree)>;
+  <"tui_layout", mono (fn3 ty_tree ty_nat ty_nat ty_tree)>;
+  <"tui_render", poly1 (fn4 ty_tree ty_nat ty_nat ta ty_tree)>
+]
+
+def llm_sigs = [
+  <"default_base_url", mono (fn1 ty_string ty_string)>;
+  <"default_model", mono (fn1 ty_string ty_string)>;
+  <"default_key_name", mono (fn1 ty_string ty_string)>;
+  <"classify_http_error", mono (fn2 ty_nat ty_string ty_tree)>;
+  <"is_retryable_err", mono (fn1 ty_tree ty_bool)>;
+  <"build_turn_request", mono (fn2 ty_tree ty_tree ty_tree)>;
+  <"build_turn_stream_request", mono (fn2 ty_tree ty_tree ty_tree)>;
+  <"build_request", mono (fn2 ty_tree ty_tree ty_tree)>;
+  <"parse_turn_response", mono (fn4 ty_string ty_string ty_nat ty_string ty_tree)>;
+  <"parse_sse_turn_response", mono (fn4 ty_string ty_string ty_nat ty_string ty_tree)>;
+  <"parse_sse_chunks_response", mono (fn4 ty_string ty_string ty_nat (ty_list ty_string) ty_tree)>;
+  <"parse_response", mono (fn4 ty_string ty_string ty_nat ty_string ty_tree)>;
+  <"call_llm_turn", mono (fn2 ty_tree ty_tree ty_tree)>;
+  <"call_llm", mono (fn2 ty_tree ty_tree ty_tree)>
+]
+
+def repl_sigs = [
+  <"eval_and_persist", mono (fn2 ty_string ty_string ty_tree)>
+]
+
 export def core_pkg_sigs pkg =
   match pkg with
   | "core/std" ->
       <"some" | append_all std_list_sigs (append_all std_opt_kv_sigs std_bytes_int_sigs)>
   | "core/utf8" -> <"some" | utf8_sigs>
   | "core/json" -> <"some" | json_sigs>
+  | "core/clay" -> <"some" | clay_sigs>
+  | "core/llm" -> <"some" | llm_sigs>
+  | "core/repl" -> <"some" | repl_sigs>
   | "core/bytes" -> <"some" | bytes_pkg_sigs>
   | "core/date" -> <"some" | date_sigs>
   | "core/decimal" -> <"some" | decimal_sigs>
@@ -1299,6 +1377,7 @@ export def core_pkg_sigs pkg =
   | "core/typing" -> <"some" | typing_pkg_sigs>
   | "core/cli" -> <"some" | cli_sigs>
   | "core/ui" -> <"some" | ui_sigs>
+  | "core/tui" -> <"some" | tui_sigs>
   | "core/source_check_parse" -> <"some" | source_check_parse_sigs>
   | "pkg/tcvm_pp_onetree" -> <"some" | onetree_sigs>
   | "pkg/tcvm_pp_notes" -> <"some" | notes_sigs>
@@ -1357,7 +1436,7 @@ export def prim_sig name =
   | "tcp.accept" -> <"some" | 1, "__prim_1_any_tree", ty_tree>
   | "tcp.connect" -> <"some" | 2, "__prim_2_str_nat_tree", ty_tree>
   | "tcp.read" -> <"some" | 2, "__prim_2_any_nat_str", ty_string>
-  | "tcp.write" -> <"some" | 2, "__prim_2_any_str_tree", ty_tree>
+  | "tcp.write" -> <"some" | 2, "__prim_2_any_str_nat", ty_nat>
   | "tcp.send" -> <"some" | 2, "__prim_2_any_str_tree", ty_tree>
   | "tcp.close" -> <"some" | 1, "__prim_1_any_tree", ty_tree>
   | "http.fetch" -> <"some" | 4, "__prim_4_http", ty_tree>
@@ -1422,6 +1501,7 @@ export def checker_internal_env = [
   <"__prim_2_str_nat_tree", mono (fn2 ty_string ty_nat ty_tree)>;
   <"__prim_2_any_nat_str", poly1 (fn2 ta ty_nat ty_string)>;
   <"__prim_2_any_str_tree", poly1 (fn2 ta ty_string ty_tree)>;
+  <"__prim_2_any_str_nat", poly1 (fn2 ta ty_string ty_nat)>;
   <"__prim_2_str_str_tree", mono (fn2 ty_string ty_string ty_tree)>;
   <"__prim_4_http", poly1 (fn4 ty_string ty_string ta ty_string ty_tree)>;
   <"__prim_1_any_list_str", poly1 (fn1 ta (ty_list ty_string))>;
@@ -1446,6 +1526,10 @@ spec core_pkg_sigs "Provides typed stdlib and primitive signatures for the nativ
     && (match core_pkg_sigs "core/hash" with | <"some" | _> -> true | _ -> false)
     && (match core_pkg_sigs "core/crypto" with | <"some" | _> -> true | _ -> false)
     && (match core_pkg_sigs "core/deflate" with | <"some" | _> -> true | _ -> false)
+    && (match core_pkg_sigs "core/clay" with | <"some" | _> -> true | _ -> false)
+    && (match core_pkg_sigs "core/tui" with | <"some" | _> -> true | _ -> false)
+    && (match core_pkg_sigs "core/llm" with | <"some" | _> -> true | _ -> false)
+    && (match core_pkg_sigs "core/repl" with | <"some" | _> -> true | _ -> false)
   accept "resolves bitwise, bytes, and image primitives" =
     (match prim_sig "int.band" with | <"some" | 2, _, _> -> true | _ -> false)
     && (match prim_sig "bytes.slice" with | <"some" | 3, _, _> -> true | _ -> false)

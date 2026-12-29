@@ -39,6 +39,7 @@ suites=(
   test-lint
   test-aot-slices
   test-aot
+  test-mir
   test-dual-syntax
   test-inspect
   test-fs
@@ -53,6 +54,8 @@ suites=(
   test-sha256
   test-sha1
   test-stdlib
+  test-fuzz-aot
+  test-fuzz-tpk3
 )
 
 pids=()

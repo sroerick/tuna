@@ -1,0 +1,644 @@
+#!/bin/bash
+set -euo pipefail
+cd "$(dirname "$0")"
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+
+# Generate deterministic-seeded adversarial + randomized differential fuzz suite
+python3 - "$tmp/fuzz_main.tuna" "$tmp/fuzz_shadow.tuna" <<'PY'
+import random, sys
+
+main_path, shadow_path = sys.argv[1], sys.argv[2]
+rng = random.Random(20260401)
+
+# 1. Shadowed module-level defs sharing names with core/std exports
+shadow_src = '''import "core/std" [int_to_bytes, bytes_len, list_len, bytes_contains]
+
+def bytes_len x = x * 10 + 1
+def list_len x = x * 100 + 2
+def bytes_contains a b = a + b + 3
+
+export def main _ =
+  int_to_bytes (bytes_len 5) ++ ":"
+  ++ int_to_bytes (list_len 4) ++ ":"
+  ++ int_to_bytes (bytes_contains 7 8)
+'''
+with open(shadow_path, "w") as f:
+    f.write(shadow_src)
+
+# 2. Main adversarial + randomized 100-function differential module
+header = r'''import "core/std" [
+  int_to_bytes, bytes_to_int,
+  bytes_len, bytes_at, bytes_slice, bytes_slice_from,
+  bytes_find, bytes_contains, bytes_starts_with, bytes_cmp, bytes_join,
+  list_len, list_rev, list_take, list_append, list_concat, list_map, list_mem,
+  kv_get, kv_has, kv_set,
+  int_band, int_bor, int_bxor, int_bnot, int_shl, int_shr, int_ashr
+]
+
+def b2s b = if b then "1" else "0"
+
+def fmt_opt o =
+  match o with
+  | <"some" | n> -> "S:" ++ int_to_bytes n
+  | <"none" |> -> "N"
+  | _ -> "X"
+
+def fmt_res r =
+  match r with
+  | <"ok" | n> -> "O:" ++ int_to_bytes n
+  | <"err" | e> -> "E:" ++ e
+  | _ -> "X"
+
+def fmt_int_list xs =
+  let rec go l acc =
+    match l with
+    | [] -> bytes_join "," (list_rev acc)
+    | h :: t -> go t (int_to_bytes h :: acc)
+  in
+  go xs []
+
+-- Adversarial 1: bytes_contains, bytes_find, bytes_starts_with, bytes_slice, bytes_slice_from
+export def adv_bytes_ops _ =
+  let c1 = b2s (bytes_contains "" "") ++ b2s (bytes_contains "abc" "") ++ b2s (bytes_contains "" "a")
+        ++ b2s (bytes_contains "ababa" "aba") ++ b2s (bytes_contains "ababa" "bab")
+        ++ b2s (bytes_contains "ababa" "ababa") ++ b2s (bytes_contains "ababa" "ababaa")
+        ++ b2s (bytes_contains "hello world" "world") ++ b2s (bytes_contains "hello world" "xyz") in
+  let f1 = bytes_join "," [
+    int_to_bytes (bytes_find "" "");
+    int_to_bytes (bytes_find "abc" "");
+    int_to_bytes (bytes_find "" "a");
+    int_to_bytes (bytes_find "aaaaa" "aaa");
+    int_to_bytes (bytes_find "ababa" "bab");
+    int_to_bytes (bytes_find "abcdef" "ef");
+    int_to_bytes (bytes_find "abcdef" "fg");
+    int_to_bytes (bytes_find "ab" "abc")
+  ] in
+  let sw = b2s (bytes_starts_with "" "") ++ b2s (bytes_starts_with "" "abc")
+        ++ b2s (bytes_starts_with "a" "") ++ b2s (bytes_starts_with "ab" "abc")
+        ++ b2s (bytes_starts_with "abc" "abc") ++ b2s (bytes_starts_with "abcd" "abc")
+        ++ b2s (bytes_starts_with "bc" "abc") in
+  let sl = bytes_join "|" [
+    bytes_slice "abcdef" 0 0;
+    bytes_slice "abcdef" 0 6;
+    bytes_slice "abcdef" 2 3;
+    bytes_slice "abcdef" 4 10;
+    bytes_slice "abcdef" 6 2;
+    bytes_slice "abcdef" 99 2;
+    bytes_slice "abcdef" (-1) 2;
+    bytes_slice "abcdef" 2 (-3);
+    bytes_slice "" 0 0;
+    bytes_slice "" 0 5;
+    bytes_slice_from "abcdef" 0;
+    bytes_slice_from "abcdef" 3;
+    bytes_slice_from "abcdef" 6;
+    bytes_slice_from "abcdef" 99;
+    bytes_slice_from "abcdef" (-2);
+    bytes_slice_from "" 0
+  ] in
+  c1 ++ "/" ++ f1 ++ "/" ++ sw ++ "/" ++ sl
+
+-- Adversarial 2: bytes_to_int valid, boundaries, overflow, malformed
+export def adv_bytes_to_int _ =
+  bytes_join "|" [
+    fmt_opt (bytes_to_int "0");
+    fmt_opt (bytes_to_int "-0");
+    fmt_opt (bytes_to_int "+0");
+    fmt_opt (bytes_to_int "42");
+    fmt_opt (bytes_to_int "-42");
+    fmt_opt (bytes_to_int "  -17\t\n");
+    fmt_opt (bytes_to_int "9223372036854775807");
+    fmt_opt (bytes_to_int "-9223372036854775808");
+    fmt_opt (bytes_to_int "9223372036854775808");
+    fmt_opt (bytes_to_int "-9223372036854775809");
+    fmt_opt (bytes_to_int "99999999999999999999999");
+    fmt_opt (bytes_to_int "");
+    fmt_opt (bytes_to_int "abc");
+    fmt_opt (bytes_to_int "12x");
+    fmt_opt (bytes_to_int "-")
+  ]
+
+-- Adversarial 3: prim("bytes.eq", ...) valid bytes
+export def adv_bytes_eq_valid _ =
+  b2s (prim("bytes.eq", "", ""))
+  ++ b2s (prim("bytes.eq", "abc", "abc"))
+  ++ b2s (prim("bytes.eq", "abc", "abd"))
+  ++ b2s (prim("bytes.eq", "abc", "ab"))
+  ++ b2s (prim("bytes.eq", "a\x00b", "a\x00b"))
+  ++ b2s (prim("bytes.eq", "a\x00b", "a\x00c"))
+
+-- Adversarial 4: non-tail recursive local let rec vs tail-recursive local let rec
+export def adv_nontail_vs_tail n =
+  let rec map_inc xs =
+    match xs with
+    | [] -> []
+    | h :: t -> (h + 1) :: map_inc t
+  in
+  let rec tree_sum t =
+    match t with
+    | <"leaf" | v> -> v
+    | <"node" | a, b> -> tree_sum a + tree_sum b
+    | _ -> 0
+  in
+  let rec sum_tail xs acc =
+    match xs with
+    | [] -> acc
+    | h :: t -> sum_tail t (acc + h)
+  in
+  let rec mk_list k acc =
+    if k <= 0 then acc else mk_list (k - 1) (k :: acc)
+  in
+  let xs = mk_list n [] in
+  let ys = map_inc xs in
+  let tr = <"node" | <"node" | <"leaf" | n>, <"leaf" | n * 2>>, <"node" | <"leaf" | 7>, <"leaf" | 13>>> in
+  fmt_int_list ys ++ ":" ++ int_to_bytes (tree_sum tr) ++ ":" ++ int_to_bytes (sum_tail ys 0)
+
+-- Adversarial 5: list_map calling a tail-recursive function (GC safepoint integrity under TCVM_GC_STRESS=1)
+export def tail_worker k =
+  let rec go i acc s =
+    if i <= 0 then acc + bytes_len s
+    else go (i - 1) (acc + i * 3 + 1) (if i % 4 == 0 then s ++ "x" else s)
+  in
+  go k 0 ""
+
+export def adv_list_map_tail n =
+  let rec mk i acc =
+    if i <= 0 then acc else mk (i - 1) ((i % 11 + 1) :: acc)
+  in
+  let xs = mk n [] in
+  let ys = list_map tail_worker xs in
+  let rec sum l acc =
+    match l with
+    | [] -> acc
+    | h :: t -> sum t (acc + h)
+  in
+  int_to_bytes (list_len ys) ++ ":" ++ int_to_bytes (sum ys 0)
+
+-- Adversarial 6: fallback from local let rec followed by heavy allocation (_aot_call_depth leak check)
+export def adv_fallback_then_alloc n =
+  let rec trig k acc =
+    if k <= 0 then
+      let f = fn y -> y + acc in
+      f 7
+    else trig (k - 1) (acc + k)
+  in
+  let base = trig 5 0 in
+  let rec alloc_loop i acc s =
+    if i <= 0 then int_to_bytes (acc + bytes_len s)
+    else
+      let pair = <i, [i; i + 1; i + 2]> in
+      let next_s = if bytes_len s > 64 then bytes_slice s 0 16 ++ "ab" else s ++ "cd" in
+      alloc_loop (i - 1) (acc + base + (match pair with | <a, _> -> a | _ -> 0)) next_s
+  in
+  alloc_loop n 0 "init"
+
+-- Adversarial 7: shadowed local parameters & let-bindings matching core/std names
+export def adv_shadow_locals x =
+  let helper bytes_len list_len bytes_contains =
+    bytes_len + list_len * 10 + (if bytes_contains then 100 else 0)
+  in
+  let r1 = helper (x + 1) (x + 2) (x > 0) in
+  let bytes_len = x * 3 + 2 in
+  let list_len = x * 5 + 4 in
+  let bytes_contains = x % 2 == 0 in
+  let r2 = bytes_len + list_len + (if bytes_contains then 1000 else 2000) in
+  int_to_bytes r1 ++ ":" ++ int_to_bytes r2
+
+-- Adversarial 8: exported function using let? (desugar_let_try_items in AOT1)
+export def adv_let_try x =
+  let? a = (if x > 0 then <"ok" | x + 10> else <"err" | "neg">) in
+  let? b = (if a < 50 then <"ok" | a * 2> else <"err" | "big">) in
+  <"ok" | b + 1>
+
+-- Adversarial 9: INT64_MIN, signed div/mod, shifts >= 64 (shifts < 0 tested in traps)
+export def adv_int64_and_shifts _ =
+  let imin = -9223372036854775807 - 1 in
+  let imax = 9223372036854775807 in
+  bytes_join "," [
+    int_to_bytes imin;
+    int_to_bytes imax;
+    int_to_bytes (imin + 1);
+    int_to_bytes (imax - 1);
+    int_to_bytes ((-7) / 2);
+    int_to_bytes ((-7) % 2);
+    int_to_bytes (7 / (-2));
+    int_to_bytes (7 % (-2));
+    int_to_bytes (10 / (-1));
+    int_to_bytes (10 % (-1));
+    int_to_bytes (imin / (-1));
+    int_to_bytes (imin % (-1));
+    int_to_bytes (int_shl 1 0);
+    int_to_bytes (int_shl 1 63);
+    int_to_bytes (int_shl 1 64);
+    int_to_bytes (int_shl 1 100);
+    int_to_bytes (int_shr imin 0);
+    int_to_bytes (int_shr imin 63);
+    int_to_bytes (int_shr imin 64);
+    int_to_bytes (int_shr (-1) 60);
+    int_to_bytes (int_ashr imin 0);
+    int_to_bytes (int_ashr imin 63);
+    int_to_bytes (int_ashr imin 64);
+    int_to_bytes (int_ashr (-16) 2);
+    int_to_bytes (int_ashr imax 64);
+    int_to_bytes (int_bnot imin);
+    int_to_bytes (int_band imin imax);
+    int_to_bytes (int_bor imin imax);
+    int_to_bytes (int_bxor imin imax)
+  ]
+
+-- Adversarial 10: nested match & cond, records, 0-arg and N-arg rose trees
+export def adv_nested_struct k =
+  let r0 = <"empty" |> in
+  let r1 = <"one" | k> in
+  let r3 = <"tri" | k, k + 1, k * 2> in
+  let rec0 = { a = k; b = k + 5; name = "rec" } in
+  let rec1 = kv_set "a" (rec0.a + rec0.b) (kv_set "c" 99 rec0) in
+  let tag_val t =
+    match t with
+    | <"empty" |> -> 11
+    | <"one" | v> ->
+        (cond
+         | v < 0 -> -1
+         | v == 0 -> 0
+         | v < 5 -> v * 10
+         | _ -> v + 100)
+    | <"tri" | x, y, z> ->
+        (match x % 3 with
+         | 0 -> y + z
+         | 1 -> y * 2 + z
+         | _ -> x + y + z)
+    | _ -> 999
+  in
+  let kv_c = match kv_get "c" rec1 with | <"some" | v> -> v | _ -> -1 in
+  let kv_m = match kv_get "missing" rec1 with | <"some" | v> -> v | _ -> -2 in
+  bytes_join ":" [
+    int_to_bytes (tag_val r0);
+    int_to_bytes (tag_val r1);
+    int_to_bytes (tag_val r3);
+    int_to_bytes rec1.a;
+    int_to_bytes rec1.b;
+    rec1.name;
+    int_to_bytes kv_c;
+    int_to_bytes kv_m
+  ]
+
+-- Trap parity probes (must trap identically in VM and AOT!)
+export def trap_bytes_eq_1 _ = prim("bytes.eq", true, 123)
+export def trap_bytes_eq_2 _ = prim("bytes.eq", "abc", 123)
+export def trap_bytes_eq_3 _ = prim("bytes.eq", true, true)
+export def trap_div_zero _ = 10 / 0
+export def trap_mod_zero _ = 10 % 0
+export def trap_shl_neg _ = int_shl 1 (-1)
+export def trap_shr_neg _ = int_shr 1 (-1)
+export def trap_ashr_neg _ = int_ashr (-1) (-1)
+'''
+
+# Randomized pure Tuna expression/function generator (85 functions)
+STR_POOL = ["", "a", "ab", "aba", "hello", "tuna-aot", "0123456789", "foo,bar,baz", "xyz"]
+SHIFT_POOL = [0, 1, 2, 3, 5, 7, 15, 31, 63, 64, 65, 100]
+INT_POOL = [-1000, -17, -1, 0, 1, 2, 3, 5, 7, 13, 42, 255, 1024, 65537]
+
+def gen_int_expr(vars_int, vars_str, depth):
+    if depth <= 0:
+        if vars_int and rng.random() < 0.65:
+            return rng.choice(vars_int)
+        v = rng.choice(INT_POOL)
+        return f"({v})" if v < 0 else str(v)
+    kind = rng.choice([
+        "arith", "arith", "divmod", "bitop", "shift", "bnot",
+        "if", "bytes_int", "match_int", "rose_int"
+    ])
+    if kind == "arith":
+        a = gen_int_expr(vars_int, vars_str, depth - 1)
+        b = gen_int_expr(vars_int, vars_str, depth - 1)
+        op = rng.choice(["+", "-", "*"])
+        return f"({a} {op} {b})"
+    if kind == "divmod":
+        a = gen_int_expr(vars_int, vars_str, depth - 1)
+        b = gen_int_expr(vars_int, vars_str, depth - 1)
+        op = rng.choice(["/", "%"])
+        # Safe non-zero divisor in [1..13], also avoids INT64_MIN / -1
+        return f"({a} {op} ((int_band ({b}) 15) + 1))"
+    if kind == "bitop":
+        a = gen_int_expr(vars_int, vars_str, depth - 1)
+        b = gen_int_expr(vars_int, vars_str, depth - 1)
+        fn = rng.choice(["int_band", "int_bor", "int_bxor"])
+        return f"({fn} ({a}) ({b}))"
+    if kind == "shift":
+        a = gen_int_expr(vars_int, vars_str, depth - 1)
+        sh = rng.choice(SHIFT_POOL)
+        sh_s = f"({sh})" if sh < 0 else str(sh)
+        fn = rng.choice(["int_shl", "int_shr", "int_ashr"])
+        return f"({fn} ({a}) {sh_s})"
+    if kind == "bnot":
+        a = gen_int_expr(vars_int, vars_str, depth - 1)
+        return f"(int_bnot ({a}))"
+    if kind == "if":
+        c = gen_bool_expr(vars_int, vars_str, depth - 1)
+        t = gen_int_expr(vars_int, vars_str, depth - 1)
+        e = gen_int_expr(vars_int, vars_str, depth - 1)
+        return f"(if {c} then {t} else {e})"
+    if kind == "bytes_int":
+        s = gen_str_expr(vars_int, vars_str, depth - 1)
+        sub = rng.choice(["len", "find", "cmp", "at"])
+        if sub == "len":
+            return f"(bytes_len ({s}))"
+        if sub == "find":
+            nd = rng.choice(STR_POOL)
+            return f'(bytes_find ({s}) "{nd}")'
+        if sub == "cmp":
+            other = rng.choice(STR_POOL)
+            return f'(bytes_cmp ({s}) "{other}")'
+        return f"(let _s = {s} in let _n = bytes_len _s in if _n > 0 then bytes_at _s 0 else -1)"
+    if kind == "match_int":
+        scr = gen_int_expr(vars_int, vars_str, depth - 1)
+        e0 = gen_int_expr(vars_int, vars_str, depth - 1)
+        e1 = gen_int_expr(vars_int, vars_str, depth - 1)
+        e2 = gen_int_expr(vars_int, vars_str, depth - 1)
+        return f"(match int_band ({scr}) 3 with | 0 -> {e0} | 1 -> {e1} | _ -> {e2})"
+    # rose_int (bind args via let so '>' inside subexpressions never collides with '<...>' syntax)
+    a = gen_int_expr(vars_int, vars_str, depth - 1)
+    b = gen_int_expr(vars_int, vars_str, depth - 1)
+    pick = rng.choice([0, 1, 2])
+    if pick == 0:
+        return f'(match <"z" |> with | <"z" |> -> {a} | _ -> {b})'
+    if pick == 1:
+        return f'(let _ra = {a} in match <"u" | _ra> with | <"u" | _v> -> _v + 3 | _ -> {b})'
+    return f'(let _ra = {a} in let _rb = {b} in match <"p" | _ra, _rb> with | <"p" | _u, _v> -> _u - _v | _ -> 0)'
+
+def gen_bool_expr(vars_int, vars_str, depth):
+    kind = rng.choice(["cmp", "cmp", "bstr", "not", "andor"])
+    if depth <= 0 or kind == "cmp":
+        a = gen_int_expr(vars_int, vars_str, max(0, depth - 1))
+        b = gen_int_expr(vars_int, vars_str, max(0, depth - 1))
+        op = rng.choice(["==", "!=", "<", "<=", ">", ">="])
+        return f"({a} {op} {b})"
+    if kind == "bstr":
+        s = gen_str_expr(vars_int, vars_str, depth - 1)
+        nd = rng.choice(STR_POOL)
+        if rng.random() < 0.5:
+            return f'(bytes_contains ({s}) "{nd}")'
+        return f'(bytes_starts_with "{nd}" ({s}))'
+    if kind == "not":
+        return f"(not ({gen_bool_expr(vars_int, vars_str, depth - 1)}))"
+    a = gen_bool_expr(vars_int, vars_str, depth - 1)
+    b = gen_bool_expr(vars_int, vars_str, depth - 1)
+    op = rng.choice(["&&", "||"])
+    return f"({a} {op} {b})"
+
+def gen_str_expr(vars_int, vars_str, depth):
+    if depth <= 0:
+        if vars_str and rng.random() < 0.55:
+            return rng.choice(vars_str)
+        return f'"{rng.choice(STR_POOL)}"'
+    kind = rng.choice(["concat", "slice", "slice_from", "join", "itob"])
+    if kind == "concat":
+        a = gen_str_expr(vars_int, vars_str, depth - 1)
+        b = gen_str_expr(vars_int, vars_str, depth - 1)
+        return f"(({a}) ++ ({b}))"
+    if kind == "slice":
+        s = gen_str_expr(vars_int, vars_str, depth - 1)
+        i = rng.choice([-1, 0, 1, 2, 5])
+        l = rng.choice([-1, 0, 1, 2, 4, 10])
+        is_ = f"({i})" if i < 0 else str(i)
+        ls_ = f"({l})" if l < 0 else str(l)
+        return f"(bytes_slice ({s}) {is_} {ls_})"
+    if kind == "slice_from":
+        s = gen_str_expr(vars_int, vars_str, depth - 1)
+        i = rng.choice([-1, 0, 1, 3, 10])
+        is_ = f"({i})" if i < 0 else str(i)
+        return f"(bytes_slice_from ({s}) {is_})"
+    if kind == "join":
+        a = gen_str_expr(vars_int, vars_str, depth - 1)
+        b = gen_str_expr(vars_int, vars_str, depth - 1)
+        sep = rng.choice(["", "-", ":"])
+        return f'(bytes_join "{sep}" [{a}; {b}])'
+    return f"(int_to_bytes ({gen_int_expr(vars_int, vars_str, depth - 1)}))"
+
+NUM_RAND = 85
+rand_defs = []
+rand_calls = []
+
+for idx in range(NUM_RAND):
+    fname = f"rf_{idx:03d}"
+    archetype = idx % 5
+    if archetype == 0:
+        # Let-chain + arithmetic/bitwise/comparisons + cond
+        e1 = gen_int_expr(["x"], ["s"], 2)
+        e2 = gen_int_expr(["x", "v1"], ["s"], 2)
+        c1 = gen_bool_expr(["x", "v1", "v2"], ["s"], 1)
+        c2 = gen_bool_expr(["x", "v1", "v2"], ["s"], 1)
+        e3 = gen_int_expr(["x", "v1", "v2"], ["s"], 2)
+        e4 = gen_int_expr(["x", "v1", "v2"], ["s"], 1)
+        body = f"""  let v1 = {e1} in
+  let v2 = {e2} in
+  let r =
+    cond
+    | {c1} -> {e3}
+    | {c2} -> {e4}
+    | _ -> v1 + v2
+  in
+  int_to_bytes r"""
+    elif archetype == 1:
+        # Tail-recursive let rec loop + bytes ops
+        iters = rng.randint(4, 14)
+        step_e = gen_int_expr(["i", "acc", "x"], ["s"], 1)
+        s_e = gen_str_expr(["x"], ["s"], 1)
+        body = f"""  let rec loop i acc =
+    if i <= 0 then acc
+    else loop (i - 1) (acc + ({step_e}))
+  in
+  let a = loop {iters} x in
+  let t = {s_e} in
+  int_to_bytes a ++ "|" ++ int_to_bytes (bytes_len t) ++ "|" ++ bytes_slice t 0 4"""
+    elif archetype == 2:
+        # List construction + list_len, list_rev, list_take, list_append, match
+        e1 = gen_int_expr(["x"], ["s"], 1)
+        e2 = gen_int_expr(["x"], ["s"], 1)
+        e3 = gen_int_expr(["x"], ["s"], 1)
+        tk = rng.randint(1, 5)
+        body = f"""  let l1 = [{e1}; {e2}; {e3}] in
+  let l2 = list_append (list_rev l1) [x; x + 1] in
+  let l3 = list_take {tk} l2 in
+  let rec fold_l xs acc =
+    match xs with
+    | [] -> acc
+    | h :: t -> fold_l t (acc * 3 + h)
+  in
+  int_to_bytes (list_len l3) ++ ":" ++ int_to_bytes (fold_l l3 0)"""
+    elif archetype == 3:
+        # Records + kv_set + kv_get + field access + rose tree match
+        e1 = gen_int_expr(["x"], ["s"], 1)
+        e2 = gen_int_expr(["x"], ["s"], 1)
+        s1 = gen_str_expr(["x"], ["s"], 1)
+        body = f"""  let r0 = {{ a = {e1}; b = {e2}; tag = {s1} }} in
+  let r1 = kv_set "a" (r0.a + r0.b) (kv_set "k" (x * 7) r0) in
+  let kv = match kv_get "k" r1 with | <"some" | v> -> v | _ -> 0 in
+  let rt = if x % 2 == 0 then <"ok" | r1.a, kv> else <"nil" |> in
+  let rv =
+    match rt with
+    | <"ok" | p, q> -> p + q
+    | <"nil" |> -> r1.b
+    | _ -> -99
+  in
+  int_to_bytes rv ++ ":" ++ bytes_slice_from r1.tag 1"""
+    else:
+        # Bytes ops + bytes_to_int + nested match
+        s1 = gen_str_expr(["x"], ["s"], 2)
+        e1 = gen_int_expr(["x"], ["s"], 2)
+        nd = rng.choice(["a", "b", "0", "o", ""])
+        body = f"""  let t = {s1} in
+  let n = {e1} in
+  let p = match bytes_to_int (int_to_bytes n) with | <"some" | v> -> v | _ -> -1 in
+  let flg = b2s (bytes_contains t "{nd}") ++ b2s (bytes_starts_with "{nd}" t) in
+  int_to_bytes (p + bytes_find t "{nd}") ++ ":" ++ flg ++ ":" ++ bytes_slice t 0 6"""
+
+    rand_defs.append(f"export def {fname} x s =\n{body}\n")
+    in_x = rng.choice([-42, -7, -1, 0, 1, 2, 5, 13, 100, 999])
+    in_s = rng.choice(["", "a", "ababa", "hello world", "0123456789", "tuna"])
+    in_xs = f"({in_x})" if in_x < 0 else str(in_x)
+    rand_calls.append(f'    "{fname}=" ++ {fname} {in_xs} "{in_s}"')
+
+main_fn = '''
+export def run_adv _ =
+  bytes_join "\\n" [
+    "adv_bytes=" ++ adv_bytes_ops <>;
+    "adv_bti=" ++ adv_bytes_to_int <>;
+    "adv_beq=" ++ adv_bytes_eq_valid <>;
+    "adv_rec=" ++ adv_nontail_vs_tail 8;
+    "adv_map=" ++ adv_list_map_tail 24;
+    "adv_fb=" ++ adv_fallback_then_alloc 40;
+    "adv_shd=" ++ adv_shadow_locals 7 ++ "|" ++ adv_shadow_locals (-3);
+    "adv_try=" ++ fmt_res (adv_let_try (-5)) ++ "|" ++ fmt_res (adv_let_try 10) ++ "|" ++ fmt_res (adv_let_try 50);
+    "adv_i64=" ++ adv_int64_and_shifts <>;
+    "adv_nst=" ++ adv_nested_struct 0 ++ "|" ++ adv_nested_struct 4 ++ "|" ++ adv_nested_struct (-3)
+  ]
+
+export def run_rand _ =
+  bytes_join "\\n" [
+''' + ";\n".join(rand_calls) + '''
+  ]
+
+export def main mode =
+  cond
+  | mode == "adv" -> run_adv <>
+  | mode == "rand" -> run_rand <>
+  | mode == "gc_map" -> adv_list_map_tail 60
+  | mode == "gc_fb" -> adv_fallback_then_alloc 120
+  | mode == "trap_beq_1" -> if trap_bytes_eq_1 <> then "T" else "F"
+  | mode == "trap_beq_2" -> if trap_bytes_eq_2 <> then "T" else "F"
+  | mode == "trap_beq_3" -> if trap_bytes_eq_3 <> then "T" else "F"
+  | mode == "trap_div0" -> int_to_bytes (trap_div_zero <>)
+  | mode == "trap_mod0" -> int_to_bytes (trap_mod_zero <>)
+  | mode == "trap_shl_neg" -> int_to_bytes (trap_shl_neg <>)
+  | mode == "trap_shr_neg" -> int_to_bytes (trap_shr_neg <>)
+  | mode == "trap_ashr_neg" -> int_to_bytes (trap_ashr_neg <>)
+  | _ -> "unknown"
+'''
+
+with open(main_path, "w") as f:
+    f.write(header + "\n" + "\n".join(rand_defs) + "\n" + main_fn)
+
+print(f"Generated {NUM_RAND} randomized functions + 10 adversarial suites + 8 trap probes + shadowed module")
+PY
+
+# Compile both modules: .tpack (pure VM interpreter) AND standalone AOT binary
+bin/tuna pack app/fuzz-main "$tmp/fuzz_main.tuna" "$tmp/fuzz_main.tpack" >/dev/null &
+p_pk1=$!
+bin/tuna build --aot "$tmp/fuzz_main.tuna" "$tmp/fuzz_main_aot" >/dev/null &
+p_aot1=$!
+bin/tuna pack app/fuzz-shadow "$tmp/fuzz_shadow.tuna" "$tmp/fuzz_shadow.tpack" >/dev/null &
+p_pk2=$!
+bin/tuna build --aot "$tmp/fuzz_shadow.tuna" "$tmp/fuzz_shadow_aot" >/dev/null &
+p_aot2=$!
+wait "$p_pk1" "$p_aot1" "$p_pk2" "$p_aot2"
+
+# 1. Shadowed module-level defs parity
+vm_shd=$(bin/tcvm eval "$tmp/fuzz_shadow.tpack" main "")
+aot_shd=$("$tmp/fuzz_shadow_aot" "")
+[[ $vm_shd == "51:402:18" && $vm_shd == "$aot_shd" ]] || {
+  echo "Shadowed module def parity mismatch: vm=$vm_shd aot=$aot_shd" >&2
+  exit 1
+}
+
+# 2. Adversarial parity suite (100% bit-for-bit VM vs AOT)
+bin/tcvm eval "$tmp/fuzz_main.tpack" main adv > "$tmp/vm_adv.out"
+"$tmp/fuzz_main_aot" adv > "$tmp/aot_adv.out"
+if ! cmp -s "$tmp/vm_adv.out" "$tmp/aot_adv.out"; then
+  echo "Adversarial VM vs AOT mismatch:" >&2
+  diff -u "$tmp/vm_adv.out" "$tmp/aot_adv.out" >&2 || true
+  exit 1
+fi
+
+# 3. 100 randomized functions differential parity (100% bit-for-bit VM vs AOT)
+bin/tcvm eval "$tmp/fuzz_main.tpack" main rand > "$tmp/vm_rand.out"
+"$tmp/fuzz_main_aot" rand > "$tmp/aot_rand.out"
+if ! cmp -s "$tmp/vm_rand.out" "$tmp/aot_rand.out"; then
+  echo "Randomized fuzzer VM vs AOT mismatch:" >&2
+  diff -u "$tmp/vm_rand.out" "$tmp/aot_rand.out" >&2 || true
+  exit 1
+fi
+[[ $(wc -l < "$tmp/aot_rand.out") -eq 85 ]] || {
+  echo "Expected 85 randomized test lines, got $(wc -l < "$tmp/aot_rand.out")" >&2
+  exit 1
+}
+
+# 4. Trap parity: both VM and AOT must trap (non-zero, no SIGSEGV/SIGFPE/SIGABRT) with matching diagnostics
+for mode in trap_beq_1 trap_beq_2 trap_beq_3 trap_div0 trap_mod0 trap_shl_neg trap_shr_neg trap_ashr_neg; do
+  set +e
+  vm_err=$(bin/tcvm eval "$tmp/fuzz_main.tpack" main "$mode" 2>&1)
+  vm_rc=$?
+  aot_err=$("$tmp/fuzz_main_aot" "$mode" 2>&1)
+  aot_rc=$?
+  set -e
+  if (( vm_rc == 0 || aot_rc == 0 )); then
+    echo "Trap parity failure ($mode): expected non-zero exit (vm_rc=$vm_rc aot_rc=$aot_rc, vm=$vm_err, aot=$aot_err)" >&2
+    exit 1
+  fi
+  if (( vm_rc >= 128 || aot_rc >= 128 )); then
+    echo "Signal crash on trap probe ($mode): vm_rc=$vm_rc aot_rc=$aot_rc" >&2
+    exit 1
+  fi
+  if [[ $vm_err != "$aot_err" ]]; then
+    echo "Trap diagnostic mismatch ($mode): vm='$vm_err' aot='$aot_err'" >&2
+    exit 1
+  fi
+done
+
+# 5. GC stress parity across all GC modes (list_map + tail-rec safepoints & fallback _aot_call_depth)
+exp_gc_map=$(bin/tcvm eval "$tmp/fuzz_main.tpack" main gc_map)
+exp_gc_fb=$(bin/tcvm eval "$tmp/fuzz_main.tpack" main gc_fb)
+gc_pids=()
+for gcmode in 0 1 2; do
+  (
+    got_map=$(env -i TCVM_GC_MODE="$gcmode" TCVM_GC_STRESS=1 "$tmp/fuzz_main_aot" gc_map)
+    [[ $got_map == "$exp_gc_map" ]] || {
+      echo "GC stress mismatch on gc_map (mode=$gcmode): got=$got_map exp=$exp_gc_map" >&2
+      exit 1
+    }
+    got_fb=$(env -i TCVM_GC_MODE="$gcmode" TCVM_GC_STRESS=1 "$tmp/fuzz_main_aot" gc_fb)
+    [[ $got_fb == "$exp_gc_fb" ]] || {
+      echo "GC stress mismatch on gc_fb (mode=$gcmode): got=$got_fb exp=$exp_gc_fb" >&2
+      exit 1
+    }
+  ) &
+  gc_pids+=("$!")
+done
+
+# Also run full adversarial + randomized suite under TCVM_GC_STRESS=1 in parallel
+(
+  env -i TCVM_GC_STRESS=1 "$tmp/fuzz_main_aot" adv > "$tmp/aot_adv_gc.out"
+  cmp -s "$tmp/vm_adv.out" "$tmp/aot_adv_gc.out"
+) &
+gc_pids+=("$!")
+(
+  env -i TCVM_GC_STRESS=1 "$tmp/fuzz_main_aot" rand > "$tmp/aot_rand_gc.out"
+  cmp -s "$tmp/vm_rand.out" "$tmp/aot_rand_gc.out"
+) &
+gc_pids+=("$!")
+
+for p in "${gc_pids[@]}"; do
+  wait "$p"
+done
+
+echo "AOT differential fuzz & adversarial parity suite passed (85 randomized + 10 adversarial + 8 traps + GC stress)"

@@ -683,19 +683,26 @@ def percent_decode s =
 
 def ascii_lower s =
   let n = bytes_len s in
-  let rec go i =
+  let rec go start i acc =
     match i >= n with
-    | true  -> ""
+    | true ->
+        let tail = bytes_slice s start (n - start) in
+        (match acc with
+         | [] -> tail
+         | _  -> bytes_join "" (list_rev (tail :: acc)))
     | false ->
         let c = bytes_at s i in
-        let c2 =
-          match c >= 65 && c <= 90 with
-          | true  -> c + 32
-          | false -> c
-        in
-        byte_str c2 ++ go (i + 1)
+        (match c >= 65 && c <= 90 with
+         | true ->
+             let acc1 =
+               match i > start with
+               | true  -> bytes_slice s start (i - start) :: acc
+               | false -> acc
+             in
+             go (i + 1) (i + 1) (byte_str (c + 32) :: acc1)
+         | false -> go start (i + 1) acc)
   in
-  go 0
+  go 0 0 []
 
 def split_half xs =
   let rec go st =

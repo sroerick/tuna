@@ -19,7 +19,7 @@ import "core/asm" [
   x_push, x_pop, x_load_disp, x_store_disp, x_load_sib8, x_store_sib8,
   x_load32_disp, x_store32_disp, x_store32_sib1, x_store_sib1,
   x_load_u8_sib1, x_store_u8_sib1, x_load_u8_disp,
-  x_jmp, x_jz, x_jnz, x_jl, x_jge, x_jg, x_jle,
+  x_jmp, x_jz, x_jnz, x_jl, x_jge, x_jg, x_jle, x_jb, x_jae, x_ja, x_jbe,
   x_call, x_ret
 ]
 import "core/tcvm_heap_x64" [
@@ -343,6 +343,11 @@ def jet_eval_term_code = asm_pack_items [
   x_store_disp r15 vm_off_dirty r8;
   x_store_disp r15 vm_off_status r8;
   x_mov_imm64 r8 10000000;
+  x_cmp_rr rdx r8; x_jge "_jev_fl_cap";
+  x_mov_rr r8 rdx;
+  x_cmp_ri r8 0; x_jge "_jev_fl_cap";
+  x_mov_imm64 r8 0;
+  x_label "_jev_fl_cap";
   x_store_disp r15 vm_off_fuel r8;
   x_call "_vm_drive";
   x_mov_rr r12 rax;                    -- sub_status
@@ -1093,7 +1098,13 @@ def jet_asm_assemble_code = asm_pack_items [
   x_mov_rr rdi rdx; x_call "_vm_coerce_int64";
   x_test_rr rdx rdx; x_jz "_jaaf_fb";
   x_cmp_ri rax 0; x_jl "_jaaf_fb";
-  x_load_disp r8 rbp 32; x_add_rr r8 rax; x_store_disp rbp 32 r8;
+  x_mov_imm64 r9 268435456;
+  x_cmp_rr rax r9; x_ja "_jaaf_fb";
+  x_load_disp r8 rbp 32; x_add_rr r8 rax; x_jb "_jaaf_fb";
+  x_cmp_ri r8 0; x_jl "_jaaf_fb";
+  x_mov_rr rcx r8; x_load_disp r10 rbp 0; x_sub_rr rcx r10;
+  x_cmp_rr rcx r9; x_ja "_jaaf_fb";
+  x_store_disp rbp 32 r8;
   x_jmp "_jaaf_p1";
 
   x_label "_jaaf_p1_bytes";
@@ -1101,39 +1112,65 @@ def jet_asm_assemble_code = asm_pack_items [
   x_test_rr rdx rdx; x_jz "_jaaf_fb";
   x_load_disp r8 r15 vm_off_b_len;
   x_load_sib8 rax r8 rax;
-  x_load_disp r8 rbp 32; x_add_rr r8 rax; x_store_disp rbp 32 r8;
-  x_load_disp r8 rbp 40; x_add_rr r8 rax; x_store_disp rbp 40 r8;
+  x_mov_imm64 r9 268435456;
+  x_cmp_rr rax r9; x_ja "_jaaf_fb";
+  x_load_disp r8 rbp 32; x_add_rr r8 rax; x_jb "_jaaf_fb";
+  x_cmp_ri r8 0; x_jl "_jaaf_fb";
+  x_store_disp rbp 32 r8;
+  x_load_disp r8 rbp 40; x_add_rr r8 rax; x_jb "_jaaf_fb";
+  x_cmp_rr r8 r9; x_ja "_jaaf_fb";
+  x_store_disp rbp 40 r8;
   x_jmp "_jaaf_p1";
 
   x_label "_jaaf_p1_rel32";
   x_mov_rr rdi rdx; x_call "_vm_coerce_bytes";
   x_test_rr rdx rdx; x_jz "_jaaf_fb";
   x_load_disp r8 r15 vm_off_b_len;
-  x_load_sib8 rax r8 rax; x_add_ri rax 4;
-  x_load_disp r8 rbp 32; x_add_rr r8 rax; x_store_disp rbp 32 r8;
-  x_load_disp r8 rbp 40; x_add_rr r8 rax; x_store_disp rbp 40 r8;
+  x_load_sib8 rax r8 rax;
+  x_mov_imm64 r9 268435456;
+  x_cmp_rr rax r9; x_ja "_jaaf_fb";
+  x_add_ri rax 4;
+  x_load_disp r8 rbp 32; x_add_rr r8 rax; x_jb "_jaaf_fb";
+  x_cmp_ri r8 0; x_jl "_jaaf_fb";
+  x_store_disp rbp 32 r8;
+  x_load_disp r8 rbp 40; x_add_rr r8 rax; x_jb "_jaaf_fb";
+  x_cmp_rr r8 r9; x_ja "_jaaf_fb";
+  x_store_disp rbp 40 r8;
   x_jmp "_jaaf_p1";
 
   x_label "_jaaf_p1_abs64";
   x_mov_rr rdi rdx; x_call "_vm_coerce_bytes";
   x_test_rr rdx rdx; x_jz "_jaaf_fb";
   x_load_disp r8 r15 vm_off_b_len;
-  x_load_sib8 rax r8 rax; x_add_ri rax 8;
-  x_load_disp r8 rbp 32; x_add_rr r8 rax; x_store_disp rbp 32 r8;
-  x_load_disp r8 rbp 40; x_add_rr r8 rax; x_store_disp rbp 40 r8;
+  x_load_sib8 rax r8 rax;
+  x_mov_imm64 r9 268435456;
+  x_cmp_rr rax r9; x_ja "_jaaf_fb";
+  x_add_ri rax 8;
+  x_load_disp r8 rbp 32; x_add_rr r8 rax; x_jb "_jaaf_fb";
+  x_cmp_ri r8 0; x_jl "_jaaf_fb";
+  x_store_disp rbp 32 r8;
+  x_load_disp r8 rbp 40; x_add_rr r8 rax; x_jb "_jaaf_fb";
+  x_cmp_rr r8 r9; x_ja "_jaaf_fb";
+  x_store_disp rbp 40 r8;
   x_jmp "_jaaf_p1";
 
   x_label "_jaaf_p1_align";
   x_mov_rr rdi rdx; x_call "_vm_coerce_int64";
   x_test_rr rdx rdx; x_jz "_jaaf_fb";
   x_cmp_ri rax 0; x_jle "_jaaf_fb";
+  x_cmp_ri rax 65536; x_jg "_jaaf_fb";
   x_mov_rr rcx rax;                    -- a
   x_load_disp rax rbp 32;              -- addr
   x_cqo; x_idiv_r rcx;                 -- rdx = addr % a
   x_test_rr rdx rdx; x_jz "_jaaf_p1";
   x_sub_rr rcx rdx;                    -- pad = a - r
-  x_load_disp r8 rbp 32; x_add_rr r8 rcx; x_store_disp rbp 32 r8;
-  x_load_disp r8 rbp 40; x_add_rr r8 rcx; x_store_disp rbp 40 r8;
+  x_mov_imm64 r9 268435456;
+  x_load_disp r8 rbp 32; x_add_rr r8 rcx; x_jb "_jaaf_fb";
+  x_cmp_ri r8 0; x_jl "_jaaf_fb";
+  x_store_disp rbp 32 r8;
+  x_load_disp r8 rbp 40; x_add_rr r8 rcx; x_jb "_jaaf_fb";
+  x_cmp_rr r8 r9; x_ja "_jaaf_fb";
+  x_store_disp rbp 40 r8;
   x_jmp "_jaaf_p1";
 
   x_label "_jaaf_p1_label";
@@ -1233,6 +1270,8 @@ def jet_asm_assemble_code = asm_pack_items [
   x_mov_rr rdi rdx; x_call "_vm_coerce_bytes";
   x_load_disp r8 r15 vm_off_b_len; x_load_sib8 rbx r8 rax;
   x_test_rr rbx rbx; x_jz "_jaaf_p2";
+  x_mov_rr r9 r14; x_add_rr r9 rbx; x_jb "_jaaf_fb";
+  x_load_disp r10 rbp 56; x_cmp_rr r9 r10; x_ja "_jaaf_fb";
   x_load_disp r8 r15 vm_off_b_off; x_load_sib8 rsi r8 rax;
   x_load_disp r8 r15 vm_off_b_buf; x_add_rr rsi r8;
   x_mov_rr rdi r13; x_add_rr rdi r14;
@@ -1246,6 +1285,9 @@ def jet_asm_assemble_code = asm_pack_items [
   x_push rcx;                          -- save tgt_h
   x_mov_rr rdi rdx; x_call "_vm_coerce_bytes";
   x_load_disp r8 r15 vm_off_b_len; x_load_sib8 rbx r8 rax; -- pfx_len
+  x_mov_rr r9 r14; x_add_rr r9 rbx; x_jb "_jaaf_p2_pop_fb";
+  x_add_ri r9 4; x_jb "_jaaf_p2_pop_fb";
+  x_load_disp r10 rbp 56; x_cmp_rr r9 r10; x_ja "_jaaf_p2_pop_fb";
   x_test_rr rbx rbx; x_jz "_jaaf_r32_np";
   x_load_disp r8 r15 vm_off_b_off; x_load_sib8 rsi r8 rax;
   x_load_disp r8 r15 vm_off_b_buf; x_add_rr rsi r8;
@@ -1267,6 +1309,9 @@ def jet_asm_assemble_code = asm_pack_items [
   x_push rcx;                          -- save tgt_h
   x_mov_rr rdi rdx; x_call "_vm_coerce_bytes";
   x_load_disp r8 r15 vm_off_b_len; x_load_sib8 rbx r8 rax;
+  x_mov_rr r9 r14; x_add_rr r9 rbx; x_jb "_jaaf_p2_pop_fb";
+  x_add_ri r9 8; x_jb "_jaaf_p2_pop_fb";
+  x_load_disp r10 rbp 56; x_cmp_rr r9 r10; x_ja "_jaaf_p2_pop_fb";
   x_test_rr rbx rbx; x_jz "_jaaf_a64_np";
   x_load_disp r8 r15 vm_off_b_off; x_load_sib8 rsi r8 rax;
   x_load_disp r8 r15 vm_off_b_buf; x_add_rr rsi r8;
@@ -1289,6 +1334,8 @@ def jet_asm_assemble_code = asm_pack_items [
   x_cqo; x_idiv_r rcx;
   x_test_rr rdx rdx; x_jz "_jaaf_p2";
   x_sub_rr rcx rdx;                    -- pad (out_buf already zeroed!)
+  x_mov_rr r9 r14; x_add_rr r9 rcx; x_jb "_jaaf_fb";
+  x_load_disp r10 rbp 56; x_cmp_rr r9 r10; x_ja "_jaaf_fb";
   x_add_rr r14 rcx;
   x_load_disp r8 rbp 32; x_add_rr r8 rcx; x_store_disp rbp 32 r8;
   x_jmp "_jaaf_p2";
@@ -1507,6 +1554,8 @@ def jet_asm_assemble_code = asm_pack_items [
   x_mov_imm64 rax 0; x_ret;
 
   -- Cleanup + fallback -2
+  x_label "_jaaf_p2_pop_fb";
+  x_pop rcx;
   x_label "_jaaf_fb";
   x_load_disp rdi rbp 48; x_test_rr rdi rdi; x_jz "_jaaf_fb_t";
   x_load_disp rsi rbp 56; x_call "_munmap_anon";

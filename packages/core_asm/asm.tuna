@@ -239,6 +239,57 @@ export def asm_assemble_fast base items =
   | <"ok" | memsz, tbl> -> <"ok" | asm_emit_fast tbl base items, memsz, tbl>
   | err -> err
 
+export def asm_lookup tbl name =
+  kv_get name tbl
+
+export def asm_lookup_fast tbl name =
+  kv_get name (trie_get_leaf (bucket_of name) tbl)
+
+export def asm_emit_checked tbl base items =
+  let rec go addr blk cnt blks xs =
+    match xs with
+    | [] ->
+        let all = match prim("bytes.len", blk) == 0 with | true -> blks | false -> blk :: blks in
+        <"ok" | concat_balanced (list_rev all)>
+    | item :: rest ->
+        let sz = item_size addr item in
+        let step_chunk =
+          match item with
+          | <"bytes" | bs> -> <"ok" | bs>
+          | <"rel32" | pfx, tgt> ->
+              (match asm_lookup_fast tbl tgt with
+               | <"some" | taddr> -> <"ok" | pfx ++ u32_le (taddr - (addr + sz))>
+               | _ -> <"err" | "undefined label: " ++ tgt>)
+          | <"label" | _> -> <"ok" | "">
+          | <"abs64" | pfx, tgt> ->
+              (match asm_lookup_fast tbl tgt with
+               | <"some" | taddr> -> <"ok" | pfx ++ u64_le taddr>
+               | _ -> <"err" | "undefined label: " ++ tgt>)
+          | <"align" | a> -> <"ok" | zero_bytes (align_pad addr a)>
+          | _ -> <"ok" | "">
+        in
+        (match step_chunk with
+         | <"ok" | chunk> ->
+             (match prim("bytes.len", chunk) == 0 with
+              | true -> go (addr + sz) blk cnt blks rest
+              | false ->
+                  let blk2 = blk ++ chunk in
+                  let cnt2 = cnt + 1 in
+                  (match cnt2 >= 32 with
+                   | true -> go (addr + sz) "" 0 (blk2 :: blks) rest
+                   | false -> go (addr + sz) blk2 cnt2 blks rest))
+         | err -> err)
+  in
+  go base "" 0 [] items
+
+export def asm_assemble_checked base items =
+  match asm_labels_fast base items with
+  | <"ok" | memsz, tbl> ->
+      (match asm_emit_checked tbl base items with
+       | <"ok" | bs> -> <"ok" | bs, memsz, tbl>
+       | err -> err)
+  | err -> err
+
 export def asm_pack_items items =
   let rec go blk cnt acc xs =
     match xs with
@@ -567,6 +618,83 @@ export def x_movzx_u32_rr dst src = x_mov32_rr dst src
 export def x_bswap64_r r =
   <"bytes" | rex 1 0 0 (rhi r) ++ "\x0f" ++ byte_of (200 + rlo r)>
 
+-- ── Compact x86-64 Encodings (Additive, Seed-Safe for AOT/MIR Codegen) ─────
+
+-- Compact immediate load: xor r32,r32 (2-3B) / mov r32,imm32 (5-6B) /
+-- mov r64,sext(imm32) (7B) / movabs r64,imm64 (10B).
+-- Note: imm == 0 clobbers EFLAGS via xor32; use only when flags are not live.
+export def x_mov_imm r imm =
+  if imm == 0 then
+    x_xor32_rr r r
+  else if imm > 0 && imm <= 2147483647 then
+    x_mov32_imm r imm
+  else if imm >= (-2147483648) && imm < 0 then
+    <"bytes" | rex 1 0 0 (rhi r) ++ "\xc7" ++ modrm 3 0 r ++ u32_le imm>
+  else
+    x_mov_imm64 r imm
+
+def x_alu_ri_c ext dst imm =
+  if imm >= (-128) && imm <= 127 then
+    <"bytes" | rex 1 0 0 (rhi dst) ++ "\x83" ++ modrm 3 ext dst ++ byte_of imm>
+  else
+    <"bytes" | rex 1 0 0 (rhi dst) ++ "\x81" ++ modrm 3 ext dst ++ u32_le imm>
+
+export def x_add_ri_c dst imm = x_alu_ri_c 0 dst imm
+export def x_or_ri_c dst imm  = x_alu_ri_c 1 dst imm
+export def x_and_ri_c dst imm = x_alu_ri_c 4 dst imm
+export def x_sub_ri_c dst imm = x_alu_ri_c 5 dst imm
+export def x_xor_ri_c dst imm = x_alu_ri_c 6 dst imm
+export def x_cmp_ri_c dst imm = x_alu_ri_c 7 dst imm
+
+def encode_mem_disp pfx reg base disp =
+  let is_sp = rlo base == 4 in
+  if disp == 0 && rlo base != 5 then
+    if is_sp then <"bytes" | pfx ++ modrm 0 reg 4 ++ sib 0 4 base>
+    else <"bytes" | pfx ++ modrm 0 reg base>
+  else if disp >= (-128) && disp <= 127 then
+    if is_sp then <"bytes" | pfx ++ modrm 1 reg 4 ++ sib 0 4 base ++ byte_of disp>
+    else <"bytes" | pfx ++ modrm 1 reg base ++ byte_of disp>
+  else
+    if is_sp then <"bytes" | pfx ++ modrm 2 reg 4 ++ sib 0 4 base ++ u32_le disp>
+    else <"bytes" | pfx ++ modrm 2 reg base ++ u32_le disp>
+
+export def x_load_disp_c dst base disp =
+  encode_mem_disp (rex 1 (rhi dst) 0 (rhi base) ++ "\x8b") dst base disp
+
+export def x_store_disp_c base disp src =
+  encode_mem_disp (rex 1 (rhi src) 0 (rhi base) ++ "\x89") src base disp
+
+export def x_lea_disp dst base disp =
+  encode_mem_disp (rex 1 (rhi dst) 0 (rhi base) ++ "\x8d") dst base disp
+
+-- Conditional move: cc in 64..79 (0x40..0x4F, e.g. 68=cmove, 76=cmovl, 78=cmovle)
+export def x_cmovcc cc dst src =
+  <"bytes" | rex 1 (rhi dst) 0 (rhi src) ++ "\x0f" ++ byte_of cc ++ modrm 3 dst src>
+
+-- Generic rel32 conditional jump: cc in 128..143 (0x80..0x8F)
+export def x_jcc cc lbl =
+  <"rel32" | "\x0f" ++ byte_of cc, lbl>
+
+-- Set arbitrary GPR dst = 1 if condition holds, else 0 (cc in 144..159 = 0x90..0x9F)
+export def x_setcc_r cc dst =
+  <"bytes" |
+    rex 0 0 0 (rhi dst) ++ "\x0f" ++ byte_of cc ++ modrm 3 0 dst
+    ++ rex 1 (rhi dst) 0 (rhi dst) ++ "\x0f\xb6" ++ modrm 3 dst dst>
+
+-- lea dst, [base + idx*scale] where scale_log2 in 0..3 (1,2,4,8); idx != rsp
+export def x_lea_sib dst base idx sc =
+  let pfx = rex 1 (rhi dst) (rhi idx) (rhi base) ++ "\x8d" in
+  if rlo base == 5 then
+    <"bytes" | pfx ++ modrm 1 dst 4 ++ sib sc idx base ++ "\x00">
+  else
+    <"bytes" | pfx ++ modrm 0 dst 4 ++ sib sc idx base>
+
+-- mov [base + disp8/32], imm32 (sign-extended to 64-bit)
+export def x_store_imm_disp base disp imm =
+  let pfx = rex 1 0 0 (rhi base) ++ "\xc7" in
+  let <"bytes" | head> = encode_mem_disp pfx 0 base disp in
+  <"bytes" | head ++ u32_le imm>
+
 -- ── Specs ───────────────────────────────────────────────────────────────────
 
 spec asm_assemble
@@ -615,4 +743,35 @@ spec asm_assemble
     let prog = [x_bytes "\x90"; x_bytes "\x90"; x_jmp "on"; x_bytes "\x90"; x_bytes "\xc3"; x_label "on"] in
     match <asm_assemble 4096 prog, asm_assemble_fast 4096 (asm_pack_items prog)> with
     | < <"ok" | b1, m1, _>, <"ok" | b2, m2, _> > -> b1 == b2 && m1 == m2
+    | _ -> false
+  accept "asm_assemble_checked rejects undefined labels and resolves defined ones" =
+    let bad = match asm_assemble_checked 4096 [x_jmp "missing"] with | <"err" | _> -> true | _ -> false in
+    let ok =
+      match asm_assemble_checked 4096 [x_jmp "on"; x_bytes "\x90"; x_label "on"] with
+      | <"ok" | bs, 6, tbl> -> bs == "\xe9\x01\x00\x00\x00\x90" && asm_lookup_fast tbl "on" == <"some" | 4102>
+      | _ -> false
+    in
+    bad && ok
+  accept "compact encoders emit exact short x86-64 bytes" =
+    match asm_assemble 4096 [
+      x_mov_imm rax 0;
+      x_mov_imm rcx 1;
+      x_mov_imm rax (-1);
+      x_sub_ri_c r12 1;
+      x_load_disp_c rax rbp (-24);
+      x_store_disp_c rbp (-24) rax;
+      x_load_disp_c rax r10 0;
+      x_lea_disp rax rdi (-1);
+      x_cmovcc 76 rax rcx
+    ] with
+    | <"ok" | bs, 37, _> ->
+        prim("bytes.slice", bs, 0, 2) == "\x31\xc0"
+        && prim("bytes.slice", bs, 2, 5) == "\xb9\x01\x00\x00\x00"
+        && prim("bytes.slice", bs, 7, 7) == "\x48\xc7\xc0\xff\xff\xff\xff"
+        && prim("bytes.slice", bs, 14, 4) == "\x49\x83\xec\x01"
+        && prim("bytes.slice", bs, 18, 4) == "\x48\x8b\x45\xe8"
+        && prim("bytes.slice", bs, 22, 4) == "\x48\x89\x45\xe8"
+        && prim("bytes.slice", bs, 26, 3) == "\x49\x8b\x02"
+        && prim("bytes.slice", bs, 29, 4) == "\x48\x8d\x47\xff"
+        && prim("bytes.slice", bs, 33, 4) == "\x48\x0f\x4c\xc1"
     | _ -> false

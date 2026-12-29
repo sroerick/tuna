@@ -9,7 +9,7 @@
 --   - Actor-per-connection transport (caps [tcp]): serve_conn handler client_fd
 --     (multi-packet Content-Length read loop -> handler req -> tcp.write -> tcp.close).
 
-import "core/std" [kv_get, bytes_split_first, bytes_split, bytes_trim, bytes_starts_with, bytes_slice_from, bytes_contains, bytes_to_int]
+import "core/std" [kv_get, bytes_split_first, bytes_split, bytes_trim, bytes_starts_with, bytes_ends_with, bytes_slice_from, bytes_contains, bytes_to_int, bytes_join, list_rev, ascii_lower, byte_str]
 import "core/json" [json_encode, json_parse]
 
 spec handle_raw
@@ -88,6 +88,27 @@ spec handle_raw
     && bytes_contains resp "Set-Cookie: sid=abc; HttpOnly\r\n"
     && bytes_contains resp "X-Rev: 42\r\n"
     && bytes_contains resp "hello world:42"
+  accept "rejects request smuggling, conflicting CL, TE, bad headers, and CRLF splitting" =
+    let smuggle_te = frame_request "POST /a HTTP/1.1\r\nTransfer-Encoding: chunked\r\nContent-Length: 1\r\n\r\na" in
+    let smuggle_cl = frame_request "POST /a HTTP/1.1\r\nContent-Length: 2\r\nContent-Length: 3\r\n\r\nabc" in
+    let bad_hdr_ws = frame_request "GET /a HTTP/1.1\r\nHost : evil\r\n\r\n" in
+    let bad_cl_sign = frame_request "POST /a HTTP/1.1\r\nContent-Length: +2\r\n\r\nab" in
+    let crlf_resp = format_response_headers "200" "OK\r\nX-Inject: 1" "text/plain\r\nBad: 1"
+      [ <"X-Ok", "a\r\nSet-Cookie: evil">; <"Bad Name", "v"> ] "ok" in
+    let redir_resp = redirect_response "/home\r\nSet-Cookie: evil" in
+    (match smuggle_te with | <"err" | _> -> true | _ -> false)
+    && (match smuggle_cl with | <"err" | _> -> true | _ -> false)
+    && (match bad_hdr_ws with | <"err" | _> -> true | _ -> false)
+    && (match bad_cl_sign with | <"err" | _> -> true | _ -> false)
+    && not (bytes_contains crlf_resp "\r\nX-Inject:")
+    && not (bytes_contains crlf_resp "\r\nBad:")
+    && not (bytes_contains crlf_resp "\r\nSet-Cookie:")
+    && not (bytes_contains crlf_resp "Bad Name")
+    && not (bytes_contains redir_resp "\r\nSet-Cookie:")
+    && normalize_path "/a/b/../c//./d" == "/a/c/d"
+    && normalize_path "/../../etc/passwd" == "/etc/passwd"
+    && url_decode "%C3%A9+1" == "é 1"
+    && url_decode_path "%C3%A9+1" == "é+1"
 
 spec serve_conn
   "Actor-per-connection HTTP/1.1 framing loop: tcp.read -> frame_request -> handler -> tcp.write -> tcp.close."
@@ -99,39 +120,88 @@ spec handle_conn
   status implemented
   caps [tcp]
 
--- --- 1. ASCII Lowercase (for HTTP header normalization) ---
+-- --- 1. Limits, Header Validation & Sanitization ---
 
-def lower_byte_str b =
-  match b with
-  | 65 -> <"some" | "a"> | 66 -> <"some" | "b"> | 67 -> <"some" | "c">
-  | 68 -> <"some" | "d"> | 69 -> <"some" | "e"> | 70 -> <"some" | "f">
-  | 71 -> <"some" | "g"> | 72 -> <"some" | "h"> | 73 -> <"some" | "i">
-  | 74 -> <"some" | "j"> | 75 -> <"some" | "k"> | 76 -> <"some" | "l">
-  | 77 -> <"some" | "m"> | 78 -> <"some" | "n"> | 79 -> <"some" | "o">
-  | 80 -> <"some" | "p"> | 81 -> <"some" | "q"> | 82 -> <"some" | "r">
-  | 83 -> <"some" | "s"> | 84 -> <"some" | "t"> | 85 -> <"some" | "u">
-  | 86 -> <"some" | "v"> | 87 -> <"some" | "w"> | 88 -> <"some" | "x">
-  | 89 -> <"some" | "y"> | 90 -> <"some" | "z">
-  | _  -> <"none" |>
+def max_header_bytes = 65536
+def max_body_bytes = 1048576
+def max_header_count = 128
 
-def ascii_lower s =
+def is_tchar b =
+  (b >= 48 && b <= 57)
+  || (b >= 65 && b <= 90)
+  || (b >= 97 && b <= 122)
+  || b == 33 || b == 35 || b == 36 || b == 37 || b == 38 || b == 39
+  || b == 42 || b == 43 || b == 45 || b == 46 || b == 94 || b == 95
+  || b == 96 || b == 124 || b == 126
+
+def valid_header_name k =
+  let n = prim("bytes.len", k) in
+  match n > 0 && bytes_trim k == k with
+  | false -> false
+  | true ->
+      let rec go i =
+        match i >= n with
+        | true -> true
+        | false ->
+            (match is_tchar (prim("bytes.at", k, i)) with
+             | true  -> go (i + 1)
+             | false -> false)
+      in
+      go 0
+
+def has_crlf_or_nul s =
   let n = prim("bytes.len", s) in
-  let rec go st =
-    match st with
-    | <"s" | start, i, acc> ->
-        (match i >= n with
-         | true -> acc ++ prim("bytes.slice", s, start, n - start)
-         | false ->
-             (match lower_byte_str (prim("bytes.at", s, i)) with
-              | <"some" | ch> ->
-                  let chunk = prim("bytes.slice", s, start, i - start) in
-                  go <"s" | i + 1, i + 1, acc ++ chunk ++ ch>
-              | _ -> go <"s" | start, i + 1, acc>))
-    | _ -> ""
+  let rec go i =
+    match i >= n with
+    | true -> false
+    | false ->
+        let b = prim("bytes.at", s, i) in
+        (match b == 0 || b == 10 || b == 13 with
+         | true  -> true
+         | false -> go (i + 1))
   in
-  go <"s" | 0, 0, "">
+  go 0
 
--- --- 2. URL Percent-Decoding, Request, Query, Cookies & Framing ---
+def sanitize_header_val s =
+  let n = prim("bytes.len", s) in
+  let rec go start i acc =
+    match i >= n with
+    | true ->
+        let tail = prim("bytes.slice", s, start, n - start) in
+        (match acc with
+         | [] -> tail
+         | _  -> bytes_join "" (list_rev (tail :: acc)))
+    | false ->
+        let b = prim("bytes.at", s, i) in
+        (match b == 0 || b == 10 || b == 13 with
+         | true ->
+             let acc1 =
+               match i > start with
+               | true  -> prim("bytes.slice", s, start, i - start) :: acc
+               | false -> acc
+             in
+             go (i + 1) (i + 1) acc1
+         | false -> go start (i + 1) acc)
+  in
+  go 0 0 []
+
+def is_all_digits s =
+  let n = prim("bytes.len", s) in
+  match n > 0 with
+  | false -> false
+  | true ->
+      let rec go i =
+        match i >= n with
+        | true -> true
+        | false ->
+            let b = prim("bytes.at", s, i) in
+            (match b >= 48 && b <= 57 with
+             | true  -> go (i + 1)
+             | false -> false)
+      in
+      go 0
+
+-- --- 2. URL Percent-Decoding, Path Normalization, Request, Query, Cookies & Framing ---
 
 def hex_nibble b =
   match b with
@@ -140,44 +210,71 @@ def hex_nibble b =
   | _ when b >= 65 && b <= 70  -> b - 55
   | _                          -> -1
 
-def ascii_byte_str code =
-  let table = " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~" in
-  match code with
-  | 9  -> <"some" | "\t">
-  | 10 -> <"some" | "\n">
-  | 13 -> <"some" | "\r">
-  | _ when code >= 32 && code <= 126 ->
-      <"some" | prim("bytes.slice", table, code - 32, 1)>
-  | _ -> <"none" |>
-
-export def url_decode s =
+def url_decode_core plus_as_space s =
   let n = prim("bytes.len", s) in
-  let rec go st =
-    match st with
-    | <"u" | start, i, acc> ->
-        (match i >= n with
-         | true -> acc ++ prim("bytes.slice", s, start, n - start)
+  let rec go start i acc =
+    match i >= n with
+    | true ->
+        let tail = prim("bytes.slice", s, start, n - start) in
+        (match acc with
+         | [] -> tail
+         | _  -> bytes_join "" (list_rev (tail :: acc)))
+    | false ->
+        let b = prim("bytes.at", s, i) in
+        (match b == 43 && plus_as_space with
+         | true ->
+             let acc1 =
+               match i > start with
+               | true  -> prim("bytes.slice", s, start, i - start) :: acc
+               | false -> acc
+             in
+             go (i + 1) (i + 1) (" " :: acc1)
          | false ->
-             let b = prim("bytes.at", s, i) in
-             (match b with
-              | 43 ->
-                  let chunk = prim("bytes.slice", s, start, i - start) in
-                  go <"u" | i + 1, i + 1, acc ++ chunk ++ " ">
-              | 37 when i + 2 < n ->
+             (match b == 37 && i + 2 < n with
+              | true ->
                   let hi = hex_nibble (prim("bytes.at", s, i + 1)) in
                   let lo = hex_nibble (prim("bytes.at", s, i + 2)) in
                   (match hi >= 0 && lo >= 0 with
                    | true ->
-                       (match ascii_byte_str (hi * 16 + lo) with
-                        | <"some" | ch> ->
-                            let chunk = prim("bytes.slice", s, start, i - start) in
-                            go <"u" | i + 3, i + 3, acc ++ chunk ++ ch>
-                        | _ -> go <"u" | start, i + 1, acc>)
-                   | false -> go <"u" | start, i + 1, acc>)
-              | _ -> go <"u" | start, i + 1, acc>))
-    | _ -> ""
+                       let acc1 =
+                         match i > start with
+                         | true  -> prim("bytes.slice", s, start, i - start) :: acc
+                         | false -> acc
+                       in
+                       go (i + 3) (i + 3) (byte_str (hi * 16 + lo) :: acc1)
+                   | false -> go start (i + 1) acc)
+              | false -> go start (i + 1) acc))
   in
-  go <"u" | 0, 0, "">
+  go 0 0 []
+
+export def url_decode s = url_decode_core true s
+
+export def url_decode_path s = url_decode_core false s
+
+export def normalize_path p =
+  let trailing = bytes_ends_with "/" p in
+  let parts = bytes_split "/" p in
+  let rec go xs stack =
+    match xs with
+    | [] -> list_rev stack
+    | seg :: rest ->
+        (match seg == "" || seg == "." with
+         | true -> go rest stack
+         | false ->
+             (match seg == ".." with
+              | true ->
+                  (match stack with
+                   | _ :: tail -> go rest tail
+                   | []        -> go rest [])
+              | false -> go rest (seg :: stack)))
+  in
+  let joined = bytes_join "/" (go parts []) in
+  match joined == "" with
+  | true -> "/"
+  | false ->
+      (match trailing with
+       | true  -> "/" ++ joined ++ "/"
+       | false -> "/" ++ joined)
 
 export def parse_query qs =
   match qs with
@@ -195,16 +292,69 @@ export def parse_query qs =
 
 export def parse_form body = parse_query body
 
-def parse_headers lines =
-  let rec go xs =
+export def parse_header_lines_max max_count lines =
+  let rec go xs count acc =
     match xs with
-    | [] -> []
+    | [] -> <"ok" | list_rev acc>
     | ln :: rest ->
-        (match bytes_split_first ":" ln with
-         | <"some" | k, v> -> (<ascii_lower (bytes_trim k), bytes_trim v>) :: go rest
-         | _               -> go rest)
+        (match ln == "" with
+         | true -> go rest count acc
+         | false ->
+             (match count >= max_count with
+              | true -> <"err" | "too_many_headers">
+              | false ->
+                  (match bytes_split_first ":" ln with
+                   | <"some" | k, v> ->
+                       (match valid_header_name k with
+                        | false -> <"err" | "invalid_header_name">
+                        | true ->
+                            (match has_crlf_or_nul v with
+                             | true -> <"err" | "invalid_header_value">
+                             | false -> go rest (count + 1) ((<ascii_lower k, bytes_trim v>) :: acc)))
+                   | _ -> <"err" | "malformed_header">)))
   in
-  go lines
+  go lines 0 []
+
+export def framing_ok hdrs body =
+  let rec scan xs seen_cl =
+    match xs with
+    | [] ->
+        (match seen_cl with
+         | <"some" | want> -> <"ok" | <"some" | want>>
+         | _ ->
+             (match prim("bytes.len", body) > max_body_bytes with
+              | true  -> <"err" | "body_too_large">
+              | false -> <"ok" | <"none" |>>))
+    | <k, v> :: rest ->
+        (match k == "transfer-encoding" with
+         | true -> <"err" | "transfer_encoding_not_supported">
+         | false ->
+             (match k == "content-length" with
+              | false -> scan rest seen_cl
+              | true ->
+                  (match is_all_digits v with
+                   | false -> <"err" | "invalid_content_length">
+                   | true ->
+                       (match bytes_to_int v with
+                        | <"some" | n> when n >= 0 ->
+                            (match n > max_body_bytes with
+                             | true -> <"err" | "body_too_large">
+                             | false ->
+                                 (match seen_cl with
+                                  | <"some" | prev> ->
+                                      (match prev == n with
+                                       | true  -> scan rest seen_cl
+                                       | false -> <"err" | "conflicting_content_length">)
+                                  | _ -> scan rest (<"some" | n>)))
+                        | _ -> <"err" | "invalid_content_length">))))
+    | _ :: rest -> scan rest seen_cl
+  in
+  scan hdrs (<"none" |>)
+
+def parse_headers lines =
+  match parse_header_lines_max max_header_count lines with
+  | <"ok" | hdrs> -> hdrs
+  | _ -> []
 
 def parse_request_line line =
   match bytes_split_first " " line with
@@ -215,8 +365,8 @@ def parse_request_line line =
         | _               -> rest
       in
       (match bytes_split_first "?" target with
-       | <"some" | path, qs> -> <"line" | meth, path, parse_query qs>
-       | _                   -> <"line" | meth, target, []>)
+       | <"some" | path, qs> -> <"line" | meth, normalize_path path, parse_query qs>
+       | _                   -> <"line" | meth, normalize_path target, []>)
   | _ -> <"line" | "BAD", "/", []>
 
 export def parse_request raw =
@@ -281,43 +431,60 @@ export def bearer_token req =
 
 export def frame_request raw =
   match bytes_split_first "\r\n\r\n" raw with
-  | <"none" |> -> <"more" | 0>
-  | <"some" | _, body> ->
-      let req = parse_request raw in
-      (match header_get "content-length" req with
-       | <"none" |> -> <"done" | req>
-       | <"some" | cl_s> ->
-           (match bytes_to_int cl_s with
-            | <"some" | want> when want >= 0 ->
-                let got = prim("bytes.len", body) in
-                (match got < want with
-                 | true  -> <"more" | want - got>
-                 | false ->
-                     (match got == want with
-                      | true -> <"done" | req>
+  | <"none" |> ->
+      (match prim("bytes.len", raw) > max_header_bytes with
+       | true  -> <"err" | "headers_too_large">
+       | false -> <"more" | 0>)
+  | <"some" | head, body> ->
+      (match prim("bytes.len", head) > max_header_bytes with
+       | true -> <"err" | "headers_too_large">
+       | false ->
+           let lines = bytes_split "\r\n" head in
+           let first_line = match lines with | h :: _ -> h | [] -> head in
+           let hdr_lines = match lines with | _ :: t -> t | [] -> [] in
+           (match parse_header_lines_max max_header_count hdr_lines with
+            | <"err" | msg> -> <"err" | msg>
+            | <"ok" | hdrs> ->
+                (match framing_ok hdrs body with
+                 | <"err" | msg> -> <"err" | msg>
+                 | <"ok" | <"none" |>> ->
+                     (match parse_request_line first_line with
+                      | <"line" | meth, path, q> -> <"done" | <"req" | meth, path, q, hdrs, body>>
+                      | _ -> <"err" | "bad_request_line">)
+                 | <"ok" | <"some" | want>> ->
+                     let got = prim("bytes.len", body) in
+                     (match got < want with
+                      | true  -> <"more" | want - got>
                       | false ->
-                          (match req with
-                           | <"req" | m, p, q, h, b> ->
-                               <"done" | <"req" | m, p, q, h, prim("bytes.slice", b, 0, want)>>
-                           | _ -> <"done" | req>)))
-            | _ -> <"err" | "invalid_content_length">))
+                          let b_fin =
+                            match got == want with
+                            | true  -> body
+                            | false -> prim("bytes.slice", body, 0, want)
+                          in
+                          (match parse_request_line first_line with
+                           | <"line" | meth, path, q> -> <"done" | <"req" | meth, path, q, hdrs, b_fin>>
+                           | _ -> <"err" | "bad_request_line">))
+                 | _ -> <"err" | "framing_error">)))
   | _ -> <"more" | 0>
 
 -- --- 3. Response Builders ---
 
 def format_extra_headers hdrs =
-  let rec go xs =
+  let rec go xs acc =
     match xs with
-    | [] -> ""
-    | <k, v> :: rest -> k ++ ": " ++ v ++ "\r\n" ++ go rest
-    | _ :: rest -> go rest
+    | [] -> bytes_join "" (list_rev acc)
+    | <k, v> :: rest ->
+        (match valid_header_name k with
+         | true  -> go rest ((k ++ ": " ++ sanitize_header_val v ++ "\r\n") :: acc)
+         | false -> go rest acc)
+    | _ :: rest -> go rest acc
   in
-  go hdrs
+  go hdrs []
 
 export def format_response_headers status reason ctype extra_hdrs body =
   let clen = prim("int.to_bytes", prim("bytes.len", body)) in
-  "HTTP/1.1 " ++ status ++ " " ++ reason ++ "\r\n"
-  ++ "Content-Type: " ++ ctype ++ "\r\n"
+  "HTTP/1.1 " ++ sanitize_header_val status ++ " " ++ sanitize_header_val reason ++ "\r\n"
+  ++ "Content-Type: " ++ sanitize_header_val ctype ++ "\r\n"
   ++ "Content-Length: " ++ clen ++ "\r\n"
   ++ format_extra_headers extra_hdrs
   ++ "Connection: close\r\n\r\n"
@@ -340,7 +507,7 @@ export def html_response status reason html =
 
 export def redirect_response_headers location extra_hdrs =
   "HTTP/1.1 302 Found\r\n"
-  ++ "Location: " ++ location ++ "\r\n"
+  ++ "Location: " ++ sanitize_header_val location ++ "\r\n"
   ++ format_extra_headers extra_hdrs
   ++ "Content-Length: 0\r\n"
   ++ "Connection: close\r\n\r\n"
@@ -363,7 +530,7 @@ export def match_pattern pat path =
         (match bytes_starts_with ":" p && prim("bytes.len", p) > 1 with
          | true ->
              let key = bytes_slice_from p 1 in
-             go pr xr ((<key, url_decode x>) :: acc)
+             go pr xr ((<key, url_decode_path x>) :: acc)
          | false ->
              (match p == x with
               | true  -> go pr xr acc
@@ -437,49 +604,76 @@ def default_routes =
 export def handle_raw raw =
   raw |> parse_request |> mux default_routes
 
-def rec read_body_chunks client_fd want acc rounds =
-  match rounds <= 0 || prim("bytes.len", acc) >= want with
-  | true  -> acc
-  | false ->
-      let rem = want - prim("bytes.len", acc) in
-      let ask = match rem < 8192 with | true -> rem | false -> 8192 in
-      let chunk = prim("tcp.read", client_fd, ask) in
-      (match prim("bytes.len", chunk) == 0 with
-       | true  -> acc
-       | false -> read_body_chunks client_fd want (acc ++ chunk) (rounds - 1))
+def read_body_chunks client_fd want body0 rounds =
+  let init_len = prim("bytes.len", body0) in
+  let rec go rem_rounds got chunks =
+    match got >= want with
+    | true ->
+        let full = bytes_join "" (list_rev chunks) in
+        (match got > want with
+         | true  -> <"ok" | prim("bytes.slice", full, 0, want)>
+         | false -> <"ok" | full>)
+    | false ->
+        (match rem_rounds <= 0 with
+         | true -> <"err" | "incomplete_body">
+         | false ->
+             let rem = want - got in
+             let ask = match rem < 8192 with | true -> rem | false -> 8192 in
+             let chunk = prim("tcp.read", client_fd, ask) in
+             let clen = prim("bytes.len", chunk) in
+             (match clen <= 0 with
+              | true  -> <"err" | "incomplete_body">
+              | false -> go (rem_rounds - 1) (got + clen) (chunk :: chunks)))
+  in
+  let init_chunks = match init_len == 0 with | true -> [] | false -> [body0] in
+  go rounds init_len init_chunks
 
 def read_framed_req client_fd =
-  let rec go_hdr rounds acc =
-    match rounds <= 0 || prim("bytes.len", acc) >= 65536 with
-    | true -> <"done" | parse_request acc>
+  let rec go_hdr rounds total chunks =
+    match rounds <= 0 with
+    | true -> <"err" | "headers_too_large">
     | false ->
         let chunk = prim("tcp.read", client_fd, 8192) in
-        (match prim("bytes.len", chunk) == 0 with
-         | true -> <"done" | parse_request acc>
+        let clen = prim("bytes.len", chunk) in
+        (match clen <= 0 with
+         | true -> <"err" | "incomplete_headers">
          | false ->
-             let next = acc ++ chunk in
+             let next_chunks = chunk :: chunks in
+             let next_total = total + clen in
+             let next = bytes_join "" (list_rev next_chunks) in
              (match bytes_split_first "\r\n\r\n" next with
-              | <"none" |> -> go_hdr (rounds - 1) next
-              | <"some" | _, body0> ->
-                  let req0 = parse_request next in
-                  (match header_get "content-length" req0 with
-                   | <"none" |> -> <"done" | req0>
-                   | <"some" | cl_s> ->
-                       (match bytes_to_int cl_s with
-                        | <"some" | want> when want >= 0 ->
-                            let full_body = read_body_chunks client_fd want body0 256 in
-                            let body =
-                              match prim("bytes.len", full_body) > want with
-                              | true  -> prim("bytes.slice", full_body, 0, want)
-                              | false -> full_body
-                            in
-                            (match req0 with
-                             | <"req" | m, p, q, h, _> -> <"done" | <"req" | m, p, q, h, body>>
-                             | _                       -> <"done" | req0>)
-                        | _ -> <"err" | "invalid_content_length">))
-              | _ -> go_hdr (rounds - 1) next))
+              | <"none" |> ->
+                  (match next_total > max_header_bytes with
+                   | true  -> <"err" | "headers_too_large">
+                   | false -> go_hdr (rounds - 1) next_total next_chunks)
+              | <"some" | head, body0> ->
+                  (match prim("bytes.len", head) > max_header_bytes with
+                   | true -> <"err" | "headers_too_large">
+                   | false ->
+                       let lines = bytes_split "\r\n" head in
+                       let first_line = match lines with | h :: _ -> h | [] -> head in
+                       let hdr_lines = match lines with | _ :: t -> t | [] -> [] in
+                       (match parse_header_lines_max max_header_count hdr_lines with
+                        | <"err" | msg> -> <"err" | msg>
+                        | <"ok" | hdrs> ->
+                            (match framing_ok hdrs body0 with
+                             | <"err" | msg> -> <"err" | msg>
+                             | <"ok" | <"none" |>> ->
+                                 (match parse_request_line first_line with
+                                  | <"line" | m, p, q> -> <"done" | <"req" | m, p, q, hdrs, body0>>
+                                  | _ -> <"err" | "bad_request_line">)
+                             | <"ok" | <"some" | want>> ->
+                                 (match read_body_chunks client_fd want body0 2048 with
+                                  | <"ok" | body> ->
+                                      (match parse_request_line first_line with
+                                       | <"line" | m, p, q> -> <"done" | <"req" | m, p, q, hdrs, body>>
+                                       | _ -> <"err" | "bad_request_line">)
+                                  | <"err" | msg> -> <"err" | msg>
+                                  | _ -> <"err" | "incomplete_body">)
+                             | _ -> <"err" | "framing_error">)))
+              | _ -> go_hdr (rounds - 1) next_total next_chunks))
   in
-  go_hdr 16 ""
+  go_hdr 64 0 []
 
 def write_all_chunks client_fd resp =
   let total = prim("bytes.len", resp) in
@@ -489,8 +683,10 @@ def write_all_chunks client_fd resp =
     | false ->
         let rem = total - off in
         let n = match rem < 8192 with | true -> rem | false -> 8192 in
-        let _ = prim("tcp.write", client_fd, prim("bytes.slice", resp, off, n)) in
-        go (off + n)
+        let written = prim("tcp.write", client_fd, prim("bytes.slice", resp, off, n)) in
+        (match written <= 0 with
+         | true  -> <>
+         | false -> go (off + written))
   in
   go 0
 

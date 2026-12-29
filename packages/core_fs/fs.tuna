@@ -3,8 +3,8 @@
 -- crashes. Handles are small non-negative integers from a dedicated table.
 
 import "core/std" [
-  bytes_len, bytes_slice, bytes_slice_from, bytes_join, int_to_bytes,
-  bytes_to_int, list_map, list_rev
+  bytes_len, bytes_at, bytes_slice, bytes_slice_from, bytes_join, int_to_bytes,
+  bytes_to_int, list_map, list_rev, min_int, int_band
 ]
 import "core/path" [
   path_validate, path_normalize, path_join, path_dirname, path_basename,
@@ -217,6 +217,25 @@ export def fs_read_file_range path off len =
       let res = fs_read h off len in
       fs_close_keep h res
 
+def fs_read_file_loop h max_bytes =
+  let rec go off total acc =
+    let rem = max_bytes - total in
+    let ask = min_int fs_chunk_size (rem + 1) in
+    match fs_read h off ask with
+    | <"err" | code> -> <"err" | code>
+    | <"ok" | chunk> ->
+        let n = bytes_len chunk in
+        (match n == 0 with
+         | true -> <"ok" | bytes_join "" (list_rev acc)>
+         | false ->
+             let next_total = total + n in
+             (match next_total > max_bytes with
+              | true -> <"err" | "etoolarge">
+              | false -> go (off + n) next_total (chunk :: acc)))
+    | other -> other
+  in
+  go 0 0 []
+
 export def fs_read_file path max_bytes =
   match path_validate path with
   | <"err" | code> -> <"err" | code>
@@ -224,13 +243,17 @@ export def fs_read_file path max_bytes =
       (match max_bytes < 0 with
        | true -> <"err" | "einval">
        | false ->
-           let? st = fs_stat path 1 in
-           (match st.size > max_bytes with
-            | true -> <"err" | "etoolarge">
-            | false ->
-                let? h = fs_open_read path in
-                let res = fs_read h 0 st.size in
-                fs_close_keep h res))
+           let? h = fs_open_read path in
+           let res =
+             match fs_fstat h with
+             | <"err" | code> -> <"err" | code>
+             | <"ok" | st> ->
+                 (match st.size > max_bytes with
+                  | true -> <"err" | "etoolarge">
+                  | false -> fs_read_file_loop h max_bytes)
+             | other -> other
+           in
+           fs_close_keep h res)
 
 export def fs_read_text path max_bytes =
   match fs_read_file path max_bytes with
@@ -359,12 +382,12 @@ export def fs_copy_file src dst =
 
 -- ── Atomic write and temp files ─────────────────────────────────────────────
 
-def rec fs_atomic_attempt dir prefix path data n =
+def rec fs_atomic_attempt dir prefix path data mode n =
   match n > 9999 with
   | true -> <"err" | "eexist">
   | false ->
       let tmp = path_join [ dir; prefix ++ int_to_bytes n ] in
-      (match fs_open tmp (fs_o_wronly + fs_o_creat + fs_o_excl) fs_mode_file with
+      (match fs_open tmp (fs_o_wronly + fs_o_creat + fs_o_excl) mode with
        | <"ok" | h> ->
            (match fs_write_all h 0 data with
             | <"err" | code> ->
@@ -384,7 +407,7 @@ def rec fs_atomic_attempt dir prefix path data n =
                  | other -> other)
             | other ->
                 fs_unlink_ignore tmp (fs_close_ignore h other))
-       | <"err" | "eexist"> -> fs_atomic_attempt dir prefix path data (n + 1)
+       | <"err" | "eexist"> -> fs_atomic_attempt dir prefix path data mode (n + 1)
        | <"err" | code> -> <"err" | code>
        | other -> other)
 
@@ -400,23 +423,52 @@ export def fs_write_file_atomic path data =
            (match base == "" || base == "/" || base == "." || base == ".." with
             | true -> <"err" | "einval">
             | false ->
+                let mode =
+                  match fs_lstat path with
+                  | <"ok" | st> ->
+                      let perm = int_band st.mode 511 in
+                      if perm == 0 then fs_mode_temp else perm
+                  | _ -> fs_mode_temp
+                in
                 let prefix = "." ++ base ++ ".tmp." in
-                fs_atomic_attempt dir prefix path data 0))
+                fs_atomic_attempt dir prefix path data mode 0))
 
-export def fs_mkstemp dir prefix =
-  let base = path_join [ dir; prefix ] in
-  let rec go n =
-    match n > 9999 with
-    | true -> <"err" | "eexist">
+def fs_prefix_valid prefix =
+  let n = bytes_len prefix in
+  let rec go i =
+    match i >= n with
+    | true -> true
     | false ->
-        let p = base ++ int_to_bytes n in
-        (match fs_open p (fs_o_rdwr + fs_o_creat + fs_o_excl) fs_mode_temp with
-         | <"ok" | h> -> <"ok" | <h, p>>
-         | <"err" | "eexist"> -> go (n + 1)
-         | <"err" | code> -> <"err" | code>
-         | other -> other)
+        let b = bytes_at prefix i in
+        (match b == 0 || b == 47 with
+         | true -> false
+         | false ->
+             (match b == 46 && i + 1 < n && bytes_at prefix (i + 1) == 46 with
+              | true -> false
+              | false -> go (i + 1)))
   in
   go 0
+
+export def fs_mkstemp dir prefix =
+  match path_validate dir with
+  | <"err" | code> -> <"err" | code>
+  | <"ok" | _> ->
+      (match fs_prefix_valid prefix with
+       | false -> <"err" | "einval">
+       | true ->
+           let base = path_join [ dir; prefix ] in
+           let rec go n =
+             match n > 9999 with
+             | true -> <"err" | "eexist">
+             | false ->
+                 let p = base ++ int_to_bytes n in
+                 (match fs_open p (fs_o_rdwr + fs_o_creat + fs_o_excl) fs_mode_temp with
+                  | <"ok" | h> -> <"ok" | <h, p>>
+                  | <"err" | "eexist"> -> go (n + 1)
+                  | <"err" | code> -> <"err" | code>
+                  | other -> other)
+           in
+           go 0)
 
 export def fs_temp_file dir prefix = fs_mkstemp dir prefix
 

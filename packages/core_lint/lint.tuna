@@ -14,8 +14,23 @@
 import "core/source_check_parse" [parse_source_items]
 import "core/std" [
   bytes_join, bytes_slice, bytes_slice_from, bytes_starts_with, bytes_to_int,
-  dedup, int_to_bytes, list_fold, list_len, list_mem, list_rev
+  int_to_bytes, list_len, list_mem, list_rev
 ]
+
+def rec list_rev_append xs acc =
+  match xs with
+  | [] -> acc
+  | h :: t -> list_rev_append t (h :: acc)
+
+def dedup_local xs =
+  let rec go seen rev_acc rem =
+    match rem with
+    | [] -> list_rev rev_acc
+    | h :: t ->
+        if list_mem h seen then go seen rev_acc t
+        else go (h :: seen) (h :: rev_acc) t
+  in
+  go [] [] xs
 
 -- ── Character helpers ────────────────────────────────────────────────────────
 
@@ -377,7 +392,7 @@ def lint_tokens toks =
                    (match inspect_bool_match rest with
                     | <"some" | eq_var, arm1, arm2> ->
                         let <depth, chain_eq, inner_lns> = follow_bool_chain eq_var arm1 arm2 in
-                        let sup2 = list_fold (fn acc x -> x :: acc) suppressed inner_lns in
+                        let sup2 = list_rev_append inner_lns suppressed in
                         let f =
                           cond
                           | depth >= 2 && chain_eq != "" ->
@@ -428,17 +443,17 @@ export def lint_source fname src =
       let dup_fs = check_dup_defs items in
       let <toks, phs> = lex_source src in
       let ml_fs = if is_ml_surface src then lint_tokens toks else [] in
-      let ph_fs =
-        list_fold
-          (fn acc p ->
-            let <ln, w> = p in
-            mk_finding "WARN" "PLACEHOLDER" ln "" ("placeholder marker '" ++ w ++ "'") :: acc)
-          [] phs
+      let rec mk_ph_fs ps acc =
+        match ps with
+        | [] -> acc
+        | <ln, w> :: rest ->
+            mk_ph_fs rest (mk_finding "WARN" "PLACEHOLDER" ln "" ("placeholder marker '" ++ w ++ "'") :: acc)
+        | _ :: rest -> mk_ph_fs rest acc
       in
+      let ph_fs = mk_ph_fs phs [] in
       let all =
-        list_fold (fn a x -> x :: a)
-          (list_fold (fn a x -> x :: a) (list_rev dup_fs) ml_fs)
-          (list_rev ph_fs)
+        list_rev_append (list_rev ph_fs)
+          (list_rev_append ml_fs (list_rev dup_fs))
       in
       let ordered = list_rev all in
       let rec tally xs hi wn lines =
@@ -465,16 +480,21 @@ export def lint_source fname src =
 -- ── Native AST Indexer (`@index:` mode for ship_gate.py) ─────────────────────
 
 def rec bind_pat_names pat scope =
+  let rec go_list ps sc =
+    match ps with
+    | [] -> sc
+    | p :: rest -> go_list rest (bind_pat_names p sc)
+  in
   match pat with
   | <"p_var" | name> -> name :: scope
   | <"p_fork" | a, b> -> bind_pat_names b (bind_pat_names a scope)
   | <"p_cons" | a, b> -> bind_pat_names b (bind_pat_names a scope)
   | <"p_stem" | x> -> bind_pat_names x scope
-  | <"p_list" | xs> -> list_fold (fn s p -> bind_pat_names p s) scope xs
-  | <"p_rose" | _, xs> -> list_fold (fn s p -> bind_pat_names p s) scope xs
+  | <"p_list" | xs> -> go_list xs scope
+  | <"p_rose" | _, xs> -> go_list xs scope
   | _ -> scope
 
-def bind_names xs scope = list_fold (fn s x -> x :: s) scope xs
+def bind_names xs scope = list_rev_append xs scope
 
 -- Returns `<node_count, free_refs>` for an expression under bound `scope`.
 def rec walk_expr scope e count refs =
@@ -482,7 +502,30 @@ def rec walk_expr scope e count refs =
     let <c, r> = st in
     walk_expr scope x c r
   in
-  let many xs st = list_fold (fn s x -> one x s) st xs in
+  let rec many xs st =
+    match xs with
+    | [] -> st
+    | x :: rest -> many rest (one x st)
+  in
+  let rec walk_arms arms st =
+    match arms with
+    | [] -> st
+    | <"arm" | pat, guard, body> :: rest ->
+        let ascope = bind_pat_names pat scope in
+        let <cg, rg> =
+          match guard with
+          | <g> -> let <ca, ra> = st in walk_expr ascope g ca ra
+          | _ -> st
+        in
+        walk_arms rest (walk_expr ascope body cg rg)
+    | _ :: rest -> walk_arms rest st
+  in
+  let rec walk_fields fs st =
+    match fs with
+    | [] -> st
+    | <_, v> :: rest -> walk_fields rest (one v st)
+    | _ :: rest -> walk_fields rest st
+  in
   let c1 = count + 1 in
   let st0 = <c1, refs> in
   match e with
@@ -509,20 +552,9 @@ def rec walk_expr scope e count refs =
   | <"e_fn" | params, body> ->
       walk_expr (bind_names params scope) body c1 refs
   | <"e_match" | scrut, arms> ->
-      let st1 = walk_expr scope scrut c1 refs in
-      list_fold
-        (fn st arm ->
-          let <"arm" | pat, guard, body> = arm in
-          let ascope = bind_pat_names pat scope in
-          let <cg, rg> =
-            match guard with
-            | <g> -> let <ca, ra> = st in walk_expr ascope g ca ra
-            | _ -> st
-          in
-          walk_expr ascope body cg rg)
-        st1 arms
+      walk_arms arms (walk_expr scope scrut c1 refs)
   | <"e_record" | fields> ->
-      list_fold (fn st fld -> let <_, v> = fld in one v st) st0 fields
+      walk_fields fields st0
   | <"e_cons" | h, t> -> one t (one h st0)
   | <"e_list" | xs> -> many xs st0
   | <"e_rose" | _, xs> -> many xs st0
@@ -555,16 +587,18 @@ export def index_source src =
         match xs with
         | [] -> "ok\n" ++ bytes_join "\n" (list_rev acc)
         | <"import" | pkg, syms> :: rest ->
-            let aliases =
-              list_fold
-                (fn a sym -> let <_, al> = sym in al :: a)
-                [] syms
+            let rec collect_aliases ss a =
+              match ss with
+              | [] -> a
+              | <_, al> :: t -> collect_aliases t (al :: a)
+              | _ :: t -> collect_aliases t a
             in
+            let aliases = collect_aliases syms [] in
             let line = "import\t" ++ pkg ++ "\t" ++ bytes_join "," (list_rev aliases) in
             go rest (line :: acc)
         | <"def" | name, exported, _, params, body> :: rest ->
             let <nodes, refs> = walk_expr params body 0 [] in
-            let uniq = dedup refs in
+            let uniq = dedup_local refs in
             let exp_s = if exported then "true" else "false" in
             let line =
               "def\t" ++ name ++ "\t" ++ exp_s ++ "\t" ++ int_to_bytes nodes
@@ -572,12 +606,12 @@ export def index_source src =
             in
             go rest (line :: acc)
         | <"spec" | target, accepts> :: rest ->
-            let acc2 =
-              list_fold
-                (fn lines a ->
-                  let <label, expr> = a in
+            let rec collect_accepts as_rem lines =
+              match as_rem with
+              | [] -> lines
+              | <label, expr> :: t ->
                   let <nodes, refs> = walk_expr [] expr 0 [] in
-                  let uniq = dedup refs in
+                  let uniq = dedup_local refs in
                   let is_true_lit =
                     match expr with | <"e_bool" | true> -> "true" | _ -> "false"
                   in
@@ -586,10 +620,10 @@ export def index_source src =
                     ++ int_to_bytes nodes ++ "\t" ++ is_true_lit ++ "\t"
                     ++ bytes_join "," uniq
                   in
-                  line :: lines)
-                acc accepts
+                  collect_accepts t (line :: lines)
+              | _ :: t -> collect_accepts t lines
             in
-            go rest acc2
+            go rest (collect_accepts accepts acc)
         | _ :: rest -> go rest acc
       in
       go items []

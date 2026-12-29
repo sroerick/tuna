@@ -32,6 +32,8 @@ def fp_mul_fast_lim = 1500000000000000
 
 def fp_max_int = 9223372036854775807
 
+def fp_min_int = -9223372036854775807 - 1
+
 export def fp_from_int n = n * fp_scale
 
 export def fp_from_bps bps = bps * bps_scale
@@ -54,17 +56,31 @@ def pad_left_zero_12 s width =
   if n >= width then s
   else safe_slice "000000000000" 0 (width - n) ++ s
 
+def fp_round_div x step =
+  let half = step / 2 in
+  if x == fp_min_int then
+    let q = 0 - (x / step) in
+    let r = 0 - (x % step) in
+    if step > 1 && r >= half then q + 1 else q
+  else
+    let ax = abs_int x in
+    let q = ax / step in
+    let r = ax % step in
+    if step > 1 && r >= half then q + 1 else q
+
 export def fp_format decimals x =
   let dec = clamp 0 12 decimals in
-  let step = pow10_int (12 - dec) in
-  let rounded = (abs_int x + step / 2) / step in
-  let p10 = pow10_int dec in
-  let prefix = if x < 0 && rounded > 0 then "-" else "" in
-  if dec == 0 then prefix ++ int_to_bytes rounded
+  if x == fp_min_int && dec == 12 then "-9223372.036854775808"
   else
-    let whole = rounded / p10 in
-    let frac = rounded % p10 in
-    prefix ++ int_to_bytes whole ++ "." ++ pad_left_zero_12 (int_to_bytes frac) dec
+    let step = pow10_int (12 - dec) in
+    let rounded = fp_round_div x step in
+    let p10 = pow10_int dec in
+    let prefix = if x < 0 && rounded > 0 then "-" else "" in
+    if dec == 0 then prefix ++ int_to_bytes rounded
+    else
+      let whole = rounded / p10 in
+      let frac = rounded % p10 in
+      prefix ++ int_to_bytes whole ++ "." ++ pad_left_zero_12 (int_to_bytes frac) dec
 
 -- ============================================================================
 -- 2. Fixed-Point Arithmetic (10^12 & 10^15)
@@ -194,9 +210,17 @@ def fp_pow_pos base n =
   in
   go <"pw" | fp_scale, base, n>
 
+def fp_pow_min base =
+  cond
+  | base == 0 -> <"err" | "div_by_zero">
+  | base == fp_scale || base == 0 - fp_scale -> <"ok" | fp_scale>
+  | base == fp_min_int || abs_int base > fp_scale -> <"ok" | 0>
+  | _ -> <"err" | "pow_overflow">
+
 export def fp_pow_int base n =
   cond
   | n == 0 -> <"ok" | fp_scale>
+  | n == fp_min_int -> fp_pow_min base
   | n < 0 ->
       if base == 0 then <"err" | "div_by_zero">
       else fp_div fp_scale (fp_pow_pos base (0 - n))
@@ -399,6 +423,11 @@ spec core_fp
     && fp_format 2 (-1500000000000) == "-1.50"
     && fp_format 2 (-1) == "0.00"
     && fp_format 4 1234560000000 == "1.2346"
+    && fp_format 0 fp_max_int == "9223372"
+    && fp_format 2 fp_min_int == "-9223372.04"
+    && fp_pow_int (2 * fp_scale) fp_min_int == <"ok" | 0>
+    && fp_pow_int fp_scale fp_min_int == <"ok" | fp_scale>
+    && fp_pow_int 0 fp_min_int == <"err" | "div_by_zero">
   accept "fp_mul, fp_div, fp_mul_div, fp15_mul, fp15_div with negatives and errors" =
     fp_mul 2500000000000 (-3000000000000) == (-7500000000000)
     && fp_mul (-20000000000000000) 500000000000 == (-10000000000000000)

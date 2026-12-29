@@ -1,0 +1,535 @@
+#!/bin/bash
+set -euo pipefail
+cd "$(dirname "$0")"
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+
+# Seed valid .tpack for bit-flip and truncation mutations & warm up cached tuna-check tool
+bin/tuna pack app/seed-hello examples/hello.tuna "$tmp/hello.tpack" >/dev/null &
+p_seed=$!
+bin/tuna check examples/hello.tuna >/dev/null &
+p_chk=$!
+wait "$p_seed" "$p_chk"
+
+# ── Part 1: Mutated & Adversarial TPK3 Corpus (130+ cases) ──────────────────
+python3 - "$PWD/bin/tcvm" "$tmp/hello.tpack" "$tmp/tpk3_corpus" <<'PY'
+import concurrent.futures, hashlib, os, random, struct, subprocess, sys
+
+vm, hello_path, out_dir = sys.argv[1], sys.argv[2], sys.argv[3]
+os.makedirs(out_dir, exist_ok=True)
+rng = random.Random(20260402)
+
+def sha256(b: bytes) -> bytes:
+    return hashlib.sha256(b).digest()
+
+H_LEAF = sha256(b"\x00")
+def h_stem(ha: bytes) -> bytes:
+    return sha256(b"\x01" + ha)
+def h_fork(ha: bytes, hb: bytes) -> bytes:
+    return sha256(b"\x02" + ha + hb)
+
+def enc_varint(n: int) -> bytes:
+    out = bytearray()
+    while True:
+        b = n & 0x7F
+        n >>= 7
+        if n:
+            out.append(b | 0x80)
+        else:
+            out.append(b)
+            return bytes(out)
+
+def build_raw_tpk3(ncount: int, root_id: int, root_hash: bytes, body: bytes, magic: bytes = b"TPK3") -> bytes:
+    return magic + struct.pack(">II", ncount, root_id) + root_hash + body
+
+def build_valid_tpk3(nodes_list, root_idx):
+    """
+    nodes_list: list of (tag, a, b) where index 0 is Leaf (implicit),
+                indices 1..M are user nodes referencing earlier indices.
+    Returns canonical Merkle-sorted valid TPK3 bytes.
+    """
+    hashes = {0: H_LEAF}
+    # Compute Merkle hashes (input must be DAG in topological order)
+    for idx, rec in enumerate(nodes_list, 1):
+        if rec[0] == 1:
+            hashes[idx] = h_stem(hashes[rec[1]])
+        else:
+            hashes[idx] = h_fork(hashes[rec[1]], hashes[rec[2]])
+    # Deduplicate by hash & sort strictly by Merkle hash
+    by_hash = {}
+    for idx, rec in enumerate(nodes_list, 1):
+        h = hashes[idx]
+        if h not in by_hash:
+            by_hash[h] = rec
+    sorted_hashes = sorted(by_hash.keys())
+    h_to_id = {H_LEAF: 0}
+    for new_id, h in enumerate(sorted_hashes, 1):
+        h_to_id[h] = new_id
+    body = bytearray()
+    for h in sorted_hashes:
+        rec = by_hash[h]
+        if rec[0] == 1:
+            a_id = h_to_id[hashes[rec[1]]]
+            body.append(1)
+            body.extend(enc_varint(a_id))
+        else:
+            a_id = h_to_id[hashes[rec[1]]]
+            b_id = h_to_id[hashes[rec[2]]]
+            body.append(2)
+            body.extend(enc_varint(a_id))
+            body.extend(enc_varint(b_id))
+    root_h = hashes[root_idx]
+    root_id = h_to_id[root_h]
+    return build_raw_tpk3(len(sorted_hashes), root_id, root_h, bytes(body))
+
+hello_bytes = open(hello_path, "rb").read()
+cases = []
+
+def add_case(name: str, data: bytes):
+    path = os.path.join(out_dir, f"{len(cases):03d}_{name}.tpack")
+    with open(path, "wb") as f:
+        f.write(data)
+    cases.append((name, path))
+
+# 1. Truncated headers/bodies: every length 0..48 (49 cases)
+for ln in range(0, 49):
+    add_case(f"trunc_{ln}", hello_bytes[:ln])
+
+# 2. Bad magic (4 cases)
+for idx, mag in enumerate([b"TPK2", b"TPK4", b"\x00\x00\x00\x00", b"\x7fELF"]):
+    add_case(f"bad_magic_{idx}", mag + hello_bytes[4:])
+
+# 3. Wrong SHA-256 (3 cases)
+bad_h = bytearray(hello_bytes)
+bad_h[12] ^= 0x01
+add_case("bad_sha_hello", bytes(bad_h))
+add_case("bad_sha_leaf", build_raw_tpk3(0, 0, bytes([H_LEAF[0] ^ 1]) + H_LEAF[1:], b""))
+h1 = h_stem(H_LEAF)
+add_case("bad_sha_1node", build_raw_tpk3(1, 1, bytes([h1[0] ^ 1]) + h1[1:], b"\x01\x00"))
+
+# 4. ncount = 0 with trailing bytes (3 cases)
+for extra in [1, 4, 32]:
+    add_case(f"ncount0_trail_{extra}", build_raw_tpk3(0, 0, H_LEAF, b"\xaa" * extra))
+
+# 5. root_id > ncount (3 cases)
+add_case("root_gt_0", build_raw_tpk3(0, 1, H_LEAF, b""))
+add_case("root_gt_1", build_raw_tpk3(1, 2, h1, b"\x01\x00"))
+add_case("root_u32max", build_raw_tpk3(1, 0xFFFFFFFF, h1, b"\x01\x00"))
+
+# 6. Self-cycles (1 -> 1) (4 cases)
+add_case("self_stem", build_raw_tpk3(1, 1, h1, b"\x01\x01"))
+add_case("self_fork_a", build_raw_tpk3(1, 1, h1, b"\x02\x01\x00"))
+add_case("self_fork_b", build_raw_tpk3(1, 1, h1, b"\x02\x00\x01"))
+add_case("self_fork_ab", build_raw_tpk3(1, 1, h1, b"\x02\x01\x01"))
+
+# 7. Mutual cycles (1 -> 2 -> 1 and 3-cycle) (3 cases)
+add_case("cycle2_stem", build_raw_tpk3(2, 1, h1, b"\x01\x02\x01\x01"))
+add_case("cycle2_fork", build_raw_tpk3(2, 1, h1, b"\x02\x02\x00\x02\x01\x00"))
+add_case("cycle3_stem", build_raw_tpk3(3, 1, h1, b"\x01\x02\x01\x03\x01\x01"))
+
+# 8. Unknown tags (4 cases)
+for tag in [0x00, 0x03, 0x7F, 0xFF]:
+    add_case(f"unk_tag_{tag:02x}", build_raw_tpk3(1, 1, h1, bytes([tag, 0x00])))
+
+# 9. Out-of-range child IDs & malformed varints (6 cases)
+add_case("oor_stem", build_raw_tpk3(1, 1, h1, b"\x01\x02"))
+add_case("oor_fork_a", build_raw_tpk3(1, 1, h1, b"\x02\x02\x00"))
+add_case("oor_fork_b", build_raw_tpk3(1, 1, h1, b"\x02\x00\x02"))
+add_case("varint_noncanon", build_raw_tpk3(1, 1, h1, b"\x01\x80\x00"))
+add_case("varint_trunc", build_raw_tpk3(1, 1, h1, b"\x01\x80"))
+add_case("varint_overlong", build_raw_tpk3(1, 1, h1, b"\x01" + b"\x80" * 12 + b"\x01"))
+
+# 10. Huge ncount (3 cases)
+add_case("ncount_u32max", build_raw_tpk3(0xFFFFFFFF, 0, H_LEAF, b"\x01\x00" * 4))
+add_case("ncount_i32max", build_raw_tpk3(0x7FFFFFFF, 0, H_LEAF, b"\x01\x00" * 4))
+add_case("ncount_10m1", build_raw_tpk3(10000001, 0, H_LEAF, b"\x01\x00" * 4))
+
+# 11. Unreachable node, unsorted Merkle hashes, duplicate hashes (3 cases)
+h2 = h_stem(h1)
+add_case("unreachable", build_raw_tpk3(2, 1, h1, b"\x01\x00\x01\x01"))
+if h1 < h2:
+    # Put h2 before h1 to make it unsorted
+    add_case("unsorted", build_raw_tpk3(2, 1, h2, b"\x01\x02\x01\x00"))
+else:
+    add_case("unsorted", build_raw_tpk3(2, 2, h2, b"\x01\x00\x01\x01"))
+add_case("dup_hash", build_raw_tpk3(2, 2, h_fork(h1, h1), b"\x01\x00\x01\x00"))
+
+# 12. 30+ cprim_gate nodes packed right across vm->cap = 16384!
+nodes = []
+def add_node(rec):
+    nodes.append(rec)
+    return len(nodes)
+
+one = add_node((1, 0, 0))           # Stem(Leaf)
+s2 = add_node((1, one, 0))
+s3 = add_node((1, s2, 0))
+cprim_gate = add_node((1, s3, 0))   # Stem(Stem(Stem(Stem(Leaf))))
+
+def enc_u64_node(u: int) -> int:
+    bits = []
+    while u > 0:
+        bits.append(u & 1)
+        u >>= 1
+    acc = 0
+    for b in reversed(bits):
+        acc = add_node((2, one if b else 0, acc))
+    return acc
+
+def enc_bytes_node(bs: bytes) -> int:
+    acc = 0
+    for b in reversed(bs):
+        bn = enc_u64_node(b)
+        acc = add_node((2, bn, acc))
+    return acc
+
+# Build 40 distinct cprim_gate nodes (each allocates extra nodes during decode)
+gate_nodes = []
+for k in range(40):
+    nm = enc_bytes_node(f"prim.fuzz_{k:02d}".encode("ascii"))
+    pair = add_node((2, nm, 0))
+    gp = add_node((2, cprim_gate, pair))
+    gate_nodes.append(gp)
+
+# Chain stems up to ~16360 unique nodes so total crosses vm->cap = 16384
+cur = gate_nodes[0]
+for g in gate_nodes[1:]:
+    cur = add_node((2, g, cur))
+# Pad with unique stems to cross 16384
+while len(nodes) < 16395:
+    cur = add_node((1, cur, 0))
+add_case("cprim_cap_16384", build_valid_tpk3(nodes, cur))
+
+# 13. 50 deterministic random bit-flips / mutations on valid hello.tpack
+for i in range(50):
+    buf = bytearray(hello_bytes)
+    n_flips = rng.randint(1, 5)
+    for _ in range(n_flips):
+        pos = rng.randrange(len(buf))
+        buf[pos] ^= 1 << rng.randrange(8)
+    add_case(f"bitflip_{i:02d}", bytes(buf))
+
+def check_one(item):
+    name, path = item
+    for cmd in ([vm, "verify", path], [vm, "eval", path, "main", ""]):
+        try:
+            res = subprocess.run(cmd, capture_output=True, timeout=5)
+        except subprocess.TimeoutExpired:
+            return f"HANG on {name} ({cmd[1]})"
+        rc = res.returncode
+        if rc < 0 or rc in (132, 134, 136, 139):
+            return f"CRASH on {name} ({cmd[1]}): rc={rc} stderr={res.stderr[:200]!r}"
+    return None
+
+with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
+    errs = [e for e in ex.map(check_one, cases) if e is not None]
+
+if errs:
+    for e in errs[:10]:
+        print(e, file=sys.stderr)
+    raise SystemExit(f"TPK3 fuzzer failed with {len(errs)} crash/hang errors")
+
+print(f"TPK3 mutated/adversarial corpus passed ({len(cases)} files x verify+eval, 0 crashes)")
+PY
+
+# ── Part 2: Security & Parser Regression Probes ─────────────────────────────
+python3 - "$PWD/bin/tcvm" "$PWD/bin/tuna" "$PWD/seed" "$PWD/libraries/core_std.tpack" "$PWD/native/core_asm.tpack" "$tmp" <<'PY'
+import concurrent.futures, hashlib, os, random, struct, subprocess, sys
+
+vm, tuna_bin, seed_dir, std_tpack, asm_tpack, work = sys.argv[1:7]
+rng = random.Random(20260403)
+
+def run_cmd(cmd, timeout=5, env=None):
+    try:
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, env=env)
+    except subprocess.TimeoutExpired:
+        raise SystemExit(f"HANG running {cmd}")
+    if res.returncode < 0 or res.returncode in (132, 134, 136, 139):
+        raise SystemExit(f"CRASH (rc={res.returncode}) running {cmd}\nstderr={res.stderr}")
+    return res
+
+def pack_src(name, src, deps=None, fuel=None):
+    src_path = os.path.join(work, f"{name}.tuna")
+    out_path = os.path.join(work, f"{name}.tpack")
+    with open(src_path, "w") as f:
+        f.write(src)
+    cmd = [vm, "pack", "--no-stdlib", "--toolchain", seed_dir]
+    for d in (deps or []):
+        cmd += ["--dep", d]
+    cmd += [f"test/{name}", "0.1.0", src_path, out_path]
+    env = {"TCVM_SELFHOST_FUEL": str(fuel)} if fuel else {}
+    res = run_cmd(cmd, timeout=10, env=env)
+    return res, src_path, out_path
+
+# ── Probe 1: caps [] audit bypass probes ────────────────────────────────────
+# 1a: Fork(cprim_gate, Fork("host.random_bytes", true)) with caps []
+res, _, _ = pack_src("cap_bypass_1", '''
+export def bypass = <<<<<<>>>>>, <"host.random_bytes", true>>
+
+spec bypass "Audit bypass probe 1: non-leaf site."
+  status implemented
+  caps []
+  accept "triv" = true
+''')
+if res.returncode == 0:
+    raise SystemExit("SECURITY FAILURE: caps [] allowed Fork(cprim_gate, Fork('host.random_bytes', true))")
+if "host.random_bytes" not in res.stderr or "capability audit FAILED" not in res.stderr:
+    raise SystemExit(f"Unexpected error for cap_bypass_1: {res.stderr!r}")
+
+# 1b: Nested prim hidden inside site of a pure prim
+res, _, _ = pack_src("cap_bypass_2", '''
+export def bypass =
+  <<<<<<>>>>>, <"int.add", <<<<<<>>>>>, <"host.random_bytes", <>>>>>
+
+spec bypass "Audit bypass probe 2: nested prim inside site."
+  status implemented
+  caps []
+  accept "triv" = true
+''')
+if res.returncode == 0:
+    raise SystemExit("SECURITY FAILURE: caps [] allowed nested host.random_bytes inside site")
+if "host.random_bytes" not in res.stderr or "capability audit FAILED" not in res.stderr:
+    raise SystemExit(f"Unexpected error for cap_bypass_2: {res.stderr!r}")
+
+# 1c: Non-int site in TPK3 MUST NOT execute as ExtPrim!
+# Static def p puts Fork(cprim_gate, Fork("int.add", "not_an_int")) directly into .tpack.
+# If _tpk3_decode decoded it as ExtPrim, applying it to <1, 2> would return 3;
+# as a plain Fork it reduces via standard Tree Calculus and != 3!
+res, _, nonint_tpack = pack_src("nonint_site_pure", '''
+def p = <<<<<<>>>>>, <"int.add", "not_an_int">>
+export def main _ =
+  let r = p <1, 2> in
+  if r == 3 then "EXECUTED_AS_EXTPRIM" else "PLAIN_FORK_OK"
+''')
+if res.returncode != 0:
+    raise SystemExit(f"Failed packing nonint_site_pure: {res.stderr}")
+ev = run_cmd([vm, "eval", nonint_tpack, "main", ""])
+if ev.returncode != 0 or ev.stdout.strip() != "PLAIN_FORK_OK":
+    raise SystemExit(f"SECURITY FAILURE: non-int site executed as ExtPrim! rc={ev.returncode} out={ev.stdout!r} err={ev.stderr!r}")
+
+# 1d: Also test non-int site on host.random_bytes under --authority public:
+# if decoded as ExtPrim it would trap with "capability denied"; as plain Fork it does not!
+res, _, nonint_host_tpack = pack_src("nonint_site_host", '''
+def p = <<<<<<>>>>>, <"host.random_bytes", "not_an_int">>
+export def main _ =
+  let _ = p 8 in
+  "NO_HOST_EXEC"
+''')
+if res.returncode != 0:
+    raise SystemExit(f"Failed packing nonint_site_host: {res.stderr}")
+ev = run_cmd([vm, "eval", "--authority", "public", nonint_host_tpack, "main", ""])
+if ev.returncode != 0 or ev.stdout.strip() != "NO_HOST_EXEC":
+    raise SystemExit(f"SECURITY FAILURE: non-int site host.random_bytes executed as ExtPrim! rc={ev.returncode} out={ev.stdout!r} err={ev.stderr!r}")
+
+# ── Probe 2 & 5: _encode_root_filename overflow + eval without --store ──────
+long_name = "a/" * 200  # 400 bytes -> 800+ bytes escaped
+zero_hash = "0" * 64
+res, _, store_tpack = pack_src("store_probes", f'''
+export def get_long _ = prim("store.get_root", "{long_name}")
+export def cas_long _ = prim("store.cas_root", <"{long_name}", <<>, "{zero_hash}">>)
+export def get_short _ = prim("store.get_root", "root1")
+''')
+if res.returncode != 0:
+    raise SystemExit(f"Failed packing store_probes: {res.stderr}")
+
+store_dir = os.path.join(work, "midden_store")
+os.makedirs(store_dir, exist_ok=True)
+# With --store: long escaped root name must cleanly error/return false without crashing
+r_gl = run_cmd([vm, "eval", "--store", store_dir, "--caps", "store", store_tpack, "get_long", ""])
+r_cl = run_cmd([vm, "eval", "--store", store_dir, "--caps", "store", store_tpack, "cas_long", ""])
+# Without --store: must return clean error (not SIGSEGV)
+r_ns = run_cmd([vm, "eval", "--caps", "store", store_tpack, "get_short", ""])
+if r_ns.returncode == 0:
+    raise SystemExit("Expected store.get_root without --store to fail cleanly")
+
+# ── Probe 3: http.fetch injection probes ────────────────────────────────────
+inj_file = os.path.join(work, "curl_injected")
+res, _, http_tpack = pack_src("http_probes", f'''
+export def f_file _ =
+  prim("http.fetch", <"GET", <"file:///etc/passwd", <[], "">>>)
+export def f_hdr_key _ =
+  prim("http.fetch", <"GET", <"http://127.0.0.1:1/", <[<"X-Bad\\noutput = {inj_file}", "1">], "">>>)
+export def f_hdr_val _ =
+  prim("http.fetch", <"GET", <"http://127.0.0.1:1/", <[<"X-Test", "ok\\noutput = {inj_file}">], "">>>)
+export def f_lower _ =
+  prim("http.fetch", <"get", <"http://127.0.0.1:1/", <[], "">>>)
+export def f_vault_empty _ =
+  prim("http.fetch", <"GET", <"http://127.0.0.1:1/", <[<"Authorization", "$VAULT:">], "">>>)
+export def f_vault_empty2 _ =
+  prim("http.fetch", <"GET", <"http://127.0.0.1:1/", <[<"Authorization", "Bearer $VAULT:">], "">>>)
+''')
+if res.returncode != 0:
+    raise SystemExit(f"Failed packing http_probes: {res.stderr}")
+
+for fn in ["f_file", "f_hdr_key", "f_hdr_val", "f_lower", "f_vault_empty", "f_vault_empty2"]:
+    r = run_cmd([vm, "eval", "--caps", "http", http_tpack, fn, ""])
+    if r.returncode == 0:
+        raise SystemExit(f"SECURITY FAILURE: http.fetch probe {fn} succeeded! out={r.stdout!r}")
+    if "root:x:0:0" in r.stdout or "root:x:0:0" in r.stderr:
+        raise SystemExit(f"SECURITY FAILURE: http.fetch probe {fn} leaked /etc/passwd!")
+    if os.path.exists(inj_file):
+        raise SystemExit(f"SECURITY FAILURE: http.fetch probe {fn} created injected file!")
+
+# ── Probe 4: _jet_asm_assemble_fast huge align (1 << 62) overflow probe ─────
+res, _, asm_probe_tpack = pack_src("asm_align_probe", '''
+import "core/asm" [asm_assemble_fast, x_align]
+export def align0 _ =
+  match asm_assemble_fast 0 [x_align 4611686018427387904] with
+  | <_, _> -> "ok"
+  | _ -> "other"
+export def align1 _ =
+  match prim("tree.step", 50000, fn _ -> asm_assemble_fast 1 [x_align 4611686018427387904], <>) with
+  | <true, _> -> "done"
+  | <false, _> -> "fuel_bounded_ok"
+  | _ -> "other"
+export def space_huge _ =
+  match prim("tree.step", 50000, fn _ -> asm_assemble_fast 0 [<"space" | 4611686018427387904>], <>) with
+  | <true, _> -> "done"
+  | <false, _> -> "fuel_bounded_ok"
+  | _ -> "other"
+''', deps=[std_tpack, asm_tpack])
+if res.returncode != 0:
+    raise SystemExit(f"Failed packing asm_align_probe: {res.stderr}")
+for fn in ["align0", "align1", "space_huge"]:
+    r = run_cmd([vm, "eval", asm_probe_tpack, fn, ""])
+    if r.returncode != 0:
+        raise SystemExit(f"asm_align_probe {fn} failed: rc={r.returncode} err={r.stderr!r}")
+
+# ── Probe 6: tcp.connect port 70000 / -1 ────────────────────────────────────
+res, _, tcp_tpack = pack_src("tcp_probes", '''
+export def port_hi _ = prim("tcp.connect", <"127.0.0.1", 70000>)
+export def port_neg _ = prim("tcp.connect", <"127.0.0.1", -1>)
+''')
+if res.returncode != 0:
+    raise SystemExit(f"Failed packing tcp_probes: {res.stderr}")
+for fn in ["port_hi", "port_neg"]:
+    r = run_cmd([vm, "eval", "--caps", "tcp", tcp_tpack, fn, ""])
+    if r.returncode == 0:
+        raise SystemExit(f"Expected tcp.connect {fn} to fail cleanly")
+
+# ── Probe 7: tuna check on "@bundle\nx\t-9\n" and "--caps" ──────────────────
+bad_bundle = os.path.join(work, "bad_bundle.tuna")
+with open(bad_bundle, "w") as f:
+    f.write("@bundle\nx\t-9\n")
+r_bb = run_cmd([tuna_bin, "check", bad_bundle], timeout=5)
+if r_bb.returncode == 0:
+    raise SystemExit("Expected tuna check on malformed @bundle to fail cleanly")
+
+dash_caps = os.path.join(work, "dash_caps.tuna")
+with open(dash_caps, "w") as f:
+    f.write("--caps")
+r_dc = run_cmd([tuna_bin, "check", dash_caps], timeout=5)
+if r_dc.returncode != 0:
+    # "--caps" is a Tuna line comment (starts with "--"), so empty module or error is fine,
+    # as long as tcvm does NOT treat "--caps" as a CLI flag ("usage" error)!
+    if "usage" in r_dc.stderr.lower():
+        raise SystemExit(f"tuna check confused '--caps' with CLI flag: {r_dc.stderr!r}")
+# Also test a non-comment leading dash flag "-x" / "--caps" with syntax error
+dash_caps2 = os.path.join(work, "dash_caps2.tuna")
+with open(dash_caps2, "w") as f:
+    f.write("--caps\nexport def x = 1 + \"bad\"\n")
+r_dc2 = run_cmd([tuna_bin, "check", dash_caps2], timeout=5)
+if r_dc2.returncode == 0 or "usage" in r_dc2.stderr.lower():
+    raise SystemExit(f"tuna check mishandled --caps file: rc={r_dc2.returncode} err={r_dc2.stderr!r}")
+
+# ── Probe 8: Parser adversarial probes + 50 randomized fuzzed .tuna inputs ──
+# 8a: INT64_MIN in ML and S-expr syntax
+res, _, imin_ml = pack_src("imin_ml", '''
+import "core/std" [int_to_bytes]
+export def main _ = int_to_bytes (-9223372036854775808)
+''', deps=[std_tpack])
+if res.returncode != 0:
+    raise SystemExit(f"ML INT64_MIN pack failed: {res.stderr}")
+ev = run_cmd([vm, "eval", imin_ml, "main", ""])
+if ev.stdout.strip() != "-9223372036854775808":
+    raise SystemExit(f"ML INT64_MIN wrong value: {ev.stdout!r}")
+
+res, _, imin_sx = pack_src("imin_sx", '''
+(import "core/std" (int_to_bytes))
+(export def main (_) (int_to_bytes -9223372036854775808))
+''', deps=[std_tpack])
+if res.returncode != 0:
+    raise SystemExit(f"S-expr INT64_MIN pack failed: {res.stderr}")
+ev = run_cmd([vm, "eval", imin_sx, "main", ""])
+if ev.stdout.strip() != "-9223372036854775808":
+    raise SystemExit(f"S-expr INT64_MIN wrong value: {ev.stdout!r}")
+
+# 8b: Standalone 9223372036854775808 must be rejected
+res, _, _ = pack_src("pos_overflow", "export def main _ = 9223372036854775808\n")
+if res.returncode == 0 or "integer literal out of range" not in res.stderr:
+    raise SystemExit(f"Expected integer literal out of range, got rc={res.returncode} err={res.stderr!r}")
+
+# 8c: S-expr (prim "int.add" 1 2)
+res, _, sx_prim = pack_src("sx_prim", '''
+(import "core/std" (int_to_bytes))
+(export def main (_) (int_to_bytes (prim "int.add" 1 2)))
+''', deps=[std_tpack])
+if res.returncode != 0:
+    raise SystemExit(f"S-expr prim pack failed: {res.stderr}")
+ev = run_cmd([vm, "eval", sx_prim, "main", ""])
+if ev.stdout.strip() != "3":
+    raise SystemExit(f"S-expr prim wrong value: {ev.stdout!r}")
+
+# 8d: S-expr (cond (bad_guard 1)) must error, NOT silently turn into wildcard
+res, _, _ = pack_src("sx_bad_cond", '''
+(export def main (x) (cond ((let a) 1) (else 2)))
+''')
+if res.returncode == 0:
+    raise SystemExit("SECURITY/PARSER FAILURE: S-expr (cond ((let a) 1)) compiled instead of erroring!")
+
+# 8e: Variable named `cond` near buffer boundaries (EOF without newline + 4KB boundary)
+res, _, cond_eof = pack_src("cond_eof", "import \"core/std\" [int_to_bytes]\nexport def main _ = let cond = 41 in int_to_bytes (cond + 1)", deps=[std_tpack])
+if res.returncode != 0:
+    raise SystemExit(f"cond_eof pack failed: {res.stderr}")
+ev = run_cmd([vm, "eval", cond_eof, "main", ""])
+if ev.stdout.strip() != "42":
+    raise SystemExit(f"cond_eof wrong value: {ev.stdout!r}")
+
+pad = "-- " + ("x" * 4089) + "\n"
+res, _, cond_4k = pack_src("cond_4k", pad + "import \"core/std\" [int_to_bytes]\nexport def f cond = cond + 5\nexport def main _ = int_to_bytes (f 37)", deps=[std_tpack])
+if res.returncode != 0:
+    raise SystemExit(f"cond_4k pack failed: {res.stderr}")
+ev = run_cmd([vm, "eval", cond_4k, "main", ""])
+if ev.stdout.strip() != "42":
+    raise SystemExit(f"cond_4k wrong value: {ev.stdout!r}")
+
+# 8f: 50 randomized fuzzed / truncated .tuna inputs -> ZERO crashes in pack & check!
+tokens = [
+    "export", "def", "rec", "let", "let?", "in", "match", "with", "|", "->",
+    "cond", "if", "then", "else", "fn", "prim(", "\"int.add\"", "\"\"",
+    "<", ">", "<>", "<<<<<>>>>>", "[", "]", "{", "}", "(", ")", ";", ",", ":",
+    "::", "=", "==", "+", "-", "*", "/", "%", "9223372036854775808",
+    "-9223372036854775808", "0", "x", "cond", "true", "false", "\n", "  ",
+    "spec", "caps", "accept", "@bundle\n", "(def ", "(cond (", "(prim ",
+    "\"unterminated", "-- comment\n", "a.b.c"
+]
+fuzz_count = 50
+fuzz_jobs = []
+for i in range(fuzz_count):
+    if i < 15:
+        # Truncated slices of real Tuna expressions
+        sample = 'export def f x = let? y = (match x with | <"ok" | a, b> -> cond | a > 0 -> b | _ -> 0 | _ -> 1) in y + 1\n'
+        cut = (i * len(sample)) // 15
+        src = sample[:cut]
+    else:
+        n_tok = rng.randint(1, 25)
+        src = " ".join(rng.choice(tokens) for _ in range(n_tok))
+    src_path = os.path.join(work, f"fuzz_src_{i:02d}.tuna")
+    out_path = os.path.join(work, f"fuzz_src_{i:02d}.tpack")
+    with open(src_path, "w") as f:
+        f.write(src)
+    fuzz_jobs.append((i, src_path, out_path))
+
+def run_fuzz_one(job):
+    i, src_path, out_path = job
+    run_cmd([vm, "pack", "--no-stdlib", "--toolchain", seed_dir,
+             f"test/fuzz_{i:02d}", "0.1.0", src_path, out_path],
+            timeout=5, env={"TCVM_SELFHOST_FUEL": "5000000"})
+    run_cmd([tuna_bin, "check", src_path], timeout=5)
+
+with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
+    list(ex.map(run_fuzz_one, fuzz_jobs))
+
+print(f"Security & parser regression probes passed (8 probe groups + {fuzz_count} fuzzed .tuna inputs, 0 crashes)")
+PY
+
+echo "TPK3 binary / parser / VM security fuzz suite passed"

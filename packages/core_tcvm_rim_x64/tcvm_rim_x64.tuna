@@ -15,11 +15,11 @@ import "core/asm" [
   x_bytes, x_label, x_space, x_align,
   x_mov_imm64, x_mov_abs64, x_mov_rr, x_add_rr, x_sub_rr, x_imul_rr,
   x_cmp_rr, x_cmp_ri, x_test_rr, x_add_ri, x_sub_ri, x_div_r, x_neg_r, x_imul_ri,
-  x_shl_ri, x_shr_ri, x_and_ri, x_or_ri, x_or_rr,
+  x_shl_ri, x_shr_ri, x_and_ri, x_and_rr, x_or_ri, x_or_rr, x_not_r,
   x_push, x_pop, x_load_disp, x_store_disp, x_load_sib8, x_store_sib8,
   x_load32_disp, x_store32_disp,
   x_load_u8_sib1, x_store_u8_sib1, x_load_u8_disp, x_store_u8_disp,
-  x_jmp, x_jz, x_jnz, x_jl, x_jge, x_jg, x_jle,
+  x_jmp, x_jz, x_jnz, x_jl, x_jge, x_jg, x_jle, x_jb, x_jae, x_ja, x_jbe,
   x_call, x_ret, x_syscall
 ]
 import "core/elf" [elf_build_fast]
@@ -58,7 +58,7 @@ import "core/tcvm_host_x64" [
   rim_off_compiler_vm, rim_off_compile_fn_h, rim_off_compile_expr_fn_h,
   rim_off_cur_pid, rim_off_img, rim_off_cli_argc, rim_off_cli_argv,
   rim_off_cli_io_used, rim_off_cli_prog,
-  cap_mask_public, cap_mask_data, cap_mask_all,
+  cap_mask_store, cap_mask_public, cap_mask_data, cap_mask_all,
   rim_out_ok, rim_out_wait_read, rim_out_wait_write
 ]
 
@@ -585,6 +585,9 @@ def rim_boot_pkg_code = asm_pack_items [
   x_sub_ri rsp 512;                    -- [0..255]=sys/branch, [256..319]=root64, [320]=store*, [328]=rim*, [336..375]=pkg_out
   x_store_disp rsp 320 rdi;
   x_store_disp rsp 328 rcx;
+  -- M16: validate branch_len <= 240 so "system/<branch>" fits in 256B stack buffer
+  x_cmp_ri rdx 0; x_jle "_bli_none";
+  x_cmp_ri rdx 240; x_jg "_bli_none";
   -- Build "system/<branch>"
   x_push rsi; x_push rdx;
   x_mov_rr rdi rsp; x_add_ri rdi 16; x_mov_abs64 rsi "_sys_pfx"; x_mov_imm64 rdx 7;
@@ -1162,7 +1165,11 @@ def rim_beam_code = asm_pack_items [
   x_label "_bra_loop";
   x_mov_rr rdi rbx; x_call "_beam_rq_pop";
   x_cmp_ri rax 0; x_jl "_bra_chk_io";
-  x_mov_rr rdi rbx; x_mov_rr rsi rax; x_call "_beam_step_actor";
+  x_mov_rr r12 rax;                    -- slot
+  x_mov_rr rdi rbx; x_mov_rr rsi r12; x_call "_beam_step_actor";
+  -- H11: reap finished non-root (slot > 0) actor slots so spawned actors never leak slots/VMs/FDs
+  x_cmp_ri r12 0; x_jle "_bra_loop";
+  x_mov_rr rdi rbx; x_mov_rr rsi r12; x_call "_beam_reap_slot";
   x_jmp "_bra_loop";
 
   x_label "_bra_chk_io";
@@ -1174,11 +1181,11 @@ def rim_beam_code = asm_pack_items [
   x_mov_imm64 rdx 64;
   x_mov_imm64 r10 500;
   x_syscall;
-  x_cmp_ri rax 0; x_jle "_bra_loop";
+  x_cmp_ri rax 0; x_jle "_bra_sweep";
   x_mov_rr r12 rax;                    -- n_events
   x_mov_imm64 r13 0;                   -- idx
   x_label "_bra_ev_l";
-  x_cmp_rr r13 r12; x_jge "_bra_loop";
+  x_cmp_rr r13 r12; x_jge "_bra_sweep";
   x_mov_rr r8 r13; x_imul_ri r8 r8 12; x_add_rr r8 rsp;
   x_load_disp rsi r8 4;                -- slot
   x_push r12; x_push r13;
@@ -1203,6 +1210,10 @@ def rim_beam_code = asm_pack_items [
   x_call "_beam_rq_push";
   x_label "_bra_ev_next";
   x_add_ri r13 1; x_jmp "_bra_ev_l";
+
+  x_label "_bra_sweep";
+  x_mov_rr rdi rbx; x_call "_beam_sweep_io_timeouts";
+  x_jmp "_bra_loop";
 
   x_label "_bra_done";
   x_add_ri rsp 768; x_pop r13; x_pop r12; x_pop rbx; x_ret
@@ -1415,15 +1426,19 @@ def rim_cli_code = asm_pack_items [
   x_label "_cb_idx3";
   x_mov_imm64 rax 3;
   x_label "_cb_open";
+  -- M16: validate branch_len <= 240 so "system/<branch>" fits in 256B stack buffer
+  x_cmp_ri r8 0; x_jle "_cli_bad_usage";
+  x_cmp_ri r8 240; x_jg "_cli_bad_usage";
   x_sub_ri rsp 2560;
   -- Frame: [0]=branch_ptr, [8]=branch_len, [16]=argc, [24]=argv, [32]=arg_idx,
-  --        [40]=store*, [48]=npkgs, [64..575]=names(64*8), [576..1087]=lens(64*8),
+  --        [40]=store*, [48]=npkgs, [64..575]=name_bidxs(64*8), [576..1087]=lens(64*8),
   --        [1088..1599]=hashes_h(64*8), [1600..1639]=pkg_out, [1648..1711]=hex64,
   --        [1712..1967]=sys_branch_buf
   x_store_disp rsp 0 rbp; x_store_disp rsp 8 r8;
   x_store_disp rsp 16 r12; x_store_disp rsp 24 r13; x_store_disp rsp 32 rax;
   x_mov_rr rdi rbx; x_call "_cstr_len";
   x_mov_rr rdi rbx; x_mov_rr rsi rax; x_call "_store_init";
+  x_test_rr rax rax; x_jz "_cli_err_io";
   x_store_disp rsp 40 rax;
   x_call "_vm_create"; x_mov_rr r15 rax;
   x_mov_imm64 rax 0; x_store_disp rsp 48 rax;
@@ -1447,14 +1462,16 @@ def rim_cli_code = asm_pack_items [
   x_load_disp rdi rsp 40; x_mov_rr rsi r12; x_mov_rr rdx rsp; x_add_ri rdx 1648;
   x_call "_store_put";
   x_test_rr rax rax; x_jnz "_cli_err_io";
-  -- Unpack pkg name & store (name_h, hash_bytes_h)
+  -- H7: store name_bidx (not raw b_buf ptr!) so subsequent _tpk3_decode growth never dangles
   x_mov_rr rdi r12; x_mov_rr rsi rsp; x_add_ri rsi 1600;
   x_call "_pkg_unpack";
   x_test_rr rax rax; x_jz "_cli_err_pkg";
-  x_load_disp rdi rsp 1600; x_call "_rim_bytes_ptr_len";
+  x_load_disp rdi rsp 1600; x_call "_vm_coerce_bytes";
+  x_test_rr rdx rdx; x_jz "_cli_err_pkg";
   x_load_disp r9 rsp 48;               -- npkgs
   x_cmp_ri r9 64; x_jge "_cb_pkg_l";
-  x_mov_rr r8 rsp; x_add_ri r8 64;   x_store_sib8 r8 r9 rax;  -- name_ptr
+  x_mov_rr r8 rsp; x_add_ri r8 64;   x_store_sib8 r8 r9 rax;  -- name_bidx
+  x_load_disp r10 r15 vm_off_b_len;  x_load_sib8 rdx r10 rax;
   x_mov_rr r8 rsp; x_add_ri r8 576;  x_store_sib8 r8 r9 rdx;  -- name_len
   x_mov_rr rdi rsp; x_add_ri rdi 1648; x_mov_imm64 rsi 64;
   x_call "_vm_alloc_bytes_copy";
@@ -1473,8 +1490,12 @@ def rim_cli_code = asm_pack_items [
   x_label "_cb_sort_j";
   x_test_rr r13 r13; x_jz "_cb_sort_next";
   x_mov_rr r14 r13; x_sub_ri r14 1;
-  -- compare [r14] vs [r13] lexicographically: want [r14] >= [r13] (descending)
+  -- compare [r14] vs [r13] lexicographically: resolve fresh from b_buf + b_off[bidx]
   x_mov_rr r8 rsp; x_add_ri r8 64;  x_load_sib8 rdi r8 r14; x_load_sib8 rsi r8 r13;
+  x_load_disp r9 r15 vm_off_b_off;
+  x_load_disp r10 r15 vm_off_b_buf;
+  x_load_sib8 rdi r9 rdi; x_add_rr rdi r10;
+  x_load_sib8 rsi r9 rsi; x_add_rr rsi r10;
   x_mov_rr r8 rsp; x_add_ri r8 576; x_load_sib8 rdx r8 r14; x_load_sib8 rcx r8 r13;
   x_call "_cmp_slices";
   x_cmp_ri rax 0; x_jge "_cb_sort_next"; -- [r14] >= [r13] ok
@@ -1491,9 +1512,10 @@ def rim_cli_code = asm_pack_items [
   x_mov_imm64 r13 0;
   x_label "_cb_fold";
   x_cmp_rr r13 rbx; x_jge "_cb_img";
-  x_mov_rr r8 rsp; x_add_ri r8 64;  x_load_sib8 rdi r8 r13;
-  x_mov_rr r8 rsp; x_add_ri r8 576; x_load_sib8 rsi r8 r13;
-  x_call "_vm_alloc_bytes_copy";
+  x_mov_rr r8 rsp; x_add_ri r8 64;  x_load_sib8 rcx r8 r13;
+  x_load_disp r8 r15 vm_off_b_off;  x_load_sib8 rdi r8 rcx;
+  x_load_disp r8 r15 vm_off_b_len;  x_load_sib8 rsi r8 rcx;
+  x_call "_vm_alloc_bytes_desc";
   x_mov_rr r8 rsp; x_add_ri r8 1088; x_load_sib8 rsi r8 r13;
   x_mov_rr rdi rax; x_call "_vm_alloc_fork";
   x_mov_rr rdi rax; x_mov_rr rsi r12; x_call "_vm_alloc_fork";
@@ -1635,7 +1657,14 @@ def rim_cli_code = asm_pack_items [
   x_test_rr rdi rdi; x_jz "_cec_nost";
   x_push rdi; x_call "_cstr_len"; x_pop rdi; x_mov_rr rsi rax;
   x_call "_store_init";
+  x_test_rr rax rax; x_jz "_cli_err_io";
+  x_jmp "_cec_st_ok";
   x_label "_cec_nost";
+  -- H8: mask off cap_mask_store when --store is omitted
+  x_load_disp rcx rsp 32;
+  x_mov_imm64 rdx cap_mask_store; x_not_r rdx; x_and_rr rcx rdx;
+  x_store_disp rsp 32 rcx;
+  x_label "_cec_st_ok";
   x_store_disp rsp 88 rax;
   x_mov_rr rdi rax; x_load_disp rsi rsp 32; x_load_disp rdx rsp 24;
   x_call "_rim_create";
@@ -1742,7 +1771,9 @@ def rim_cli_code = asm_pack_items [
   x_store_disp rsp 64 rax; x_store_disp rsp 72 rax; x_store_disp rsp 120 rax;
 
   x_load_disp rdi r13 16; x_push rdi; x_call "_cstr_len"; x_pop rdi;
-  x_mov_rr rsi rax; x_call "_store_init"; x_store_disp rsp 24 rax;
+  x_mov_rr rsi rax; x_call "_store_init";
+  x_test_rr rax rax; x_jz "_cli_err_io";
+  x_store_disp rsp 24 rax;
 
   x_mov_imm64 rbx 3;
   x_label "_cs_opts";
@@ -2030,7 +2061,14 @@ def rim_cli_code = asm_pack_items [
   x_test_rr rdi rdi; x_jz "_emb_nostore";
   x_store_disp rsp 152 rdi; x_call "_cstr_len";
   x_mov_rr rsi rax; x_load_disp rdi rsp 152; x_call "_store_init";
+  x_test_rr rax rax; x_jz "_cli_err_io";
+  x_jmp "_emb_st_ok";
   x_label "_emb_nostore";
+  -- H8: mask off cap_mask_store when --store is omitted
+  x_load_disp rcx rsp 24;
+  x_mov_imm64 rdx cap_mask_store; x_not_r rdx; x_and_rr rcx rdx;
+  x_store_disp rsp 24 rcx;
+  x_label "_emb_st_ok";
   x_store_disp rsp 64 rax;
 
   x_load_disp rdi rsp 64; x_load_disp rsi rsp 24; x_load_disp rdx rsp 16;
@@ -2074,13 +2112,24 @@ def rim_cli_code = asm_pack_items [
   x_call "_read_file_mmap";
   x_cmp_ri rax 0; x_jl "_cli_err_io";
   x_store_disp rsp 168 rax; x_store_disp rsp 176 rdx;
-  x_mov_abs64 rcx "_emb_file_off"; x_load_disp rcx rcx 0;
-  x_mov_rr rdi rax; x_add_rr rdi rcx;
-  x_mov_abs64 rax "_emb_bundle_len"; x_load_disp rsi rax 0;
+  -- L21: validate _emb_file_off, _emb_bundle_len, _emb_def_len against file_len (rdx)
+  x_mov_abs64 r8 "_emb_file_off";   x_load_disp r8 r8 0;
+  x_mov_abs64 r9 "_emb_bundle_len"; x_load_disp r9 r9 0;
+  x_mov_abs64 r10 "_emb_def_len";   x_load_disp r10 r10 0;
+  x_cmp_ri r8 0;  x_jl "_emb_tr_bad";
+  x_cmp_ri r9 0;  x_jl "_emb_tr_bad";
+  x_cmp_ri r10 0; x_jl "_emb_tr_bad";
+  x_cmp_rr r8 rdx; x_ja "_emb_tr_bad";
+  x_mov_rr rcx r8; x_add_rr rcx r9; x_jb "_emb_tr_bad";
+  x_cmp_rr rcx rdx; x_ja "_emb_tr_bad";
+  x_add_rr rcx r10; x_jb "_emb_tr_bad";
+  x_cmp_rr rcx rdx; x_ja "_emb_tr_bad";
+  x_load_disp rdi rsp 168; x_add_rr rdi r8;
+  x_mov_rr rsi r9;
   x_mov_imm64 rdx 0; x_call "_tpk3_decode";
-  x_cmp_ri rax 0; x_jl "_cli_err_pkg";
+  x_cmp_ri rax 0; x_jl "_emb_tr_bad";
   x_mov_rr rdi rax; x_mov_rr rsi rsp; x_add_ri rsi 88;
-  x_call "_pkg_unpack"; x_test_rr rax rax; x_jz "_cli_err_pkg";
+  x_call "_pkg_unpack"; x_test_rr rax rax; x_jz "_emb_tr_bad";
   x_load_disp rdi rsp 120;
   x_load_disp rsi rsp 168;
   x_mov_abs64 rax "_emb_file_off"; x_load_disp rcx rax 0; x_add_rr rsi rcx;
@@ -2090,6 +2139,10 @@ def rim_cli_code = asm_pack_items [
   x_cmp_ri rax 0; x_jl "_cli_err_def";
   x_store_disp rsp 144 rax;
   x_load_disp rdi rsp 168; x_load_disp rsi rsp 176; x_call "_munmap_anon";
+  x_jmp "_emb_loaded";
+  x_label "_emb_tr_bad";
+  x_load_disp rdi rsp 168; x_load_disp rsi rsp 176; x_call "_munmap_anon";
+  x_jmp "_cli_err_pkg";
 
   x_label "_emb_loaded";
 
@@ -2350,22 +2403,32 @@ def rim_pack_code = asm_pack_items [
   x_label "_fe_no";
   x_mov_imm64 rax 0; x_pop rbx; x_ret;
 
-  -- _pstr_copy(rdi = dst, rsi = src_cstr) -> rax = len (excludes NUL)
+  -- _pstr_copy(rdi = dst(4096), rsi = src_cstr) -> rax = len (excludes NUL) | -1 on overflow
   x_label "_pstr_copy";
   x_push rbx; x_push r12; x_push r13;
   x_mov_rr rbx rdi; x_mov_rr r12 rsi;
   x_mov_rr rdi r12; x_call "_cstr_len";
   x_mov_rr r13 rax;
+  x_cmp_ri r13 4094; x_ja "_psc_ovf";
   x_mov_rr rdi rbx; x_mov_rr rsi r12; x_mov_rr rdx r13; x_call "_memcpy_bytes";
   x_mov_imm64 rax 0; x_store_u8_sib1 rbx r13 rax;
   x_mov_rr rax r13;
   x_pop r13; x_pop r12; x_pop rbx; x_ret;
+  x_label "_psc_ovf";
+  x_mov_imm64 rax 0; x_store_u8_disp rbx 0 rax;
+  x_mov_imm64 rax (-1);
+  x_pop r13; x_pop r12; x_pop rbx; x_ret;
 
-  -- _pstr_catn(rdi = dst, rsi = len, rdx = frag_ptr, rcx = frag_len) -> rax = new_len
+  -- _pstr_catn(rdi = dst(4096), rsi = len, rdx = frag_ptr, rcx = frag_len) -> rax = new_len | -1 on overflow
   -- Appends with a single '/' separator when needed.
   x_label "_pstr_catn";
   x_push rbx; x_push r12; x_push r13; x_push r14;
   x_mov_rr rbx rdi; x_mov_rr r12 rsi; x_mov_rr r13 rdx; x_mov_rr r14 rcx;
+  x_cmp_ri r12 0; x_jl "_pcn_ovf";
+  x_cmp_ri r14 0; x_jl "_pcn_ovf";
+  x_mov_rr rax r12; x_add_rr rax r14; x_jb "_pcn_ovf";
+  x_add_ri rax 2; x_jb "_pcn_ovf";
+  x_cmp_ri rax 4096; x_ja "_pcn_ovf";
   x_test_rr r12 r12; x_jz "_pcn_copy";
   x_mov_rr rax r12; x_sub_ri rax 1;
   x_load_u8_sib1 rax rbx rax;
@@ -2378,6 +2441,10 @@ def rim_pack_code = asm_pack_items [
   x_add_rr r12 r14;
   x_mov_imm64 rax 0; x_store_u8_sib1 rbx r12 rax;
   x_mov_rr rax r12;
+  x_pop r14; x_pop r13; x_pop r12; x_pop rbx; x_ret;
+  x_label "_pcn_ovf";
+  x_mov_imm64 rax 0; x_store_u8_disp rbx 0 rax;
+  x_mov_imm64 rax (-1);
   x_pop r14; x_pop r13; x_pop r12; x_pop rbx; x_ret;
 
   -- _pstr_cat(rdi = dst, rsi = len, rdx = frag_cstr) -> rax = new_len
@@ -2479,7 +2546,7 @@ def rim_pack_code = asm_pack_items [
   x_mov_imm64 rdx 0; x_store_disp rsp 16 rdx; -- results = 0
   x_store_disp rsp 64 rdx;             -- n_touched = 0
   x_load_disp rbx rsp 8;
-  x_store_sib8 rbx 0 rax;
+  x_store_disp rbx 0 rax;
   x_mov_imm64 rdx 1; x_store_disp rsp 32 rdx; -- sp = 1
 
   x_label "_pkcap_loop";
@@ -2562,34 +2629,8 @@ def rim_pack_code = asm_pack_items [
   x_mov_rr rdi r9; x_call "_vm_coerce_bytes";
   x_test_rr rdx rdx; x_jz "_pkcap_descend";
   x_store_disp rsp 48 rax;                                  -- desc idx (frame pad)
-  -- site must be an int64 tree (or a packed int)
-  x_load_disp r9 rsp 40;
-  x_load_disp r10 r15 vm_off_nodes;
-  x_load_sib8 rax r10 r9;
-  x_mov_rr rcx rax; x_and_ri rcx 3;
-  x_cmp_ri rcx tag_ext; x_jnz "_pkcap_site_walk";
-  x_mov_rr rcx rax; x_shr_ri rcx 2; x_and_ri rcx 7;
-  x_cmp_ri rcx ext_int; x_jz "_pkcap_record";
-  x_jmp "_pkcap_descend";
-  x_label "_pkcap_site_walk";
-  x_mov_imm64 r11 0;
-  x_label "_pkcap_site_loop";
-  x_load_disp r10 r15 vm_off_nodes;
-  x_load_sib8 rax r10 r9;
-  x_test_rr rax rax; x_jz "_pkcap_record";
-  x_cmp_ri r11 64; x_jge "_pkcap_descend";
-  x_mov_rr rcx rax; x_and_ri rcx 3;
-  x_cmp_ri rcx tag_fork; x_jnz "_pkcap_descend";
-  x_mov_rr r8 rax; x_shr_ri r8 2; x_and_ri r8 mask30;
-  x_load_sib8 rax r10 r8;
-  x_test_rr rax rax; x_jz "_pkcap_site_next";
-  x_cmp_ri rax 1; x_jnz "_pkcap_descend";
-  x_label "_pkcap_site_next";
-  x_load_sib8 rax r10 r9;
-  x_shr_ri rax 32; x_and_ri rax mask30;
-  x_mov_rr r9 rax;
-  x_add_ri r11 1;
-  x_jmp "_pkcap_site_loop";
+  -- C6: record ANY Fork(cprim_gate, Fork(name_bytes, site)) regardless of site shape,
+  -- AND push site_h onto the DFS stack so nested primitives inside site are also scanned!
   x_label "_pkcap_record";
   x_load_disp rcx rsp 48;
   x_load_disp r8 r15 vm_off_b_off; x_load_sib8 rdi r8 rcx;
@@ -2599,6 +2640,11 @@ def rim_pack_code = asm_pack_items [
   x_load_disp rsi rsp 16;
   x_call "_vm_alloc_fork";
   x_store_disp rsp 16 rax;
+  x_load_disp rax rsp 40;
+  x_load_disp rcx rsp 32;
+  x_load_disp rbx rsp 8;
+  x_store_sib8 rbx rcx rax;
+  x_add_ri rcx 1; x_store_disp rsp 32 rcx;
   x_jmp "_pkcap_loop";
   x_label "_pkcap_descend";
   x_load_disp r10 r15 vm_off_nodes;

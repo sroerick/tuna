@@ -145,15 +145,17 @@ absent("gc-roots-nonhandle", gc_roots, [
 # 3. Side-arena buffer growth, subslice bounds, lazy bit/materialization.
 ensure_buf = region(heap, 'x_label "_vm_ensure_b_buf";', 'x_label "_vm_grow_stack";', "ensure-b-buf")
 ordered("ensure-b-buf", ensure_buf, [
+    'x_cmp_ri rdi 0; x_jl "_mmap_oom";',
     'x_load_disp rax r15 vm_off_b_buf_top;',
-    'x_add_rr rax rdi;',
+    'x_add_rr rax rdi; x_jb "_mmap_oom";',
     'x_load_disp rcx r15 vm_off_b_buf_cap;',
     'x_cmp_rr rax rcx;',
-    'x_jle "_ebb_ok";',
+    'x_jbe "_ebb_ok";',
     'x_label "_ebb_grow_loop";',
-    'x_shl_ri r13 1;',
     'x_cmp_rr r13 rax;',
-    'x_jl "_ebb_grow_loop";',
+    'x_jae "_ebb_grow_done";',
+    'x_shl_ri r13 1;',
+    'x_jz "_mmap_oom";',
     'x_call "_mmap_anon";',
     'x_call "_memcpy_bytes";',
     'x_store_disp r15 vm_off_b_buf rbx;',
@@ -352,7 +354,7 @@ ordered("aot-cert-named-wiring", aot_named, [
     'emit_region_named emit_expr ctx env lfns next_slot fb_lbl name val body is_tail acc lid',
     'else',
     'let <a1, l1, tv> = emit_expr ctx env lfns next_slot false val acc lid in',
-    'emit_expr ctx (map_put name (<next_slot, tv>) env) lfns (next_slot + 1) is_tail body a2 l1',
+    'emit_expr ctx (map_put name (<next_slot, tv>) env) (map_put name (<"shadow" |>) lfns) (next_slot + 1) is_tail body a2 l1',
 ])
 aot_direct = region(aot_src,
                     '-- Roadmap Steps 4-5: #scalar eliminates even temporary region node',
@@ -1940,8 +1942,8 @@ ordered("aot-local-slots", aot_local_slots, [
     'let after_val = expr_max_slots (cur + k + 1) val in',
     'expr_max_slots after_val body',
 ])
-aot_local_save = region(aot_src, '| <"e_let" | name, is_rec, params, val, body> ->',
-                        '| <"e_let_pat" | pat, val, body> ->', "aot-local-save")
+aot_local_save = region(aot_src, '  | <"e_let" | name, is_rec, params, val, body> ->\n      -- Compile local',
+                        '  | <"e_let_pat" | pat, val, body> ->', "aot-local-save")
 ordered("aot-local-save", aot_local_save, [
     'let lptypes = infer_local_fn_ptypes std_map params val in',
     'let k = list_len lptypes in',
@@ -1960,7 +1962,7 @@ ordered("aot-local-save", aot_local_save, [
     'x_load_disp rax r15 vm_off_top;',
     'x_store_disp rbp (slot_disp loop_base_slot) rax]',
     'let a0 = rev_prepend prolog_items acc in',
-    'let <a_val, l1, tv> = emit_expr lctx lenv lfns2 val_start true val a0 (lid + 3) in',
+    'let <a_val, l1, tv> = emit_expr lctx lenv lfns_val val_start true val a0 (lid + 3) in',
     'let a_after = rev_prepend [x_add_ri rsp 8; x_ret; x_label after_lbl] a_valc in',
     'emit_expr ctx env lfns2 after_val_slot is_tail body a_after l1',
 ])
@@ -1978,7 +1980,7 @@ ordered("aot-local-reset-helper", aot_local_reset, [
 ])
 aot_local_backedge = region(aot_src,
                             '| <"some" | <"lfn" | base_slot, lptypes, rty, entry_lbl, lloop_lbl, lreset>> ->',
-                            '-- Non-tail call to local fn:',
+                            'else if fname == tail_name then',
                             "aot-local-backedge")
 ordered("aot-local-backedge", aot_local_backedge, [
     'if is_tail && fname == tail_name then',
@@ -2026,7 +2028,7 @@ ordered("aot-multisite-shared-local-reset", aot_local_save, [
     '[x_jmp after_lbl; x_label entry_lbl; x_sub_ri rsp 8; x_label lloop_lbl;',
     'x_load_disp rax r15 vm_off_top;',
     'x_store_disp rbp (slot_disp loop_base_slot) rax]',
-    'let <a_val, l1, tv> = emit_expr lctx lenv lfns2 val_start true val a0 (lid + 3) in',
+    'let <a_val, l1, tv> = emit_expr lctx lenv lfns_val val_start true val a0 (lid + 3) in',
 ])
 cert_nested_analysis = region(cert_src,
     'def mc_loop_refs_any names expr =',
@@ -2109,7 +2111,7 @@ ordered("aot-nested-per-level-slots", aot_local_save, [
     'let lreset =',
     'if loop_reset_ok then <"active" | loop_base_slot> else <"inactive" |>',
     'x_store_disp rbp (slot_disp loop_base_slot) rax]',
-    'let <a_val, l1, tv> = emit_expr lctx lenv lfns2 val_start true val a0 (lid + 3) in',
+    'let <a_val, l1, tv> = emit_expr lctx lenv lfns_val val_start true val a0 (lid + 3) in',
     'emit_expr ctx env lfns2 after_val_slot is_tail body a_after l1',
 ])
 ordered("aot-nested-outer-reset-preserved", aot_loop_save, [
