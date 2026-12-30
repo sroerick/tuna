@@ -100,6 +100,7 @@ export def cap_mask_all          = 281474976710655 -- all 48 host prims (bits 0.
 export def rim_out_ok            = 0
 export def rim_out_wait_read     = 1
 export def rim_out_wait_write    = 2
+export def rim_out_wait_accept   = 3
 export def rim_out_err           = (-1)
 
 -- ── Static Strings & Constants ──────────────────────────────────────────────
@@ -1297,7 +1298,7 @@ def host_sys_handlers_code = asm_pack_items [
   x_cmp_ri rax (-11); x_jz "_rh_ta_wait"; -- EAGAIN
   x_mov_abs64 rdi "_err_tcp_fail"; x_mov_imm64 rsi 26; x_jmp "_rim_set_err_static";
   x_label "_rh_ta_wait";
-  x_mov_rr rdx rbx; x_mov_imm64 rax rim_out_wait_read; x_ret;
+  x_mov_rr rdx rbx; x_mov_imm64 rax rim_out_wait_accept; x_ret;
   x_label "_rh_ta_got";
   x_mov_rr r13 rax;                    -- client os_fd
   x_mov_imm64 rax nr_fcntl; x_mov_rr rdi r13; x_mov_imm64 rsi f_getfl; x_mov_imm64 rdx 0; x_syscall;

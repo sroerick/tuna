@@ -59,7 +59,7 @@ import "core/tcvm_host_x64" [
   rim_off_cur_pid, rim_off_img, rim_off_cli_argc, rim_off_cli_argv,
   rim_off_cli_io_used, rim_off_cli_prog,
   cap_mask_store, cap_mask_public, cap_mask_data, cap_mask_all,
-  rim_out_ok, rim_out_wait_read, rim_out_wait_write
+  rim_out_ok, rim_out_wait_read, rim_out_wait_write, rim_out_wait_accept
 ]
 
 -- ── BEAM Actor Scheduler Layout ──────────────────────────────────────────────
@@ -1111,12 +1111,22 @@ def rim_beam_code = asm_pack_items [
   x_jmp "_bsa_status";
 
   x_label "_bsa_rim_notok";
-  x_cmp_ri rax rim_out_wait_read; x_jz "_bsa_wait_io";
-  x_cmp_ri rax rim_out_wait_write; x_jz "_bsa_wait_io2";
+  x_cmp_ri rax rim_out_wait_read;   x_jz "_bsa_wait_io";
+  x_cmp_ri rax rim_out_wait_write;  x_jz "_bsa_wait_io2";
+  x_cmp_ri rax rim_out_wait_accept; x_jz "_bsa_wait_acc";
   -- Error
   x_mov_rr rdi rbx; x_mov_rr rsi r12; x_mov_rr rcx r8;
   x_call "_beam_crash_actor";
   x_jmp "_bsa_ret";
+
+  x_label "_bsa_wait_acc";
+  -- Listener tcp.accept waits indefinitely (iodeadline = 0 skips idle timeout)
+  x_mov_imm64 r8 epollin;
+  x_mov_imm64 rax act_wait_io; x_store_disp r12 act_off_state rax;
+  x_store_disp r12 act_off_iofd rdx;
+  x_store_disp r12 act_off_ioev r8;
+  x_mov_imm64 rax 0; x_store_disp r12 act_off_iodeadline rax;
+  x_jmp "_bsa_reg_ep";
 
   x_label "_bsa_wait_io";
   x_mov_imm64 r8 epollin; x_jmp "_bsa_reg_io";
@@ -1132,6 +1142,7 @@ def rim_beam_code = asm_pack_items [
   x_add_rr rax rcx;
   x_store_disp r12 act_off_iodeadline rax;
   x_pop r8; x_pop rdx;
+  x_label "_bsa_reg_ep";
   -- struct epoll_event ev (12B on stack): +0 events (u32), +4 data (u64 = slot)
   x_sub_ri rsp 16;
   x_store32_disp rsp 0 r8;
